@@ -1,0 +1,15 @@
+[package]
+name = "amafloat-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "amafloat"
+path = "src/main.rs"
+
+[dependencies]
+amafloat-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+rayon.workspace = true

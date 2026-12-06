@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/amafloat-core", "crates/amafloat-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+amafloat-core = { path = "crates/amafloat-core" }
+anyhow = "1"
+bytemuck = "1"
+clap = { version = "4", features = ["derive"] }
+memmap2 = "0.9"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+debug = 1
+codegen-units = 1
+lto = "thin"

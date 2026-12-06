@@ -1,0 +1,13 @@
+//! AmaFloat core: lossless compression of LLM weights.
+//!
+//! Phase 1: CPU reference codec for BF16 tensors and the `.amaf` container.
+
+#[cfg(target_endian = "big")]
+compile_error!("amafloat assumes a little-endian target");
+
+pub mod bits;
+pub mod codec;
+pub mod container;
+pub mod huffman;
+pub mod safetensors;
+pub mod stats;
