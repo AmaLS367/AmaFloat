@@ -1,16 +1,24 @@
 //! Run Qwen3.5 from `.safetensors` or `.amaf`: generation speed, VRAM, perplexity.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use amafloat_engine::{loader, qwen35};
+use amafloat_engine::{fast::FastModel, loader, qwen35};
 use anyhow::{Result, ensure};
 use candle_core::{D, Device, Tensor};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use tokenizers::Tokenizer;
 
+#[derive(Clone, Copy, ValueEnum, PartialEq)]
+enum Engine {
+    /// Hand-written CUDA decode runtime (CUDA graph).
+    Fast,
+    /// candle reference implementation.
+    Candle,
+}
+
 #[derive(Parser)]
-#[command(about = "Qwen3.5 inference baseline")]
+#[command(about = "Qwen3.5 inference")]
 struct Args {
     /// Model directory (config.json, tokenizer.json, *.safetensors).
     #[arg(long)]
@@ -18,6 +26,11 @@ struct Args {
     /// Weight files to use instead of the directory's *.safetensors (e.g. an .amaf).
     #[arg(long)]
     weights: Vec<PathBuf>,
+    #[arg(long, value_enum, default_value_t = Engine::Fast)]
+    engine: Engine,
+    /// Fast engine: use the per-op CUDA graph instead of the persistent megakernel.
+    #[arg(long)]
+    no_mega: bool,
     #[arg(long, default_value = "The capital of France is")]
     prompt: String,
     /// Wrap the prompt in the chat template (thinking disabled).
@@ -25,49 +38,136 @@ struct Args {
     chat: bool,
     #[arg(long, default_value_t = 128)]
     max_tokens: usize,
+    /// Keep generating past end-of-sequence tokens (fixed-length benchmarks).
+    #[arg(long)]
+    ignore_eos: bool,
     /// Compute perplexity of this text file instead of generating.
     #[arg(long)]
     ppl: Option<PathBuf>,
-    /// Max tokens of the perplexity text.
     #[arg(long, default_value_t = 512)]
     ppl_tokens: usize,
     /// Write the logits of the prompt's last position to this file (f32 LE).
     #[arg(long)]
     dump_logits: Option<PathBuf>,
+    /// Compare the prompt's last-position logits with a file written by --dump-logits.
+    #[arg(long)]
+    ref_logits: Option<PathBuf>,
+    /// candle engine only.
     #[arg(long)]
     cpu: bool,
+    /// Fast engine: time every kernel of a decode step (after the prompt) and exit.
+    #[arg(long)]
+    profile: bool,
 }
 
-fn vram_mib() -> Option<u64> {
+fn vram_mib() -> String {
     let out = std::process::Command::new("nvidia-smi")
         .args(["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"])
-        .output()
-        .ok()?;
+        .output();
     let me = std::process::id().to_string();
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.split_once(','))
-        .find(|(p, _)| p.trim() == me)
-        .and_then(|(_, m)| m.trim().parse().ok())
+    out.ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter_map(|l| l.split_once(','))
+                .find(|(p, _)| p.trim() == me)
+                .map(|(_, m)| format!("{} MiB", m.trim()))
+        })
+        .unwrap_or_else(|| "?".into())
+}
+
+/// One interface over both engines.
+enum Runner {
+    Fast(Box<FastModel>),
+    Candle { model: qwen35::Model, cache: qwen35::Cache, dev: Device, last: Option<Tensor> },
+}
+
+impl Runner {
+    fn reset(&mut self) -> Result<()> {
+        match self {
+            Runner::Fast(m) => m.reset(),
+            Runner::Candle { model, cache, .. } => {
+                *cache = model.new_cache();
+                Ok(())
+            }
+        }
+    }
+
+    /// Feed tokens; return the greedy next token.
+    fn feed(&mut self, ids: &[u32]) -> Result<u32> {
+        match self {
+            Runner::Fast(m) => {
+                let mut next = 0;
+                for &t in ids {
+                    next = m.step(Some(t))?;
+                }
+                Ok(next)
+            }
+            Runner::Candle { model, cache, dev, last } => {
+                let l = model.forward(&Tensor::new(ids, dev)?.unsqueeze(0)?, cache, false)?;
+                let next = l.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?[0];
+                *last = Some(l);
+                Ok(next)
+            }
+        }
+    }
+
+    /// Continue from the token returned by the previous call.
+    fn next(&mut self, prev: u32) -> Result<u32> {
+        match self {
+            Runner::Fast(m) => m.step(None),
+            _ => self.feed(&[prev]),
+        }
+    }
+
+    fn logits(&self) -> Result<Vec<f32>> {
+        match self {
+            Runner::Fast(m) => m.logits(),
+            Runner::Candle { last, .. } => Ok(last.as_ref().unwrap().flatten_all()?.to_vec1::<f32>()?),
+        }
+    }
+
+    fn sync(&self) -> Result<()> {
+        match self {
+            Runner::Fast(m) => m.synchronize(),
+            Runner::Candle { dev, .. } => Ok(dev.synchronize()?),
+        }
+    }
 }
 
 fn main() -> Result<()> {
     let a = Args::parse();
-    let dev = if a.cpu { Device::Cpu } else { Device::new_cuda(0)? };
     let (cfg, tied) = qwen35::Config::from_file(&a.model.join("config.json"))?;
     let tok = Tokenizer::from_file(a.model.join("tokenizer.json")).map_err(anyhow::Error::msg)?;
     let weights = if a.weights.is_empty() { amafloat_core::safetensors::find_files(&a.model)? } else { a.weights.clone() };
+    let prefix = "model.language_model.";
 
     let t0 = Instant::now();
-    let vb = loader::load(&weights, "model.language_model.", &dev)?;
-    let model = qwen35::Model::new(cfg, tied, vb)?;
-    dev.synchronize()?;
-    let load_s = t0.elapsed().as_secs_f64();
+    let mut r = match a.engine {
+        Engine::Fast => {
+            let mut m = FastModel::new(cfg, tied, &loader::load_raw(&weights, prefix)?)?;
+            if !a.no_mega {
+                // AMAF_MEGA_PTX: load an alternative megakernel build (A/B benchmarks).
+                let alt = std::env::var("AMAF_MEGA_PTX").ok().map(std::fs::read_to_string).transpose()?;
+                m.enable_mega(alt.as_deref())?;
+                let (g, n) = m.mega_info().unwrap();
+                println!("megakernel: {g} blocks, {n} ops");
+            }
+            Runner::Fast(Box::new(m))
+        }
+        Engine::Candle => {
+            let dev = if a.cpu { Device::Cpu } else { Device::new_cuda(0)? };
+            let model = qwen35::Model::new(cfg, tied, loader::load(&weights, prefix, &dev)?)?;
+            let cache = model.new_cache();
+            Runner::Candle { model, cache, dev, last: None }
+        }
+    };
+    r.sync()?;
     println!("weights: {}", weights.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
-    println!("load: {load_s:.2}s, VRAM: {} MiB", vram_mib().map_or("?".into(), |m| m.to_string()));
+    println!("load: {:.2}s, VRAM: {}", t0.elapsed().as_secs_f64(), vram_mib());
 
     if let Some(path) = &a.ppl {
-        return perplexity(&model, &tok, &std::fs::read_to_string(path)?, a.ppl_tokens, &dev);
+        return perplexity(&mut r, &tok, &std::fs::read_to_string(path)?, a.ppl_tokens);
     }
 
     let text = if a.chat {
@@ -79,21 +179,56 @@ fn main() -> Result<()> {
     ensure!(!ids.is_empty(), "empty prompt");
     let eos: Vec<u32> = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|s| tok.token_to_id(s)).collect();
 
-    let mut cache = model.new_cache();
+    // Warm-up (graph capture, cuBLAS init), then reset.
+    r.feed(&ids[..1])?;
+    r.reset()?;
+
     let t1 = Instant::now();
-    let logits = model.forward(&Tensor::new(ids.as_slice(), &dev)?.unsqueeze(0)?, &mut cache, false)?;
-    let mut next = logits.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?[0];
+    let mut next = r.feed(&ids)?;
     let prefill_s = t1.elapsed().as_secs_f64();
-    if let Some(p) = &a.dump_logits {
-        let v = logits.flatten_all()?.to_vec1::<f32>()?;
-        std::fs::write(p, v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+    if a.dump_logits.is_some() || a.ref_logits.is_some() {
+        let v = r.logits()?;
+        if let Some(p) = &a.dump_logits {
+            std::fs::write(p, v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+        }
+        if let Some(p) = &a.ref_logits {
+            compare_logits(&v, p)?;
+        }
+    }
+
+    if a.profile {
+        let Runner::Fast(m) = &mut r else { anyhow::bail!("--profile needs --engine fast") };
+        if m.mega_info().is_some() {
+            let mut res = None;
+            for _ in 0..5 {
+                res = Some(m.profile_mega(next)?);
+            }
+            let (rows, total) = res.unwrap();
+            println!("\n{:<16} {:>5} {:>9} {:>7}", "op (megakernel)", "calls", "ms", "share");
+            for (name, calls, ms) in rows {
+                println!("{name:<16} {calls:>5} {ms:>9.3} {:>6.1}%", ms / total * 100.0);
+            }
+            println!("{:<16} {:>5} {total:>9.3}", "total", "");
+            return Ok(());
+        }
+        let mut res = None;
+        for _ in 0..5 {
+            res = Some(m.profile_step(next)?); // later runs are warm
+        }
+        let (rows, total) = res.unwrap();
+        println!("\n{:<16} {:>5} {:>9} {:>7} {:>10}", "kernel", "calls", "ms", "share", "GB/s");
+        for (name, calls, ms, bytes) in rows {
+            let bw = if bytes > 0 { format!("{:.1}", bytes as f64 / ms / 1e6) } else { "-".into() };
+            println!("{name:<16} {calls:>5} {ms:>9.3} {:>6.1}% {bw:>10}", ms / total * 100.0);
+        }
+        println!("{:<16} {:>5} {total:>9.3}", "total", "");
+        return Ok(());
     }
 
     let mut out = vec![next];
     let t2 = Instant::now();
-    while out.len() < a.max_tokens && !eos.contains(&next) {
-        let logits = model.forward(&Tensor::new(&[next], &dev)?.unsqueeze(0)?, &mut cache, false)?;
-        next = logits.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?[0];
+    while out.len() < a.max_tokens && (a.ignore_eos || !eos.contains(&next)) {
+        next = r.next(next)?;
         out.push(next);
     }
     let decode_s = t2.elapsed().as_secs_f64();
@@ -102,22 +237,44 @@ fn main() -> Result<()> {
     println!("\n--- prompt ---\n{text}\n--- output ---\n{}", tok.decode(&out, false).map_err(anyhow::Error::msg)?);
     println!("---");
     println!("prefill: {} tokens in {:.3}s ({:.1} tok/s)", ids.len(), prefill_s, ids.len() as f64 / prefill_s);
-    println!("decode : {n_dec} tokens in {decode_s:.3}s ({:.2} tok/s, {:.2} ms/token)", n_dec as f64 / decode_s, decode_s * 1e3 / n_dec.max(1) as f64);
-    println!("VRAM   : {} MiB", vram_mib().map_or("?".into(), |m| m.to_string()));
+    println!(
+        "decode : {n_dec} tokens in {decode_s:.3}s ({:.2} tok/s, {:.3} ms/token)",
+        n_dec as f64 / decode_s,
+        decode_s * 1e3 / n_dec.max(1) as f64
+    );
+    println!("VRAM   : {}", vram_mib());
     Ok(())
 }
 
-fn perplexity(model: &qwen35::Model, tok: &Tokenizer, text: &str, max: usize, dev: &Device) -> Result<()> {
+fn argmax(v: &[f32]) -> usize {
+    v.iter().enumerate().fold(0, |b, (i, &x)| if x > v[b] { i } else { b })
+}
+
+fn compare_logits(v: &[f32], path: &Path) -> Result<()> {
+    let r: Vec<f32> = std::fs::read(path)?.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+    ensure!(r.len() == v.len(), "logit count differs: {} vs {}", r.len(), v.len());
+    let max = v.iter().zip(&r).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let mean = v.iter().zip(&r).map(|(a, b)| (a - b).abs() as f64).sum::<f64>() / v.len() as f64;
+    let (ia, ib) = (argmax(v), argmax(&r));
+    println!("logits vs {}: max |diff| {max:.4}, mean |diff| {mean:.5}, argmax {ia} vs {ib} ({})", path.display(), if ia == ib { "same" } else { "DIFFERENT" });
+    Ok(())
+}
+
+fn perplexity(r: &mut Runner, tok: &Tokenizer, text: &str, max: usize) -> Result<()> {
     let mut ids = tok.encode(text, false).map_err(anyhow::Error::msg)?.get_ids().to_vec();
     ids.truncate(max);
     ensure!(ids.len() >= 2, "text too short");
     let t = Instant::now();
-    let mut cache = model.new_cache();
-    let logits = model.forward(&Tensor::new(ids.as_slice(), dev)?.unsqueeze(0)?, &mut cache, true)?.squeeze(0)?;
+    let mut nll = 0.0f64;
     let n = ids.len() - 1;
-    let lp = candle_nn::ops::log_softmax(&logits.narrow(0, 0, n)?, D::Minus1)?;
-    let target = Tensor::new(&ids[1..], dev)?.unsqueeze(1)?;
-    let nll = lp.gather(&target, 1)?.neg()?.mean_all()?.to_scalar::<f32>()?;
+    for i in 0..n {
+        r.feed(&ids[i..i + 1])?;
+        let l = r.logits()?;
+        let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let lse = m + l.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln();
+        nll += lse - l[ids[i + 1] as usize] as f64;
+    }
+    let nll = nll / n as f64;
     println!("perplexity over {n} tokens: {:.4} (mean NLL {nll:.4}), {:.2}s", nll.exp(), t.elapsed().as_secs_f64());
     Ok(())
 }

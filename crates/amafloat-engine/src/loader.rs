@@ -21,6 +21,56 @@ fn dtype(s: &str) -> Result<DType> {
     })
 }
 
+/// A tensor's original bytes, decoded if it came from an `.amaf`.
+pub struct RawTensor {
+    pub dtype: String,
+    pub shape: Vec<usize>,
+    pub bytes: Vec<u8>,
+}
+
+/// Host copies of all tensors whose names start with `prefix`.
+pub fn load_raw(paths: &[impl AsRef<Path>], prefix: &str) -> Result<HashMap<String, RawTensor>> {
+    let mut map = HashMap::new();
+    for p in paths {
+        let p = p.as_ref();
+        if p.extension().is_some_and(|e| e == "amaf") {
+            let f = AmafFile::open(p)?;
+            for t in f.manifest.tensors.iter().filter(|t| t.name.starts_with(prefix)) {
+                let mut bytes = vec![0u8; (t.src_end - t.src_start) as usize];
+                f.decode_tensor(t, &mut bytes)?;
+                let shape = t.shape.iter().map(|&d| d as usize).collect();
+                map.insert(t.name.clone(), RawTensor { dtype: t.dtype.clone(), shape, bytes });
+            }
+        } else {
+            let f = amafloat_core::safetensors::SafeTensorsFile::open(p)?;
+            for t in f.tensors.iter().filter(|t| t.name.starts_with(prefix)) {
+                let shape = t.shape.iter().map(|&d| d as usize).collect();
+                map.insert(t.name.clone(), RawTensor { dtype: t.dtype.clone(), shape, bytes: f.data(t).to_vec() });
+            }
+        }
+    }
+    Ok(map)
+}
+
+impl RawTensor {
+    /// Values as BF16 bits.
+    pub fn bf16(&self) -> Result<Vec<u16>> {
+        match self.dtype.as_str() {
+            "BF16" => Ok(self.bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()),
+            d => bail!("expected BF16, got {d}"),
+        }
+    }
+
+    /// Values widened to f32 (BF16 or F32 sources).
+    pub fn f32(&self) -> Result<Vec<f32>> {
+        match self.dtype.as_str() {
+            "BF16" => Ok(self.bf16()?.into_iter().map(|b| f32::from_bits((b as u32) << 16)).collect()),
+            "F32" => Ok(self.bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()),
+            d => bail!("expected BF16 or F32, got {d}"),
+        }
+    }
+}
+
 /// Load tensors whose names start with `prefix`. `.amaf` files are decoded on the
 /// CPU and uploaded as plain tensors (phase a: compressed on disk only).
 pub fn load<'a>(paths: &[impl AsRef<Path>], prefix: &str, dev: &Device) -> Result<VarBuilder<'a>> {

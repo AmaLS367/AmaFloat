@@ -62,6 +62,7 @@ dependencies = [
  "candle-core",
  "candle-nn",
  "clap",
+ "cudarc",
  "serde",
  "serde_json",
  "tokenizers 0.22.2",
