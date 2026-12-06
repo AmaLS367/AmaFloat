@@ -1,0 +1,19 @@
+[package]
+name = "amafloat-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["cuda"]
+cuda = ["candle-core/cuda", "candle-nn/cuda"]
+
+[dependencies]
+amafloat-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+candle-core = "0.11.1"
+candle-nn = "0.11.1"
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }

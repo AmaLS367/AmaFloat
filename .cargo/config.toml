@@ -1,0 +1,6 @@
+# CUDA build settings for the engine (RTX 3050 = sm_86).
+# cudarc 0.19 knows CUDA up to 13.4; the 13.5 toolkit is ABI-compatible for the driver API.
+[env]
+CUDARC_CUDA_VERSION = "13040"
+CUDA_COMPUTE_CAP = "86"
+CUDA_ROOT = "/opt/cuda"
