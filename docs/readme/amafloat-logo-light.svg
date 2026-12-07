@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 88" width="420" height="88" fill="none">
+  <defs>
+    <linearGradient id="af-grad-light" x1="8" y1="12" x2="76" y2="76" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#4F46E5"/>
+    </linearGradient>
+    <linearGradient id="af-accent-light" x1="20" y1="26" x2="62" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+  </defs>
+  <!-- Geometric BF16 bit-packing emblem (16 -> compressed ~10.7 bits) -->
+  <rect x="8" y="12" width="64" height="64" rx="16" fill="url(#af-grad-light)" fill-opacity="0.10" stroke="url(#af-grad-light)" stroke-width="2"/>
+  <rect x="20" y="25" width="40" height="6" rx="3" fill="#64748B" fill-opacity="0.35"/>
+  <rect x="20" y="35" width="26" height="6" rx="3" fill="url(#af-grad-light)"/>
+  <rect x="49" y="35" width="11" height="6" rx="3" fill="url(#af-accent-light)" fill-opacity="0.55"/>
+  <rect x="20" y="45" width="18" height="6" rx="3" fill="url(#af-grad-light)"/>
+  <rect x="41" y="45" width="19" height="6" rx="3" fill="url(#af-accent-light)" fill-opacity="0.45"/>
+  <rect x="20" y="55" width="32" height="6" rx="3" fill="url(#af-grad-light)"/>
+  <!-- Wordmark -->
+  <text x="90" y="56" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="40" font-weight="800" letter-spacing="-0.03em" fill="#0F172A">Ama<tspan fill="url(#af-grad-light)">Float</tspan></text>
+</svg>

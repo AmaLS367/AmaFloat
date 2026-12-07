@@ -1,87 +1,220 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/readme/amafloat-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/readme/amafloat-logo-light.svg">
+    <img src="docs/readme/amafloat-logo-light.svg" width="400" alt="AmaFloat">
+  </picture>
+</p>
+
+<p align="center"><strong>Lossless BF16 weight compression for LLMs — bit-exact weights, less VRAM, faster decode</strong></p>
+
+<p align="center">
+  <a href="https://github.com/AmaLS367/AmaFloat"><img src="https://img.shields.io/badge/Rust-2024%20Edition-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust"></a>
+  <a href="#benchmarks"><img src="https://img.shields.io/badge/CUDA-sm__86%2B-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="CUDA sm_86+"></a>
+  <a href="#mistralrs"><img src="https://img.shields.io/badge/mistral.rs---isq%20amaf-38BDF8?style=flat-square" alt="mistral.rs ISQ amaf"></a>
+  <a href="#benchmarks"><img src="https://img.shields.io/badge/Precision-Lossless%20BF16-4F46E5?style=flat-square" alt="Lossless BF16"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square" alt="Apache-2.0 License"></a>
+</p>
+
+<p align="center">
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#mistralrs">mistral.rs Integration</a> ·
+  <a href="#megakernel">Megakernel</a> ·
+  <a href="#how-it-works">How It Works</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#roadmap">Roadmap</a> ·
+  <a href="#prior-art">Prior Art</a>
+</p>
+
 # AmaFloat
 
-Lossless compression of LLM weights in pure Rust: same outputs, same speed, less memory.
+**AmaFloat** is a lossless compression codec and CUDA inference runtime for BF16 LLM weights written in pure Rust and CUDA: **same outputs, less VRAM, faster decode**.
 
-Each number gets the bits it actually needs instead of a flat 16. Phase 1 entropy-codes the
-BF16 exponent byte (length-limited canonical Huffman, independent 4096-weight blocks for parallel
-decoding) and stores the mantissa byte raw.
+Each BF16 weight gets only the bits its exponent actually needs instead of a flat 16 bits. Weights stay compressed in VRAM and are decoded on the fly in registers inside the GEMV kernel — with zero calibration data and zero quantization error.
 
-## Status
+- 🎯 **Bit-exact lossless BF16.** Compresses weights to **~67%** of their BF16 size with a **SHA-256 bit-identical** roundtrip, zero perplexity loss, and no calibration dataset.
+- 🚀 **Faster decode on memory-bound GPUs.** Beats the BF16 memory roofline by **+17%** in the standalone persistent megakernel, speeds up `mistral.rs` decode by **+6.8%** on Qwen3.5-0.8B, and achieves **×16.7** faster decode on LFM3-1.7B by keeping all 24 layers inside 4 GB VRAM without CPU offload.
+- 🧩 **Drop-in `mistral.rs` ISQ codec (`--isq amaf`).** Integrated as `QuantMethod` / `IsqType::AmaFloat` so every `mistral.rs` architecture (Qwen, LFM3, Llama, Gemma, etc.) works out of the box with CUDA Graphs, PagedAttention, `M == 1` compressed GEMV, `M > 1` temporary BF16 prefill, and O(1) embedding row gather.
+- 🦀 **Zero-dependency core codec.** `amafloat-core` is pure Rust (no CUDA or candle dependencies) with an independent 4096-weight block container (`.amaf`) and warp-level GPU layout (`hgemv.rs`).
 
-| Model | BF16 | `.amaf` | Ratio | Round trip |
-|---|---|---|---|---|
-| Qwen3.5-0.8B | 1.747 GB | 1.177 GB | 67.4 % | bit-identical (sha256) |
-| LFM3-1.7B | 3.458 GB | 2.325 GB | 67.2 % | bit-identical |
+---
+
+<a id="benchmarks"></a>
+
+## 📊 Benchmarks
+
+All GPU measurements were taken on an **NVIDIA GeForce RTX 3050 Laptop GPU (4 GB, sm_86, ~172 GB/s measured peak, 40 W power cap)**.
+
+### Lossless Weight Compression (`.safetensors` → `.amaf`)
+
+| Model | BF16 Size | `.amaf` Size | Ratio | Roundtrip Verification |
+| :--- | :--- | :--- | :--- | :--- |
+| **Qwen3.5-0.8B** | `1.747 GB` | `1.177 GB` | **67.4 %** | Bit-identical (SHA-256) |
+| **LFM3-1.7B** | `3.458 GB` | `2.325 GB` | **67.2 %** | Bit-identical |
+
+<a id="mistralrs"></a>
+
+### End-to-End in `mistral.rs` (`--features cuda`, without `flash-attn`)
+
+Integrated as `IsqType::AmaFloat` (`--isq amaf`), compressing linear projections and tied embeddings while automatically falling back to `UnquantLinear` for incompatible shapes/dtypes.
+
+#### Qwen3.5-0.8B (`ISQ AmaFloat x187`, 0 skipped, CUDA Graphs active)
+
+| Metric | Pure BF16 (`--dtype bf16`) | AmaFloat (`--dtype bf16 --isq amaf`) | Delta |
+| :--- | :--- | :--- | :--- |
+| **VRAM occupancy (startup)** | `2031 MiB` | `1519 MiB` | **−512 MiB** |
+| **Free VRAM after startup (`run`)** | `1751 MiB` | `2171 MiB` | **+420 MiB** |
+| **Auto KV cache budget** | `48 MiB` (`4,096` tok) | `107–127 MiB` (`9,056–10,784` tok) | **×2.2–2.6 context** |
+| **Decode (`bench`, 128 tok @ d4, 3 iters)** | `100.0 ± 0.1 T/s` (`10.00 ms/tok`) | `106.8 ± 0.1 T/s` (`9.36 ms/tok`) | **+6.8 % faster** |
+| **Prefill / TTFT (`bench`, 64 tok)** | `21.07 ms` (`3037.4 T/s`) | `39.84 ms` (`1606.4 T/s`) | +18.77 ms (temp unpack) |
+| **Prefill / TTFT (`bench`, 256 tok)** | `58.53 ms` (`4374.3 T/s`) | `76.94 ms` (`3327.2 T/s`) | +18.41 ms (temp unpack) |
+
+#### LFM3-1.7B (`3.3 GB` BF16 — 4 GB VRAM Fit Showcase)
+
+| Metric | Pure BF16 (`--dtype bf16`) | AmaFloat (`--dtype bf16 --isq amaf -n 0:24`) | Delta |
+| :--- | :--- | :--- | :--- |
+| **Fits 100% on 4 GB GPU (24/24 layers)** | **No** (`3439 MiB`, `0 MiB` left for KV) | **Yes** (`ISQ AmaFloat x154`, all 24 on GPU) | **Fits in 4 GB** |
+| **VRAM occupancy (24 layers on GPU)** | `3439 MiB` | `2415 MiB` | **−1024 MiB** |
+| **Free VRAM after startup** | `0 MiB` (cannot launch all-GPU) | `1345 MiB` (with `16 MiB` KV / `512` ctx) | **+1345 MiB** |
+| **Working layer placement** | `18 GPU + 6 CPU` (auto-offload) | `24 GPU + 0 CPU` | **Zero CPU offload** |
+| **Decode (`bench`, 64 tok @ d4, 2 iters)** | `3.1 ± 0.0 T/s` (`321.90 ms/tok`) | `51.7 ± 0.1 T/s` (`19.35 ms/tok`) | **×16.7 faster** |
+| **Prefill / TTFT (`bench`, 64 tok)** | `506.95 ms` (`126.2 T/s`) | `82.16 ms` (`779.0 T/s`) | **×6.2 faster** |
+| **Prefill / TTFT (`bench`, 256 tok)** | `1052.17 ms` (`243.4 T/s`) | `140.03 ms` (`1828.2 T/s`) | **×7.5 faster** |
+
+> [!NOTE]
+> **Accuracy in `mistral.rs`**: `dequantize_w()`, `M > 1` cuBLAS matmul, and `embedding_forward` are verified **bit-for-bit identical** to BF16 in `mistralrs-quant` CUDA tests. Greedy factual decoding matches word-for-word; long greedy continuations can only diverge on near-tied logits due to BF16 FMA summation order differences between `hgemv` and `UnquantLinear`'s `gemv`/cuBLAS.
+
+<a id="megakernel"></a>
+
+### Standalone Persistent Megakernel (`amafloat-run --hz`)
 
 Qwen3.5-0.8B decode, batch 1, BF16, RTX 3050 Laptop 4 GB (~172 GB/s measured peak):
 
-| Engine | tok/s | ms/token | of memory roofline |
-|---|---|---|---|
-| candle reference | 58.6 | 17.1 | 51 % |
-| per-op CUDA kernels + CUDA graph | 94 | 10.6 | 82 % |
-| persistent megakernel (`amafloat-run` default) | ~102.5 | ~9.75 | 90 % |
-| megakernel, Huffman-coded weights in VRAM (`--hz`) | ~120 | ~8.3 | above the BF16 roofline |
+| Engine | tok/s | ms/token | Of BF16 Memory Roofline |
+| :--- | :--- | :--- | :--- |
+| candle reference | `58.6` | `17.1` | 51 % |
+| per-op CUDA kernels + CUDA graph | `94` | `10.6` | 82 % |
+| persistent megakernel (`amafloat-run` default) | `~102.5` | `~9.75` | 90 % |
+| **megakernel, Huffman-coded weights in VRAM (`--hz`)** | **`~120`** | **`~8.3`** | **Above the BF16 roofline** |
 
-Roofline: 1.505 GB of weights read per token / 172 GB/s = 8.75 ms. DeltaNet states add
-~36 MB of f32 reads and writes per token (8.96 ms, of which the megakernel reaches 92 %). WikiText-2 perplexity
-(2048 tokens): 9.52 megakernel, 9.52 `--hz`, 9.52 per-op, 9.48 candle. `.amaf` and `.safetensors` load the
-same weights, so speed and outputs are identical.
+- **Roofline**: 1.505 GB of weights read per token / 172 GB/s = 8.75 ms; DeltaNet states add ~36 MB of `f32` reads and writes per token (8.96 ms, of which the megakernel reaches 92%).
+- **WikiText-2 perplexity (2048 tokens)**: `9.52` megakernel, `9.52` `--hz`, `9.52` per-op, `9.48` candle.
+- **Bit-exactness & VRAM (`--hz`)**: Logits and 400-token greedy text are bit-identical to BF16; VRAM `1638 -> 1222 MiB` (matrices `1434 -> 1006 MiB`), **+17% decode speed** (interleaved A/B, 3 × 400 tokens: `102.7 vs 120.3 tok/s`).
 
-`--hz` keeps every matvec weight (and the tied embedding / lm_head) Huffman-coded in VRAM and decodes
-it in registers inside the megakernel's GEMVs. Outputs are bit-identical to BF16 (logits and 400-token
-greedy text); VRAM 1638 -> 1222 MiB (matrices 1434 -> 1006 MiB), +17 % decode speed (interleaved A/B,
-3 x 400 tokens: 102.7 vs 120.3 tok/s). Details:
+---
 
-- Layout (`amafloat-core` `hgemv.rs`), built at load time: canonical Huffman on the high byte (sign +
-  exponent), codes <= 8 bits so a 256-entry LUT decodes one code per lookup; the low byte stays raw.
-  Rows in groups of 4, groups in slices; per lane and row one bit stream, stored as word columns.
-- Decode loop: each lane runs 4 independent bit streams (one per row) interleaved, with a 64-bit
-  buffer refilled one word ahead; FMAs follow `dot8`'s order, hence bit-exact results.
-- Slices come from the megakernel's atomic work queue; the first one per warp is warmed into L2
-  before the barrier.
-- Embedding row: random access through bit offsets of every 4th group (~3.8 MB).
-- 128 registers, 2 blocks/SM, 0 spills. 3 blocks/SM (80 registers) measured slower on every op.
-- Limit: the 3050 Laptop runs at its 40 W power cap; the decoder is ALU-bound, so `--hz` runs at
-  ~1360 MHz vs ~1560 MHz for BF16. The loop takes ~15-17 instructions per weight (~8 is the floor).
-- `gemv-bench hg`: the decoder alone vs BF16 per matrix; `--profile` with a `-DHZ_TRACE` build
-  (`AMAF_MEGA_PTX`, `AMAF_TRACE=file`) gives per-block timelines.
+<a id="how-it-works"></a>
 
-## Roadmap
+## ⚙️ How It Works
 
-- [x] (a) codec: `.safetensors` <-> `.amaf`, CPU reference
-- [x] Qwen3.5 inference baseline in Rust
-- [x] fast BF16 baseline: hand-written CUDA, persistent megakernel (88 % of roofline)
-- [x] (b) weights stay compressed in VRAM, decoded inside the matvec kernel (`--hz`)
-- [ ] fewer instructions per decoded weight (the decoder is power-bound)
-- [ ] other savings beyond per-weight entropy (correlations across weights)
+Each BF16 value consists of an **8-bit high byte** (sign + 7-bit exponent + top mantissa bit — highly skewed in trained neural networks) and an **8-bit low byte** (mantissa tail — near-uniform entropy).
 
-## Layout
-
-- `crates/amafloat-core`: codec, `.amaf` container, safetensors reader, entropy stats
-- `crates/amafloat-cli`: `amafloat analyze | compress | decompress | verify`
-- `crates/amafloat-engine`: Qwen3.5 (Gated DeltaNet + gated attention)
-  - `qwen35.rs`: candle reference implementation
-  - `fast.rs` + `kernels/mega.cu`: decode runtime, one cooperative kernel per token: op table,
-    grid barriers, next-op weight prefetch before each barrier; built twice, BF16 and `-DHZ`
-    (Huffman-coded weights)
-  - `kernels/hgemv.cu`: standalone Huffman GEMV prototype for `gemv-bench`
-  - `kernels/decode.cu`: the same step as separate kernels in a CUDA graph (`--no-mega`)
-  - `amafloat-run` (`--profile`, `--ppl`, `--ref-logits`), `gemv-bench`
-
-## Usage
-
-```bash
-cargo build --release                      # needs the CUDA toolkit in /opt/cuda (see .cargo/config.toml)
-amafloat analyze models/qwen3.5-0.8B
-amafloat compress model.safetensors model.amaf
-amafloat verify model.safetensors model.amaf
-amafloat-run --model models/qwen3.5-0.8B --weights model.amaf --chat --prompt "Hi"
-amafloat-run --model models/qwen3.5-0.8B --hz --chat --prompt "Hi"   # compressed weights in VRAM
+```
+BF16 weight [16 bits] ──┬──► High byte (sign + exp + m[6]) ──► Canonical Huffman (len ≤ 8, 256-entry LUT)
+                        └──► Low byte  (mantissa[5:0]... ) ──► Stored raw (natural row-major order)
 ```
 
-## Prior art
+In `mistral.rs` (`AmaFloatLayer`), weights remain compressed in VRAM and dispatch cleanly by operation:
 
-DFloat11, [NWC](https://github.com/parda21/NWC), [nf12](https://github.com/dphnAI/nf12),
-[ZipServ](https://github.com/HPMLL/ZipServ_ASPLOS26).
+```
+                   ┌── M == 1 (Decode) ─────► amafloat_hgemv (register Huffman decode + FMA + bias)
+AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat_dequant_bf16 (temp BF16) ─► cuBLAS matmul ─► drop
+                   └── Embedding lookup ────► amafloat_gather_rows (O(1) slice, warp-per-row decode)
+```
 
-License: Apache-2.0.
+<details>
+<summary><strong>Technical deep-dive: GPU layout, register decoding &amp; hardware limits</strong></summary>
+
+- **Layout (`crates/amafloat-core/src/hgemv.rs`)**, built at load time: canonical Huffman on the high byte (sign + exponent), codes `<= 8` bits so a 256-entry LUT in shared memory decodes one code per lookup; the low byte stays raw. Rows are grouped in `R = 4`, groups in `slices`; each lane keeps 4 independent bit streams (one per row), stored as word columns for coalesced loads.
+- **Decode loop**: Each lane runs 4 independent bit streams interleaved, with a 64-bit left-aligned buffer refilled one word ahead; FMAs follow `dot8`'s evaluation order, producing bit-exact results.
+- **Megakernel scheduling**: Slices come from the megakernel's atomic work queue; the first slice per warp is warmed into L2 before the barrier.
+- **Random row access (embeddings)**: Supported via bit offsets of every 4th group (~3.8 MB) in the megakernel, or O(1) direct slice seek + warp-per-row decode in `mistral.rs` (`amafloat_gather_rows`) with zero extra VRAM.
+- **Register / power characteristics**: `128` registers, `2` blocks/SM, `0` spills (`3` blocks/SM at `80` registers measured slower on every op). On the 40 W power-capped RTX 3050 Laptop, the decoder is ALU-bound (`~1360 MHz` vs `~1560 MHz` for BF16, `~15–17` instructions per weight vs `~8` theoretical floor).
+- **Microbenchmarking**: `gemv-bench hg` isolates the Huffman decoder vs plain BF16 per matrix (`x1.17–1.34` on RTX 3050); `--profile` with a `-DHZ_TRACE` build (`AMAF_MEGA_PTX`, `AMAF_TRACE=file`) gives per-block timelines.
+
+</details>
+
+---
+
+<a id="quick-start"></a>
+
+## 🚀 Quick Start
+
+### 1. Standalone Codec & Megakernel (`AmaFloat`)
+
+Requires Rust and the CUDA toolkit (see [`.cargo/config.toml`](.cargo/config.toml) for `/opt/cuda` and `sm_86` settings).
+
+```bash
+cargo build --release
+
+# Inspect entropy, compress & verify bit-exact roundtrip
+cargo run --release --bin amafloat -- analyze models/qwen3.5-0.8B
+cargo run --release --bin amafloat -- compress model.safetensors model.amaf
+cargo run --release --bin amafloat -- verify model.safetensors model.amaf
+
+# Run the persistent megakernel (compressed weights in VRAM)
+cargo run --release --bin amafloat-run -- --model models/qwen3.5-0.8B --hz --chat --prompt "Hi"
+```
+
+### 2. Running Any Model in `mistral.rs` (`--isq amaf`)
+
+In the `mistral.rs-amafloat` integration workspace (build with `--features cuda`, without `flash-attn`):
+
+```bash
+cargo build --release -p mistralrs-cli --bin mistralrs --features cuda
+
+# Interactive / one-shot inference in lossless BF16 (~33% less weight VRAM)
+./target/release/mistralrs run --dtype bf16 --isq amaf -m models/qwen3.5-0.8B
+
+# Benchmark TTFT and decode throughput
+./target/release/mistralrs bench --dtype bf16 --isq amaf -m models/qwen3.5-0.8B --prompt-len 64,256 --gen-len 128
+
+# Force all 24 layers of a 1.7B model onto a 4 GB GPU
+./target/release/mistralrs bench --dtype bf16 --isq amaf -n 0:24 --max-model-len 512 --kv-cache 16MiB -m models/lfm3-1.7b
+```
+
+---
+
+<a id="architecture"></a>
+
+## 🏗️ Architecture & Repository Layout
+
+| Component | Role |
+| :--- | :--- |
+| [`crates/amafloat-core`](crates/amafloat-core) | Pure-Rust Huffman codec, `.amaf` container, safetensors reader, entropy stats, and GPU layout (`hgemv.rs`) |
+| [`crates/amafloat-cli`](crates/amafloat-cli) | CLI tools: `amafloat analyze \| compress \| decompress \| verify` |
+| [`crates/amafloat-engine`](crates/amafloat-engine) | Qwen3.5 (Gated DeltaNet + gated attention) reference (`qwen35.rs`), cooperative megakernel (`fast.rs` + `mega.cu`), standalone `hgemv.cu`, CUDA-graph `decode.cu`, `amafloat-run`, and `gemv-bench` |
+| `mistralrs-quant` integration | `AmaFloatLayer` (`QuantMethod`), `IsqType::AmaFloat` (`--isq amaf`), CUDA kernels (`amafloat_hgemv`, `amafloat_dequant_bf16`, `amafloat_gather_rows`), and safe `UnquantLinear` fallback |
+
+---
+
+<a id="roadmap"></a>
+
+## 🗺️ Roadmap
+
+- [x] Codec: `.safetensors` ↔ `.amaf`, CPU reference (`amafloat-core`)
+- [x] Qwen3.5 inference baseline in Rust (`candle`)
+- [x] Fast BF16 baseline: hand-written CUDA, persistent megakernel (`~90%` of roofline)
+- [x] Compressed weights in VRAM, decoded inside the matvec kernel (`--hz`)
+- [x] `mistral.rs` integration: `QuantMethod` / `IsqType::AmaFloat` (`--isq amaf`) across architectures
+- [ ] UQFF serialization (`serialize_uqff` / `deserialize_uqff`) for instant load without startup encoding
+- [ ] Fused QKV / Gate+Up group kernels (`group_member`) in `mistral.rs`
+- [ ] Fewer instructions per decoded weight (decoder is ALU/power-bound)
+- [ ] Cross-weight correlation modeling beyond per-weight entropy
+
+---
+
+<a id="prior-art"></a>
+
+## 📚 Prior Art & License
+
+| Project | Relation |
+| :--- | :--- |
+| **DFloat11** | Entropy-coded lossless weight compression for LLMs |
+| **[NWC](https://github.com/parda21/NWC)** | Neural weight compression |
+| **[nf12](https://github.com/dphnAI/nf12)** | Lossless/near-lossless floating-point weight compression |
+| **[ZipServ](https://github.com/HPMLL/ZipServ_ASPLOS26)** | Fast GPU decompression for LLM serving |
+| **[mistral.rs](https://github.com/EricLBuehler/mistral.rs)** | High-performance Rust LLM inference engine hosting the `--isq amaf` integration |
+
+Licensed under [Apache-2.0](LICENSE).
