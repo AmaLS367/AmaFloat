@@ -1,10 +1,8 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/readme/amafloat-logo-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/readme/amafloat-logo-light.svg">
-    <img src="docs/readme/amafloat-logo-light.svg" width="400" alt="AmaFloat">
-  </picture>
+  <img src="docs/readme/amafloat-avatar.webp" width="260" height="260" alt="AmaFloat project emblem">
 </p>
+
+<h1 align="center">AmaFloat</h1>
 
 <p align="center"><strong>Lossless BF16 weight compression for LLMs — bit-exact weights, less VRAM, faster decode</strong></p>
 
@@ -26,8 +24,6 @@
   <a href="#roadmap">Roadmap</a> ·
   <a href="#prior-art">Prior Art</a>
 </p>
-
-# AmaFloat
 
 **AmaFloat** is a lossless compression codec and CUDA inference runtime for BF16 LLM weights written in pure Rust and CUDA: **same outputs, less VRAM, faster decode**.
 
