@@ -42,7 +42,10 @@ struct HMat {
     const unsigned char* lo;
     const unsigned short* lut;
     int S, N;
+    // Embedding only: bit offsets of every HZ_EVERY-th group, [group / HZ_EVERY][stream].
+    const unsigned short* goff;
 };
+#define HZ_EVERY 4
 
 __device__ __forceinline__ unsigned long long gtime() {
     unsigned long long t;
@@ -152,47 +155,10 @@ __device__ __forceinline__ void hz_init(HzStream& s, const unsigned* col) {
     s.cnt = 64;
 }
 
-// Four codes: refill if needed, then decode with the LUT (shared or global).
-template <bool SMEM>
-__device__ __forceinline__ void hz_four(HzStream& s, const unsigned* col, const unsigned short* lut, unsigned (&en)[4]) {
-    if (s.cnt < HGS * 8) {
-        s.hi |= s.n0 >> s.cnt;                     // cnt < 32
-        s.lo |= __funnelshift_r(0u, s.n0, s.cnt);  // n0 << (32 - cnt), 0 if cnt == 0
-        s.cnt += 32;
-        const unsigned nx = __ldg(col + s.wi * (32u * HR));
-        if (HNEXT > 1) {
-            s.n0 = s.n1;
-            s.n1 = nx;
-        } else {
-            s.n0 = nx;
-        }
-        s.wi++;
-    }
-    unsigned used = 0;
-#pragma unroll
-    for (int h = 0; h < 4; h++) {
-        en[h] = SMEM ? lut[s.hi >> 24] : __ldg(lut + (s.hi >> 24));
-        s.hi = __funnelshift_l(s.lo, s.hi, en[h]);  // shifts by en & 31 = len
-        s.lo = __funnelshift_l(0u, s.lo, en[h]);
-        used += en[h];
-    }
-    s.cnt -= used & 0xff;
-}
-
 // Two bf16 = (sym:lo) pairs packed as dot8 expects: bytes [lo0, sym0, lo1, sym1].
 __device__ __forceinline__ unsigned hz_pair(unsigned lw, unsigned e0, unsigned e1, int p) {
     const unsigned t = __byte_perm(e0, e1, 0x5010);  // byte 1 = sym0, byte 3 = sym1
     return __byte_perm(lw, t, 0x7050 | ((2 * p + 1) << 8) | (2 * p));
-}
-
-// Decode a chunk of 8 values (low bytes lob) as 8 packed bf16.
-template <bool SMEM>
-__device__ __forceinline__ uint4 hz_chunk(HzStream& s, const unsigned* col, const unsigned short* lut, uint2 lob) {
-    unsigned a[4], b[4];
-    hz_four<SMEM>(s, col, lut, a);
-    hz_four<SMEM>(s, col, lut, b);
-    return make_uint4(hz_pair(lob.x, a[0], a[1], 0), hz_pair(lob.x, a[2], a[3], 1), hz_pair(lob.y, b[0], b[1], 0),
-                      hz_pair(lob.y, b[2], b[3], 1));
 }
 
 // f32 of the bf16 (sym of LUT entry en : byte e of lw).
@@ -247,25 +213,62 @@ __device__ __forceinline__ void hz_half(HzStream (&st)[HR], const unsigned* sb, 
 
 __device__ __forceinline__ int hz_g0(int s, int G, int S) { return (int)((long long)s * G / S); }
 
-// Warp 0 decodes row t of a compressed matrix into ebuf (K bf16 in shared memory).
+// Row t of a compressed matrix into ebuf (K bf16 in shared memory), by the whole
+// block: start at the nearest group offset (goff) before the row, load the stream
+// words up to the row into shared memory (wb), then warp 0 decodes from there,
+// skipping < HZ_EVERY groups. Shared memory past ebuf: wb, then the LUT.
 __device__ void hz_row(const HMat* mp, int K, unsigned t, bf16* ebuf) {
-    const int lane = threadIdx.x & 31;
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     const int G = __ldg(&mp->N) / HR, S = __ldg(&mp->S), g = t / HR, r = t % HR;
     int s = (int)((long long)g * S / G);
     while (s + 1 < S && hz_g0(s + 1, G, S) <= g) s++;
     while (hz_g0(s, G, S) > g) s--;
-    const unsigned* col = (const unsigned*)__ldg((const unsigned long long*)&mp->stream) + __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->off) + s) + r * 32 + lane;
-    const unsigned short* lut = (const unsigned short*)__ldg((const unsigned long long*)&mp->lut);
-    const unsigned char* lo = (const unsigned char*)__ldg((const unsigned long long*)&mp->lo);
+    const int g0 = hz_g0(s, G, S), a = max(g / HZ_EVERY * HZ_EVERY, g0);
+    const unsigned short* goff = (const unsigned short*)__ldg((const unsigned long long*)&mp->goff);
+    const unsigned bo = a == g0 ? 0u : __ldg(goff + (size_t)(a / HZ_EVERY) * (32 * HR) + r * 32 + lane);
+    // Stream words of this lane from the one holding bit bo: <= K / 128 per group, + 3.
+    const int nwords = (g - a + 1) * (K >> 7) + 3;
+    const unsigned* col = (const unsigned*)__ldg((const unsigned long long*)&mp->stream) +
+                          __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->off) + s) + (bo >> 5) * (32u * HR) + r * 32 + lane;
+    unsigned* wb = (unsigned*)(ebuf + K);
+    unsigned short* lut = (unsigned short*)(wb + 32 * (HZ_EVERY * (K >> 7) + 3));
+    for (int i = w; i < nwords; i += WPB) wb[i * 32 + lane] = __ldg(col + i * (32u * HR));
+    if (threadIdx.x < 128) ((unsigned*)lut)[threadIdx.x] = __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->lut) + threadIdx.x);
+    __syncthreads();
+    if (w != 0) return;
+    // Bit-aligned view: word j of the stream from bit bo.
+    const unsigned sh = bo & 31;
+    auto word = [&](int j) { return __funnelshift_l(wb[(j + 1) * 32 + lane], wb[j * 32 + lane], sh); };
+    unsigned hi = word(0), lo = word(1);
+    int cnt = 64, j = 2;
+    auto four = [&](unsigned (&en)[4]) {
+        if (cnt < 32) {
+            const unsigned n = word(j++);
+            hi |= n >> cnt;
+            lo |= __funnelshift_r(0u, n, cnt);
+            cnt += 32;
+        }
+        unsigned used = 0;
+#pragma unroll
+        for (int h = 0; h < 4; h++) {
+            en[h] = lut[hi >> 24];
+            hi = __funnelshift_l(lo, hi, en[h]);
+            lo = __funnelshift_l(0u, lo, en[h]);
+            used += en[h];
+        }
+        cnt -= used & 0xff;
+    };
     const int nu = K >> 8;
-    HzStream st;
-    hz_init(st, col);
-    unsigned en[4];
-    for (int i = (g - hz_g0(s, G, S)) * nu * 2; i > 0; i--) hz_four<false>(st, col, lut, en);  // skip earlier groups
+    unsigned ea[4], eb[4];
+    for (int i = (g - a) * nu * 2; i > 0; i--) four(ea);  // skip earlier groups
+    const unsigned char* lob = (const unsigned char*)__ldg((const unsigned long long*)&mp->lo) + (size_t)t * K;
     for (int u = 0; u < nu; u++) {
         const int c = lane + 32 * u;
-        const uint2 lob = __ldg(reinterpret_cast<const uint2*>(lo + (size_t)t * K) + c);
-        reinterpret_cast<uint4*>(ebuf)[c] = hz_chunk<false>(st, col, lut, lob);
+        const uint2 l = __ldg(reinterpret_cast<const uint2*>(lob) + c);
+        four(ea);
+        four(eb);
+        reinterpret_cast<uint4*>(ebuf)[c] = make_uint4(hz_pair(l.x, ea[0], ea[1], 0), hz_pair(l.x, ea[2], ea[3], 1),
+                                                       hz_pair(l.y, eb[0], eb[1], 0), hz_pair(l.y, eb[2], eb[3], 1));
     }
 }
 
@@ -289,7 +292,7 @@ __device__ void stage_x(const Op& op, float* xs, float* red) {
         if (ehz) {
             // The row is decoded into shared memory past xs (the host sizes it).
             bf16* ebuf = (bf16*)(xs + K);
-            if (t < 32) hz_row((const HMat*)op.x, K, tok, ebuf);
+            hz_row((const HMat*)op.x, K, tok, ebuf);
             __syncthreads();
             x = (const uint4*)ebuf;
         } else {

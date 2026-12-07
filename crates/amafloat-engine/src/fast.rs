@@ -22,6 +22,8 @@ const MEGA_HZ_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_hz.ptx"))
 /// Huffman-coded matrices: rows per group (HR in mega.cu) and code length limit.
 const HZ_ROWS: usize = 4;
 const HZ_LB: u32 = 8;
+/// Group offsets of the embedding for random row access: HZ_EVERY in mega.cu.
+const HZ_EVERY: usize = 4;
 const BLOCK: u32 = 256;
 const ROWS_PER_BLOCK: u32 = BLOCK / 32 * 2;
 const ARGMAX_PARTS: u32 = 256;
@@ -53,6 +55,7 @@ struct HzMat {
     _off: CudaSlice<u32>,
     _lo: CudaSlice<u8>,
     _lut: CudaSlice<u16>,
+    _goff: Option<CudaSlice<u16>>,
     desc: CudaSlice<u64>,
     bytes: usize,
 }
@@ -241,7 +244,8 @@ impl FastModel {
         let gps: usize = std::env::var("AMAF_HZ_GPS").ok().map(|v| v.parse()).transpose()?.unwrap_or(16);
         // Warps of the megakernel grid (2 blocks of 8 warps per SM), for the slice count.
         let nw: usize = std::env::var("AMAF_HZ_WARPS").ok().map(|v| v.parse()).transpose()?.unwrap_or(sms as usize * 16);
-        let mat = |v: Vec<u16>, k: usize| -> Result<Mat> {
+        // rows: also build group offsets, for reading single rows (the embedding).
+        let mat_rows = |v: Vec<u16>, k: usize, rows: bool| -> Result<Mat> {
             if !hz {
                 return Ok(Mat::Bf(up16(&v)?));
             }
@@ -250,10 +254,13 @@ impl FastModel {
             let slices = (nw * ((g as f64 / (nw * gps) as f64).round() as usize).max(1)).min(g);
             let l = amafloat_core::hgemv::encode(&v, n, k, HZ_ROWS, slices, HZ_LB)?;
             let (st, off, lo, lut) = (stream.clone_htod(&l.stream)?, stream.clone_htod(&l.slice_off)?, stream.clone_htod(&l.lo)?, stream.clone_htod(&l.lut)?);
+            let goff = if rows { Some(stream.clone_htod(&amafloat_core::hgemv::group_offsets(&v, &l, HZ_EVERY)?)?) } else { None };
             let desc = [st.device_ptr(&stream).0, off.device_ptr(&stream).0, lo.device_ptr(&stream).0, lut.device_ptr(&stream).0,
-                        slices as u64 | (n as u64) << 32];
-            Ok(Mat::Hz(HzMat { bytes: l.bytes(), desc: stream.clone_htod(&desc)?, _stream: st, _off: off, _lo: lo, _lut: lut }))
+                        slices as u64 | (n as u64) << 32, goff.as_ref().map_or(0, |g| g.device_ptr(&stream).0)];
+            let bytes = l.bytes() + goff.as_ref().map_or(0, |g| g.len() * 2);
+            Ok(Mat::Hz(HzMat { bytes, desc: stream.clone_htod(&desc)?, _stream: st, _off: off, _lo: lo, _lut: lut, _goff: goff }))
         };
+        let mat = |v: Vec<u16>, k: usize| mat_rows(v, k, false);
         let norm1 = |n: &str| -> Result<CudaSlice<f32>> {
             Ok(up32(&g(n)?.f32()?.iter().map(|x| 1.0 + x).collect::<Vec<_>>())?)
         };
@@ -329,7 +336,7 @@ impl FastModel {
         let act_len = (nh * hd).max(cfg.linear_num_value_heads * 128);
 
         Ok(Self {
-            embed: mat(bf(&format!("{p}.embed_tokens.weight"))?, cfg.hidden_size)?,
+            embed: mat_rows(bf(&format!("{p}.embed_tokens.weight"))?, cfg.hidden_size, true)?,
             lm_head: if tied { None } else { Some(mat(bf("lm_head.weight")?, cfg.hidden_size)?) },
             hz,
             final_norm: norm1(&format!("{p}.norm.weight"))?,
@@ -474,7 +481,9 @@ impl FastModel {
         let hidden = c.hidden_size as i32;
         let eps = c.rms_norm_eps as f32;
         let inter = c.intermediate_size as i32;
-        let smem = (c.intermediate_size.max(c.hidden_size).max(512 + 2 * 8 + 8 * 256).max(600) * 4) as u32;
+        // HZ embedding row: x f32, the row bf16, stream words, LUT (hz_row in mega.cu).
+        let embed_row = c.hidden_size * 6 + 32 * 4 * (4 * (c.hidden_size / 128) + 3) + 512;
+        let smem = (c.intermediate_size.max(c.hidden_size).max(512 + 2 * 8 + 8 * 256).max(600) * 4).max(embed_row) as u32;
         let per_sm = func.occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?;
         ensure!(per_sm > 0, "megakernel does not fit on an SM");
         let grid = self.sms * per_sm;
