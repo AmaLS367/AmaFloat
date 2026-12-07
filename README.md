@@ -221,8 +221,12 @@ cargo build --release -p mistralrs-cli --bin mistralrs --features cuda
 - [x] Compressed weights in VRAM, decoded inside the matvec kernel (`--hz`)
 - [x] `mistral.rs` integration: `QuantMethod` / `IsqType::AmaFloat` (`--isq amaf`) across architectures
 - [x] CPU backend (`mistral.rs --cpu --dtype bf16 --isq amaf`)
-- [ ] Metal backend
-- [ ] Vulkan backend
+- [ ] Metal backend (Apple Silicon / `simdgroup` port)
+- [ ] Vulkan backend (cross-vendor GPU compute for AMD, Intel, and other non-NVIDIA systems)
+- [ ] FP16 (`F16`) weight support: lossless entropy coding for FP16-native models (~15–17% reduction over raw storage)
+- [ ] Arbitrary bit-width support (12-bit, 8-bit, FP8, INT8, etc.): generalize variable-length entropy coding beyond 16-bit floats
+- [ ] Diffusion model support (DiT / UNet): shape-agnostic GPU block decompression into a reusable scratch buffer with PyTorch / `diffusers` / ComfyUI bindings
+- [ ] Compressed N-gram tables: lossless BF16 compression with fast O(1) entry lookup to reduce SSD/RAM footprint of large N-gram tables
 - [ ] UQFF serialization (`serialize_uqff` / `deserialize_uqff`) for instant load without startup encoding
 - [ ] Fused QKV / Gate+Up group kernels (`group_member`) in `mistral.rs`
 - [ ] Fewer instructions per decoded weight (decoder is ALU/power-bound)
