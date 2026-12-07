@@ -240,7 +240,7 @@ impl FastModel {
         let up32 = |v: &[f32]| stream.clone_htod(v);
         let gps: usize = std::env::var("AMAF_HZ_GPS").ok().map(|v| v.parse()).transpose()?.unwrap_or(16);
         // Warps of the megakernel grid (2 blocks of 8 warps per SM), for the slice count.
-        let nw = sms as usize * 16;
+        let nw: usize = std::env::var("AMAF_HZ_WARPS").ok().map(|v| v.parse()).transpose()?.unwrap_or(sms as usize * 16);
         let mat = |v: Vec<u16>, k: usize| -> Result<Mat> {
             if !hz {
                 return Ok(Mat::Bf(up16(&v)?));

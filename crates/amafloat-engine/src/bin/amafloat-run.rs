@@ -204,11 +204,16 @@ fn main() -> Result<()> {
     if a.profile {
         let Runner::Fast(m) = &mut r else { anyhow::bail!("--profile needs --engine fast") };
         if m.mega_info().is_some() {
-            let mut res = None;
-            for _ in 0..5 {
-                res = Some(m.profile_mega(next)?);
+            // Average over 64 steps after 4 warm-up steps.
+            let (mut rows, mut total) = (Vec::new(), 0.0);
+            for i in 0..68 {
+                let (r, t) = m.profile_mega(next)?;
+                if i < 4 { continue; }
+                if rows.is_empty() { rows = r.iter().map(|x| (x.0, x.1, 0.0)).collect(); }
+                for x in &r { rows.iter_mut().find(|y| y.0 == x.0).unwrap().2 += x.2 / 64.0; }
+                total += t / 64.0;
             }
-            let (rows, total) = res.unwrap();
+            rows.sort_by(|a: &(&str, usize, f64), b| b.2.total_cmp(&a.2));
             println!("\n{:<16} {:>5} {:>9} {:>7}", "op (megakernel)", "calls", "ms", "share");
             for (name, calls, ms) in rows {
                 println!("{name:<16} {calls:>5} {ms:>9.3} {:>6.1}%", ms / total * 100.0);
