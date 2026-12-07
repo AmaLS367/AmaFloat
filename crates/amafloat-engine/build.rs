@@ -2,7 +2,7 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    for f in ["kernels/common.cuh", "kernels/decode.cu", "kernels/mega.cu"] {
+    for f in ["kernels/common.cuh", "kernels/decode.cu", "kernels/mega.cu", "kernels/hgemv.cu"] {
         println!("cargo:rerun-if-changed={f}");
     }
     println!("cargo:rerun-if-env-changed=CUDA_COMPUTE_CAP");
@@ -12,7 +12,7 @@ fn main() {
     }
     let cap = env::var("CUDA_COMPUTE_CAP").unwrap_or_else(|_| "86".into());
     let nvcc = env::var("CUDA_ROOT").map(|r| PathBuf::from(r).join("bin/nvcc")).unwrap_or_else(|_| "nvcc".into());
-    for name in ["decode", "mega"] {
+    for name in ["decode", "mega", "hgemv"] {
         let src = format!("kernels/{name}.cu");
         let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join(format!("{name}.ptx"));
         let status = Command::new(&nvcc)
