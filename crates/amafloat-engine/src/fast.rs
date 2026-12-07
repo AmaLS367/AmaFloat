@@ -144,6 +144,8 @@ struct Mega {
     _pi: CudaSlice<i32>,
     _done: CudaSlice<u32>,
     times: CudaSlice<u64>,
+    /// Per op: row-pair counter of the GEMV work queue (reset by the kernel).
+    cnts: CudaSlice<u32>,
     timing: bool,
     /// Per op: a label for profiling.
     labels: Vec<&'static str>,
@@ -495,6 +497,7 @@ impl FastModel {
             _pi: pi,
             _done: done,
             times: s.alloc_zeros(ops.len() + 1)?,
+            cnts: s.alloc_zeros(ops.len())?,
             timing: false,
             labels,
         };
@@ -539,6 +542,7 @@ impl FastModel {
                 .arg(&m.bar_base);
             let null = 0u64;
             if m.timing { b.arg(&mut m.times); } else { b.arg(&null); }
+            b.arg(&mut m.cnts);
             b.launch_cooperative(cfg)?;
         }
         m.bar_base += (m.nops as u64 - 1) * m.grid as u64;

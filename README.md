@@ -19,9 +19,10 @@ Qwen3.5-0.8B decode, batch 1, BF16, RTX 3050 Laptop 4 GB (~172 GB/s measured pea
 |---|---|---|---|
 | candle reference | 58.6 | 17.1 | 51 % |
 | per-op CUDA kernels + CUDA graph | 94 | 10.6 | 82 % |
-| persistent megakernel (`amafloat-run` default) | ~101 | ~9.9 | 88 % |
+| persistent megakernel (`amafloat-run` default) | ~102.5 | ~9.75 | 90 % |
 
-Roofline: 1.505 GB of weights read per token / 172 GB/s = 8.75 ms. WikiText-2 perplexity
+Roofline: 1.505 GB of weights read per token / 172 GB/s = 8.75 ms. DeltaNet states add
+~36 MB of f32 reads and writes per token (8.96 ms, of which the megakernel reaches 92 %). WikiText-2 perplexity
 (2048 tokens): 9.52 megakernel, 9.52 per-op, 9.48 candle. `.amaf` and `.safetensors` load the
 same weights, so speed and outputs are identical.
 

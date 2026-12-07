@@ -2,8 +2,9 @@
 //
 // The host builds a table of ops (GEMVs, DeltaNet, attention; lm_head ends in argmax). Every block
 // walks the table; a grid barrier separates ops. Before waiting at a barrier each
-// warp already loads the weights it will need in the next GEMV, so DRAM keeps
-// streaming across op boundaries instead of draining and refilling ~150 times.
+// warp warms L2 with the start of its rows of the next GEMV. (Loading them into
+// registers instead is no faster: the barrier's release then waits for those loads.)
+// GEMV rows beyond each warp's first pair come from an atomic work queue.
 //
 // Data written inside the kernel (activations, states, KV cache) is read with
 // ld.global.cg (L2, never a stale L1 line); weights use the read-only path.
@@ -14,6 +15,7 @@
 #define WPB (NT / 32)
 #define ROWS 2      // GEMV rows per warp
 #define UNROLL 4    // 16-byte loads in flight per row per lane
+#define WARM 4      // 512-byte slices per row warmed into L2 before a barrier
 
 enum { OP_GEMV = 0, OP_DELTA = 1, OP_ATTN = 2, OP_NOP = 5 };
 enum { IN_PLAIN = 0, IN_RMS = 1, IN_SWIGLU = 2, IN_GATED = 3, IN_EMBED = 4 };
@@ -62,40 +64,19 @@ __device__ __forceinline__ const float* delta_col(const Op& op, int item) {
     return (const float*)op.W + (size_t)h * DH * DH + (size_t)((threadIdx.x >> 5) * 16) * DH + g * 32 + (threadIdx.x & 31);
 }
 
-// Register-array views without taking addresses (which would force local memory).
-// Float r (0..15) of DeltaNet item k lives in v[2k + (r >> 3)][(r >> 2) & 1], component r & 3.
-__device__ __forceinline__ unsigned& comp(uint4& q, int e) { return e == 0 ? q.x : e == 1 ? q.y : e == 2 ? q.z : q.w; }
-
-// Before a barrier: load what the next op will need that cannot change meanwhile.
-// GEMV: the first UNROLL chunks of this warp's first row pair (weights).
-// DeltaNet: the S columns of this block's first two work items (S is only written
-// by that op). Returns what was loaded: 0 nothing, 1 GEMV, 2 + n DeltaNet items.
-__device__ __forceinline__ int prefetch(const Op& op, uint4 (&v)[UNROLL][ROWS]) {
-    if (op.type == OP_DELTA) {
-        int n = 0;
-#pragma unroll
-        for (int k = 0; k < 2; k++) {
-            int item = blockIdx.x + k * gridDim.x;
-            if (item < op.i0 * 4) {
-                const float* S = delta_col(op, item);
-#pragma unroll
-                for (int r = 0; r < 16; r++) comp(v[2 * k + (r >> 3)][(r >> 2) & 1], r & 3) = __float_as_uint(__ldcg(S + r * DH));
-                n++;
-            }
-        }
-        return 2 + n;
-    }
-    if (op.type != OP_GEMV) return 0;
+// Before a barrier: prefetch into L2 the first WARM * 32 chunks of each row of
+// this warp's first row pair of the next op, if it is a GEMV.
+__device__ __forceinline__ void l2_warm(const Op& op) {
+    if (op.type != OP_GEMV) return;
     int base = first_row(), lane = threadIdx.x & 31, kc = op.K >> 3;
-    if (base >= op.N) return 0;
+    if (base >= op.N) return;
 #pragma unroll
-    for (int u = 0; u < UNROLL; u++) {
+    for (int u = 0; u < WARM; u++) {
         int c = lane + u * 32;
 #pragma unroll
         for (int r = 0; r < ROWS; r++)
-            if (c < kc) v[u][r] = __ldg(reinterpret_cast<const uint4*>(op.W + (size_t)min(base + r, op.N - 1) * op.K) + c);
+            if (c < kc) asm volatile("prefetch.global.L2 [%0];" ::"l"(reinterpret_cast<const uint4*>(op.W + (size_t)min(base + r, op.N - 1) * op.K) + c));
     }
-    return 1;
 }
 
 __device__ __forceinline__ void unpack8(uint4 w, float* f) {
@@ -193,14 +174,17 @@ __device__ void stage_x(const Op& op, float* xs, float* red) {
 }
 
 template <int IN, int OUT>
-__device__ void gemv_op(const Op& op, uint4 (&v)[UNROLL][ROWS], int pre, float* xs, float* red) {
-    bool have = pre == 1;
+__device__ void gemv_op(const Op& op, float* xs, float* red, unsigned* cnt) {
     stage_x<IN>(op, xs, red);
     const int N = op.N, K = op.K, kc = K >> 3, lane = threadIdx.x & 31;
-    const int stride = gridDim.x * WPB * ROWS;
+    const int nw = gridDim.x * WPB;
     float best = -INFINITY;
     int bi = 0x7fffffff;
-    for (int base = first_row(); base < N; base += stride) {
+    // Row pairs: the first one per warp is static (it may be prefetched); the rest are
+    // handed out by an atomic counter so blocks that run ahead take more work.
+    for (int base = first_row(); base < N;) {
+        unsigned nx = 0;
+        if (lane == 0) nx = atomicAdd(cnt, 1u);  // result only needed after this row pair
         const uint4* wr[ROWS];
         float acc[ROWS];
 #pragma unroll
@@ -209,16 +193,14 @@ __device__ void gemv_op(const Op& op, uint4 (&v)[UNROLL][ROWS], int pre, float* 
             acc[r] = 0.0f;
         }
         for (int c0 = lane; c0 < kc; c0 += 32 * UNROLL) {
-            if (!have) {
+            uint4 v[UNROLL][ROWS];
 #pragma unroll
-                for (int u = 0; u < UNROLL; u++) {
-                    int c = c0 + u * 32;
+            for (int u = 0; u < UNROLL; u++) {
+                int c = c0 + u * 32;
 #pragma unroll
-                    for (int r = 0; r < ROWS; r++)
-                        if (c < kc) v[u][r] = __ldg(wr[r] + c);
-                }
+                for (int r = 0; r < ROWS; r++)
+                    if (c < kc) v[u][r] = __ldg(wr[r] + c);
             }
-            have = false;
 #pragma unroll
             for (int u = 0; u < UNROLL; u++) {
                 int c = c0 + u * 32;
@@ -245,6 +227,7 @@ __device__ void gemv_op(const Op& op, uint4 (&v)[UNROLL][ROWS], int pre, float* 
                 }
             }
         }
+        base = (__shfl_sync(0xffffffffu, nx, 0) + nw) * ROWS;
     }
     if (OUT == OUT_LOGITS) {  // per-block argmax partial: p3 = values, p4 = indices
         __shared__ float sv[WPB];
@@ -290,7 +273,7 @@ __device__ __forceinline__ float conv_ring(float x, float* st, const float* w, i
     return bfr(silu(bfr(o)));
 }
 
-__device__ void delta_op(const Op& op, uint4 (&pv)[UNROLL][ROWS], int pre, float* sm, float* red) {
+__device__ void delta_op(const Op& op, float* sm, float* red) {
     const int nh = op.i0, kd = nh * DH, t = threadIdx.x, lane = t & 31, w = t >> 5;
     const bf16* proj = (const bf16*)op.x;
     float* ring = (float*)op.p[0];
@@ -302,16 +285,10 @@ __device__ void delta_op(const Op& op, uint4 (&pv)[UNROLL][ROWS], int pre, float
     float* part = sm + 288;    // 8 x 32
     float* sc = sm + 544;      // decay, beta
 
-    for (int item = blockIdx.x, k = 0; item < nh * 4; item += gridDim.x, k++) {
+    for (int item = blockIdx.x; item < nh * 4; item += gridDim.x) {
         const int h = item >> 2, g = item & 3;
         float s[16];
-        if (k == 0 && pre > 2) {
-#pragma unroll
-            for (int r = 0; r < 16; r++) s[r] = __uint_as_float(comp(pv[r >> 3][(r >> 2) & 1], r & 3));
-        } else if (k == 1 && pre > 3) {
-#pragma unroll
-            for (int r = 0; r < 16; r++) s[r] = __uint_as_float(comp(pv[2 + (r >> 3)][(r >> 2) & 1], r & 3));
-        } else {
+        {
             const float* S0 = delta_col(op, item);
 #pragma unroll
             for (int r = 0; r < 16; r++) s[r] = __ldcg(S0 + r * DH);
@@ -474,33 +451,35 @@ __device__ __forceinline__ unsigned long long gtime() {
 
 // times (optional): block 0 stores the global timer at start and after each op's barrier.
 extern "C" __global__ void __launch_bounds__(NT) mega_step(const Op* ops, int nops, unsigned long long* bar,
-                                                          unsigned long long bar_base, unsigned long long* times) {
+                                                          unsigned long long bar_base, unsigned long long* times,
+                                                          unsigned* cnts) {
     if (times && blockIdx.x == 0 && threadIdx.x == 0) times[0] = gtime();
     extern __shared__ float sm[];
     __shared__ float red[32];
-    uint4 v[UNROLL][ROWS];
-    int pre = prefetch(ops[0], v);
+    l2_warm(ops[0]);
     for (int i = 0; i < nops; i++) {
         const Op& op = ops[i];
+        // Every block has passed the barrier after op i - 1: nobody touches its counter any more.
+        if (blockIdx.x == 0 && threadIdx.x == 0) cnts[i == 0 ? nops - 1 : i - 1] = 0;
         switch (op.type) {
             case OP_GEMV:
                 switch (op.in_mode * 4 + op.out_mode) {
-                    case IN_EMBED * 4 + OUT_BF16: gemv_op<IN_EMBED, OUT_BF16>(op, v, pre, sm, red); break;
-                    case IN_RMS * 4 + OUT_BF16: gemv_op<IN_RMS, OUT_BF16>(op, v, pre, sm, red); break;
-                    case IN_GATED * 4 + OUT_RES: gemv_op<IN_GATED, OUT_RES>(op, v, pre, sm, red); break;
-                    case IN_PLAIN * 4 + OUT_RES: gemv_op<IN_PLAIN, OUT_RES>(op, v, pre, sm, red); break;
-                    case IN_SWIGLU * 4 + OUT_RES: gemv_op<IN_SWIGLU, OUT_RES>(op, v, pre, sm, red); break;
-                    case IN_RMS * 4 + OUT_LOGITS: gemv_op<IN_RMS, OUT_LOGITS>(op, v, pre, sm, red); break;
+                    case IN_EMBED * 4 + OUT_BF16: gemv_op<IN_EMBED, OUT_BF16>(op, sm, red, cnts + i); break;
+                    case IN_RMS * 4 + OUT_BF16: gemv_op<IN_RMS, OUT_BF16>(op, sm, red, cnts + i); break;
+                    case IN_GATED * 4 + OUT_RES: gemv_op<IN_GATED, OUT_RES>(op, sm, red, cnts + i); break;
+                    case IN_PLAIN * 4 + OUT_RES: gemv_op<IN_PLAIN, OUT_RES>(op, sm, red, cnts + i); break;
+                    case IN_SWIGLU * 4 + OUT_RES: gemv_op<IN_SWIGLU, OUT_RES>(op, sm, red, cnts + i); break;
+                    case IN_RMS * 4 + OUT_LOGITS: gemv_op<IN_RMS, OUT_LOGITS>(op, sm, red, cnts + i); break;
                     default: __trap();
                 }
                 break;
-            case OP_DELTA: delta_op(op, v, pre, sm, red); break;
+            case OP_DELTA: delta_op(op, sm, red); break;
             case OP_ATTN: attn_op(op, sm, red); break;
             case OP_NOP: break;
             default: __trap();
         }
         if (i + 1 < nops) {
-            pre = prefetch(ops[i + 1], v);
+            l2_warm(ops[i + 1]);
             grid_sync(bar, bar_base + (unsigned long long)(i + 1) * gridDim.x);
         }
         if (times && blockIdx.x == 0 && threadIdx.x == 0) times[i + 1] = gtime();
