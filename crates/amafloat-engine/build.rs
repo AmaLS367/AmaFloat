@@ -12,11 +12,14 @@ fn main() {
     }
     let cap = env::var("CUDA_COMPUTE_CAP").unwrap_or_else(|_| "86".into());
     let nvcc = env::var("CUDA_ROOT").map(|r| PathBuf::from(r).join("bin/nvcc")).unwrap_or_else(|_| "nvcc".into());
-    for name in ["decode", "mega", "hgemv"] {
-        let src = format!("kernels/{name}.cu");
+    // mega_hz: the megakernel with Huffman-coded weights.
+    for (name, src, defs) in [("decode", "decode", ""), ("mega", "mega", ""), ("mega_hz", "mega", "-DHZ"), ("hgemv", "hgemv", "")] {
+        let src = format!("kernels/{src}.cu");
         let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join(format!("{name}.ptx"));
         let status = Command::new(&nvcc)
-            .args(["-ptx", "-O3", "-std=c++17", "-lineinfo", &format!("-arch=sm_{cap}"), &src, "-o"])
+            .args(["-ptx", "-O3", "-std=c++17", "-lineinfo", &format!("-arch=sm_{cap}")])
+            .args(defs.split_whitespace())
+            .args([&src, "-o"])
             .arg(&out)
             .status()
             .expect("failed to run nvcc");

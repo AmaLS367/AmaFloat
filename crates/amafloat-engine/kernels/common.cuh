@@ -50,11 +50,18 @@ __device__ float block_max(float v, float* red) {
     return warp_max(r);
 }
 
+// Fixed evaluation order (what nvcc emitted for the plain expression), so the
+// Huffman GEMV can reproduce it value by value.
 __device__ __forceinline__ float dot8(uint4 w, const float* x) {
-    return __uint_as_float(w.x << 16) * x[0] + __uint_as_float(w.x & 0xffff0000u) * x[1] +
-           __uint_as_float(w.y << 16) * x[2] + __uint_as_float(w.y & 0xffff0000u) * x[3] +
-           __uint_as_float(w.z << 16) * x[4] + __uint_as_float(w.z & 0xffff0000u) * x[5] +
-           __uint_as_float(w.w << 16) * x[6] + __uint_as_float(w.w & 0xffff0000u) * x[7];
+    float f = __fmul_rn(__uint_as_float(w.x & 0xffff0000u), x[1]);
+    f = __fmaf_rn(__uint_as_float(w.x << 16), x[0], f);
+    f = __fmaf_rn(__uint_as_float(w.y << 16), x[2], f);
+    f = __fmaf_rn(__uint_as_float(w.y & 0xffff0000u), x[3], f);
+    f = __fmaf_rn(__uint_as_float(w.z << 16), x[4], f);
+    f = __fmaf_rn(__uint_as_float(w.z & 0xffff0000u), x[5], f);
+    f = __fmaf_rn(__uint_as_float(w.w << 16), x[6], f);
+    f = __fmaf_rn(__uint_as_float(w.w & 0xffff0000u), x[7], f);
+    return f;
 }
 
 

@@ -31,6 +31,9 @@ struct Args {
     /// Fast engine: use the per-op CUDA graph instead of the persistent megakernel.
     #[arg(long)]
     no_mega: bool,
+    /// Keep the weights Huffman-coded in VRAM, decoded inside the megakernel's GEMVs.
+    #[arg(long)]
+    hz: bool,
     #[arg(long, default_value = "The capital of France is")]
     prompt: String,
     /// Wrap the prompt in the chat template (thinking disabled).
@@ -145,7 +148,9 @@ fn main() -> Result<()> {
     let t0 = Instant::now();
     let mut r = match a.engine {
         Engine::Fast => {
-            let mut m = FastModel::new(cfg, tied, &loader::load_raw(&weights, prefix)?)?;
+            ensure!(!(a.hz && a.no_mega), "--hz needs the megakernel");
+            let mut m = FastModel::new(cfg, tied, a.hz, &loader::load_raw(&weights, prefix)?)?;
+            println!("GEMV weights in VRAM: {:.1} MiB", m.weight_bytes() as f64 / (1 << 20) as f64);
             if !a.no_mega {
                 // AMAF_MEGA_PTX: load an alternative megakernel build (A/B benchmarks).
                 let alt = std::env::var("AMAF_MEGA_PTX").ok().map(std::fs::read_to_string).transpose()?;

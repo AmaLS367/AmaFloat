@@ -8,6 +8,11 @@
 //
 // Data written inside the kernel (activations, states, KV cache) is read with
 // ld.global.cg (L2, never a stale L1 line); weights use the read-only path.
+//
+// Built with -DHZ, every GEMV's weights are Huffman-coded (layout: amafloat-core
+// hgemv.rs): op.W points to an HMat and gemv_hz decodes them in registers, four
+// independent bit streams per lane, multiplying in dot8's order (bit-identical
+// results). The IN_EMBED row is decoded from the compressed embedding (op.x).
 
 #include "common.cuh"
 
@@ -28,6 +33,15 @@ struct Op {
     const void* x;
     void* y;
     const void* p[7];
+};
+
+// A Huffman-coded matrix (layout: amafloat-core hgemv.rs).
+struct HMat {
+    const unsigned* stream;
+    const unsigned* off;  // slice word offsets
+    const unsigned char* lo;
+    const unsigned short* lut;
+    int S, N;
 };
 
 __device__ __forceinline__ float ldf(const bf16* p) { return bf2f(__ldcg(p)); }
@@ -68,6 +82,21 @@ __device__ __forceinline__ const float* delta_col(const Op& op, int item) {
 // this warp's first row pair of the next op, if it is a GEMV.
 __device__ __forceinline__ void l2_warm(const Op& op) {
     if (op.type != OP_GEMV) return;
+#ifdef HZ
+    {
+        // Compressed: the start of this warp's first slice, low bytes (4 rows x 512 B,
+        // lanes 0..15) and stream (8 rows of words = 32 lines).
+        const HMat* mp = (const HMat*)op.W;
+        const int s = blockIdx.x * WPB + (threadIdx.x >> 5), S = __ldg(&mp->S), lane = threadIdx.x & 31;
+        if (s >= S) return;
+        const int G = op.N / 4, g0 = (int)((long long)s * G / S);
+        const unsigned char* lo = (const unsigned char*)__ldg((const unsigned long long*)&mp->lo);
+        if (lane < 16) asm volatile("prefetch.global.L2 [%0];" ::"l"(lo + ((size_t)g0 * 4 + (lane >> 2)) * op.K + (lane & 3) * 128));
+        const unsigned* st = (const unsigned*)__ldg((const unsigned long long*)&mp->stream) + __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->off) + s);
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(st + lane * 32));
+        return;
+    }
+#endif
     int base = first_row(), lane = threadIdx.x & 31, kc = op.K >> 3;
     if (base >= op.N) return;
 #pragma unroll
@@ -86,6 +115,119 @@ __device__ __forceinline__ void unpack8(uint4 w, float* f) {
     f[6] = __uint_as_float(w.w << 16); f[7] = __uint_as_float(w.w & 0xffff0000u);
 }
 
+// ---------------------------------------------------------------------------
+// Huffman-coded matrices (see hgemv.rs): row groups of HR rows, slices of groups;
+// per lane and row of a group one stream, stored as word columns (stride 32 HR).
+// Codes are <= 8 bits; LUT entry = len | sym << 8.
+// ---------------------------------------------------------------------------
+#define HR 4        // rows per group = streams per lane
+#define HGS 4       // codes per refill check (4 x 8 bits <= 32)
+#ifndef HNEXT
+#define HNEXT 2     // stream words loaded ahead (1 or 2)
+#endif
+
+// One bit stream: 64-bit left-aligned buffer hi:lo with cnt valid bits; the next
+// HNEXT words of its column are already loaded. col = its column, stride 32 * HR.
+struct HzStream {
+    unsigned hi, lo, n0, n1, wi;
+    int cnt;
+};
+
+__device__ __forceinline__ void hz_init(HzStream& s, const unsigned* col) {
+    s.hi = __ldg(col);
+    s.lo = __ldg(col + 32 * HR);
+    s.n0 = __ldg(col + 64 * HR);
+    s.n1 = HNEXT > 1 ? __ldg(col + 96 * HR) : 0;
+    s.wi = 2 + HNEXT;
+    s.cnt = 64;
+}
+
+// Four codes: refill if needed, then decode with the LUT (shared or global).
+template <bool SMEM>
+__device__ __forceinline__ void hz_four(HzStream& s, const unsigned* col, const unsigned short* lut, unsigned (&en)[4]) {
+    if (s.cnt < HGS * 8) {
+        s.hi |= s.n0 >> s.cnt;                     // cnt < 32
+        s.lo |= __funnelshift_r(0u, s.n0, s.cnt);  // n0 << (32 - cnt), 0 if cnt == 0
+        s.cnt += 32;
+        const unsigned nx = __ldg(col + s.wi * (32u * HR));
+        if (HNEXT > 1) {
+            s.n0 = s.n1;
+            s.n1 = nx;
+        } else {
+            s.n0 = nx;
+        }
+        s.wi++;
+    }
+    unsigned used = 0;
+#pragma unroll
+    for (int h = 0; h < 4; h++) {
+        en[h] = SMEM ? lut[s.hi >> 24] : __ldg(lut + (s.hi >> 24));
+        s.hi = __funnelshift_l(s.lo, s.hi, en[h]);  // shifts by en & 31 = len
+        s.lo = __funnelshift_l(0u, s.lo, en[h]);
+        used += en[h];
+    }
+    s.cnt -= used & 0xff;
+}
+
+// Two bf16 = (sym:lo) pairs packed as dot8 expects: bytes [lo0, sym0, lo1, sym1].
+__device__ __forceinline__ unsigned hz_pair(unsigned lw, unsigned e0, unsigned e1, int p) {
+    const unsigned t = __byte_perm(e0, e1, 0x5010);  // byte 1 = sym0, byte 3 = sym1
+    return __byte_perm(lw, t, 0x7050 | ((2 * p + 1) << 8) | (2 * p));
+}
+
+// Decode a chunk of 8 values (low bytes lob) as 8 packed bf16.
+template <bool SMEM>
+__device__ __forceinline__ uint4 hz_chunk(HzStream& s, const unsigned* col, const unsigned short* lut, uint2 lob) {
+    unsigned a[4], b[4];
+    hz_four<SMEM>(s, col, lut, a);
+    hz_four<SMEM>(s, col, lut, b);
+    return make_uint4(hz_pair(lob.x, a[0], a[1], 0), hz_pair(lob.x, a[2], a[3], 1), hz_pair(lob.y, b[0], b[1], 0),
+                      hz_pair(lob.y, b[2], b[3], 1));
+}
+
+// f32 of the bf16 (sym of LUT entry en : byte e of lw).
+__device__ __forceinline__ float hz_val(unsigned lw, unsigned en, int e) {
+    return __uint_as_float(__byte_perm(lw, en, 0x5066 | (e << 8)));
+}
+
+// dot8 of a decoded chunk with x, in dot8's order, decoding four codes at a time.
+__device__ __forceinline__ float hz_dot8(HzStream& s, const unsigned* col, const unsigned short* lut, uint2 lob, const float* x) {
+    unsigned e[4];
+    hz_four<true>(s, col, lut, e);
+    float f = __fmul_rn(hz_val(lob.x, e[1], 1), x[1]);
+    f = __fmaf_rn(hz_val(lob.x, e[0], 0), x[0], f);
+    f = __fmaf_rn(hz_val(lob.x, e[2], 2), x[2], f);
+    f = __fmaf_rn(hz_val(lob.x, e[3], 3), x[3], f);
+    hz_four<true>(s, col, lut, e);
+#pragma unroll
+    for (int h = 0; h < 4; h++) f = __fmaf_rn(hz_val(lob.y, e[h], h), x[4 + h], f);
+    return f;
+}
+
+__device__ __forceinline__ int hz_g0(int s, int G, int S) { return (int)((long long)s * G / S); }
+
+// Warp 0 decodes row t of a compressed matrix into ebuf (K bf16 in shared memory).
+__device__ void hz_row(const HMat* mp, int K, unsigned t, bf16* ebuf) {
+    const int lane = threadIdx.x & 31;
+    const int G = __ldg(&mp->N) / HR, S = __ldg(&mp->S), g = t / HR, r = t % HR;
+    int s = (int)((long long)g * S / G);
+    while (s + 1 < S && hz_g0(s + 1, G, S) <= g) s++;
+    while (hz_g0(s, G, S) > g) s--;
+    const unsigned* col = (const unsigned*)__ldg((const unsigned long long*)&mp->stream) + __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->off) + s) + r * 32 + lane;
+    const unsigned short* lut = (const unsigned short*)__ldg((const unsigned long long*)&mp->lut);
+    const unsigned char* lo = (const unsigned char*)__ldg((const unsigned long long*)&mp->lo);
+    const int nu = K >> 8;
+    HzStream st;
+    hz_init(st, col);
+    unsigned en[4];
+    for (int i = (g - hz_g0(s, G, S)) * nu * 2; i > 0; i--) hz_four<false>(st, col, lut, en);  // skip earlier groups
+    for (int u = 0; u < nu; u++) {
+        const int c = lane + 32 * u;
+        const uint2 lob = __ldg(reinterpret_cast<const uint2*>(lo + (size_t)t * K) + c);
+        reinterpret_cast<uint4*>(ebuf)[c] = hz_chunk<false>(st, col, lut, lob);
+    }
+}
+
 #define XCH 2  // 16-byte chunks of x per thread: K <= NT * 8 * XCH = 4096
 
 // Stage the GEMV input into shared memory as f32. All loads are 16-byte vectors
@@ -96,12 +238,28 @@ __device__ void stage_x(const Op& op, float* xs, float* red) {
     const float eps = op.f0;
     const uint4* x = (const uint4*)op.x;
     uint4 a[XCH], b[XCH];
-    if (IN == IN_EMBED) x += (size_t)__ldcg((const unsigned*)op.p[0]) * kc;
+#ifdef HZ
+    const bool ehz = true;
+#else
+    const bool ehz = false;
+#endif
+    if (IN == IN_EMBED) {
+        const unsigned tok = __ldcg((const unsigned*)op.p[0]);
+        if (ehz) {
+            // The row is decoded into shared memory past xs (the host sizes it).
+            bf16* ebuf = (bf16*)(xs + K);
+            if (t < 32) hz_row((const HMat*)op.x, K, tok, ebuf);
+            __syncthreads();
+            x = (const uint4*)ebuf;
+        } else {
+            x += (size_t)tok * kc;
+        }
+    }
 #pragma unroll
     for (int j = 0; j < XCH; j++) {
         int c = t + j * NT;
         if (c < kc) {
-            a[j] = IN == IN_EMBED ? __ldg(x + c) : __ldcg(x + c);
+            a[j] = IN == IN_EMBED ? (ehz ? x[c] : __ldg(x + c)) : __ldcg(x + c);
             if (IN == IN_SWIGLU) b[j] = __ldcg(x + kc + c);
             if (IN == IN_GATED) b[j] = __ldcg((const uint4*)op.p[0] + c);
         }
@@ -173,6 +331,52 @@ __device__ void stage_x(const Op& op, float* xs, float* red) {
     __syncthreads();
 }
 
+// One finished row: bf16 out, residual add, or logit (tracking this warp's argmax).
+template <int OUT>
+__device__ __forceinline__ void store_row(const Op& op, int row, float a, float& best, int& bi) {
+    if (OUT == OUT_LOGITS) {
+        float l = bfr(a);
+        if ((threadIdx.x & 31) == 0) ((float*)op.y)[row] = l;
+        if (l > best) { best = l; bi = row; }  // rows increase per warp
+    } else if ((threadIdx.x & 31) == 0) {
+        bf16* y = (bf16*)op.y;
+        if (OUT == OUT_BF16) y[row] = f2bf(a);
+        else y[row] = f2bf(ldf(y + row) + bfr(a));
+    }
+}
+
+// Per-block argmax partial: p3 = values, p4 = indices; the last block reduces.
+__device__ void logits_tail(const Op& op, float best, int bi) {
+    const int lane = threadIdx.x & 31;
+    __shared__ float sv[WPB];
+    __shared__ int si[WPB];
+    int w = threadIdx.x >> 5;
+    if (lane == 0) { sv[w] = best; si[w] = bi; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int k = 1; k < WPB; k++)
+            if (sv[k] > best || (sv[k] == best && si[k] < bi)) { best = sv[k]; bi = si[k]; }
+        ((float*)op.p[3])[blockIdx.x] = best;
+        ((int*)op.p[4])[blockIdx.x] = bi;
+        // The last block to finish reduces the partials: p5 = counter, p0 = tok, p1 = pos.
+        __threadfence();
+        unsigned* cnt = (unsigned*)op.p[5];
+        if (atomicAdd(cnt, 1u) == gridDim.x - 1) {
+            __threadfence();
+            const float* pv = (const float*)op.p[3];
+            const int* pi = (const int*)op.p[4];
+            for (int k = 0; k < gridDim.x; k++) {
+                float v = __ldcg(pv + k);
+                int i = __ldcg(pi + k);
+                if (v > best || (v == best && i < bi)) { best = v; bi = i; }
+            }
+            *(unsigned*)op.p[0] = (unsigned)bi;
+            *(int*)op.p[1] += 1;
+            *cnt = 0;
+        }
+    }
+}
+
 template <int IN, int OUT>
 __device__ void gemv_op(const Op& op, float* xs, float* red, unsigned* cnt) {
     stage_x<IN>(op, xs, red);
@@ -212,52 +416,54 @@ __device__ void gemv_op(const Op& op, float* xs, float* red, unsigned* cnt) {
             }
         }
 #pragma unroll
-        for (int r = 0; r < ROWS; r++) {
-            float a = warp_sum(acc[r]);
-            int row = base + r;
-            if (row < N) {
-                if (OUT == OUT_LOGITS) {
-                    float l = bfr(a);
-                    if (lane == 0) ((float*)op.y)[row] = l;
-                    if (l > best) { best = l; bi = row; }  // rows increase per warp
-                } else if (lane == 0) {
-                    bf16* y = (bf16*)op.y;
-                    if (OUT == OUT_BF16) y[row] = f2bf(a);
-                    else y[row] = f2bf(ldf(y + row) + bfr(a));
-                }
-            }
-        }
+        for (int r = 0; r < ROWS; r++)
+            if (base + r < N) store_row<OUT>(op, base + r, warp_sum(acc[r]), best, bi);
         base = (__shfl_sync(0xffffffffu, nx, 0) + nw) * ROWS;
     }
-    if (OUT == OUT_LOGITS) {  // per-block argmax partial: p3 = values, p4 = indices
-        __shared__ float sv[WPB];
-        __shared__ int si[WPB];
-        int w = threadIdx.x >> 5;
-        if (lane == 0) { sv[w] = best; si[w] = bi; }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            for (int k = 1; k < WPB; k++)
-                if (sv[k] > best || (sv[k] == best && si[k] < bi)) { best = sv[k]; bi = si[k]; }
-            ((float*)op.p[3])[blockIdx.x] = best;
-            ((int*)op.p[4])[blockIdx.x] = bi;
-            // The last block to finish reduces the partials: p5 = counter, p0 = tok, p1 = pos.
-            __threadfence();
-            unsigned* cnt = (unsigned*)op.p[5];
-            if (atomicAdd(cnt, 1u) == gridDim.x - 1) {
-                __threadfence();
-                const float* pv = (const float*)op.p[3];
-                const int* pi = (const int*)op.p[4];
-                for (int k = 0; k < gridDim.x; k++) {
-                    float v = __ldcg(pv + k);
-                    int i = __ldcg(pi + k);
-                    if (v > best || (v == best && i < bi)) { best = v; bi = i; }
-                }
-                *(unsigned*)op.p[0] = (unsigned)bi;
-                *(int*)op.p[1] += 1;
-                *cnt = 0;
+    if (OUT == OUT_LOGITS) logits_tail(op, best, bi);
+}
+
+// Huffman-coded weights: slices from the work queue (the first one per warp is static).
+template <int IN, int OUT>
+__device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
+    __shared__ __align__(16) unsigned short lut[256];
+    const HMat* mp = (const HMat*)op.W;
+    const unsigned* stream = (const unsigned*)__ldg((const unsigned long long*)&mp->stream);
+    const unsigned* off = (const unsigned*)__ldg((const unsigned long long*)&mp->off);
+    const unsigned char* lo = (const unsigned char*)__ldg((const unsigned long long*)&mp->lo);
+    if (threadIdx.x < 128) ((unsigned*)lut)[threadIdx.x] = __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->lut) + threadIdx.x);
+    stage_x<IN>(op, xs, red);  // ends with __syncthreads
+    const int N = op.N, K = op.K, nu = K >> 8, lane = threadIdx.x & 31;
+    const int G = N / HR, S = __ldg(&mp->S), nw = gridDim.x * WPB;
+    float best = -INFINITY;
+    int bi = 0x7fffffff;
+    for (int s = blockIdx.x * WPB + (threadIdx.x >> 5); s < S;) {
+        unsigned nx = 0;
+        if (lane == 0) nx = atomicAdd(cnt, 1u);  // result only needed after this slice
+        const int g0 = hz_g0(s, G, S), g1 = hz_g0(s + 1, G, S);
+        const unsigned* sb = stream + __ldg(off + s) + lane;
+        HzStream st[HR];
+#pragma unroll
+        for (int r = 0; r < HR; r++) hz_init(st[r], sb + r * 32);
+        const unsigned char* lb = lo + (size_t)g0 * HR * K + lane * 8;
+        for (int g = g0; g < g1; g++, lb += (size_t)HR * K) {
+            float acc[HR];
+#pragma unroll
+            for (int r = 0; r < HR; r++) acc[r] = 0.0f;
+            for (int u = 0; u < nu; u++) {
+                uint2 lob[HR];
+#pragma unroll
+                for (int r = 0; r < HR; r++) lob[r] = __ldg(reinterpret_cast<const uint2*>(lb + ((unsigned)r * K + (unsigned)u * 256u)));
+                const float* xp = xs + (lane + 32 * u) * 8;
+#pragma unroll
+                for (int r = 0; r < HR; r++) acc[r] += hz_dot8(st[r], sb + r * 32, lut, lob[r], xp);
             }
+#pragma unroll
+            for (int r = 0; r < HR; r++) store_row<OUT>(op, g * HR + r, warp_sum(acc[r]), best, bi);
         }
+        s = __shfl_sync(0xffffffffu, nx, 0) + nw;
     }
+    if (OUT == OUT_LOGITS) logits_tail(op, best, bi);
 }
 
 // ---------------------------------------------------------------------------
@@ -450,7 +656,7 @@ __device__ __forceinline__ unsigned long long gtime() {
 }
 
 // times (optional): block 0 stores the global timer at start and after each op's barrier.
-extern "C" __global__ void __launch_bounds__(NT) mega_step(const Op* ops, int nops, unsigned long long* bar,
+extern "C" __global__ void __launch_bounds__(NT, 2) mega_step(const Op* ops, int nops, unsigned long long* bar,
                                                           unsigned long long bar_base, unsigned long long* times,
                                                           unsigned* cnts) {
     if (times && blockIdx.x == 0 && threadIdx.x == 0) times[0] = gtime();
@@ -463,15 +669,21 @@ extern "C" __global__ void __launch_bounds__(NT) mega_step(const Op* ops, int no
         if (blockIdx.x == 0 && threadIdx.x == 0) cnts[i == 0 ? nops - 1 : i - 1] = 0;
         switch (op.type) {
             case OP_GEMV:
-                switch (op.in_mode * 4 + op.out_mode) {
-                    case IN_EMBED * 4 + OUT_BF16: gemv_op<IN_EMBED, OUT_BF16>(op, sm, red, cnts + i); break;
-                    case IN_RMS * 4 + OUT_BF16: gemv_op<IN_RMS, OUT_BF16>(op, sm, red, cnts + i); break;
-                    case IN_GATED * 4 + OUT_RES: gemv_op<IN_GATED, OUT_RES>(op, sm, red, cnts + i); break;
-                    case IN_PLAIN * 4 + OUT_RES: gemv_op<IN_PLAIN, OUT_RES>(op, sm, red, cnts + i); break;
-                    case IN_SWIGLU * 4 + OUT_RES: gemv_op<IN_SWIGLU, OUT_RES>(op, sm, red, cnts + i); break;
-                    case IN_RMS * 4 + OUT_LOGITS: gemv_op<IN_RMS, OUT_LOGITS>(op, sm, red, cnts + i); break;
-                    default: __trap();
-                }
+#define GEMV_CASES(F)                                                                                         \
+    switch (op.in_mode * 4 + op.out_mode) {                                                               \
+        case IN_EMBED * 4 + OUT_BF16: F<IN_EMBED, OUT_BF16>(op, sm, red, cnts + i); break;               \
+        case IN_RMS * 4 + OUT_BF16: F<IN_RMS, OUT_BF16>(op, sm, red, cnts + i); break;                   \
+        case IN_GATED * 4 + OUT_RES: F<IN_GATED, OUT_RES>(op, sm, red, cnts + i); break;                 \
+        case IN_PLAIN * 4 + OUT_RES: F<IN_PLAIN, OUT_RES>(op, sm, red, cnts + i); break;                 \
+        case IN_SWIGLU * 4 + OUT_RES: F<IN_SWIGLU, OUT_RES>(op, sm, red, cnts + i); break;               \
+        case IN_RMS * 4 + OUT_LOGITS: F<IN_RMS, OUT_LOGITS>(op, sm, red, cnts + i); break;               \
+        default: __trap();                                                                                \
+    }
+#ifdef HZ  // both paths in one kernel spill: a build has one or the other
+                GEMV_CASES(gemv_hz)
+#else
+                GEMV_CASES(gemv_op)
+#endif
                 break;
             case OP_DELTA: delta_op(op, sm, red); break;
             case OP_ATTN: attn_op(op, sm, red); break;
