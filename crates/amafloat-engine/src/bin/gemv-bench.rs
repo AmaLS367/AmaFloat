@@ -24,6 +24,9 @@ fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("hg") {
         return hg_bench(&ctx, std::env::args().nth(2).as_deref().unwrap_or("models/qwen3.5-0.8B"));
     }
+    if std::env::args().nth(1).as_deref() == Some("hg8") {
+        return hg8_bench(&ctx, std::env::args().nth(2).as_deref());
+    }
     let blocks_opts: Vec<u32> = std::env::args().skip(1).map(|a| a.parse().unwrap()).collect();
     let blocks_opts = if blocks_opts.is_empty() { vec![0] } else { blocks_opts };
     for (n, k) in shapes {
@@ -214,6 +217,142 @@ fn hg_bench(ctx: &std::sync::Arc<CudaContext>, model: &str) -> Result<()> {
         println!(
             "{label:<15} {n:>6}x{k:<5} grid {grid:>3} slices {slices:>5}: ratio {:5.1}%  bf16 {tp:8.2} us ({:5.1} GB/s)  huff {th:8.2} us ({:5.1} GB/s eff, {:5.1} Gsym/s)  x{:.2}  mismatches {bad}  (encode {enc_s:.2}s)",
             100.0 * comp / plain, plain / tp / 1e3, comp / th / 1e3, (n * k) as f64 / th / 1e3, tp / th
+        );
+    }
+    Ok(())
+}
+
+/// 8-bit Huffman GEMV (`hgemv8`) vs plain 8-bit (`pgemv8`).
+/// `gemv-bench hg8 [8bit.safetensors]`: benchmarks real 8-bit tensors if a path is given,
+/// or synthetic Gaussian INT8 matrices otherwise.
+fn hg8_bench(ctx: &std::sync::Arc<CudaContext>, model: Option<&str>) -> Result<()> {
+    use amafloat_core::{hgemv::{self, WeightDtype}, safetensors::SafeTensorsFile};
+    let rows = 4usize;
+    let s = ctx.new_stream()?;
+    let m = ctx.load_module(Ptx::from_src(HG_PTX))?;
+    let (fh8, fh12, fp) = (m.load_function("hgemv8_lb8")?, m.load_function("hgemv8_lb12")?, m.load_function("pgemv8")?);
+    let sms = ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as u32;
+
+    let mut cases: Vec<(String, WeightDtype, usize, usize, Vec<u8>, Vec<f32>)> = Vec::new();
+    if let Some(path) = model {
+        let files = amafloat_core::safetensors::find_files(std::path::Path::new(path))?;
+        let st = SafeTensorsFile::open(&files[0])?;
+        for t in &st.tensors {
+            let dt = match t.dtype.as_str() {
+                "F8_E4M3" => WeightDtype::F8E4M3,
+                "F8_E5M2" => WeightDtype::F8E5M2,
+                "I8" => WeightDtype::I8,
+                "U8" => WeightDtype::U8,
+                _ => continue,
+            };
+            if t.shape.len() != 2 {
+                continue;
+            }
+            let (n, k) = (t.shape[0] as usize, t.shape[1] as usize);
+            if n % rows != 0 || k % 256 != 0 || n * k < 1 << 20 {
+                continue;
+            }
+            let sc_name = format!("{}_scale", t.name);
+            let scales = if let Some(sc_t) = st.tensors.iter().find(|x| x.name == sc_name && x.dtype == "F32") {
+                st.data(sc_t).chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
+            } else {
+                vec![1.0f32; n]
+            };
+            cases.push((t.name.clone(), dt, n, k, st.data(t).to_vec(), scales));
+            if cases.len() >= 5 {
+                break;
+            }
+        }
+        anyhow::ensure!(!cases.is_empty(), "no compatible 2D 8-bit tensors found in {path}");
+    } else {
+        let mut seed = 42u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for (label, n, k) in [("mlp.gate_up", 7168usize, 1024usize), ("mlp.down", 1024, 3584), ("lm_head_sub", 16384, 1024)] {
+            let w: Vec<u8> = (0..n * k)
+                .map(|_| {
+                    let (u1, u2) = (next().max(1e-300), next());
+                    let g = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos() * 14.0;
+                    g.clamp(-127.0, 127.0).round() as i8 as u8
+                })
+                .collect();
+            let scales: Vec<f32> = (0..n).map(|i| 0.01 + (i as f32) * 1e-5).collect();
+            cases.push((label.into(), WeightDtype::I8, n, k, w, scales));
+        }
+    }
+
+    for (label, dtype, n, k, w, scales) in cases {
+        let smem = (k * 4) as u32;
+        let nw_est = sms as usize * 16;
+        let slices_est = (nw_est * ((n / rows) as f64 / (nw_est * 16) as f64).round().max(1.0) as usize).min(n / rows);
+        let h_probe = hgemv::encode_u8(&w, dtype, n, k, rows, slices_est, 0)?;
+        let fh = if h_probe.lb == 12 { &fh12 } else { &fh8 };
+        let occ = fh
+            .occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?
+            .min(fp.occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?);
+        let grid = sms * occ;
+        let nw = grid as usize * 8;
+        let slices = (nw * ((n / rows) as f64 / (nw * 16) as f64).round().max(1.0) as usize).min(n / rows);
+        let h = if slices == slices_est { h_probe } else { hgemv::encode_u8(&w, dtype, n, k, rows, slices, 0)? };
+        let val_lut = h.value_lut();
+        let plain = (n * k) as f64;
+        let comp = h.bytes() as f64;
+
+        let copies = ((64usize << 20) as f64 / comp) as usize + 1;
+        let wd: Vec<_> = (0..copies).map(|_| s.clone_htod(&w)).collect::<Result<_, _>>()?;
+        let sd: Vec<_> = (0..copies).map(|_| s.clone_htod(&h.stream)).collect::<Result<_, _>>()?;
+        let od = s.clone_htod(&h.slice_off)?;
+        let lutd = s.clone_htod(&h.lut)?;
+        let vlutd = s.clone_htod(&val_lut)?;
+        let scaled = s.clone_htod(&scales)?;
+        let xh: Vec<u16> = (0..k).map(|i| ((((i * 7919) % 2001) as f32 / 1000.0 - 1.0).to_bits() >> 16) as u16).collect();
+        let x = s.clone_htod(&xh)?;
+        let mut yh = s.alloc_zeros::<u16>(n)?;
+        let mut yp = s.alloc_zeros::<u16>(n)?;
+        let (ni, ki, si, mode) = (n as i32, k as i32, slices as i32, 0i32);
+        let cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
+
+        unsafe {
+            s.launch_builder(fh).arg(&sd[0]).arg(&od).arg(&lutd).arg(&vlutd).arg(&scaled).arg(&x).arg(&mut yh).arg(&ni).arg(&ki).arg(&si).arg(&mode).launch(cfg)?;
+            s.launch_builder(&fp).arg(&wd[0]).arg(&vlutd).arg(&scaled).arg(&x).arg(&mut yp).arg(&ni).arg(&ki).arg(&si).arg(&mode).launch(cfg)?;
+        }
+        let (a, b) = (s.clone_dtoh(&yh)?, s.clone_dtoh(&yp)?);
+        let bad = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+
+        let iters = if n * k > 100 << 20 { 20 } else { 200 };
+        let mut time = |hg: bool| -> Result<f64> {
+            let run = |i: usize, y: &mut cudarc::driver::CudaSlice<u16>| unsafe {
+                if hg {
+                    s.launch_builder(fh).arg(&sd[i % copies]).arg(&od).arg(&lutd).arg(&vlutd).arg(&scaled).arg(&x).arg(y).arg(&ni).arg(&ki).arg(&si).arg(&mode).launch(cfg)
+                } else {
+                    s.launch_builder(&fp).arg(&wd[i % copies]).arg(&vlutd).arg(&scaled).arg(&x).arg(y).arg(&ni).arg(&ki).arg(&si).arg(&mode).launch(cfg)
+                }
+            };
+            s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+            for i in 0..iters { run(i, &mut yh)?; }
+            let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags_enum(0))?.unwrap();
+            g.launch()?;
+            let mut best = f64::MAX;
+            for _ in 0..3 {
+                let e0 = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+                g.launch()?;
+                let e1 = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+                s.synchronize()?;
+                best = best.min(e0.elapsed_ms(&e1)? as f64 * 1e3 / iters as f64);
+            }
+            Ok(best)
+        };
+        let (mut th, mut tp) = (0.0, 0.0);
+        for _ in 0..3 { tp += time(false)?; th += time(true)?; }
+        let (th, tp) = (th / 3.0, tp / 3.0);
+        let short = if label.len() > 36 { format!("…{}", &label[label.len() - 35..]) } else { label };
+        println!(
+            "{short:<36} {dtype:?} lb={:<2} {n:>6}x{k:<5}: ratio {:5.1}%  plain8 {tp:7.2} us ({:5.1} GB/s)  huff8 {th:7.2} us ({:5.1} GB/s eff)  x{:.2}  mismatches {bad}",
+            h.lb, 100.0 * comp / plain, plain / tp / 1e3, comp / th / 1e3, tp / th
         );
     }
     Ok(())

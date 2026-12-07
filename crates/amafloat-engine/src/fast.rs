@@ -17,6 +17,7 @@ use crate::loader::RawTensor;
 use crate::qwen35::Config;
 
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/decode.ptx"));
+const HG_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/hgemv.ptx"));
 const MEGA_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega.ptx"));
 const MEGA_HZ_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_hz.ptx"));
 /// Huffman-coded matrices: rows per group (HR in mega.cu) and code length limit.
@@ -41,12 +42,22 @@ struct Kernels {
     attn_decode: CudaFunction,
     argmax_partial: CudaFunction,
     argmax_final: CudaFunction,
+    // 8-bit (plain + dynamic-LB Huffman) kernels from hgemv.cu
+    hgemv8_lb8: CudaFunction,
+    hgemv8_lb12: CudaFunction,
+    pgemv8: CudaFunction,
+    rms_norm_bf16: CudaFunction,
+    swiglu_bf16: CudaFunction,
+    embed_u8: CudaFunction,
+    embed_hz8: CudaFunction,
 }
 
-/// A weight matrix in VRAM: BF16, or Huffman-coded for the megakernel's -DHZ build.
+/// A weight matrix in VRAM: BF16, Huffman BF16 (megakernel), plain 8-bit, or Huffman 8-bit.
 enum Mat {
     Bf(CudaSlice<u16>),
     Hz(HzMat),
+    U8(U8Mat),
+    Hz8(Hz8Mat),
 }
 
 /// Device copy of an `HgemvLayout`; `desc` is `struct HMat` of mega.cu.
@@ -60,12 +71,39 @@ struct HzMat {
     bytes: usize,
 }
 
+/// Plain 8-bit matrix in VRAM (`FP8 E4M3` / `FP8 E5M2` / `INT8` / `UINT8`) with per-row scales.
+struct U8Mat {
+    data: CudaSlice<u8>,
+    val_lut: CudaSlice<f32>,
+    scale: CudaSlice<f32>,
+    slices: i32,
+    bytes: usize,
+}
+
+/// Compressed 8-bit matrix in VRAM (`Hgemv8Layout`, dynamic `lb = 8` or `12`).
+struct Hz8Mat {
+    stream: CudaSlice<u32>,
+    off: CudaSlice<u32>,
+    lut: CudaSlice<u16>,
+    val_lut: CudaSlice<f32>,
+    scale: CudaSlice<f32>,
+    goff: Option<CudaSlice<u16>>,
+    slices: i32,
+    lb: u32,
+    bytes: usize,
+}
+
 impl Mat {
     fn bf(&self) -> Result<&CudaSlice<u16>> {
         match self {
             Mat::Bf(w) => Ok(w),
-            Mat::Hz(_) => anyhow::bail!("compressed weights run only in the megakernel"),
+            Mat::Hz(_) => anyhow::bail!("compressed BF16 weights run only in the megakernel"),
+            Mat::U8(_) | Mat::Hz8(_) => anyhow::bail!("8-bit matrix cannot be used as BF16"),
         }
+    }
+
+    fn is_u8(&self) -> bool {
+        matches!(self, Mat::U8(_) | Mat::Hz8(_))
     }
 
     /// Kernel argument: the BF16 data, or the HMat descriptor.
@@ -73,6 +111,8 @@ impl Mat {
         match self {
             Mat::Bf(w) => w.device_ptr(s).0,
             Mat::Hz(h) => h.desc.device_ptr(s).0,
+            Mat::U8(u) => u.data.device_ptr(s).0,
+            Mat::Hz8(h) => h.stream.device_ptr(s).0,
         }
     }
 
@@ -80,6 +120,8 @@ impl Mat {
         match self {
             Mat::Bf(w) => w.len() * 2,
             Mat::Hz(h) => h.bytes,
+            Mat::U8(u) => u.bytes,
+            Mat::Hz8(h) => h.bytes,
         }
     }
 }
@@ -137,6 +179,7 @@ pub struct FastModel {
     h: CudaSlice<u16>,
     proj: CudaSlice<u16>,
     act: CudaSlice<u16>,
+    tmp: CudaSlice<u16>,
     qbuf: CudaSlice<u16>,
     logits: CudaSlice<f32>,
     pv: CudaSlice<f32>,
@@ -200,10 +243,6 @@ struct Mega {
     labels: Vec<&'static str>,
 }
 
-fn cat(parts: &[Vec<u16>]) -> Vec<u16> {
-    parts.concat()
-}
-
 fn grid(n: i32, sms: u32) -> LaunchConfig {
     let blocks = (n as u32).div_ceil(ROWS_PER_BLOCK).min(sms * 64);
     LaunchConfig { grid_dim: (blocks, 1, 1), block_dim: (BLOCK, 1, 1), shared_mem_bytes: 0 }
@@ -222,7 +261,9 @@ impl FastModel {
         unsafe { ctx.disable_event_tracking() };
         let stream = ctx.new_stream()?;
         let m = ctx.load_module(Ptx::from_src(PTX))?;
+        let mh = ctx.load_module(Ptx::from_src(HG_PTX))?;
         let f = |n: &str| m.load_function(n).with_context(|| format!("kernel {n}"));
+        let fh = |n: &str| mh.load_function(n).with_context(|| format!("kernel {n}"));
         let k = Kernels {
             gemv_norm: f("gemv_norm")?,
             gemv_norm_f32: f("gemv_norm_f32")?,
@@ -234,33 +275,91 @@ impl FastModel {
             attn_decode: f("attn_decode")?,
             argmax_partial: f("argmax_partial")?,
             argmax_final: f("argmax_final")?,
+            hgemv8_lb8: fh("hgemv8_lb8")?,
+            hgemv8_lb12: fh("hgemv8_lb12")?,
+            pgemv8: fh("pgemv8")?,
+            rms_norm_bf16: fh("rms_norm_bf16")?,
+            swiglu_bf16: fh("swiglu_bf16")?,
+            embed_u8: fh("embed_u8")?,
+            embed_hz8: fh("embed_hz8")?,
         };
         let sms = ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as u32;
 
         let g = |n: &str| w.get(n).with_context(|| format!("missing tensor {n}"));
-        let bf = |n: &str| g(n)?.bf16();
         let up16 = |v: &[u16]| stream.clone_htod(v);
         let up32 = |v: &[f32]| stream.clone_htod(v);
         let gps: usize = std::env::var("AMAF_HZ_GPS").ok().map(|v| v.parse()).transpose()?.unwrap_or(16);
         // Warps of the megakernel grid (2 blocks of 8 warps per SM), for the slice count.
         let nw: usize = std::env::var("AMAF_HZ_WARPS").ok().map(|v| v.parse()).transpose()?.unwrap_or(sms as usize * 16);
-        // rows: also build group offsets, for reading single rows (the embedding).
-        let mat_rows = |v: Vec<u16>, k: usize, rows: bool| -> Result<Mat> {
-            if !hz {
-                return Ok(Mat::Bf(up16(&v)?));
+        let u8_dtype = |dt: &str| -> Option<amafloat_core::hgemv::WeightDtype> {
+            use amafloat_core::hgemv::WeightDtype;
+            match dt {
+                "F8_E4M3" => Some(WeightDtype::F8E4M3),
+                "F8_E5M2" => Some(WeightDtype::F8E5M2),
+                "I8" => Some(WeightDtype::I8),
+                "U8" => Some(WeightDtype::U8),
+                _ => None,
             }
-            let n = v.len() / k;
-            let g = n / HZ_ROWS;
-            let slices = (nw * ((g as f64 / (nw * gps) as f64).round() as usize).max(1)).min(g);
-            let l = amafloat_core::hgemv::encode(&v, n, k, HZ_ROWS, slices, HZ_LB)?;
+        };
+        // Load one or more row-concatenated matrices (BF16 or 8-bit FP8/INT8).
+        let load_mat = |names: &[String], k_dim: usize, rows: bool| -> Result<(Mat, usize)> {
+            let first = g(&names[0])?;
+            if let Some(dt) = u8_dtype(&first.dtype) {
+                let mut raw = Vec::new();
+                let mut scales = Vec::new();
+                for name in names {
+                    let t = g(name)?;
+                    ensure!(t.dtype == first.dtype, "mixed dtypes in concat: {} vs {}", t.dtype, first.dtype);
+                    let n_part = t.bytes.len() / k_dim;
+                    raw.extend_from_slice(&t.bytes);
+                    let sc_name = format!("{name}_scale");
+                    if let Some(sc_t) = w.get(&sc_name) {
+                        scales.extend(sc_t.f32()?);
+                    } else {
+                        scales.extend(std::iter::repeat_n(1.0f32, n_part));
+                    }
+                }
+                let n = raw.len() / k_dim;
+                let g_cnt = n / HZ_ROWS;
+                let slices = (nw * ((g_cnt as f64 / (nw * gps) as f64).round() as usize).max(1)).min(g_cnt);
+                let val_lut_d = stream.clone_htod(&dt.lut_256().unwrap())?;
+                let scale_d = stream.clone_htod(&scales)?;
+                if !hz {
+                    let bytes = raw.len() + scales.len() * 4 + 256 * 4;
+                    return Ok((
+                        Mat::U8(U8Mat { data: stream.clone_htod(&raw)?, val_lut: val_lut_d, scale: scale_d, slices: slices as i32, bytes }),
+                        n,
+                    ));
+                }
+                let l = amafloat_core::hgemv::encode_u8(&raw, dt, n, k_dim, HZ_ROWS, slices, 0)?;
+                let st = stream.clone_htod(&l.stream)?;
+                let off = stream.clone_htod(&l.slice_off)?;
+                let lut = stream.clone_htod(&l.lut)?;
+                let goff = if rows { Some(stream.clone_htod(&amafloat_core::hgemv::group_offsets_u8(&raw, &l, HZ_EVERY)?)?) } else { None };
+                let bytes = l.bytes() + scales.len() * 4 + goff.as_ref().map_or(0, |g| g.len() * 2);
+                return Ok((
+                    Mat::Hz8(Hz8Mat { stream: st, off, lut, val_lut: val_lut_d, scale: scale_d, goff, slices: slices as i32, lb: l.lb, bytes }),
+                    n,
+                ));
+            }
+            let mut v = Vec::new();
+            for name in names {
+                v.extend(g(name)?.bf16()?);
+            }
+            let n = v.len() / k_dim;
+            if !hz {
+                return Ok((Mat::Bf(up16(&v)?), n));
+            }
+            let g_cnt = n / HZ_ROWS;
+            let slices = (nw * ((g_cnt as f64 / (nw * gps) as f64).round() as usize).max(1)).min(g_cnt);
+            let l = amafloat_core::hgemv::encode(&v, n, k_dim, HZ_ROWS, slices, HZ_LB)?;
             let (st, off, lo, lut) = (stream.clone_htod(&l.stream)?, stream.clone_htod(&l.slice_off)?, stream.clone_htod(&l.lo)?, stream.clone_htod(&l.lut)?);
             let goff = if rows { Some(stream.clone_htod(&amafloat_core::hgemv::group_offsets(&v, &l, HZ_EVERY)?)?) } else { None };
             let desc = [st.device_ptr(&stream).0, off.device_ptr(&stream).0, lo.device_ptr(&stream).0, lut.device_ptr(&stream).0,
                         slices as u64 | (n as u64) << 32, goff.as_ref().map_or(0, |g| g.device_ptr(&stream).0)];
             let bytes = l.bytes() + goff.as_ref().map_or(0, |g| g.len() * 2);
-            Ok(Mat::Hz(HzMat { bytes, desc: stream.clone_htod(&desc)?, _stream: st, _off: off, _lo: lo, _lut: lut, _goff: goff }))
+            Ok((Mat::Hz(HzMat { bytes, desc: stream.clone_htod(&desc)?, _stream: st, _off: off, _lo: lo, _lut: lut, _goff: goff }), n))
         };
-        let mat = |v: Vec<u16>, k: usize| mat_rows(v, k, false);
         let norm1 = |n: &str| -> Result<CudaSlice<f32>> {
             Ok(up32(&g(n)?.f32()?.iter().map(|x| 1.0 + x).collect::<Vec<_>>())?)
         };
@@ -272,18 +371,22 @@ impl FastModel {
             let l = format!("{p}.layers.{i}");
             let mixer = if cfg.layer_types[i] == "linear_attention" {
                 let a = format!("{l}.linear_attn");
-                let w_in = cat(&[
-                    bf(&format!("{a}.in_proj_qkv.weight"))?,
-                    bf(&format!("{a}.in_proj_z.weight"))?,
-                    bf(&format!("{a}.in_proj_b.weight"))?,
-                    bf(&format!("{a}.in_proj_a.weight"))?,
-                ]);
-                let n_in = (w_in.len() / cfg.hidden_size) as i32;
+                let (w_in, n_in) = load_mat(
+                    &[
+                        format!("{a}.in_proj_qkv.weight"),
+                        format!("{a}.in_proj_z.weight"),
+                        format!("{a}.in_proj_b.weight"),
+                        format!("{a}.in_proj_a.weight"),
+                    ],
+                    cfg.hidden_size,
+                    false,
+                )?;
                 let nv = cfg.linear_num_value_heads;
                 let conv_dim = 3 * nv * 128;
+                let (w_out, _) = load_mat(&[format!("{a}.out_proj.weight")], nv * 128, false)?;
                 Mixer::Delta(DeltaLayer {
-                    w_in: mat(w_in, cfg.hidden_size)?,
-                    w_out: mat(bf(&format!("{a}.out_proj.weight"))?, nv * 128)?,
+                    w_in,
+                    w_out,
                     conv_w: up32(&g(&format!("{a}.conv1d.weight"))?.f32()?)?,
                     neg_a: up32(&g(&format!("{a}.A_log"))?.f32()?.iter().map(|x| -x.exp()).collect::<Vec<_>>())?,
                     dt_bias: up32(&g(&format!("{a}.dt_bias"))?.f32()?)?,
@@ -291,32 +394,42 @@ impl FastModel {
                     conv_state: stream.alloc_zeros(conv_dim * 3)?,
                     ring: stream.alloc_zeros(conv_dim * 4)?,
                     state: stream.alloc_zeros(nv * 128 * 128)?,
-                    n_in,
+                    n_in: n_in as i32,
                 })
             } else {
                 let a = format!("{l}.self_attn");
-                let w_in = cat(&[
-                    bf(&format!("{a}.q_proj.weight"))?,
-                    bf(&format!("{a}.k_proj.weight"))?,
-                    bf(&format!("{a}.v_proj.weight"))?,
-                ]);
-                let n_in = (w_in.len() / cfg.hidden_size) as i32;
+                let (w_in, n_in) = load_mat(
+                    &[
+                        format!("{a}.q_proj.weight"),
+                        format!("{a}.k_proj.weight"),
+                        format!("{a}.v_proj.weight"),
+                    ],
+                    cfg.hidden_size,
+                    false,
+                )?;
+                let (w_out, _) = load_mat(&[format!("{a}.o_proj.weight")], nh * hd, false)?;
                 Mixer::Attn(AttnLayer {
-                    w_in: mat(w_in, cfg.hidden_size)?,
-                    w_out: mat(bf(&format!("{a}.o_proj.weight"))?, nh * hd)?,
+                    w_in,
+                    w_out,
                     q_w1: norm1(&format!("{a}.q_norm.weight"))?,
                     k_w1: norm1(&format!("{a}.k_norm.weight"))?,
                     kc: stream.alloc_zeros(nkv * MAX_CONTEXT * hd)?,
                     vc: stream.alloc_zeros(nkv * MAX_CONTEXT * hd)?,
-                    n_in,
+                    n_in: n_in as i32,
                 })
             };
+            let (w_gate_up, _) = load_mat(
+                &[format!("{l}.mlp.gate_proj.weight"), format!("{l}.mlp.up_proj.weight")],
+                cfg.hidden_size,
+                false,
+            )?;
+            let (w_down, _) = load_mat(&[format!("{l}.mlp.down_proj.weight")], cfg.intermediate_size, false)?;
             layers.push(Layer {
                 mixer,
                 ln1: norm1(&format!("{l}.input_layernorm.weight"))?,
                 ln2: norm1(&format!("{l}.post_attention_layernorm.weight"))?,
-                w_gate_up: mat(cat(&[bf(&format!("{l}.mlp.gate_proj.weight"))?, bf(&format!("{l}.mlp.up_proj.weight"))?]), cfg.hidden_size)?,
-                w_down: mat(bf(&format!("{l}.mlp.down_proj.weight"))?, cfg.intermediate_size)?,
+                w_gate_up,
+                w_down,
             });
         }
 
@@ -334,16 +447,19 @@ impl FastModel {
             .max()
             .unwrap();
         let act_len = (nh * hd).max(cfg.linear_num_value_heads * 128);
+        let (embed, _) = load_mat(&[format!("{p}.embed_tokens.weight")], cfg.hidden_size, true)?;
+        let lm_head = if tied { None } else { Some(load_mat(&["lm_head.weight".into()], cfg.hidden_size, false)?.0) };
 
         Ok(Self {
-            embed: mat_rows(bf(&format!("{p}.embed_tokens.weight"))?, cfg.hidden_size, true)?,
-            lm_head: if tied { None } else { Some(mat(bf("lm_head.weight")?, cfg.hidden_size)?) },
+            embed,
+            lm_head,
             hz,
             final_norm: norm1(&format!("{p}.norm.weight"))?,
             inv_freq: up32(&inv_freq)?,
             h: stream.alloc_zeros(cfg.hidden_size)?,
             proj: stream.alloc_zeros(max_in)?,
             act: stream.alloc_zeros(act_len)?,
+            tmp: stream.alloc_zeros(cfg.hidden_size.max(cfg.intermediate_size))?,
             qbuf: stream.alloc_zeros(nh * hd)?,
             logits: stream.alloc_zeros(cfg.vocab_size)?,
             pv: stream.alloc_zeros(ARGMAX_PARTS as usize)?,
@@ -386,21 +502,69 @@ impl FastModel {
         let smem = |k: i32| (k as u32) * 4;
 
         unsafe {
-            s.launch_builder(&self.k.embed)
-                .arg(self.embed.bf()?)
-                .arg(&self.tok)
-                .arg(&mut self.h)
-                .arg(&hidden)
-                .launch(LaunchConfig { grid_dim: (4, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })?;
+            let launch_mat8 = |mat: &Mat, x: &CudaSlice<u16>, y_ptr: u64, n: i32, kk: i32, mode: i32| -> Result<()> {
+                let g_dim = self.sms * 2;
+                let cfg = LaunchConfig { grid_dim: (g_dim, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem(kk) };
+                match mat {
+                    Mat::U8(u) => {
+                        s.launch_builder(&self.k.pgemv8)
+                            .arg(&u.data).arg(&u.val_lut).arg(&u.scale).arg(x).arg(&y_ptr)
+                            .arg(&n).arg(&kk).arg(&u.slices).arg(&mode)
+                            .launch(cfg)?;
+                    }
+                    Mat::Hz8(h8) => {
+                        let func = if h8.lb == 12 { &self.k.hgemv8_lb12 } else { &self.k.hgemv8_lb8 };
+                        s.launch_builder(func)
+                            .arg(&h8.stream).arg(&h8.off).arg(&h8.lut).arg(&h8.val_lut).arg(&h8.scale)
+                            .arg(x).arg(&y_ptr).arg(&n).arg(&kk).arg(&h8.slices).arg(&mode)
+                            .launch(cfg)?;
+                    }
+                    _ => unreachable!(),
+                }
+                Ok(())
+            };
+
+            match &self.embed {
+                Mat::Bf(w) => {
+                    s.launch_builder(&self.k.embed)
+                        .arg(w).arg(&self.tok).arg(&mut self.h).arg(&hidden)
+                        .launch(LaunchConfig { grid_dim: (4, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })?;
+                }
+                Mat::U8(u) => {
+                    s.launch_builder(&self.k.embed_u8)
+                        .arg(&u.data).arg(&u.val_lut).arg(&u.scale).arg(&self.tok).arg(&mut self.h).arg(&hidden)
+                        .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })?;
+                }
+                Mat::Hz8(h8) => {
+                    let vocab = c.vocab_size as i32;
+                    let lb_i = h8.lb as i32;
+                    let every_i = HZ_EVERY as i32;
+                    let goff = h8.goff.as_ref().context("missing goff for embed_hz8")?;
+                    s.launch_builder(&self.k.embed_hz8)
+                        .arg(&h8.stream).arg(&h8.off).arg(&h8.lut).arg(&h8.val_lut).arg(&h8.scale)
+                        .arg(goff).arg(&self.tok).arg(&mut self.h)
+                        .arg(&vocab).arg(&hidden).arg(&h8.slices).arg(&lb_i).arg(&every_i)
+                        .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 })?;
+                }
+                Mat::Hz(_) => anyhow::bail!("compressed BF16 weights run only in the megakernel"),
+            }
             mark("embed", 0)?;
 
             for l in &mut self.layers {
                 match &mut l.mixer {
                     Mixer::Delta(d) => {
-                        let cfg = LaunchConfig { shared_mem_bytes: smem(hidden), ..grid(d.n_in, self.sms) };
-                        s.launch_builder(&self.k.gemv_norm)
-                            .arg(d.w_in.bf()?).arg(&self.h).arg(&l.ln1).arg(&eps).arg(&mut self.proj).arg(&d.n_in).arg(&hidden)
-                            .launch(cfg)?;
+                        if d.w_in.is_u8() {
+                            s.launch_builder(&self.k.rms_norm_bf16)
+                                .arg(&self.h).arg(&l.ln1).arg(&eps).arg(&mut self.tmp).arg(&hidden)
+                                .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })?;
+                            let yp = self.proj.device_ptr(s).0;
+                            launch_mat8(&d.w_in, &self.tmp, yp, d.n_in, hidden, 0)?;
+                        } else {
+                            let cfg = LaunchConfig { shared_mem_bytes: smem(hidden), ..grid(d.n_in, self.sms) };
+                            s.launch_builder(&self.k.gemv_norm)
+                                .arg(d.w_in.bf()?).arg(&self.h).arg(&l.ln1).arg(&eps).arg(&mut self.proj).arg(&d.n_in).arg(&hidden)
+                                .launch(cfg)?;
+                        }
                         mark("delta.in_proj", gb(d.n_in, hidden))?;
                         s.launch_builder(&self.k.delta_mix)
                             .arg(&self.proj).arg(&mut d.conv_state).arg(&d.conv_w).arg(&d.neg_a).arg(&d.dt_bias)
@@ -408,17 +572,30 @@ impl FastModel {
                             .launch(LaunchConfig { grid_dim: (nvh as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })?;
                         mark("delta.mix", 0)?;
                         let k_out = nvh * 128;
-                        let cfg = LaunchConfig { shared_mem_bytes: smem(k_out), ..grid(hidden, self.sms) };
-                        s.launch_builder(&self.k.gemv_res)
-                            .arg(d.w_out.bf()?).arg(&self.act).arg(&mut self.h).arg(&hidden).arg(&k_out)
-                            .launch(cfg)?;
+                        if d.w_out.is_u8() {
+                            let yp = self.h.device_ptr(s).0;
+                            launch_mat8(&d.w_out, &self.act, yp, hidden, k_out, 1)?;
+                        } else {
+                            let cfg = LaunchConfig { shared_mem_bytes: smem(k_out), ..grid(hidden, self.sms) };
+                            s.launch_builder(&self.k.gemv_res)
+                                .arg(d.w_out.bf()?).arg(&self.act).arg(&mut self.h).arg(&hidden).arg(&k_out)
+                                .launch(cfg)?;
+                        }
                         mark("delta.out_proj", gb(hidden, k_out))?;
                     }
                     Mixer::Attn(a) => {
-                        let cfg = LaunchConfig { shared_mem_bytes: smem(hidden), ..grid(a.n_in, self.sms) };
-                        s.launch_builder(&self.k.gemv_norm)
-                            .arg(a.w_in.bf()?).arg(&self.h).arg(&l.ln1).arg(&eps).arg(&mut self.proj).arg(&a.n_in).arg(&hidden)
-                            .launch(cfg)?;
+                        if a.w_in.is_u8() {
+                            s.launch_builder(&self.k.rms_norm_bf16)
+                                .arg(&self.h).arg(&l.ln1).arg(&eps).arg(&mut self.tmp).arg(&hidden)
+                                .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })?;
+                            let yp = self.proj.device_ptr(s).0;
+                            launch_mat8(&a.w_in, &self.tmp, yp, a.n_in, hidden, 0)?;
+                        } else {
+                            let cfg = LaunchConfig { shared_mem_bytes: smem(hidden), ..grid(a.n_in, self.sms) };
+                            s.launch_builder(&self.k.gemv_norm)
+                                .arg(a.w_in.bf()?).arg(&self.h).arg(&l.ln1).arg(&eps).arg(&mut self.proj).arg(&a.n_in).arg(&hidden)
+                                .launch(cfg)?;
+                        }
                         mark("attn.in_proj", gb(a.n_in, hidden))?;
                         s.launch_builder(&self.k.attn_qk)
                             .arg(&self.proj).arg(&a.q_w1).arg(&a.k_w1).arg(&self.inv_freq).arg(&self.pos)
@@ -431,32 +608,61 @@ impl FastModel {
                             .launch(LaunchConfig { grid_dim: (nh as u32, 1, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 })?;
                         mark("attn.decode", 0)?;
                         let k_out = nh * hd;
-                        let cfg = LaunchConfig { shared_mem_bytes: smem(k_out), ..grid(hidden, self.sms) };
-                        s.launch_builder(&self.k.gemv_res)
-                            .arg(a.w_out.bf()?).arg(&self.act).arg(&mut self.h).arg(&hidden).arg(&k_out)
-                            .launch(cfg)?;
+                        if a.w_out.is_u8() {
+                            let yp = self.h.device_ptr(s).0;
+                            launch_mat8(&a.w_out, &self.act, yp, hidden, k_out, 1)?;
+                        } else {
+                            let cfg = LaunchConfig { shared_mem_bytes: smem(k_out), ..grid(hidden, self.sms) };
+                            s.launch_builder(&self.k.gemv_res)
+                                .arg(a.w_out.bf()?).arg(&self.act).arg(&mut self.h).arg(&hidden).arg(&k_out)
+                                .launch(cfg)?;
+                        }
                         mark("attn.o_proj", gb(hidden, k_out))?;
                     }
                 }
                 let n_gu = 2 * inter;
-                let cfg = LaunchConfig { shared_mem_bytes: smem(hidden), ..grid(n_gu, self.sms) };
-                s.launch_builder(&self.k.gemv_norm)
-                    .arg(l.w_gate_up.bf()?).arg(&self.h).arg(&l.ln2).arg(&eps).arg(&mut self.proj).arg(&n_gu).arg(&hidden)
-                    .launch(cfg)?;
+                if l.w_gate_up.is_u8() {
+                    s.launch_builder(&self.k.rms_norm_bf16)
+                        .arg(&self.h).arg(&l.ln2).arg(&eps).arg(&mut self.tmp).arg(&hidden)
+                        .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })?;
+                    let yp = self.proj.device_ptr(s).0;
+                    launch_mat8(&l.w_gate_up, &self.tmp, yp, n_gu, hidden, 0)?;
+                } else {
+                    let cfg = LaunchConfig { shared_mem_bytes: smem(hidden), ..grid(n_gu, self.sms) };
+                    s.launch_builder(&self.k.gemv_norm)
+                        .arg(l.w_gate_up.bf()?).arg(&self.h).arg(&l.ln2).arg(&eps).arg(&mut self.proj).arg(&n_gu).arg(&hidden)
+                        .launch(cfg)?;
+                }
                 mark("mlp.gate_up", gb(n_gu, hidden))?;
-                let cfg = LaunchConfig { shared_mem_bytes: smem(inter), ..grid(hidden, self.sms) };
-                s.launch_builder(&self.k.gemv_swiglu_res)
-                    .arg(l.w_down.bf()?).arg(&self.proj).arg(&mut self.h).arg(&hidden).arg(&inter)
-                    .launch(cfg)?;
+                if l.w_down.is_u8() {
+                    s.launch_builder(&self.k.swiglu_bf16)
+                        .arg(&self.proj).arg(&mut self.tmp).arg(&inter)
+                        .launch(LaunchConfig { grid_dim: ((inter as u32).div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })?;
+                    let yp = self.h.device_ptr(s).0;
+                    launch_mat8(&l.w_down, &self.tmp, yp, hidden, inter, 1)?;
+                } else {
+                    let cfg = LaunchConfig { shared_mem_bytes: smem(inter), ..grid(hidden, self.sms) };
+                    s.launch_builder(&self.k.gemv_swiglu_res)
+                        .arg(l.w_down.bf()?).arg(&self.proj).arg(&mut self.h).arg(&hidden).arg(&inter)
+                        .launch(cfg)?;
+                }
                 mark("mlp.down", gb(hidden, inter))?;
             }
 
             let vocab = c.vocab_size as i32;
-            let head = self.lm_head.as_ref().unwrap_or(&self.embed).bf()?;
-            let cfg = LaunchConfig { shared_mem_bytes: smem(hidden), ..grid(vocab, self.sms) };
-            s.launch_builder(&self.k.gemv_norm_f32)
-                .arg(head).arg(&self.h).arg(&self.final_norm).arg(&eps).arg(&mut self.logits).arg(&vocab).arg(&hidden)
-                .launch(cfg)?;
+            let head = self.lm_head.as_ref().unwrap_or(&self.embed);
+            if head.is_u8() {
+                s.launch_builder(&self.k.rms_norm_bf16)
+                    .arg(&self.h).arg(&self.final_norm).arg(&eps).arg(&mut self.tmp).arg(&hidden)
+                    .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })?;
+                let yp = self.logits.device_ptr(s).0;
+                launch_mat8(head, &self.tmp, yp, vocab, hidden, 2)?;
+            } else {
+                let cfg = LaunchConfig { shared_mem_bytes: smem(hidden), ..grid(vocab, self.sms) };
+                s.launch_builder(&self.k.gemv_norm_f32)
+                    .arg(head.bf()?).arg(&self.h).arg(&self.final_norm).arg(&eps).arg(&mut self.logits).arg(&vocab).arg(&hidden)
+                    .launch(cfg)?;
+            }
             mark("lm_head", gb(vocab, hidden))?;
             s.launch_builder(&self.k.argmax_partial)
                 .arg(&self.logits).arg(&vocab).arg(&mut self.pv).arg(&mut self.pi)
@@ -703,6 +909,10 @@ impl FastModel {
     /// Logits of the last step (f32, bf16-rounded).
     pub fn logits(&self) -> Result<Vec<f32>> {
         Ok(self.stream.clone_dtoh(&self.logits)?)
+    }
+
+    pub fn is_u8(&self) -> bool {
+        self.embed.is_u8()
     }
 
     pub fn synchronize(&self) -> Result<()> {

@@ -13,3 +13,4 @@ pub mod hgemv;
 pub mod huffman;
 pub mod safetensors;
 pub mod stats;
+pub mod varbit;

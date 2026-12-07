@@ -224,3 +224,243 @@ extern "C" __global__ void __launch_bounds__(NT, MINB) pgemv(const bf16* __restr
     }
     }
 }
+
+__device__ __forceinline__ void store_rows_mode(float (&acc)[R], void* y, const float* row_scale, int row0, int mode) {
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+        float a = warp_sum(acc[r]);
+        if (row_scale != nullptr) a *= row_scale[row0 + r];
+        if ((threadIdx.x & 31) == 0) {
+            if (mode == 2) {
+                reinterpret_cast<float*>(y)[row0 + r] = a;
+            } else if (mode == 1) {
+                bf16* yb = reinterpret_cast<bf16*>(y);
+                yb[row0 + r] = f2bf(bf2f(yb[row0 + r]) + a);
+            } else {
+                reinterpret_cast<bf16*>(y)[row0 + r] = f2bf(a);
+            }
+        }
+        acc[r] = 0.0f;
+    }
+}
+
+// Templated 8-bit Huffman GEMV (T_LB = 8 or 12) so 16-bit (LB=8) and 8-bit (LB=12)
+// coexist in the same PTX and are selected dynamically at runtime.
+// mode: 0 = store bf16, 1 = residual add into bf16, 2 = store f32.
+template <int T_LB>
+__device__ __forceinline__ void hgemv8_impl(
+    const unsigned* __restrict__ stream, const unsigned* __restrict__ off,
+    const unsigned short* __restrict__ lutg, const float* __restrict__ val_lutg,
+    const float* __restrict__ row_scale, const bf16* __restrict__ x, void* __restrict__ y,
+    int N, int K, int S, int mode) {
+    constexpr int T_GS = 32 / T_LB;
+    extern __shared__ float xs[];
+    __shared__ __align__(16) unsigned short lut[1 << T_LB];
+    __shared__ __align__(16) float val_lut[256];
+    for (int i = threadIdx.x; i < (1 << T_LB) / 2; i += NT) ((unsigned*)lut)[i] = __ldg((const unsigned*)lutg + i);
+    for (int i = threadIdx.x; i < 256; i += NT) val_lut[i] = __ldg(val_lutg + i);
+    stage_x(x, xs, K);
+    __syncthreads();
+    const int w0 = blockIdx.x * WPB + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    for (int w = w0; w < S; w += gridDim.x * WPB) {
+        int g0, g1;
+        slice_of(N, S, w, g0, g1);
+        const int nu = K >> 8, total = (g1 - g0) * nu;
+
+        const unsigned* sb = stream + off[w] + lane;
+        unsigned hi[R], lo_[R], nw0[R], nw1[R];
+        int cnt[R], wi[R];
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            const unsigned* p = sb + r * 32;
+            hi[r] = __ldg(p);
+            lo_[r] = __ldg(p + 32 * R);
+            nw0[r] = __ldg(p + 64 * R);
+            nw1[r] = NEXT > 1 ? __ldg(p + 96 * R) : 0;
+            cnt[r] = 64;
+            wi[r] = NEXT + 2;
+        }
+
+        float acc[R];
+#pragma unroll
+        for (int r = 0; r < R; r++) acc[r] = 0.0f;
+        int u = 0, row0 = g0 * R;
+
+        for (int it = 0; it < total; it++) {
+            const float* xp = xs + (lane + 32 * u) * 8;
+            const float4 xa = *reinterpret_cast<const float4*>(xp), xb = *reinterpret_cast<const float4*>(xp + 4);
+            const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+            for (int e = 0; e < 8; e += T_GS) {
+#pragma unroll
+                for (int r = 0; r < R; r++) {
+                    if (cnt[r] < T_GS * T_LB) {
+                        hi[r] |= nw0[r] >> cnt[r];
+                        lo_[r] |= __funnelshift_r(0u, nw0[r], cnt[r]);
+                        cnt[r] += 32;
+                        const unsigned nx = __ldg(sb + ((unsigned)wi[r] * (32u * R) + r * 32u));
+                        if (NEXT > 1) {
+                            nw0[r] = nw1[r];
+                            nw1[r] = nx;
+                        } else {
+                            nw0[r] = nx;
+                        }
+                        wi[r]++;
+                    }
+                }
+                unsigned used[R];
+#pragma unroll
+                for (int r = 0; r < R; r++) used[r] = 0;
+#pragma unroll
+                for (int h = 0; h < T_GS; h++) {
+                    const int ee = e + h;
+#pragma unroll
+                    for (int r = 0; r < R; r++) {
+                        const unsigned en = lut[hi[r] >> (32 - T_LB)];
+                        hi[r] = __funnelshift_l(lo_[r], hi[r], en);
+                        lo_[r] = __funnelshift_l(0u, lo_[r], en);
+                        used[r] += en;
+                        const float wv = val_lut[en >> 8];
+                        acc[r] = fmaf(wv, xv[ee], acc[r]);
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < R; r++) cnt[r] -= used[r] & 0xff;
+            }
+            if (++u == nu) {
+                u = 0;
+                store_rows_mode(acc, y, row_scale, row0, mode);
+                row0 += R;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(NT, MINB) hgemv8_lb8(
+    const unsigned* __restrict__ stream, const unsigned* __restrict__ off,
+    const unsigned short* __restrict__ lutg, const float* __restrict__ val_lutg,
+    const float* __restrict__ row_scale, const bf16* __restrict__ x, void* __restrict__ y,
+    int N, int K, int S, int mode) {
+    hgemv8_impl<8>(stream, off, lutg, val_lutg, row_scale, x, y, N, K, S, mode);
+}
+
+extern "C" __global__ void __launch_bounds__(NT, MINB) hgemv8_lb12(
+    const unsigned* __restrict__ stream, const unsigned* __restrict__ off,
+    const unsigned short* __restrict__ lutg, const float* __restrict__ val_lutg,
+    const float* __restrict__ row_scale, const bf16* __restrict__ x, void* __restrict__ y,
+    int N, int K, int S, int mode) {
+    hgemv8_impl<12>(stream, off, lutg, val_lutg, row_scale, x, y, N, K, S, mode);
+}
+
+// Plain 8-bit reference GEMV with the same slice/summation order as `hgemv8`.
+extern "C" __global__ void __launch_bounds__(NT, MINB) pgemv8(
+    const unsigned char* __restrict__ W, const float* __restrict__ val_lutg,
+    const float* __restrict__ row_scale, const bf16* __restrict__ x, void* __restrict__ y,
+    int N, int K, int S, int mode) {
+    extern __shared__ float xs[];
+    __shared__ __align__(16) float val_lut[256];
+    for (int i = threadIdx.x; i < 256; i += NT) val_lut[i] = __ldg(val_lutg + i);
+    stage_x(x, xs, K);
+    __syncthreads();
+    const int w0 = blockIdx.x * WPB + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    for (int w = w0; w < S; w += gridDim.x * WPB) {
+        int g0, g1;
+        slice_of(N, S, w, g0, g1);
+        const int nu = K >> 8, total = (g1 - g0) * nu;
+        float acc[R];
+#pragma unroll
+        for (int r = 0; r < R; r++) acc[r] = 0.0f;
+        for (int it = 0; it < total; it++) {
+            const int gi = it / nu, u = it - gi * nu;
+            const float* xp = xs + (lane + 32 * u) * 8;
+            const float4 xa = *reinterpret_cast<const float4*>(xp), xb = *reinterpret_cast<const float4*>(xp + 4);
+            const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                const uint2 cw = __ldg(reinterpret_cast<const uint2*>(W + (size_t)((g0 + gi) * R + r) * K + (lane + 32 * u) * 8));
+                const unsigned q[2] = {cw.x, cw.y};
+#pragma unroll
+                for (int e = 0; e < 8; e++) {
+                    const unsigned sym = (q[e >> 2] >> ((e & 3) * 8)) & 0xffu;
+                    acc[r] = fmaf(val_lut[sym], xv[e], acc[r]);
+                }
+            }
+            if (u == nu - 1) store_rows_mode(acc, y, row_scale, (g0 + gi) * R, mode);
+        }
+    }
+}
+
+// Helpers for standalone 8-bit CUDA graph inference (RMSNorm, SwiGLU, 8-bit embed).
+extern "C" __global__ void rms_norm_bf16(const bf16* __restrict__ x, const float* __restrict__ w1, float eps, bf16* __restrict__ out, int K) {
+    __shared__ float red[32];
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < K; i += blockDim.x) {
+        float v = bf2f(x[i]);
+        ss += v * v;
+    }
+    float inv = rsqrtf(block_sum(ss, red) / (float)K + eps);
+    for (int i = threadIdx.x; i < K; i += blockDim.x) {
+        out[i] = f2bf(bf2f(x[i]) * inv * w1[i]);
+    }
+}
+
+extern "C" __global__ void swiglu_bf16(const bf16* __restrict__ gu, bf16* __restrict__ out, int inter) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < inter; i += gridDim.x * blockDim.x) {
+        float g = bf2f(gu[i]);
+        float u = bf2f(gu[inter + i]);
+        out[i] = f2bf(silu(g) * u);
+    }
+}
+
+extern "C" __global__ void embed_u8(const unsigned char* __restrict__ W, const float* __restrict__ val_lut,
+                                    const float* __restrict__ row_scale, const int* __restrict__ tok, bf16* __restrict__ out, int K) {
+    int t = *tok;
+    float sc = row_scale != nullptr ? row_scale[t] : 1.0f;
+    const unsigned char* row = W + (size_t)t * K;
+    for (int i = threadIdx.x; i < K; i += blockDim.x) {
+        out[i] = f2bf(val_lut[row[i]] * sc);
+    }
+}
+
+// Single-warp O(1) random row decode for compressed 8-bit embeddings (dynamic lb = 8 or 12).
+extern "C" __global__ void embed_hz8(
+    const unsigned* __restrict__ stream, const unsigned* __restrict__ off,
+    const unsigned short* __restrict__ lutg, const float* __restrict__ val_lut,
+    const float* __restrict__ row_scale, const unsigned short* __restrict__ goff,
+    const int* __restrict__ tok, bf16* __restrict__ out, int N, int K, int S, int lb, int every) {
+    int lane = threadIdx.x & 31;
+    if (threadIdx.x >= 32) return;
+    int t = *tok;
+    int g = t / R, r = t % R;
+    long long G = N / R;
+    int s = (int)(((long long)g * S + S - 1) / G);
+    if (s >= S) s = S - 1;
+    int g0, g1;
+    slice_of(N, S, s, g0, g1);
+    while (g < g0 && s > 0) { s--; slice_of(N, S, s, g0, g1); }
+    while (g >= g1 && s + 1 < S) { s++; slice_of(N, S, s, g0, g1); }
+    int a = (g / every) * every;
+    if (a < g0) a = g0;
+    int nc = 32 * R;
+    int c = r * 32 + lane;
+    int pos = (a == g0) ? 0 : (int)goff[(a / every) * nc + c];
+    const unsigned* sb = stream + off[s] + c;
+    auto next_sym = [&]() -> unsigned {
+        int wi = pos >> 5, sh = pos & 31;
+        unsigned long long v = ((unsigned long long)__ldg(sb + (size_t)nc * wi) << 32) | __ldg(sb + (size_t)nc * (wi + 1));
+        unsigned top = (unsigned)((v << sh) >> 32);
+        unsigned e = __ldg(lutg + (top >> (32 - lb)));
+        pos += (int)(e & 0xffu);
+        return e >> 8;
+    };
+    for (int gg = a; gg < g; gg++) {
+        for (int i = 0; i < K / 32; i++) next_sym();
+    }
+    float sc = row_scale != nullptr ? row_scale[t] : 1.0f;
+    for (int u = 0; u < K / 256; u++) {
+        for (int e = 0; e < 8; e++) {
+            int i = (lane + 32 * u) * 8 + e;
+            out[i] = f2bf(val_lut[next_sym()] * sc);
+        }
+    }
+}

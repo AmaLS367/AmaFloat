@@ -59,6 +59,9 @@ All GPU measurements were taken on an **NVIDIA GeForce RTX 3050 Laptop GPU (4 GB
 | **Qwen3.5-0.8B** | `1.747 GB` | `1.177 GB` | **67.4 %** | Bit-identical (SHA-256) |
 | **LFM3-1.7B** | `3.458 GB` | `2.325 GB` | **67.2 %** | Bit-identical |
 
+> [!TIP]
+> **8-bit (`FP8` / `INT8`) & arbitrary bit-width benchmarks (`1..=64` bits)**: See [docs/varbit-and-8bit.md](docs/varbit-and-8bit.md) for `.amaf` v2 compression ratios (`~82.6%` on `FP8 E4M3`, `~88.3–89.0%` on `INT8`), dynamic `LB=8/12` GPU kernel results, and end-to-end VRAM/speed comparisons on Qwen3.5-0.8B and LFM3-1.7B.
+
 <a id="mistralrs"></a>
 
 ### End-to-End in `mistral.rs` (`--features cuda`, without `flash-attn`)
@@ -224,7 +227,7 @@ cargo build --release -p mistralrs-cli --bin mistralrs --features cuda
 - [ ] Metal backend (Apple Silicon / `simdgroup` port)
 - [ ] Vulkan backend (cross-vendor GPU compute for AMD, Intel, and other non-NVIDIA systems)
 - [ ] FP16 (`F16`) weight support: lossless entropy coding for FP16-native models (~15–17% reduction over raw storage)
-- [ ] Arbitrary bit-width support (12-bit, 8-bit, FP8, INT8, etc.): generalize variable-length entropy coding beyond 16-bit floats
+- [x] Arbitrary bit-width support (1..=64 bits, 8-bit FP8/INT8, 12-bit, 16-bit, 32-bit, 64-bit) with dynamic `LB=8/12` CPU/CUDA GEMV — see [docs/varbit-and-8bit.md](docs/varbit-and-8bit.md)
 - [ ] Diffusion model support (DiT / UNet): shape-agnostic GPU block decompression into a reusable scratch buffer with PyTorch / `diffusers` / ComfyUI bindings
 - [ ] Compressed N-gram tables: lossless BF16 compression with fast O(1) entry lookup to reduce SSD/RAM footprint of large N-gram tables
 - [ ] UQFF serialization (`serialize_uqff` / `deserialize_uqff`) for instant load without startup encoding

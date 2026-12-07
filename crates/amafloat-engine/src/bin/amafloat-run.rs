@@ -64,11 +64,11 @@ struct Args {
 }
 
 fn vram_mib() -> String {
-    let out = std::process::Command::new("nvidia-smi")
-        .args(["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"])
-        .output();
     let me = std::process::id().to_string();
-    out.ok()
+    let used = std::process::Command::new("nvidia-smi")
+        .args(["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"])
+        .output()
+        .ok()
         .and_then(|o| {
             String::from_utf8_lossy(&o.stdout)
                 .lines()
@@ -76,7 +76,20 @@ fn vram_mib() -> String {
                 .find(|(p, _)| p.trim() == me)
                 .map(|(_, m)| format!("{} MiB", m.trim()))
         })
-        .unwrap_or_else(|| "?".into())
+        .unwrap_or_else(|| "?".into());
+    let free = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits"])
+        .output()
+        .ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .next()
+                .and_then(|l| l.split_once(','))
+                .map(|(f, t)| format!("free {} / {} MiB", f.trim(), t.trim()))
+        })
+        .unwrap_or_else(|| "free ?".into());
+    format!("{used} ({free})")
 }
 
 /// One interface over both engines.
@@ -148,15 +161,16 @@ fn main() -> Result<()> {
     let t0 = Instant::now();
     let mut r = match a.engine {
         Engine::Fast => {
-            ensure!(!(a.hz && a.no_mega), "--hz needs the megakernel");
             let mut m = FastModel::new(cfg, tied, a.hz, &loader::load_raw(&weights, prefix)?)?;
             println!("GEMV weights in VRAM: {:.1} MiB", m.weight_bytes() as f64 / (1 << 20) as f64);
-            if !a.no_mega {
+            if !a.no_mega && !m.is_u8() {
                 // AMAF_MEGA_PTX: load an alternative megakernel build (A/B benchmarks).
                 let alt = std::env::var("AMAF_MEGA_PTX").ok().map(std::fs::read_to_string).transpose()?;
                 m.enable_mega(alt.as_deref())?;
                 let (g, n) = m.mega_info().unwrap();
                 println!("megakernel: {g} blocks, {n} ops");
+            } else if a.hz && !m.is_u8() {
+                anyhow::bail!("--hz on BF16 needs the megakernel");
             }
             Runner::Fast(Box::new(m))
         }
