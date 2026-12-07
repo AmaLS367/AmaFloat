@@ -561,7 +561,8 @@ impl FastModel {
             _pv: pv,
             _pi: pi,
             _done: done,
-            times: s.alloc_zeros(ops.len() + 1)?,
+            // + HZ_TRACE builds: 4 timestamps per op and block from index 4096.
+            times: s.alloc_zeros(4096 + ops.len() * grid as usize * 4)?,
             cnts: s.alloc_zeros(ops.len())?,
             timing: false,
             labels,
@@ -579,6 +580,9 @@ impl FastModel {
         let m = self.mega.as_mut().unwrap();
         m.timing = false;
         let t = self.stream.clone_dtoh(&m.times)?;
+        if let Ok(path) = std::env::var("AMAF_TRACE") {
+            std::fs::write(path, t.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+        }
         let mut agg: Vec<(&'static str, usize, f64)> = Vec::new();
         for (i, l) in m.labels.iter().enumerate() {
             let ms = (t[i + 1] - t[i]) as f64 / 1e6;

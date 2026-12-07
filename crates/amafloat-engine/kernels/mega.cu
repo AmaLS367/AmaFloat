@@ -44,6 +44,16 @@ struct HMat {
     int S, N;
 };
 
+__device__ __forceinline__ unsigned long long gtime() {
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t));
+    return t;
+}
+
+#ifdef HZ_TRACE  // per op and block: entry, x staged, first and last warp done
+__shared__ unsigned long long* s_trace;
+#endif
+
 __device__ __forceinline__ float ldf(const bf16* p) { return bf2f(__ldcg(p)); }
 
 __device__ __forceinline__ void grid_sync(unsigned long long* bar, unsigned long long target) {
@@ -123,7 +133,7 @@ __device__ __forceinline__ void unpack8(uint4 w, float* f) {
 #define HR 4        // rows per group = streams per lane
 #define HGS 4       // codes per refill check (4 x 8 bits <= 32)
 #ifndef HNEXT
-#define HNEXT 2     // stream words loaded ahead (1 or 2)
+#define HNEXT 1     // stream words loaded ahead (1 or 2; 2 spills in the HZ build)
 #endif
 
 // One bit stream: 64-bit left-aligned buffer hi:lo with cnt valid bits; the next
@@ -190,19 +200,50 @@ __device__ __forceinline__ float hz_val(unsigned lw, unsigned en, int e) {
     return __uint_as_float(__byte_perm(lw, en, 0x5066 | (e << 8)));
 }
 
-// dot8 of a decoded chunk with x, in dot8's order, decoding four codes at a time.
-__device__ __forceinline__ float hz_dot8(HzStream& s, const unsigned* col, const unsigned short* lut, uint2 lob, const float* x) {
-    unsigned e[4];
-    hz_four<true>(s, col, lut, e);
-    float f = __fmul_rn(hz_val(lob.x, e[1], 1), x[1]);
-    f = __fmaf_rn(hz_val(lob.x, e[0], 0), x[0], f);
-    f = __fmaf_rn(hz_val(lob.x, e[2], 2), x[2], f);
-    f = __fmaf_rn(hz_val(lob.x, e[3], 3), x[3], f);
-    hz_four<true>(s, col, lut, e);
+// Four codes from each of the HR streams of a lane, interleaved across streams so
+// the HR dependency chains overlap, multiplied into f[r] in dot8's order (FIRST:
+// elements 0..3 of a chunk, f = x1 w1 first; else elements 4..7). sb = this lane's
+// column of stream 0; lw[r] = the four low bytes.
+template <bool FIRST>
+__device__ __forceinline__ void hz_half(HzStream (&st)[HR], const unsigned* sb, const unsigned short* lut, const unsigned (&lw)[HR],
+                                        float4 x, float (&f)[HR]) {
 #pragma unroll
-    for (int h = 0; h < 4; h++) f = __fmaf_rn(hz_val(lob.y, e[h], h), x[4 + h], f);
-    return f;
+    for (int r = 0; r < HR; r++) {
+        HzStream& t = st[r];
+        if (t.cnt < HGS * 8) {
+            t.hi |= t.n0 >> t.cnt;
+            t.lo |= __funnelshift_r(0u, t.n0, t.cnt);  // n0 << (32 - cnt), 0 if cnt == 0
+            t.cnt += 32;
+            const unsigned nx = __ldg(sb + (t.wi * (32u * HR) + r * 32u));
+            if (HNEXT > 1) {
+                t.n0 = t.n1;
+                t.n1 = nx;
+            } else {
+                t.n0 = nx;
+            }
+            t.wi++;
+        }
+    }
+    unsigned used[HR], e0[HR];
+    const float xv[4] = {x.x, x.y, x.z, x.w};
+#pragma unroll
+    for (int h = 0; h < 4; h++)
+#pragma unroll
+        for (int r = 0; r < HR; r++) {
+            const unsigned e = lut[st[r].hi >> 24];
+            st[r].hi = __funnelshift_l(st[r].lo, st[r].hi, e);  // shifts by e & 31 = len
+            st[r].lo = __funnelshift_l(0u, st[r].lo, e);
+            used[r] = h ? used[r] + e : e;
+            const float v = hz_val(lw[r], e, h);
+            if (!FIRST) f[r] = __fmaf_rn(v, xv[h], f[r]);
+            else if (h == 0) e0[r] = e;
+            else if (h == 1) f[r] = __fmaf_rn(hz_val(lw[r], e0[r], 0), xv[0], __fmul_rn(v, xv[1]));
+            else f[r] = __fmaf_rn(v, xv[h], f[r]);
+        }
+#pragma unroll
+    for (int r = 0; r < HR; r++) st[r].cnt -= used[r] & 0xff;  // sum of lengths <= 32
 }
+
 
 __device__ __forceinline__ int hz_g0(int s, int G, int S) { return (int)((long long)s * G / S); }
 
@@ -427,12 +468,19 @@ __device__ void gemv_op(const Op& op, float* xs, float* red, unsigned* cnt) {
 template <int IN, int OUT>
 __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
     __shared__ __align__(16) unsigned short lut[256];
+#ifdef HZ_TRACE
+    unsigned long long* tr = s_trace;
+    if (tr && threadIdx.x == 0) { tr[0] = gtime(); tr[2] = ~0ull; tr[3] = 0; }
+#endif
     const HMat* mp = (const HMat*)op.W;
     const unsigned* stream = (const unsigned*)__ldg((const unsigned long long*)&mp->stream);
     const unsigned* off = (const unsigned*)__ldg((const unsigned long long*)&mp->off);
     const unsigned char* lo = (const unsigned char*)__ldg((const unsigned long long*)&mp->lo);
     if (threadIdx.x < 128) ((unsigned*)lut)[threadIdx.x] = __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->lut) + threadIdx.x);
     stage_x<IN>(op, xs, red);  // ends with __syncthreads
+#ifdef HZ_TRACE
+    if (tr && threadIdx.x == 0) tr[1] = gtime();
+#endif
     const int N = op.N, K = op.K, nu = K >> 8, lane = threadIdx.x & 31;
     const int G = N / HR, S = __ldg(&mp->S), nw = gridDim.x * WPB;
     float best = -INFINITY;
@@ -440,29 +488,57 @@ __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
     for (int s = blockIdx.x * WPB + (threadIdx.x >> 5); s < S;) {
         unsigned nx = 0;
         if (lane == 0) nx = atomicAdd(cnt, 1u);  // result only needed after this slice
-        const int g0 = hz_g0(s, G, S), g1 = hz_g0(s + 1, G, S);
+        const int g0 = hz_g0(s, G, S), g1 = hz_g0(s + 1, G, S), total = (g1 - g0) * nu;
         const unsigned* sb = stream + __ldg(off + s) + lane;
         HzStream st[HR];
 #pragma unroll
         for (int r = 0; r < HR; r++) hz_init(st[r], sb + r * 32);
-        const unsigned char* lb = lo + (size_t)g0 * HR * K + lane * 8;
-        for (int g = g0; g < g1; g++, lb += (size_t)HR * K) {
-            float acc[HR];
+        // Low bytes one chunk ahead; cursor (pb, pu) = next chunk to load.
+        const unsigned char* pb = lo + (size_t)g0 * HR * K + lane * 8;
+        int pu = 0;
+        uint2 lb[HR];
 #pragma unroll
-            for (int r = 0; r < HR; r++) acc[r] = 0.0f;
-            for (int u = 0; u < nu; u++) {
-                uint2 lob[HR];
+        for (int r = 0; r < HR; r++) lb[r] = __ldg(reinterpret_cast<const uint2*>(pb + (unsigned)r * K));
+        if (++pu == nu) { pu = 0; pb += (size_t)HR * K; }
+        float acc[HR];
 #pragma unroll
-                for (int r = 0; r < HR; r++) lob[r] = __ldg(reinterpret_cast<const uint2*>(lb + ((unsigned)r * K + (unsigned)u * 256u)));
-                const float* xp = xs + (lane + 32 * u) * 8;
+        for (int r = 0; r < HR; r++) acc[r] = 0.0f;
+        int u = 0, row = g0 * HR;
+        for (int it = 0; it < total; it++) {
+            uint2 cl[HR];
 #pragma unroll
-                for (int r = 0; r < HR; r++) acc[r] += hz_dot8(st[r], sb + r * 32, lut, lob[r], xp);
+            for (int r = 0; r < HR; r++) {
+                cl[r] = lb[r];
+                if (it + 1 < total) lb[r] = __ldg(reinterpret_cast<const uint2*>(pb + ((unsigned)r * K + (unsigned)pu * 256u)));
             }
+            if (++pu == nu) { pu = 0; pb += (size_t)HR * K; }
+            const float* xp = xs + (lane + 32 * u) * 8;
+            const float4 xa = *reinterpret_cast<const float4*>(xp), xb = *reinterpret_cast<const float4*>(xp + 4);
+            unsigned lw[HR];
+            float f[HR];
 #pragma unroll
-            for (int r = 0; r < HR; r++) store_row<OUT>(op, g * HR + r, warp_sum(acc[r]), best, bi);
+            for (int r = 0; r < HR; r++) lw[r] = cl[r].x;
+            hz_half<true>(st, sb, lut, lw, xa, f);
+#pragma unroll
+            for (int r = 0; r < HR; r++) lw[r] = cl[r].y;
+            hz_half<false>(st, sb, lut, lw, xb, f);
+#pragma unroll
+            for (int r = 0; r < HR; r++) acc[r] += f[r];
+            if (++u == nu) {
+                u = 0;
+#pragma unroll
+                for (int r = 0; r < HR; r++) {
+                    store_row<OUT>(op, row + r, warp_sum(acc[r]), best, bi);
+                    acc[r] = 0.0f;
+                }
+                row += HR;
+            }
         }
         s = __shfl_sync(0xffffffffu, nx, 0) + nw;
     }
+#ifdef HZ_TRACE
+    if (tr && lane == 0) { const unsigned long long t = gtime(); atomicMin(tr + 2, t); atomicMax(tr + 3, t); }
+#endif
     if (OUT == OUT_LOGITS) logits_tail(op, best, bi);
 }
 
@@ -568,7 +644,12 @@ __device__ void delta_op(const Op& op, float* sm, float* red) {
 // p3 = pos; p4 = kc; p5 = vc; i0 = nh, i1 = nkv, i2 = rotary dim; N = max context;
 // f0 = eps, f1 = scale.
 // ---------------------------------------------------------------------------
-__device__ void attn_op(const Op& op, float* sm, float* red) {
+#ifdef HZ  // inlined, it makes the HZ build spill
+__device__ __noinline__
+#else
+__device__
+#endif
+void attn_op(const Op& op, float* sm, float* red) {
     const int nh = op.i0, nkv = op.i1, rd = op.i2, hd = NT, maxt = op.N, t = threadIdx.x;
     const int lane = t & 31, w = t >> 5, pos = __ldcg((const int*)op.p[3]), T = pos + 1;
     const bf16* proj = (const bf16*)op.x;
@@ -649,11 +730,6 @@ __device__ void argmax_op(const Op& op) {
     *(int*)op.p[1] += 1;
 }
 
-__device__ __forceinline__ unsigned long long gtime() {
-    unsigned long long t;
-    asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t));
-    return t;
-}
 
 // times (optional): block 0 stores the global timer at start and after each op's barrier.
 extern "C" __global__ void __launch_bounds__(NT, 2) mega_step(const Op* ops, int nops, unsigned long long* bar,
@@ -667,6 +743,10 @@ extern "C" __global__ void __launch_bounds__(NT, 2) mega_step(const Op* ops, int
         const Op& op = ops[i];
         // Every block has passed the barrier after op i - 1: nobody touches its counter any more.
         if (blockIdx.x == 0 && threadIdx.x == 0) cnts[i == 0 ? nops - 1 : i - 1] = 0;
+#ifdef HZ_TRACE
+        if (threadIdx.x == 0) s_trace = times ? times + 4096 + ((size_t)i * gridDim.x + blockIdx.x) * 4 : nullptr;
+        __syncthreads();
+#endif
         switch (op.type) {
             case OP_GEMV:
 #define GEMV_CASES(F)                                                                                         \
