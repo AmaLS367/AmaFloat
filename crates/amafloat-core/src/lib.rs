@@ -8,6 +8,7 @@ compile_error!("amafloat assumes a little-endian target");
 pub mod bits;
 pub mod codec;
 pub mod container;
+pub mod cpu;
 pub mod hgemv;
 pub mod huffman;
 pub mod safetensors;

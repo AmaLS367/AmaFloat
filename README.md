@@ -9,6 +9,7 @@
 <p align="center">
   <a href="https://github.com/AmaLS367/AmaFloat"><img src="https://img.shields.io/badge/Rust-2024%20Edition-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust"></a>
   <a href="#benchmarks"><img src="https://img.shields.io/badge/CUDA-sm__86%2B-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="CUDA sm_86+"></a>
+  <a href="#cpu-benchmarks"><img src="https://img.shields.io/badge/CPU-x86__64%2FARM64-0EA5E9?style=flat-square" alt="CPU"></a>
   <a href="#mistralrs"><img src="https://img.shields.io/badge/mistral.rs---isq%20amaf-38BDF8?style=flat-square" alt="mistral.rs ISQ amaf"></a>
   <a href="#benchmarks"><img src="https://img.shields.io/badge/Precision-Lossless%20BF16-4F46E5?style=flat-square" alt="Lossless BF16"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square" alt="Apache-2.0 License"></a>
@@ -33,6 +34,15 @@ Each BF16 weight gets only the bits its exponent actually needs instead of a fla
 - 🚀 **Faster decode on memory-bound GPUs.** Beats the BF16 memory roofline by **+17%** in the standalone persistent megakernel, speeds up `mistral.rs` decode by **+6.8%** on Qwen3.5-0.8B, and achieves **×16.7** faster decode on LFM3-1.7B by keeping all 24 layers inside 4 GB VRAM without CPU offload.
 - 🧩 **Drop-in `mistral.rs` ISQ codec (`--isq amaf`).** Integrated as `QuantMethod` / `IsqType::AmaFloat` so every `mistral.rs` architecture (Qwen, LFM3, Llama, Gemma, etc.) works out of the box with CUDA Graphs, PagedAttention, `M == 1` compressed GEMV, `M > 1` temporary BF16 prefill, and O(1) embedding row gather.
 - 🦀 **Zero-dependency core codec.** `amafloat-core` is pure Rust (no CUDA or candle dependencies) with an independent 4096-weight block container (`.amaf`) and warp-level GPU layout (`hgemv.rs`).
+
+### Backend Support
+
+| Backend | Status | Notes |
+| :--- | :--- | :--- |
+| **CUDA** (`sm_86+`) | ✅ Supported | Standalone megakernel & `mistral.rs --isq amaf` |
+| **CPU** | ✅ Supported | `mistral.rs --cpu --dtype bf16 --isq amaf` (memory savings over the shared `HgemvLayout`) |
+| **Metal** | Planned | Apple Silicon (`simdgroup` port) |
+| **Vulkan** | Planned | Cross-vendor GPU compute |
 
 ---
 
@@ -80,6 +90,19 @@ Integrated as `IsqType::AmaFloat` (`--isq amaf`), compressing linear projections
 
 > [!NOTE]
 > **Accuracy in `mistral.rs`**: `dequantize_w()`, `M > 1` cuBLAS matmul, and `embedding_forward` are verified **bit-for-bit identical** to BF16 in `mistralrs-quant` CUDA tests. Greedy factual decoding matches word-for-word; long greedy continuations can only diverge on near-tied logits due to BF16 FMA summation order differences between `hgemv` and `UnquantLinear`'s `gemv`/cuBLAS.
+
+<a id="cpu-benchmarks"></a>
+
+#### CPU (`mistral.rs --cpu --dtype bf16`, Qwen3.5-0.8B on Intel Core i5-11400H, 6C/12T)
+
+Measured with `mistralrs bench --cpu --dtype bf16 --prompt-len 64 --gen-len 32` (`ISQ AmaFloat x187`); memory sampled via `/proc/<pid>/status` (`--prompt-len 16 --gen-len 16`). On CPU, the main benefit is **~46 % lower steady-state RAM**, while decode throughput matches BF16 and prefill is ~25 % slower due to temporary BF16 unpacking.
+
+| Metric | Pure BF16 (`--dtype bf16`) | AmaFloat (`--dtype bf16 --isq amaf`) | Delta |
+| :--- | :--- | :--- | :--- |
+| **Steady-state RSS (loaded / bench)** | `3.3–3.4 GiB` | `1.78–1.87 GiB` | **−1.5 GiB (~−46 %)** |
+| **Load peak RSS (`VmHWM`, transient)** | `~3.88 GiB` | `~3.92 GiB` | Transient during ISQ encoding |
+| **TTFT / Prefill (`bench`, 64 tok)** | `54.3 ± 4.8 T/s` (`1188 ms`) | `40.7 ± 1.1 T/s` (`1575 ms`) | ~25 % slower (temp unpack) |
+| **Decode (`bench`, 32 tok @ d4)** | `1.5 ± 0.1 T/s` (`648 ms/tok`) | `1.5 ± 0.0 T/s` (`656 ms/tok`) | Same decode speed |
 
 <a id="megakernel"></a>
 
@@ -168,6 +191,9 @@ cargo build --release -p mistralrs-cli --bin mistralrs --features cuda
 
 # Force all 24 layers of a 1.7B model onto a 4 GB GPU
 ./target/release/mistralrs bench --dtype bf16 --isq amaf -n 0:24 --max-model-len 512 --kv-cache 16MiB -m models/lfm3-1.7b
+
+# Run on CPU (requires `--dtype bf16`, saves ~46% steady-state RAM)
+./target/release/mistralrs run --cpu --dtype bf16 --isq amaf -m models/qwen3.5-0.8B
 ```
 
 ---
@@ -178,10 +204,10 @@ cargo build --release -p mistralrs-cli --bin mistralrs --features cuda
 
 | Component | Role |
 | :--- | :--- |
-| [`crates/amafloat-core`](crates/amafloat-core) | Pure-Rust Huffman codec, `.amaf` container, safetensors reader, entropy stats, and GPU layout (`hgemv.rs`) |
+| [`crates/amafloat-core`](crates/amafloat-core) | Pure-Rust Huffman codec, `.amaf` container, safetensors reader, entropy stats, GPU layout (`hgemv.rs`), and rayon CPU GEMV / dequant / row gather (`cpu.rs`) |
 | [`crates/amafloat-cli`](crates/amafloat-cli) | CLI tools: `amafloat analyze \| compress \| decompress \| verify` |
 | [`crates/amafloat-engine`](crates/amafloat-engine) | Qwen3.5 (Gated DeltaNet + gated attention) reference (`qwen35.rs`), cooperative megakernel (`fast.rs` + `mega.cu`), standalone `hgemv.cu`, CUDA-graph `decode.cu`, `amafloat-run`, and `gemv-bench` |
-| `mistralrs-quant` integration | `AmaFloatLayer` (`QuantMethod`), `IsqType::AmaFloat` (`--isq amaf`), CUDA kernels (`amafloat_hgemv`, `amafloat_dequant_bf16`, `amafloat_gather_rows`), and safe `UnquantLinear` fallback |
+| `mistralrs-quant` integration | `AmaFloatLayer` (`QuantMethod`), `IsqType::AmaFloat` (`--isq amaf`), CUDA kernels (`amafloat_hgemv`, `amafloat_dequant_bf16`, `amafloat_gather_rows`), CPU path via `amafloat_core::cpu`, and safe `UnquantLinear` fallback |
 
 ---
 
@@ -194,6 +220,9 @@ cargo build --release -p mistralrs-cli --bin mistralrs --features cuda
 - [x] Fast BF16 baseline: hand-written CUDA, persistent megakernel (`~90%` of roofline)
 - [x] Compressed weights in VRAM, decoded inside the matvec kernel (`--hz`)
 - [x] `mistral.rs` integration: `QuantMethod` / `IsqType::AmaFloat` (`--isq amaf`) across architectures
+- [x] CPU backend (`mistral.rs --cpu --dtype bf16 --isq amaf`)
+- [ ] Metal backend
+- [ ] Vulkan backend
 - [ ] UQFF serialization (`serialize_uqff` / `deserialize_uqff`) for instant load without startup encoding
 - [ ] Fused QKV / Gate+Up group kernels (`group_member`) in `mistral.rs`
 - [ ] Fewer instructions per decoded weight (decoder is ALU/power-bound)
