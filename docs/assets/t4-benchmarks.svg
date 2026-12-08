@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="350" viewBox="0 0 1440 350" role="img" aria-labelledby="title desc">
+<title id="title">Tesla T4 · AmaFloat capacity results</title><desc id="desc">15360 MiB available · BF16 runs do not fit · no BF16 speedup implied. All axes start at zero. Exact values appear beside bars.</desc>
+<rect width="1440" height="350" fill="#0d1117"/>
+<g font-family="DejaVu Sans, Arial, sans-serif">
+<text x="30" y="40" font-size="26" fill="#e6edf3" font-weight="700" text-anchor="start">Tesla T4 · AmaFloat capacity results</text>
+<text x="30" y="69" font-size="17" fill="#a3adba" font-weight="400" text-anchor="start">15360 MiB available · BF16 runs do not fit · no BF16 speedup implied</text>
+<text x="28" y="110" font-size="20" fill="#e6edf3" font-weight="700" text-anchor="start">Total GPU memory · MiB</text>
+<line x1="230.0" y1="134" x2="230.0" y2="282" stroke="#27303b"/>
+<text x="230.0" y="306" font-size="15" fill="#a3adba" font-weight="400" text-anchor="middle">0</text>
+<line x1="360.0" y1="134" x2="360.0" y2="282" stroke="#27303b"/>
+<text x="360.0" y="306" font-size="15" fill="#a3adba" font-weight="400" text-anchor="middle">5000</text>
+<line x1="490.0" y1="134" x2="490.0" y2="282" stroke="#27303b"/>
+<text x="490.0" y="306" font-size="15" fill="#a3adba" font-weight="400" text-anchor="middle">10000</text>
+<line x1="620.0" y1="134" x2="620.0" y2="282" stroke="#27303b"/>
+<text x="620.0" y="306" font-size="15" fill="#a3adba" font-weight="400" text-anchor="middle">15000</text>
+<text x="216" y="167" font-size="17" fill="#e6edf3" font-weight="400" text-anchor="end">Qwen2.5-7B</text>
+<rect x="230" y="145" width="268.944000" height="17" rx="2" fill="#19b6a2" data-value="10344.0" data-limit="15000" data-plot-width="390"/>
+<text x="505.944" y="159" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">10344</text>
+<text x="216" y="215" font-size="17" fill="#e6edf3" font-weight="400" text-anchor="end">Qwen3-8B</text>
+<rect x="230" y="193" width="299.728000" height="17" rx="2" fill="#19b6a2" data-value="11528.0" data-limit="15000" data-plot-width="390"/>
+<text x="536.7280000000001" y="207" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">11528</text>
+<text x="216" y="263" font-size="17" fill="#e6edf3" font-weight="400" text-anchor="end">Qwen3.5-9B</text>
+<rect x="230" y="241" width="314.704000" height="17" rx="2" fill="#19b6a2" data-value="12104.0" data-limit="15000" data-plot-width="390"/>
+<text x="551.704" y="255" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">12104</text>
+<text x="740" y="110" font-size="20" fill="#e6edf3" font-weight="700" text-anchor="start">Decode · tokens/s</text>
+<line x1="942.0" y1="134" x2="942.0" y2="282" stroke="#27303b"/>
+<text x="942.0" y="306" font-size="15" fill="#a3adba" font-weight="400" text-anchor="middle">0</text>
+<line x1="1039.5" y1="134" x2="1039.5" y2="282" stroke="#27303b"/>
+<text x="1039.5" y="306" font-size="15" fill="#a3adba" font-weight="400" text-anchor="middle">5</text>
+<line x1="1137.0" y1="134" x2="1137.0" y2="282" stroke="#27303b"/>
+<text x="1137.0" y="306" font-size="15" fill="#a3adba" font-weight="400" text-anchor="middle">10</text>
+<line x1="1234.5" y1="134" x2="1234.5" y2="282" stroke="#27303b"/>
+<text x="1234.5" y="306" font-size="15" fill="#a3adba" font-weight="400" text-anchor="middle">15</text>
+<line x1="1332.0" y1="134" x2="1332.0" y2="282" stroke="#27303b"/>
+<text x="1332.0" y="306" font-size="15" fill="#a3adba" font-weight="400" text-anchor="middle">20</text>
+<text x="928" y="167" font-size="17" fill="#e6edf3" font-weight="400" text-anchor="end">Qwen2.5-7B</text>
+<rect x="942" y="145" width="325.650000" height="17" rx="2" fill="#19b6a2" data-value="16.7" data-limit="20" data-plot-width="390"/>
+<text x="1274.65" y="159" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">16.7</text>
+<text x="928" y="215" font-size="17" fill="#e6edf3" font-weight="400" text-anchor="end">Qwen3-8B</text>
+<rect x="942" y="193" width="300.300000" height="17" rx="2" fill="#19b6a2" data-value="15.4" data-limit="20" data-plot-width="390"/>
+<text x="1249.3" y="207" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">15.4</text>
+<text x="928" y="263" font-size="17" fill="#e6edf3" font-weight="400" text-anchor="end">Qwen3.5-9B</text>
+<rect x="942" y="241" width="296.400000" height="17" rx="2" fill="#19b6a2" data-value="15.2" data-limit="20" data-plot-width="390"/>
+<text x="1245.4" y="255" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">15.2</text>
+<text x="30" y="331" font-size="16" fill="#a3adba" font-weight="400" text-anchor="start">7B and 8B: three runs. 9B: one run. Small-model T4 slowdown and load-time caveats remain in the report.</text>
+</g></svg>
