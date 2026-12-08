@@ -43,8 +43,14 @@ __device__ __forceinline__ void slice_of(int N, int S, int w, int& g0, int& g1) 
     g1 = (int)((w + 1) * G / S);
 }
 
+// x: 16-byte aligned, K a multiple of 8.
 __device__ __forceinline__ void stage_x(const bf16* x, float* xs, int K) {
-    for (int i = threadIdx.x; i < K; i += NT) xs[i] = bf2f(x[i]);
+    for (int i = threadIdx.x; i < (K >> 3); i += NT) {
+        const uint4 v = __ldg(reinterpret_cast<const uint4*>(x) + i);
+        float4* d = reinterpret_cast<float4*>(xs) + 2 * i;
+        d[0] = make_float4(__uint_as_float(v.x << 16), __uint_as_float(v.x & 0xffff0000u), __uint_as_float(v.y << 16), __uint_as_float(v.y & 0xffff0000u));
+        d[1] = make_float4(__uint_as_float(v.z << 16), __uint_as_float(v.z & 0xffff0000u), __uint_as_float(v.w << 16), __uint_as_float(v.w & 0xffff0000u));
+    }
 }
 
 // Row sums of a finished group.

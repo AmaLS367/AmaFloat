@@ -1,0 +1,25 @@
+[package]
+name = "amafloat-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AmaFloat Huffman GEMV / dequant / gather kernels on Vulkan and Metal"
+
+[features]
+default = ["vulkan", "metal"]
+# Vulkan backend: GLSL compiled to SPIR-V at build time (needs `glslc`, or GLSLC=path).
+vulkan = ["dep:ash"]
+# Metal backend (macOS / iOS only; a no-op elsewhere). MSL is compiled at runtime.
+metal = []
+
+[dependencies]
+amafloat-core.workspace = true
+anyhow.workspace = true
+bytemuck.workspace = true
+clap.workspace = true
+ash = { version = "0.38", optional = true }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = "0.3"

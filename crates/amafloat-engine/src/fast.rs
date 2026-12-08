@@ -1,4 +1,6 @@
-//! Hand-written CUDA decode runtime for Qwen3.5 (batch 1).
+//! Hand-written CUDA decode runtime (batch 1) for Qwen3.5 and Llama-like models.
+//!
+//! Llama-like models (`crate::llama`) run only in the persistent megakernel.
 //!
 //! Every buffer is preallocated and the whole token step (embedding -> 24 layers
 //! -> lm_head -> argmax -> pos += 1) is captured once into a CUDA graph. The step
@@ -13,8 +15,8 @@ use cudarc::driver::sys::{CUevent_flags, CUgraphInstantiate_flags_enum, CUstream
 use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, DevicePtr, CudaGraph, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use cudarc::nvrtc::Ptx;
 
+use crate::Arch;
 use crate::loader::RawTensor;
-use crate::qwen35::Config;
 
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/decode.ptx"));
 const HG_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/hgemv.ptx"));
@@ -28,8 +30,36 @@ const HZ_EVERY: usize = 4;
 const BLOCK: u32 = 256;
 const ROWS_PER_BLOCK: u32 = BLOCK / 32 * 2;
 const ARGMAX_PARTS: u32 = 256;
-/// Must match MAXT in decode.cu.
+/// Must match MAXT in decode.cu (Qwen3.5 per-op path).
 pub const MAX_CONTEXT: usize = 8192;
+/// Default KV cache length of Llama-like models.
+pub const DEFAULT_CONTEXT: usize = 4096;
+
+/// Model dimensions the kernels need. With Huffman weights, GEMV inputs of a K that
+/// is not a multiple of 256 are zero-padded (`hp`, `ip`, `qp`).
+#[derive(Clone, Debug)]
+struct Dims {
+    llama: bool,
+    hidden: usize,
+    hp: usize,
+    inter: usize,
+    ip: usize,
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+    /// nh * hd, padded.
+    qp: usize,
+    /// Rotary dims (Qwen3.5: partial).
+    rd: usize,
+    eps: f32,
+    vocab: usize,
+    /// Qwen3.5 DeltaNet value heads.
+    nvh: usize,
+    /// Llama-like: attention window (0: none).
+    window: usize,
+    /// KV cache length.
+    ctx: usize,
+}
 
 struct Kernels {
     gemv_norm: CudaFunction,
@@ -140,6 +170,18 @@ struct DeltaLayer {
     n_in: i32,
 }
 
+/// Llama-like attention: proj = [q | k | v] (+ bias), optional per-head q/k RMSNorm.
+struct StdAttnLayer {
+    w_in: Mat,
+    w_out: Mat,
+    bias: Option<CudaSlice<f32>>,
+    q_norm: Option<CudaSlice<f32>>,
+    k_norm: Option<CudaSlice<f32>>,
+    kc: CudaSlice<u16>,
+    vc: CudaSlice<u16>,
+    n_in: i32,
+}
+
 struct AttnLayer {
     w_in: Mat, // [q+gate | k | v] x hidden
     w_out: Mat,
@@ -153,6 +195,17 @@ struct AttnLayer {
 enum Mixer {
     Delta(DeltaLayer),
     Attn(AttnLayer),
+    Std(StdAttnLayer),
+}
+
+impl Mixer {
+    fn mats(&self) -> (&Mat, &Mat, i32) {
+        match self {
+            Mixer::Delta(d) => (&d.w_in, &d.w_out, d.n_in),
+            Mixer::Attn(a) => (&a.w_in, &a.w_out, a.n_in),
+            Mixer::Std(a) => (&a.w_in, &a.w_out, a.n_in),
+        }
+    }
 }
 
 struct Layer {
@@ -164,7 +217,7 @@ struct Layer {
 }
 
 pub struct FastModel {
-    pub cfg: Config,
+    d: Dims,
     _ctx: Arc<CudaContext>,
     stream: Arc<CudaStream>,
     k: Kernels,
@@ -215,6 +268,7 @@ struct Op {
 const OP_GEMV: i32 = 0;
 const OP_DELTA: i32 = 1;
 const OP_ATTN: i32 = 2;
+const OP_ATTN_STD: i32 = 3;
 const IN_PLAIN: i32 = 0;
 const IN_RMS: i32 = 1;
 const IN_SWIGLU: i32 = 2;
@@ -251,10 +305,62 @@ fn grid(n: i32, sms: u32) -> LaunchConfig {
 impl FastModel {
     /// With `hz`, matrices are Huffman-coded at load time (`HgemvLayout`, slices of
     /// about `AMAF_HZ_GPS` row groups, default 16) and only the megakernel runs.
-    pub fn new(cfg: Config, tied: bool, hz: bool, w: &HashMap<String, RawTensor>) -> Result<Self> {
-        ensure!(cfg.linear_key_head_dim == 128 && cfg.linear_value_head_dim == 128, "delta kernel assumes 128-dim heads");
-        ensure!(cfg.linear_num_key_heads == cfg.linear_num_value_heads, "grouped delta heads not supported yet");
-        ensure!(cfg.head_dim <= 256 && cfg.linear_conv_kernel_dim == 4, "unsupported attention/conv shape");
+    /// `ctx`: KV cache length of Llama-like models (default `DEFAULT_CONTEXT`).
+    pub fn new(arch: &Arch, hz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
+        // Huffman GEMV: K a multiple of 256 (zero-padded); plain BF16: K % 8 == 0.
+        let kp = |k: usize| if hz { k.next_multiple_of(256) } else { k };
+        let d = match arch {
+            Arch::Qwen35 { cfg, .. } => {
+                ensure!(cfg.linear_key_head_dim == 128 && cfg.linear_value_head_dim == 128, "delta kernel assumes 128-dim heads");
+                ensure!(cfg.linear_num_key_heads == cfg.linear_num_value_heads, "grouped delta heads not supported yet");
+                ensure!(cfg.head_dim <= 256 && cfg.linear_conv_kernel_dim == 4, "unsupported attention/conv shape");
+                let qd = cfg.num_attention_heads * cfg.head_dim;
+                ensure!(kp(cfg.hidden_size) == cfg.hidden_size && kp(cfg.intermediate_size) == cfg.intermediate_size && kp(qd) == qd,
+                        "Qwen3.5 dims must be multiples of 256 for --hz");
+                Dims {
+                    llama: false,
+                    hidden: cfg.hidden_size,
+                    hp: cfg.hidden_size,
+                    inter: cfg.intermediate_size,
+                    ip: cfg.intermediate_size,
+                    nh: cfg.num_attention_heads,
+                    nkv: cfg.num_key_value_heads,
+                    hd: cfg.head_dim,
+                    qp: qd,
+                    rd: (cfg.head_dim as f64 * cfg.rope_parameters.partial_rotary_factor) as usize,
+                    eps: cfg.rms_norm_eps as f32,
+                    vocab: cfg.vocab_size,
+                    nvh: cfg.linear_num_value_heads,
+                    window: 0,
+                    ctx: MAX_CONTEXT,
+                }
+            }
+            Arch::Llama(c) => {
+                let (nh, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
+                ensure!(matches!(hd, 64 | 128 | 256), "attention needs head_dim 64, 128 or 256 (got {hd})");
+                ensure!(nh % nkv == 0, "num_attention_heads must be a multiple of num_key_value_heads");
+                ensure!(c.hidden_size % 8 == 0 && c.intermediate_size % 8 == 0, "dims must be multiples of 8");
+                ensure!(kp(c.hidden_size) <= 4096, "hidden_size > 4096 not supported yet (RMS staging)");
+                ensure!(c.vocab_size % HZ_ROWS == 0 || !hz, "vocab_size must be a multiple of {HZ_ROWS} for --hz");
+                Dims {
+                    llama: true,
+                    hidden: c.hidden_size,
+                    hp: kp(c.hidden_size),
+                    inter: c.intermediate_size,
+                    ip: kp(c.intermediate_size),
+                    nh,
+                    nkv,
+                    hd,
+                    qp: kp(nh * hd),
+                    rd: hd,
+                    eps: c.rms_norm_eps as f32,
+                    vocab: c.vocab_size,
+                    nvh: 0,
+                    window: c.sliding_window.unwrap_or(0),
+                    ctx: ctx.unwrap_or(DEFAULT_CONTEXT),
+                }
+            }
+        };
 
         let ctx = CudaContext::new(0)?;
         // SAFETY: single stream; no cross-stream synchronisation needed.
@@ -301,10 +407,12 @@ impl FastModel {
                 _ => None,
             }
         };
-        // Load one or more row-concatenated matrices (BF16 or 8-bit FP8/INT8).
-        let load_mat = |names: &[String], k_dim: usize, rows: bool| -> Result<(Mat, usize)> {
+        // Load one or more row-concatenated matrices (BF16 or 8-bit FP8/INT8). BF16 rows
+        // are zero-padded to kp(k_dim) columns, and each part to `part_rows` rows if given.
+        let load_mat = |names: &[String], k_dim: usize, rows: bool, part_rows: Option<usize>| -> Result<(Mat, usize)> {
             let first = g(&names[0])?;
             if let Some(dt) = u8_dtype(&first.dtype) {
+                ensure!(part_rows.is_none() && kp(k_dim) == k_dim, "8-bit weights need unpadded dims");
                 let mut raw = Vec::new();
                 let mut scales = Vec::new();
                 for name in names {
@@ -331,137 +439,213 @@ impl FastModel {
                         n,
                     ));
                 }
-                let l = amafloat_core::hgemv::encode_u8(&raw, dt, n, k_dim, HZ_ROWS, slices, 0)?;
+                let (l, go) = amafloat_core::hgemv::encode_u8_with_offsets(&raw, dt, n, k_dim, HZ_ROWS, slices, 0, if rows { HZ_EVERY } else { 0 })?;
                 let st = stream.clone_htod(&l.stream)?;
                 let off = stream.clone_htod(&l.slice_off)?;
                 let lut = stream.clone_htod(&l.lut)?;
-                let goff = if rows { Some(stream.clone_htod(&amafloat_core::hgemv::group_offsets_u8(&raw, &l, HZ_EVERY)?)?) } else { None };
+                let goff = if rows { Some(stream.clone_htod(&go)?) } else { None };
                 let bytes = l.bytes() + scales.len() * 4 + goff.as_ref().map_or(0, |g| g.len() * 2);
                 return Ok((
                     Mat::Hz8(Hz8Mat { stream: st, off, lut, val_lut: val_lut_d, scale: scale_d, goff, slices: slices as i32, lb: l.lb, bytes }),
                     n,
                 ));
             }
+            let kd = kp(k_dim);
             let mut v = Vec::new();
             for name in names {
-                v.extend(g(name)?.bf16()?);
+                let part = g(name)?.bf16()?;
+                if kd == k_dim {
+                    v.extend(&part);
+                } else {
+                    for r in part.chunks_exact(k_dim) {
+                        v.extend(r);
+                        v.resize(v.len() + kd - k_dim, 0);
+                    }
+                }
+                if let Some(pr) = part_rows {
+                    let nr = part.len() / k_dim;
+                    ensure!(nr <= pr, "{name}: {nr} rows > {pr}");
+                    v.resize(v.len() + (pr - nr) * kd, 0);
+                }
             }
-            let n = v.len() / k_dim;
+            let n = v.len() / kd;
             if !hz {
                 return Ok((Mat::Bf(up16(&v)?), n));
             }
             let g_cnt = n / HZ_ROWS;
             let slices = (nw * ((g_cnt as f64 / (nw * gps) as f64).round() as usize).max(1)).min(g_cnt);
-            let l = amafloat_core::hgemv::encode(&v, n, k_dim, HZ_ROWS, slices, HZ_LB)?;
+            let (l, go) = amafloat_core::hgemv::encode_with_offsets(&v, n, kd, HZ_ROWS, slices, HZ_LB, if rows { HZ_EVERY } else { 0 })?;
             let (st, off, lo, lut) = (stream.clone_htod(&l.stream)?, stream.clone_htod(&l.slice_off)?, stream.clone_htod(&l.lo)?, stream.clone_htod(&l.lut)?);
-            let goff = if rows { Some(stream.clone_htod(&amafloat_core::hgemv::group_offsets(&v, &l, HZ_EVERY)?)?) } else { None };
+            let goff = if rows { Some(stream.clone_htod(&go)?) } else { None };
             let desc = [st.device_ptr(&stream).0, off.device_ptr(&stream).0, lo.device_ptr(&stream).0, lut.device_ptr(&stream).0,
                         slices as u64 | (n as u64) << 32, goff.as_ref().map_or(0, |g| g.device_ptr(&stream).0)];
             let bytes = l.bytes() + goff.as_ref().map_or(0, |g| g.len() * 2);
             Ok((Mat::Hz(HzMat { bytes, desc: stream.clone_htod(&desc)?, _stream: st, _off: off, _lo: lo, _lut: lut, _goff: goff }), n))
         };
+        // Qwen3.5 zero-centred norm weights (1 + w); Llama-like weights as they are,
+        // zero-padded to hp.
         let norm1 = |n: &str| -> Result<CudaSlice<f32>> {
             Ok(up32(&g(n)?.f32()?.iter().map(|x| 1.0 + x).collect::<Vec<_>>())?)
         };
+        let norm_w = |n: &str, len: usize| -> Result<CudaSlice<f32>> {
+            let mut v = g(n)?.f32()?;
+            v.resize(len, 0.0);
+            Ok(up32(&v)?)
+        };
 
-        let p = "model.language_model";
-        let (nh, nkv, hd) = (cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim);
+        let (nh, nkv, hd) = (d.nh, d.nkv, d.hd);
         let mut layers = Vec::new();
-        for i in 0..cfg.num_hidden_layers {
-            let l = format!("{p}.layers.{i}");
-            let mixer = if cfg.layer_types[i] == "linear_attention" {
-                let a = format!("{l}.linear_attn");
-                let (w_in, n_in) = load_mat(
-                    &[
-                        format!("{a}.in_proj_qkv.weight"),
-                        format!("{a}.in_proj_z.weight"),
-                        format!("{a}.in_proj_b.weight"),
-                        format!("{a}.in_proj_a.weight"),
-                    ],
-                    cfg.hidden_size,
-                    false,
-                )?;
-                let nv = cfg.linear_num_value_heads;
-                let conv_dim = 3 * nv * 128;
-                let (w_out, _) = load_mat(&[format!("{a}.out_proj.weight")], nv * 128, false)?;
-                Mixer::Delta(DeltaLayer {
-                    w_in,
-                    w_out,
-                    conv_w: up32(&g(&format!("{a}.conv1d.weight"))?.f32()?)?,
-                    neg_a: up32(&g(&format!("{a}.A_log"))?.f32()?.iter().map(|x| -x.exp()).collect::<Vec<_>>())?,
-                    dt_bias: up32(&g(&format!("{a}.dt_bias"))?.f32()?)?,
-                    norm_w: up32(&g(&format!("{a}.norm.weight"))?.f32()?)?,
-                    conv_state: stream.alloc_zeros(conv_dim * 3)?,
-                    ring: stream.alloc_zeros(conv_dim * 4)?,
-                    state: stream.alloc_zeros(nv * 128 * 128)?,
-                    n_in: n_in as i32,
-                })
-            } else {
-                let a = format!("{l}.self_attn");
-                let (w_in, n_in) = load_mat(
-                    &[
-                        format!("{a}.q_proj.weight"),
-                        format!("{a}.k_proj.weight"),
-                        format!("{a}.v_proj.weight"),
-                    ],
-                    cfg.hidden_size,
-                    false,
-                )?;
-                let (w_out, _) = load_mat(&[format!("{a}.o_proj.weight")], nh * hd, false)?;
-                Mixer::Attn(AttnLayer {
-                    w_in,
-                    w_out,
-                    q_w1: norm1(&format!("{a}.q_norm.weight"))?,
-                    k_w1: norm1(&format!("{a}.k_norm.weight"))?,
-                    kc: stream.alloc_zeros(nkv * MAX_CONTEXT * hd)?,
-                    vc: stream.alloc_zeros(nkv * MAX_CONTEXT * hd)?,
-                    n_in: n_in as i32,
-                })
-            };
-            let (w_gate_up, _) = load_mat(
-                &[format!("{l}.mlp.gate_proj.weight"), format!("{l}.mlp.up_proj.weight")],
-                cfg.hidden_size,
-                false,
-            )?;
-            let (w_down, _) = load_mat(&[format!("{l}.mlp.down_proj.weight")], cfg.intermediate_size, false)?;
-            layers.push(Layer {
-                mixer,
-                ln1: norm1(&format!("{l}.input_layernorm.weight"))?,
-                ln2: norm1(&format!("{l}.post_attention_layernorm.weight"))?,
-                w_gate_up,
-                w_down,
-            });
+        let (embed, lm_head, final_norm, inv_freq, act_len);
+        match arch {
+            Arch::Qwen35 { cfg, tied } => {
+                let p = "model.language_model";
+                for i in 0..cfg.num_hidden_layers {
+                    let l = format!("{p}.layers.{i}");
+                    let mixer = if cfg.layer_types[i] == "linear_attention" {
+                        let a = format!("{l}.linear_attn");
+                        let (w_in, n_in) = load_mat(
+                            &[
+                                format!("{a}.in_proj_qkv.weight"),
+                                format!("{a}.in_proj_z.weight"),
+                                format!("{a}.in_proj_b.weight"),
+                                format!("{a}.in_proj_a.weight"),
+                            ],
+                            cfg.hidden_size,
+                            false,
+                            None,
+                        )?;
+                        let nv = cfg.linear_num_value_heads;
+                        let conv_dim = 3 * nv * 128;
+                        let (w_out, _) = load_mat(&[format!("{a}.out_proj.weight")], nv * 128, false, None)?;
+                        Mixer::Delta(DeltaLayer {
+                            w_in,
+                            w_out,
+                            conv_w: up32(&g(&format!("{a}.conv1d.weight"))?.f32()?)?,
+                            neg_a: up32(&g(&format!("{a}.A_log"))?.f32()?.iter().map(|x| -x.exp()).collect::<Vec<_>>())?,
+                            dt_bias: up32(&g(&format!("{a}.dt_bias"))?.f32()?)?,
+                            norm_w: up32(&g(&format!("{a}.norm.weight"))?.f32()?)?,
+                            conv_state: stream.alloc_zeros(conv_dim * 3)?,
+                            ring: stream.alloc_zeros(conv_dim * 4)?,
+                            state: stream.alloc_zeros(nv * 128 * 128)?,
+                            n_in: n_in as i32,
+                        })
+                    } else {
+                        let a = format!("{l}.self_attn");
+                        let (w_in, n_in) = load_mat(
+                            &[
+                                format!("{a}.q_proj.weight"),
+                                format!("{a}.k_proj.weight"),
+                                format!("{a}.v_proj.weight"),
+                            ],
+                            cfg.hidden_size,
+                            false,
+                            None,
+                        )?;
+                        let (w_out, _) = load_mat(&[format!("{a}.o_proj.weight")], nh * hd, false, None)?;
+                        Mixer::Attn(AttnLayer {
+                            w_in,
+                            w_out,
+                            q_w1: norm1(&format!("{a}.q_norm.weight"))?,
+                            k_w1: norm1(&format!("{a}.k_norm.weight"))?,
+                            kc: stream.alloc_zeros(nkv * MAX_CONTEXT * hd)?,
+                            vc: stream.alloc_zeros(nkv * MAX_CONTEXT * hd)?,
+                            n_in: n_in as i32,
+                        })
+                    };
+                    let (w_gate_up, _) = load_mat(
+                        &[format!("{l}.mlp.gate_proj.weight"), format!("{l}.mlp.up_proj.weight")],
+                        cfg.hidden_size,
+                        false,
+                        None,
+                    )?;
+                    let (w_down, _) = load_mat(&[format!("{l}.mlp.down_proj.weight")], cfg.intermediate_size, false, None)?;
+                    layers.push(Layer {
+                        mixer,
+                        ln1: norm1(&format!("{l}.input_layernorm.weight"))?,
+                        ln2: norm1(&format!("{l}.post_attention_layernorm.weight"))?,
+                        w_gate_up,
+                        w_down,
+                    });
+                }
+                let rd = d.rd;
+                let f: Vec<f32> = (0..rd / 2)
+                    .map(|i| (1.0 / cfg.rope_parameters.rope_theta.powf(2.0 * i as f64 / rd as f64)) as f32)
+                    .collect();
+                inv_freq = up32(&f)?;
+                act_len = (nh * hd).max(cfg.linear_num_value_heads * 128);
+                embed = load_mat(&[format!("{p}.embed_tokens.weight")], cfg.hidden_size, true, None)?.0;
+                lm_head = if *tied { None } else { Some(load_mat(&["lm_head.weight".into()], cfg.hidden_size, false, None)?.0) };
+                final_norm = norm1(&format!("{p}.norm.weight"))?;
+            }
+            Arch::Llama(c) => {
+                let hp = d.hp;
+                for i in 0..c.num_hidden_layers {
+                    let l = format!("model.layers.{i}");
+                    let a = format!("{l}.self_attn");
+                    let qkv = |s: &str| ["q", "k", "v"].map(|x| format!("{a}.{x}_proj.{s}"));
+                    let (w_in, n_in) = load_mat(&qkv("weight"), d.hidden, false, None)?;
+                    let bias = if w.contains_key(&qkv("bias")[0]) {
+                        let mut b = Vec::with_capacity(n_in);
+                        for n in qkv("bias") {
+                            b.extend(g(&n)?.f32()?);
+                        }
+                        ensure!(b.len() == n_in, "q/k/v bias length");
+                        Some(up32(&b)?)
+                    } else {
+                        None
+                    };
+                    let (w_out, _) = load_mat(&[format!("{a}.o_proj.weight")], nh * hd, false, None)?;
+                    let qk = |x: &str| -> Result<Option<CudaSlice<f32>>> {
+                        let n = format!("{a}.{x}_norm.weight");
+                        if w.contains_key(&n) { Ok(Some(norm_w(&n, hd)?)) } else { Ok(None) }
+                    };
+                    let mixer = Mixer::Std(StdAttnLayer {
+                        w_in,
+                        w_out,
+                        bias,
+                        q_norm: qk("q")?,
+                        k_norm: qk("k")?,
+                        kc: stream.alloc_zeros(nkv * d.ctx * hd)?,
+                        vc: stream.alloc_zeros(nkv * d.ctx * hd)?,
+                        n_in: n_in as i32,
+                    });
+                    let gu_rows = (d.ip != d.inter).then_some(d.ip);
+                    let (w_gate_up, _) = load_mat(
+                        &[format!("{l}.mlp.gate_proj.weight"), format!("{l}.mlp.up_proj.weight")],
+                        d.hidden,
+                        false,
+                        gu_rows,
+                    )?;
+                    let (w_down, _) = load_mat(&[format!("{l}.mlp.down_proj.weight")], d.inter, false, None)?;
+                    layers.push(Layer {
+                        mixer,
+                        ln1: norm_w(&format!("{l}.input_layernorm.weight"), hp)?,
+                        ln2: norm_w(&format!("{l}.post_attention_layernorm.weight"), hp)?,
+                        w_gate_up,
+                        w_down,
+                    });
+                }
+                inv_freq = up32(&c.inv_freq)?;
+                act_len = d.qp;
+                embed = load_mat(&["model.embed_tokens.weight".into()], d.hidden, true, None)?.0;
+                lm_head = if c.tie_word_embeddings { None } else { Some(load_mat(&["lm_head.weight".into()], d.hidden, false, None)?.0) };
+                final_norm = norm_w("model.norm.weight", hp)?;
+            }
         }
 
-        let rd = (hd as f64 * cfg.rope_parameters.partial_rotary_factor) as usize;
-        let inv_freq: Vec<f32> = (0..rd / 2)
-            .map(|i| (1.0 / cfg.rope_parameters.rope_theta.powf(2.0 * i as f64 / rd as f64)) as f32)
-            .collect();
-        let max_in = layers
-            .iter()
-            .map(|l| match &l.mixer {
-                Mixer::Delta(d) => d.n_in as usize,
-                Mixer::Attn(a) => a.n_in as usize,
-            })
-            .chain([2 * cfg.intermediate_size])
-            .max()
-            .unwrap();
-        let act_len = (nh * hd).max(cfg.linear_num_value_heads * 128);
-        let (embed, _) = load_mat(&[format!("{p}.embed_tokens.weight")], cfg.hidden_size, true)?;
-        let lm_head = if tied { None } else { Some(load_mat(&["lm_head.weight".into()], cfg.hidden_size, false)?.0) };
-
+        let max_in = layers.iter().map(|l| l.mixer.mats().2 as usize).chain([2 * d.ip]).max().unwrap();
         Ok(Self {
             embed,
             lm_head,
             hz,
-            final_norm: norm1(&format!("{p}.norm.weight"))?,
-            inv_freq: up32(&inv_freq)?,
-            h: stream.alloc_zeros(cfg.hidden_size)?,
+            final_norm,
+            inv_freq,
+            h: stream.alloc_zeros(d.hp)?,
             proj: stream.alloc_zeros(max_in)?,
             act: stream.alloc_zeros(act_len)?,
-            tmp: stream.alloc_zeros(cfg.hidden_size.max(cfg.intermediate_size))?,
+            tmp: stream.alloc_zeros(d.hidden.max(d.inter))?,
             qbuf: stream.alloc_zeros(nh * hd)?,
-            logits: stream.alloc_zeros(cfg.vocab_size)?,
+            logits: stream.alloc_zeros(d.vocab)?,
             pv: stream.alloc_zeros(ARGMAX_PARTS as usize)?,
             pi: stream.alloc_zeros(ARGMAX_PARTS as usize)?,
             tok: stream.alloc_zeros(1)?,
@@ -474,14 +658,15 @@ impl FastModel {
             mega: None,
             host_pos: 0,
             sms,
-            cfg,
+            d,
         })
     }
 
     /// Enqueue one token step on the stream (captured into the graph). With
     /// `profile`, an event is recorded after each kernel: (name, weight bytes, event).
     fn enqueue(&mut self, profile: bool) -> Result<Vec<(&'static str, u64, CudaEvent)>> {
-        let c = &self.cfg;
+        ensure!(!self.d.llama, "Llama-like models run only in the megakernel");
+        let c = self.d.clone();
         let s = &self.stream.clone();
         let mut marks = Vec::new();
         let mut mark = |name: &'static str, bytes: u64| -> Result<()> {
@@ -491,14 +676,14 @@ impl FastModel {
             Ok(())
         };
         let gb = |n: i32, k: i32| n as u64 * k as u64 * 2;
-        let hidden = c.hidden_size as i32;
-        let eps = c.rms_norm_eps as f32;
-        let inter = c.intermediate_size as i32;
-        let (nh, nkv, hd) = (c.num_attention_heads as i32, c.num_key_value_heads as i32, c.head_dim as i32);
-        let rd = (c.head_dim as f64 * c.rope_parameters.partial_rotary_factor) as i32;
+        let hidden = c.hidden as i32;
+        let eps = c.eps;
+        let inter = c.inter as i32;
+        let (nh, nkv, hd) = (c.nh as i32, c.nkv as i32, c.hd as i32);
+        let rd = c.rd as i32;
         let maxt = MAX_CONTEXT as i32;
-        let scale = 1.0f32 / (c.head_dim as f32).sqrt();
-        let nvh = c.linear_num_value_heads as i32;
+        let scale = 1.0f32 / (c.hd as f32).sqrt();
+        let nvh = c.nvh as i32;
         let smem = |k: i32| (k as u32) * 4;
 
         unsafe {
@@ -536,7 +721,7 @@ impl FastModel {
                         .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })?;
                 }
                 Mat::Hz8(h8) => {
-                    let vocab = c.vocab_size as i32;
+                    let vocab = c.vocab as i32;
                     let lb_i = h8.lb as i32;
                     let every_i = HZ_EVERY as i32;
                     let goff = h8.goff.as_ref().context("missing goff for embed_hz8")?;
@@ -583,6 +768,7 @@ impl FastModel {
                         }
                         mark("delta.out_proj", gb(hidden, k_out))?;
                     }
+                    Mixer::Std(_) => unreachable!(),
                     Mixer::Attn(a) => {
                         if a.w_in.is_u8() {
                             s.launch_builder(&self.k.rms_norm_bf16)
@@ -649,7 +835,7 @@ impl FastModel {
                 mark("mlp.down", gb(hidden, inter))?;
             }
 
-            let vocab = c.vocab_size as i32;
+            let vocab = c.vocab as i32;
             let head = self.lm_head.as_ref().unwrap_or(&self.embed);
             if head.is_u8() {
                 s.launch_builder(&self.k.rms_norm_bf16)
@@ -682,14 +868,15 @@ impl FastModel {
         let ctx = self._ctx.clone();
         let m = ctx.load_module(Ptx::from_src(ctx_ptx.unwrap_or(if self.hz { MEGA_HZ_PTX } else { MEGA_PTX })))?;
         let func = m.load_function("mega_step")?;
-        let c = &self.cfg;
-        ensure!(c.head_dim == 256, "megakernel attention assumes head_dim == 256 (= block size)");
-        let hidden = c.hidden_size as i32;
-        let eps = c.rms_norm_eps as f32;
-        let inter = c.intermediate_size as i32;
+        let c = self.d.clone();
+        ensure!(c.llama || c.hd == 256, "megakernel attention assumes head_dim == 256 (= block size)");
+        let (hidden, hp) = (c.hidden as i32, c.hp as i32);
+        let eps = c.eps;
+        let ip = c.ip as i32;
         // HZ embedding row: x f32, the row bf16, stream words, LUT (hz_row in mega.cu).
-        let embed_row = c.hidden_size * 6 + 32 * 4 * (4 * (c.hidden_size / 128) + 3) + 512;
-        let smem = (c.intermediate_size.max(c.hidden_size).max(512 + 2 * 8 + 8 * 256).max(600) * 4).max(embed_row) as u32;
+        let embed_row = c.hp * 6 + 32 * 4 * (4 * (c.hp / 128) + 3) + 512;
+        // attn_std_op: 512 + 64 + 2048 floats; attn_op / delta_op fit in that too.
+        let smem = (c.ip.max(c.hp).max(512 + 64 + 2048) * 4).max(embed_row) as u32;
         let per_sm = func.occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?;
         ensure!(per_sm > 0, "megakernel does not fit on an SM");
         let grid = self.sms * per_sm;
@@ -702,24 +889,30 @@ impl FastModel {
                 ptr($x.device_ptr(s).0)
             };
         }
-        let (nh, nkv, hd) = (c.num_attention_heads as i32, c.num_key_value_heads as i32, c.head_dim as i32);
-        let rd = (c.head_dim as f64 * c.rope_parameters.partial_rotary_factor) as i32;
-        let nvh = c.linear_num_value_heads as i32;
+        let opt = |x: &Option<CudaSlice<f32>>| x.as_ref().map_or(0, |v| v.device_ptr(s).0);
+        let (nh, nkv, hd) = (c.nh as i32, c.nkv as i32, c.hd as i32);
+        let rd = c.rd as i32;
+        let nvh = c.nvh as i32;
         let kd = (nvh * 128) as u64;
+        // RMS ops: i0 = true K (padding), i1 = transformers RMSNorm rounding (Llama-like).
+        let (rk, rw) = if c.llama { (hidden, 1) } else { (0, 0) };
         let mut ops: Vec<Op> = Vec::new();
         let mut labels: Vec<&'static str> = Vec::new();
         for (li, l) in self.layers.iter().enumerate() {
-            let (w_in, n_in) = match &l.mixer {
-                Mixer::Delta(d) => (d.w_in.ptr(s), d.n_in),
-                Mixer::Attn(at) => (at.w_in.ptr(s), at.n_in),
-            };
+            let (w_in, _, n_in) = l.mixer.mats();
+            let bias = if let Mixer::Std(at) = &l.mixer { opt(&at.bias) } else { 0 };
             // in_proj: the first layer reads the embedding row (and seeds h).
             ops.push(if li == 0 {
-                Op { ty: OP_GEMV, in_mode: IN_EMBED, out_mode: OUT_BF16, n: n_in, k: hidden, f0: eps, w: w_in, x: self.embed.ptr(s), y: a!(self.proj),
-                     p: [a!(self.tok), a!(self.h), a!(l.ln1), 0, 0, 0, 0], ..Default::default() }
+                Op { ty: OP_GEMV, in_mode: IN_EMBED, out_mode: OUT_BF16, n: n_in, k: hp, i0: rk, i1: rw, f0: eps, w: w_in.ptr(s), x: self.embed.ptr(s), y: a!(self.proj),
+                     p: [a!(self.tok), a!(self.h), a!(l.ln1), 0, 0, 0, bias], ..Default::default() }
             } else {
-                Op { ty: OP_GEMV, in_mode: IN_RMS, out_mode: OUT_BF16, n: n_in, k: hidden, f0: eps, w: w_in, x: a!(self.h), y: a!(self.proj),
-                     p: [0, 0, a!(l.ln1), 0, 0, 0, 0], ..Default::default() }
+                Op { ty: OP_GEMV, in_mode: IN_RMS, out_mode: OUT_BF16, n: n_in, k: hp, i0: rk, i1: rw, f0: eps, w: w_in.ptr(s), x: a!(self.h), y: a!(self.proj),
+                     p: [0, 0, a!(l.ln1), 0, 0, 0, bias], ..Default::default() }
+            });
+            labels.push(match (li, &l.mixer) {
+                (0, _) => "in_proj (embed)",
+                (_, Mixer::Delta(_)) => "delta.in_proj",
+                _ => "attn.in_proj",
             });
             match &l.mixer {
                 Mixer::Delta(d) => {
@@ -728,6 +921,7 @@ impl FastModel {
                     let z = a!(self.proj) + 3 * kd * 2;
                     ops.push(Op { ty: OP_GEMV, in_mode: IN_GATED, out_mode: OUT_RES, n: hidden, k: nvh * 128, f0: eps, w: d.w_out.ptr(s),
                                   x: a!(self.act), y: a!(self.h), p: [z, a!(d.norm_w), 0, 0, 0, 0, 0], ..Default::default() });
+                    labels.extend(["delta.mix", "delta.out_proj"]);
                 }
                 Mixer::Attn(at) => {
                     ops.push(Op { ty: OP_ATTN, n: MAX_CONTEXT as i32, i0: nh, i1: nkv, i2: rd, f0: eps, f1: 1.0 / (hd as f32).sqrt(),
@@ -735,34 +929,31 @@ impl FastModel {
                                   p: [a!(at.q_w1), a!(at.k_w1), a!(self.inv_freq), a!(self.pos), a!(at.kc), a!(at.vc), 0], ..Default::default() });
                     ops.push(Op { ty: OP_GEMV, in_mode: IN_PLAIN, out_mode: OUT_RES, n: hidden, k: nh * hd, w: at.w_out.ptr(s),
                                   x: a!(self.act), y: a!(self.h), ..Default::default() });
+                    labels.extend(["attn", "attn.o_proj"]);
+                }
+                Mixer::Std(at) => {
+                    ops.push(Op { ty: OP_ATTN_STD, n: c.ctx as i32, k: c.window as i32, i0: nh, i1: nkv, i2: hd, f0: eps,
+                                  f1: 1.0 / (hd as f32).sqrt(), x: a!(self.proj), y: a!(self.act),
+                                  p: [opt(&at.q_norm), opt(&at.k_norm), a!(self.inv_freq), a!(self.pos), a!(at.kc), a!(at.vc), 0],
+                                  ..Default::default() });
+                    ops.push(Op { ty: OP_GEMV, in_mode: IN_PLAIN, out_mode: OUT_RES, n: hidden, k: c.qp as i32, w: at.w_out.ptr(s),
+                                  x: a!(self.act), y: a!(self.h), ..Default::default() });
+                    labels.extend(["attn", "attn.o_proj"]);
                 }
             }
-            ops.push(Op { ty: OP_GEMV, in_mode: IN_RMS, out_mode: OUT_BF16, n: 2 * inter, k: hidden, f0: eps, w: l.w_gate_up.ptr(s),
+            ops.push(Op { ty: OP_GEMV, in_mode: IN_RMS, out_mode: OUT_BF16, n: 2 * ip, k: hp, i0: rk, i1: rw, f0: eps, w: l.w_gate_up.ptr(s),
                           x: a!(self.h), y: a!(self.proj), p: [0, 0, a!(l.ln2), 0, 0, 0, 0], ..Default::default() });
-            ops.push(Op { ty: OP_GEMV, in_mode: IN_SWIGLU, out_mode: OUT_RES, n: hidden, k: inter, w: l.w_down.ptr(s),
+            ops.push(Op { ty: OP_GEMV, in_mode: IN_SWIGLU, out_mode: OUT_RES, n: hidden, k: ip, w: l.w_down.ptr(s),
                           x: a!(self.proj), y: a!(self.h), ..Default::default() });
+            labels.extend(["mlp.gate_up", "mlp.down"]);
         }
         let head = self.lm_head.as_ref().unwrap_or(&self.embed).ptr(s);
         let done = s.alloc_zeros::<u32>(1)?;
-        ops.push(Op { ty: OP_GEMV, in_mode: IN_RMS, out_mode: OUT_LOGITS, n: c.vocab_size as i32, k: hidden, f0: eps, w: head,
+        ops.push(Op { ty: OP_GEMV, in_mode: IN_RMS, out_mode: OUT_LOGITS, n: c.vocab as i32, k: hp, i0: rk, i1: rw, f0: eps, w: head,
                       x: a!(self.h), y: a!(self.logits), p: [a!(self.tok), a!(self.pos), a!(self.final_norm), a!(pv), a!(pi), a!(done), 0],
                       ..Default::default() });
+        labels.push("lm_head");
 
-        for o in &ops {
-            labels.push(match (o.ty, o.in_mode, o.out_mode) {
-                (OP_GEMV, IN_EMBED, _) => "in_proj (embed)",
-                (OP_GEMV, IN_RMS, OUT_BF16) if o.n == 2 * inter => "mlp.gate_up",
-                (OP_GEMV, IN_RMS, OUT_BF16) if o.n > 6000 => "delta.in_proj",
-                (OP_GEMV, IN_RMS, OUT_BF16) => "attn.in_proj",
-                (OP_GEMV, IN_GATED, _) => "delta.out_proj",
-                (OP_GEMV, IN_PLAIN, _) => "attn.o_proj",
-                (OP_GEMV, IN_SWIGLU, _) => "mlp.down",
-                (OP_GEMV, _, OUT_LOGITS) => "lm_head",
-                (OP_DELTA, ..) => "delta.mix",
-                (OP_ATTN, ..) => "attn",
-                _ => "?",
-            });
-        }
         // SAFETY: Op is repr(C) plain data.
         let bytes = unsafe { std::slice::from_raw_parts(ops.as_ptr() as *const u8, std::mem::size_of_val(ops.as_slice())) };
         let mega = Mega {
@@ -813,10 +1004,7 @@ impl FastModel {
     /// Bytes of all GEMV weights and the embedding as stored in VRAM.
     pub fn weight_bytes(&self) -> usize {
         let l: usize = self.layers.iter().map(|l| {
-            let (a, b) = match &l.mixer {
-                Mixer::Delta(d) => (&d.w_in, &d.w_out),
-                Mixer::Attn(at) => (&at.w_in, &at.w_out),
-            };
+            let (a, b, _) = l.mixer.mats();
             a.bytes() + b.bytes() + l.w_gate_up.bytes() + l.w_down.bytes()
         }).sum();
         l + self.embed.bytes() + self.lm_head.as_ref().map_or(0, Mat::bytes)
@@ -862,7 +1050,7 @@ impl FastModel {
     /// Feed `token` (or, with `None`, the argmax of the previous step) and
     /// return the greedy next token.
     pub fn step(&mut self, token: Option<u32>) -> Result<u32> {
-        ensure!(self.host_pos < MAX_CONTEXT, "context limit {MAX_CONTEXT} reached");
+        ensure!(self.host_pos < self.d.ctx, "context limit {} reached", self.d.ctx);
         if let Some(t) = token {
             self.stream.memcpy_htod(&[t], &mut self.tok)?;
         }
@@ -909,6 +1097,11 @@ impl FastModel {
     /// Logits of the last step (f32, bf16-rounded).
     pub fn logits(&self) -> Result<Vec<f32>> {
         Ok(self.stream.clone_dtoh(&self.logits)?)
+    }
+
+    /// KV cache length.
+    pub fn context(&self) -> usize {
+        self.d.ctx
     }
 
     pub fn is_u8(&self) -> bool {

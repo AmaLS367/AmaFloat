@@ -166,8 +166,15 @@ pub fn choose_lb(hist: &[u64; 256]) -> u32 {
     // Prefer lb=8 unless lb=12 saves > 2% bits.
     if c12 * 100 < c8 * 98 { 12 } else { 8 }
 }
-/// Zero words appended to the stream so a decoder may read a little past the end.
+/// Minimum zero words appended to the stream so a decoder may read a little past the end.
+/// The actual pad is `stream_pad(rows)`: the CPU decoder loads a refill word speculatively,
+/// up to two interleaved rows (`2 * 32 * rows` words) past the last slice.
 pub const STREAM_PAD: usize = 512;
+
+/// Zero words appended after the last slice for row group `rows`.
+pub fn stream_pad(rows: usize) -> usize {
+    STREAM_PAD.max(2 * 32 * rows)
+}
 
 pub struct HgemvLayout {
     pub n: usize,
@@ -189,7 +196,7 @@ pub struct HgemvLayout {
 impl HgemvLayout {
     /// Bytes a GEMV reads: stream, low bytes, offsets and LUT.
     pub fn bytes(&self) -> usize {
-        (self.stream.len() - STREAM_PAD) * 4 + self.lo.len() + self.slice_off.len() * 4 + self.lut.len() * 2
+        *self.slice_off.last().unwrap() as usize * 4 + self.lo.len() + self.slice_off.len() * 4 + self.lut.len() * 2
     }
 }
 
@@ -213,58 +220,28 @@ fn stream_elems(k: usize, rows: usize, g0: usize, g1: usize, c: usize) -> impl I
 
 /// `w`: BF16 bits, row-major `[n][k]`. Pass `lb = 0` to auto-select `8` or `12`.
 pub fn encode(w: &[u16], n: usize, k: usize, rows: usize, slices: usize, lb: u32) -> Result<HgemvLayout> {
-    ensure!(lb == 0 || lb == 8 || lb == 12, "code length limit must be 0 (auto), 8, or 12");
+    Ok(encode_with_offsets(w, n, k, rows, slices, lb, 0)?.0)
+}
+
+/// [`encode`] that also returns the random-access group offsets of
+/// [`group_offsets`] (`every` groups apart), recorded while encoding.
+/// `every = 0`: no offsets (empty vector).
+pub fn encode_with_offsets(
+    w: &[u16], n: usize, k: usize, rows: usize, slices: usize, lb: u32, every: usize,
+) -> Result<(HgemvLayout, Vec<u16>)> {
     ensure!(w.len() == n * k, "size mismatch");
-    ensure!(k % 256 == 0, "K must be a multiple of 256");
-    ensure!(rows > 0 && n % rows == 0, "N must be a multiple of the row group");
-    ensure!(slices > 0, "need at least one slice");
-    let bytes: &[u8] = bytemuck::cast_slice(w);
-    let hist = hi_histogram(bytes);
-    let lb = if lb == 0 { choose_lb(&hist) } else { lb };
-    let lengths = code_lengths(&hist, lb);
-    let cb = Codebook::from_lengths(&lengths)?;
-    // Codebook's table uses the 12-bit index; keep its top `lb` bits.
-    let lut: Vec<u16> = (0..1usize << lb).map(|i| {
-        let e = cb.lut[i << (12 - lb)];
-        e >> 8 | (e & 0xff) << 8
-    }).collect();
-
-    let parts: Vec<Vec<u32>> = (0..slices)
-        .into_par_iter()
-        .map(|s| {
-            let (g0, g1) = slice_groups(n, rows, slices, s);
-            let nc = 32 * rows;
-            let mut words: Vec<Vec<u32>> = Vec::with_capacity(nc);
-            for c in 0..nc {
-                let mut bw = BitWriter::default();
-                for e in stream_elems(k, rows, g0, g1, c) {
-                    let sym = (w[e] >> 8) as usize;
-                    bw.put(cb.codes[sym] as u32, cb.lengths[sym] as u32);
-                }
-                words.push(bw.finish());
-            }
-            let h = words.iter().map(Vec::len).max().unwrap_or(0).max(2);
-            let mut out = vec![0u32; nc * h];
-            for (c, ws) in words.iter().enumerate() {
-                for (i, &x) in ws.iter().enumerate() {
-                    out[nc * i + c] = x;
-                }
-            }
-            out
-        })
-        .collect();
-
-    let mut slice_off = Vec::with_capacity(slices + 1);
-    let mut stream = Vec::with_capacity(parts.iter().map(Vec::len).sum::<usize>() + STREAM_PAD);
-    for p in &parts {
-        slice_off.push(stream.len() as u32);
-        stream.extend_from_slice(p);
-    }
-    ensure!(stream.len() <= u32::MAX as usize, "stream exceeds 16 GiB");
-    slice_off.push(stream.len() as u32);
-    stream.resize(stream.len() + STREAM_PAD, 0);
-    let lo = w.iter().map(|&v| v as u8).collect();
-    Ok(HgemvLayout { n, k, rows, slices, lb, lengths, lut, slice_off, stream, lo })
+    let hist = hi_histogram(bytemuck::cast_slice(w));
+    let enc = encode_sym_streams(&hist, n, k, rows, slices, lb, every, |e| (w[e] >> 8) as u8)?;
+    let mut lo = vec![0u8; w.len()];
+    lo.par_chunks_mut(1 << 16).zip(w.par_chunks(1 << 16)).for_each(|(d, s)| {
+        for (d, &v) in d.iter_mut().zip(s) {
+            *d = v as u8;
+        }
+    });
+    let l = HgemvLayout {
+        n, k, rows, slices, lb: enc.lb, lengths: enc.lengths, lut: enc.lut, slice_off: enc.slice_off, stream: enc.stream, lo,
+    };
+    Ok((l, enc.goff))
 }
 
 /// CPU replica of the warp decoder: returns the BF16 matrix.
@@ -380,8 +357,21 @@ pub fn decode_row(h: &HgemvLayout, goff: &[u16], every: usize, t: usize) -> Vec<
     row
 }
 
+/// Output of [`encode_sym_streams`].
+struct SymStreams {
+    lb: u32,
+    lengths: [u8; 256],
+    lut: Vec<u16>,
+    slice_off: Vec<u32>,
+    stream: Vec<u32>,
+    /// Group bit offsets (see [`group_offsets`]); empty when `every == 0`.
+    goff: Vec<u16>,
+}
+
 /// Shared warp-interleaved Huffman stream builder for any symbol plane `sym_at(idx) -> u8`.
-/// Pass `lb = 0` to auto-select `8` or `12` via [`choose_lb`].
+/// Pass `lb = 0` to auto-select `8` or `12` via [`choose_lb`]. With `every > 0` it also
+/// records the bit offset of every `every`-th row group in each stream.
+#[allow(clippy::too_many_arguments)]
 fn encode_sym_streams(
     hist: &[u64; 256],
     n: usize,
@@ -389,8 +379,9 @@ fn encode_sym_streams(
     rows: usize,
     slices: usize,
     lb: u32,
+    every: usize,
     sym_at: impl Fn(usize) -> u8 + Sync,
-) -> Result<(u32, [u8; 256], Vec<u16>, Vec<u32>, Vec<u32>)> {
+) -> Result<SymStreams> {
     ensure!(lb == 0 || lb == 8 || lb == 12, "code length limit must be 0 (auto), 8, or 12");
     ensure!(k % 256 == 0, "K must be a multiple of 256");
     ensure!(rows > 0 && n % rows == 0, "N must be a multiple of the row group");
@@ -399,24 +390,47 @@ fn encode_sym_streams(
 
     let lengths = code_lengths(hist, lb);
     let cb = Codebook::from_lengths(&lengths)?;
+    // Codebook's table uses the 12-bit index; keep its top `lb` bits.
     let lut: Vec<u16> = (0..1usize << lb)
         .map(|i| {
             let e = cb.lut[i << (12 - lb)];
             e >> 8 | (e & 0xff) << 8
         })
         .collect();
+    // Expected bits per symbol, to size the writers.
+    let total: u64 = hist.iter().sum::<u64>().max(1);
+    let avg_bits = hist.iter().zip(&lengths).map(|(&f, &l)| f * l as u64).sum::<u64>() as f64 / total as f64;
 
-    let parts: Vec<Vec<u32>> = (0..slices)
+    let (g_all, nc, nu) = (n / rows, 32 * rows, k / 256);
+    // Per slice: interleaved words, and (anchor, bit offsets of its nc streams).
+    type Part = (Vec<u32>, Vec<(usize, Vec<u16>)>);
+    let parts: Vec<Result<Part>> = (0..slices)
         .into_par_iter()
         .map(|s| {
             let (g0, g1) = slice_groups(n, rows, slices, s);
-            let nc = 32 * rows;
+            let elems = (g1 - g0) * nu * 8;
+            let cap = (elems as f64 * avg_bits * 1.05 / 32.0) as usize + 4;
+            let anchors: Vec<usize> = if every > 0 { (g0..g1).filter(|g| g % every == 0).collect() } else { Vec::new() };
+            let mut offs: Vec<Vec<u16>> = vec![vec![0u16; nc]; anchors.len()];
             let mut words: Vec<Vec<u32>> = Vec::with_capacity(nc);
             for c in 0..nc {
-                let mut bw = BitWriter::default();
-                for e in stream_elems(k, rows, g0, g1, c) {
-                    let sym = sym_at(e) as usize;
-                    bw.put(cb.codes[sym] as u32, cb.lengths[sym] as u32);
+                let (r, lane) = (c / 32, c % 32);
+                let mut bw = BitWriter::with_capacity(cap);
+                let mut ai = 0;
+                for g in g0..g1 {
+                    if ai < anchors.len() && anchors[ai] == g {
+                        let b = bw.bits();
+                        ensure!(b <= u16::MAX as usize, "slice longer than 65535 bits per stream");
+                        offs[ai][c] = b as u16;
+                        ai += 1;
+                    }
+                    for u in 0..nu {
+                        let base = (g * rows + r) * k + (lane + 32 * u) * 8;
+                        for e in base..base + 8 {
+                            let sym = sym_at(e) as usize;
+                            bw.put(cb.codes[sym] as u32, cb.lengths[sym] as u32);
+                        }
+                    }
                 }
                 words.push(bw.finish());
             }
@@ -427,20 +441,29 @@ fn encode_sym_streams(
                     out[nc * i + c] = x;
                 }
             }
-            out
+            Ok((out, anchors.into_iter().map(|a| a / every).zip(offs).collect()))
         })
         .collect();
 
     let mut slice_off = Vec::with_capacity(slices + 1);
-    let mut stream = Vec::with_capacity(parts.iter().map(Vec::len).sum::<usize>() + STREAM_PAD);
-    for p in &parts {
+    let mut goff = if every > 0 { vec![0u16; g_all.div_ceil(every) * nc] } else { Vec::new() };
+    let mut words = Vec::with_capacity(slices);
+    for p in parts {
+        let (w, anchors) = p?;
+        for (a, v) in anchors {
+            goff[a * nc..(a + 1) * nc].copy_from_slice(&v);
+        }
+        words.push(w);
+    }
+    let mut stream = Vec::with_capacity(words.iter().map(Vec::len).sum::<usize>() + stream_pad(rows));
+    for p in &words {
         slice_off.push(stream.len() as u32);
         stream.extend_from_slice(p);
     }
     ensure!(stream.len() <= u32::MAX as usize, "stream exceeds 16 GiB");
     slice_off.push(stream.len() as u32);
-    stream.resize(stream.len() + STREAM_PAD, 0);
-    Ok((lb, lengths, lut, slice_off, stream))
+    stream.resize(stream.len() + stream_pad(rows), 0);
+    Ok(SymStreams { lb, lengths, lut, slice_off, stream, goff })
 }
 
 fn group_offsets_sym(
@@ -506,7 +529,7 @@ pub struct Hgemv8Layout {
 impl Hgemv8Layout {
     /// Bytes a GEMV reads: stream, offsets, LUT, and 256-entry `f32` value LUT.
     pub fn bytes(&self) -> usize {
-        (self.stream.len() - STREAM_PAD) * 4 + self.slice_off.len() * 4 + self.lut.len() * 2 + 256 * 4
+        *self.slice_off.last().unwrap() as usize * 4 + self.slice_off.len() * 4 + self.lut.len() * 2 + 256 * 4
     }
 
     /// 256-entry `u8 -> f32` decode table for this layout's 8-bit dtype.
@@ -525,6 +548,22 @@ pub fn encode_u8(
     slices: usize,
     lb: u32,
 ) -> Result<Hgemv8Layout> {
+    Ok(encode_u8_with_offsets(w, dtype, n, k, rows, slices, lb, 0)?.0)
+}
+
+/// [`encode_u8`] that also returns the group offsets of [`group_offsets_u8`]
+/// (`every` groups apart; `every = 0`: none).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_u8_with_offsets(
+    w: &[u8],
+    dtype: WeightDtype,
+    n: usize,
+    k: usize,
+    rows: usize,
+    slices: usize,
+    lb: u32,
+    every: usize,
+) -> Result<(Hgemv8Layout, Vec<u16>)> {
     ensure!(dtype.bit_width() == 8, "encode_u8 requires an 8-bit WeightDtype, got {dtype:?}");
     ensure!(w.len() == n * k, "size mismatch");
     let hist = w
@@ -540,8 +579,8 @@ pub fn encode_u8(
             a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
             a
         });
-    let (lb, lengths, lut, slice_off, stream) = encode_sym_streams(&hist, n, k, rows, slices, lb, |e| w[e])?;
-    Ok(Hgemv8Layout { n, k, rows, slices, lb, dtype, lengths, lut, slice_off, stream })
+    let e = encode_sym_streams(&hist, n, k, rows, slices, lb, every, |e| w[e])?;
+    Ok((Hgemv8Layout { n, k, rows, slices, lb: e.lb, dtype, lengths: e.lengths, lut: e.lut, slice_off: e.slice_off, stream: e.stream }, e.goff))
 }
 
 /// CPU replica of the warp decoder for 8-bit weights.
@@ -636,7 +675,7 @@ pub struct Hgemv32Layout {
 
 impl Hgemv32Layout {
     pub fn bytes(&self) -> usize {
-        (self.stream.len() - STREAM_PAD) * 4 + self.lo.len() + self.slice_off.len() * 4 + self.lut.len() * 2
+        *self.slice_off.last().unwrap() as usize * 4 + self.lo.len() + self.slice_off.len() * 4 + self.lut.len() * 2
     }
 }
 
@@ -656,14 +695,14 @@ pub fn encode_f32(w: &[f32], n: usize, k: usize, rows: usize, slices: usize, lb:
             a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
             a
         });
-    let (lb, lengths, lut, slice_off, stream) =
-        encode_sym_streams(&hist, n, k, rows, slices, lb, |e| (w[e].to_bits() >> 24) as u8)?;
-    let mut lo = Vec::with_capacity(w.len() * 3);
-    for &v in w {
-        let b = v.to_bits().to_le_bytes();
-        lo.extend_from_slice(&b[..3]);
-    }
-    Ok(Hgemv32Layout { n, k, rows, slices, lb, lengths, lut, slice_off, stream, lo })
+    let e = encode_sym_streams(&hist, n, k, rows, slices, lb, 0, |e| (w[e].to_bits() >> 24) as u8)?;
+    let mut lo = vec![0u8; w.len() * 3];
+    lo.par_chunks_mut(3 << 16).zip(w.par_chunks(1 << 16)).for_each(|(d, s)| {
+        for (d, &v) in d.chunks_exact_mut(3).zip(s) {
+            d.copy_from_slice(&v.to_bits().to_le_bytes()[..3]);
+        }
+    });
+    Ok(Hgemv32Layout { n, k, rows, slices, lb: e.lb, lengths: e.lengths, lut: e.lut, slice_off: e.slice_off, stream: e.stream, lo })
 }
 
 /// CPU replica of the warp decoder for 32-bit `F32` weights.
@@ -777,9 +816,16 @@ mod tests {
             let w = weights(n * k, (n + k) as u64);
             let h = encode(&w, n, k, 4, slices, 8).unwrap();
             let go = group_offsets(&w, &h, every).unwrap();
+            let (h2, go2) = encode_with_offsets(&w, n, k, 4, slices, 8, every).unwrap();
+            assert_eq!(go2, go, "offsets recorded while encoding");
+            assert_eq!(h2.stream, h.stream);
             for t in 0..n {
                 assert_eq!(decode_row(&h, &go, every, t), w[t * k..(t + 1) * k], "{n}x{k} slices {slices} every {every} row {t}");
             }
+            let ids: Vec<u32> = (0..n as u32).collect();
+            let mut out = vec![0u16; n * k];
+            crate::cpu::decode_rows_with_offsets(&h, &go, every, &ids, &mut out).unwrap();
+            assert_eq!(out, w, "cpu::decode_rows_with_offsets {n}x{k} every {every}");
         }
     }
 
@@ -833,6 +879,8 @@ mod tests {
                 let h = encode_u8(&w, WeightDtype::F8E4M3, n, k, rows, slices, lb).unwrap();
                 assert_eq!(decode_u8(&h), w, "u8 decode mismatch {n}x{k} lb={lb}");
                 let go = group_offsets_u8(&w, &h, 4).unwrap();
+                let (h2, go2) = encode_u8_with_offsets(&w, WeightDtype::F8E4M3, n, k, rows, slices, lb, 4).unwrap();
+                assert_eq!((go2, h2.stream), (go.clone(), h.stream.clone()));
                 for t in [0, 1, n / 2, n - 1] {
                     assert_eq!(decode_row_u8(&h, &go, 4, t), w[t * k..(t + 1) * k]);
                 }
