@@ -495,7 +495,37 @@ impl Vulkan {
                 &vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1),
             )?[0];
             d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            // Earlier dispatches / transfers -> this transfer (fences order execution, not memory).
+            let before = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)];
+            d.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &before,
+                &[],
+                &[],
+            );
             rec(d, cb);
+            // This transfer -> later dispatches / transfers and host reads of staging.
+            let after = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(
+                vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::TRANSFER_WRITE
+                    | vk::AccessFlags::HOST_READ,
+            )];
+            d.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &after,
+                &[],
+                &[],
+            );
             d.end_command_buffer(cb)?;
             let r = self.submit_wait(cb);
             d.free_command_buffers(self.pool, &[cb]);
@@ -676,16 +706,22 @@ impl Vulkan {
         })
     }
 
-    fn xs(&self, k: usize) -> Result<(bool, u32)> {
+    /// x staging for `k`; `extra`: the shader's other shared arrays (bytes).
+    fn xs(&self, k: usize, extra: usize) -> Result<(bool, u32)> {
         let hx = half_xs(k);
         let bytes = k * if hx { 2 } else { 4 };
-        ensure!(bytes + 16384 + 1024 <= self.max_shared as usize, "k = {k} needs {bytes} B of shared memory ({} max)", self.max_shared);
+        ensure!(
+            bytes + extra <= self.max_shared as usize,
+            "k = {k} needs {} B of shared memory ({} max)",
+            bytes + extra,
+            self.max_shared
+        );
         Ok((hx, k as u32))
     }
 
     /// `y = W x (+ bias)`: x, bias, y bf16 (x has `k`, bias / y `n` elements).
     pub fn hgemv<'a>(&self, w: &'a HgemvGpu, x: &'a Buffer, bias: Option<&'a Buffer>, y: &'a Buffer) -> Result<Dispatch<'a>> {
-        let (hx, xs_len) = self.xs(w.k)?;
+        let (hx, xs_len) = self.xs(w.k, 4 << 8)?;  // lut
         Ok(Dispatch {
             kernel: if hx { "hgemv_hx" } else { "hgemv" },
             xs_len,
@@ -698,7 +734,7 @@ impl Vulkan {
     /// Plain BF16 GEMV with `hgemv`'s slicing and summation order (reference / baseline).
     pub fn pgemv<'a>(&self, w: &'a Buffer, n: usize, k: usize, slices: usize, x: &'a Buffer, y: &'a Buffer) -> Result<Dispatch<'a>> {
         check_shape(n, k)?;
-        let (hx, xs_len) = self.xs(k)?;
+        let (hx, xs_len) = self.xs(k, 4 << 8)?;  // lut (declared in every kernel)
         Ok(Dispatch {
             kernel: if hx { "pgemv_hx" } else { "pgemv" },
             xs_len,
@@ -713,7 +749,7 @@ impl Vulkan {
         &self, w: &'a Hgemv8Gpu, row_scale: Option<&'a Buffer>, x: &'a Buffer, y: &'a Buffer, mode: OutMode,
     ) -> Result<Dispatch<'a>> {
         ensure!(!half_xs(w.k), "hgemv8: k = {} above the f32 x staging limit", w.k);
-        let (_, xs_len) = self.xs(w.k)?;
+        let (_, xs_len) = self.xs(w.k, (4 << w.lb) + 1024)?;  // lut + val_lut
         Ok(Dispatch {
             kernel: if w.lb == 12 { "hgemv8_lb12" } else { "hgemv8_lb8" },
             xs_len,
@@ -738,7 +774,7 @@ impl Vulkan {
     ) -> Result<Dispatch<'a>> {
         check_shape(n, k)?;
         ensure!(!half_xs(k), "pgemv8: k = {k} above the f32 x staging limit");
-        let (_, xs_len) = self.xs(k)?;
+        let (_, xs_len) = self.xs(k, (4 << 8) + 1024)?;  // lut + val_lut
         Ok(Dispatch {
             kernel: "pgemv8",
             xs_len,

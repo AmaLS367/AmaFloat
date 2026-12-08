@@ -636,6 +636,21 @@ mod tests {
         }
     }
 
+    /// Wide row groups: the speculative refill load must stay inside the stream padding.
+    #[test]
+    fn dequant_wide_row_groups() {
+        for (n, k, rows, slices) in [(32, 256, 32, 1), (64, 512, 64, 1), (96, 256, 32, 3)] {
+            let zero = vec![0u16; n * k];
+            let w = weights(n * k, 7);
+            for lb in [8, 12] {
+                for src in [&zero, &w] {
+                    let h = hgemv::encode(src, n, k, rows, slices, lb).unwrap();
+                    assert_eq!(&dequant(&h), src, "{n}x{k} rows {rows} slices {slices} lb {lb}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn gemv_matches_f64_reference() {
         for (n, k, rows, slices) in [(64, 256, 4, 3), (72, 512, 4, 5), (36, 768, 4, 9)] {

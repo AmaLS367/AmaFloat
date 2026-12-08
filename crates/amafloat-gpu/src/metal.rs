@@ -215,11 +215,17 @@ impl Metal {
         slices.div_ceil(WPB as usize).max(1)
     }
 
-    fn xs(&self, k: usize, f32_only: bool) -> Result<(bool, usize)> {
+    /// x staging for `k`; `extra`: the kernel's static threadgroup arrays (bytes).
+    fn xs(&self, k: usize, f32_only: bool, extra: usize) -> Result<(bool, usize)> {
         let hx = half_xs(k);
         ensure!(!(hx && f32_only), "k = {k} above the f32 x staging limit");
         let bytes = k * if hx { 2 } else { 4 };
-        ensure!(bytes + 17 * 1024 <= self.max_threadgroup_memory, "k = {k} needs {bytes} B of threadgroup memory");
+        ensure!(
+            bytes + extra <= self.max_threadgroup_memory,
+            "k = {k} needs {} B of threadgroup memory ({} max)",
+            bytes + extra,
+            self.max_threadgroup_memory
+        );
         Ok((hx, bytes))
     }
 
@@ -254,7 +260,7 @@ impl Metal {
 
     /// `y = W x (+ bias)`, all bf16.
     pub fn hgemv<'a>(&self, w: &'a HgemvGpu, x: &'a Buffer, bias: Option<&'a Buffer>, y: &'a Buffer) -> Result<Dispatch<'a>> {
-        let (hx, xs_bytes) = self.xs(w.k, false)?;
+        let (hx, xs_bytes) = self.xs(w.k, false, 4 << 8)?;  // lut
         Ok(Dispatch {
             kernel: "hgemv",
             hx,
@@ -268,7 +274,7 @@ impl Metal {
     /// Plain BF16 GEMV, `hgemv`'s order.
     pub fn pgemv<'a>(&self, w: &'a Buffer, n: usize, k: usize, slices: usize, x: &'a Buffer, y: &'a Buffer) -> Result<Dispatch<'a>> {
         check_shape(n, k)?;
-        let (hx, xs_bytes) = self.xs(k, false)?;
+        let (hx, xs_bytes) = self.xs(k, false, 0)?;
         Ok(Dispatch {
             kernel: "pgemv",
             hx,
@@ -282,7 +288,7 @@ impl Metal {
     pub fn hgemv8<'a>(
         &self, w: &'a Hgemv8Gpu, row_scale: Option<&'a Buffer>, x: &'a Buffer, y: &'a Buffer, mode: OutMode,
     ) -> Result<Dispatch<'a>> {
-        let (_, xs_bytes) = self.xs(w.k, true)?;
+        let (_, xs_bytes) = self.xs(w.k, true, (4 << w.lb) + 1024)?;  // lut + val_lut
         Ok(Dispatch {
             kernel: if w.lb == 12 { "hgemv8_lb12" } else { "hgemv8_lb8" },
             hx: false,
@@ -306,7 +312,7 @@ impl Metal {
         y: &'a Buffer, mode: OutMode,
     ) -> Result<Dispatch<'a>> {
         check_shape(n, k)?;
-        let (_, xs_bytes) = self.xs(k, true)?;
+        let (_, xs_bytes) = self.xs(k, true, 1024)?;  // val_lut
         Ok(Dispatch {
             kernel: "pgemv8",
             hx: false,

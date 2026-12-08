@@ -166,8 +166,15 @@ pub fn choose_lb(hist: &[u64; 256]) -> u32 {
     // Prefer lb=8 unless lb=12 saves > 2% bits.
     if c12 * 100 < c8 * 98 { 12 } else { 8 }
 }
-/// Zero words appended to the stream so a decoder may read a little past the end.
+/// Minimum zero words appended to the stream so a decoder may read a little past the end.
+/// The actual pad is `stream_pad(rows)`: the CPU decoder loads a refill word speculatively,
+/// up to two interleaved rows (`2 * 32 * rows` words) past the last slice.
 pub const STREAM_PAD: usize = 512;
+
+/// Zero words appended after the last slice for row group `rows`.
+pub fn stream_pad(rows: usize) -> usize {
+    STREAM_PAD.max(2 * 32 * rows)
+}
 
 pub struct HgemvLayout {
     pub n: usize,
@@ -189,7 +196,7 @@ pub struct HgemvLayout {
 impl HgemvLayout {
     /// Bytes a GEMV reads: stream, low bytes, offsets and LUT.
     pub fn bytes(&self) -> usize {
-        (self.stream.len() - STREAM_PAD) * 4 + self.lo.len() + self.slice_off.len() * 4 + self.lut.len() * 2
+        *self.slice_off.last().unwrap() as usize * 4 + self.lo.len() + self.slice_off.len() * 4 + self.lut.len() * 2
     }
 }
 
@@ -448,14 +455,14 @@ fn encode_sym_streams(
         }
         words.push(w);
     }
-    let mut stream = Vec::with_capacity(words.iter().map(Vec::len).sum::<usize>() + STREAM_PAD);
+    let mut stream = Vec::with_capacity(words.iter().map(Vec::len).sum::<usize>() + stream_pad(rows));
     for p in &words {
         slice_off.push(stream.len() as u32);
         stream.extend_from_slice(p);
     }
     ensure!(stream.len() <= u32::MAX as usize, "stream exceeds 16 GiB");
     slice_off.push(stream.len() as u32);
-    stream.resize(stream.len() + STREAM_PAD, 0);
+    stream.resize(stream.len() + stream_pad(rows), 0);
     Ok(SymStreams { lb, lengths, lut, slice_off, stream, goff })
 }
 
@@ -522,7 +529,7 @@ pub struct Hgemv8Layout {
 impl Hgemv8Layout {
     /// Bytes a GEMV reads: stream, offsets, LUT, and 256-entry `f32` value LUT.
     pub fn bytes(&self) -> usize {
-        (self.stream.len() - STREAM_PAD) * 4 + self.slice_off.len() * 4 + self.lut.len() * 2 + 256 * 4
+        *self.slice_off.last().unwrap() as usize * 4 + self.slice_off.len() * 4 + self.lut.len() * 2 + 256 * 4
     }
 
     /// 256-entry `u8 -> f32` decode table for this layout's 8-bit dtype.
@@ -668,7 +675,7 @@ pub struct Hgemv32Layout {
 
 impl Hgemv32Layout {
     pub fn bytes(&self) -> usize {
-        (self.stream.len() - STREAM_PAD) * 4 + self.lo.len() + self.slice_off.len() * 4 + self.lut.len() * 2
+        *self.slice_off.last().unwrap() as usize * 4 + self.lo.len() + self.slice_off.len() * 4 + self.lut.len() * 2
     }
 }
 
