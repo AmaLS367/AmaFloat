@@ -16,6 +16,12 @@
 </p>
 
 <p align="center">
+  <a href="https://hf.co/collections/AmaLS367/amafloat"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Ready--to--run%20.amaf%20models-FFD21E?style=for-the-badge" alt="AmaFloat models on Hugging Face"></a>
+  <br>
+  <sub>SmolLM2 · Qwen2.5 · Qwen3 · Qwen3.5 · LFM3 · Gemma 4 — lossless <code>.amaf</code> weights, download and run</sub>
+</p>
+
+<p align="center">
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#mistralrs">mistral.rs Integration</a> ·
   <a href="#megakernel">Megakernel</a> ·
