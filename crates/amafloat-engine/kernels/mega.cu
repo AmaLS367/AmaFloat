@@ -22,7 +22,7 @@
 #define UNROLL 4    // 16-byte loads in flight per row per lane
 #define WARM 4      // 512-byte slices per row warmed into L2 before a barrier
 
-enum { OP_GEMV = 0, OP_DELTA = 1, OP_ATTN = 2, OP_NOP = 5 };
+enum { OP_GEMV = 0, OP_DELTA = 1, OP_ATTN = 2, OP_ATTN_STD = 3, OP_NOP = 5 };
 enum { IN_PLAIN = 0, IN_RMS = 1, IN_SWIGLU = 2, IN_GATED = 3, IN_EMBED = 4 };
 enum { OUT_BF16 = 0, OUT_RES = 1, OUT_LOGITS = 2 };
 
@@ -281,6 +281,34 @@ __device__ void stage_x(const Op& op, float* xs, float* red) {
     const int K = op.K, kc = K >> 3, t = threadIdx.x;
     const float eps = op.f0;
     const uint4* x = (const uint4*)op.x;
+    if (IN == IN_PLAIN || IN == IN_SWIGLU) {
+        // No reduction: any K, NT * XCH chunks at a time, each chunk's loads issued together.
+        for (int c0 = 0; c0 < kc; c0 += NT * XCH) {
+            uint4 a[XCH], b[XCH];
+#pragma unroll
+            for (int j = 0; j < XCH; j++) {
+                int c = c0 + t + j * NT;
+                if (c < kc) {
+                    a[j] = __ldcg(x + c);
+                    if (IN == IN_SWIGLU) b[j] = __ldcg(x + kc + c);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < XCH; j++) {
+                int c = c0 + t + j * NT;
+                if (c < kc) {
+                    float f[8], u[8];
+                    unpack8(a[j], f);
+                    if (IN == IN_SWIGLU) unpack8(b[j], u);
+#pragma unroll
+                    for (int e = 0; e < 8; e++) xs[c * 8 + e] = IN == IN_SWIGLU ? bfr(bfr(silu(f[e])) * u[e]) : f[e];
+                }
+            }
+        }
+        __syncthreads();
+        return;
+    }
+    // RMS / EMBED / GATED: K <= NT * 8 * XCH, all loads up front.
     uint4 a[XCH], b[XCH];
 #ifdef HZ
     const bool ehz = true;
@@ -304,7 +332,6 @@ __device__ void stage_x(const Op& op, float* xs, float* red) {
         int c = t + j * NT;
         if (c < kc) {
             a[j] = IN == IN_EMBED ? (ehz ? x[c] : __ldg(x + c)) : __ldcg(x + c);
-            if (IN == IN_SWIGLU) b[j] = __ldcg(x + kc + c);
             if (IN == IN_GATED) b[j] = __ldcg((const uint4*)op.p[0] + c);
         }
     }
@@ -324,8 +351,10 @@ __device__ void stage_x(const Op& op, float* xs, float* red) {
                 for (int e = 0; e < 8; e++) ss += f[e] * f[e];
             }
         }
-        float inv = rsqrtf(block_sum(ss, red) / (float)K + eps);
+        // i0: true K when K is zero-padded; i1: transformers RMSNorm (round, then * w).
+        float inv = rsqrtf(block_sum(ss, red) / (float)(op.i0 ? op.i0 : K) + eps);
         const float* w1 = (const float*)op.p[2];
+        const bool rw = op.i1;
 #pragma unroll
         for (int j = 0; j < XCH; j++) {
             int c = t + j * NT;
@@ -333,7 +362,7 @@ __device__ void stage_x(const Op& op, float* xs, float* red) {
                 float f[8];
                 unpack8(a[j], f);
 #pragma unroll
-                for (int e = 0; e < 8; e++) xs[c * 8 + e] = bfr(f[e] * inv * w1[c * 8 + e]);
+                for (int e = 0; e < 8; e++) xs[c * 8 + e] = rw ? bfr(bfr(f[e] * inv) * w1[c * 8 + e]) : bfr(f[e] * inv * w1[c * 8 + e]);
             }
         }
     } else if (IN == IN_GATED) {
@@ -359,23 +388,11 @@ __device__ void stage_x(const Op& op, float* xs, float* red) {
                     xs[i] = bfr(bfr(f[e] * inv) * w[i & 127] * silu(z[e]));
                 }
         }
-    } else {
-#pragma unroll
-        for (int j = 0; j < XCH; j++) {
-            int c = t + j * NT;
-            if (c < kc) {
-                float f[8], u[8];
-                unpack8(a[j], f);
-                if (IN == IN_SWIGLU) unpack8(b[j], u);
-#pragma unroll
-                for (int e = 0; e < 8; e++) xs[c * 8 + e] = IN == IN_SWIGLU ? bfr(bfr(silu(f[e])) * u[e]) : f[e];
-            }
-        }
     }
     __syncthreads();
 }
 
-// One finished row: bf16 out, residual add, or logit (tracking this warp's argmax).
+// One finished row: bf16 out (+ f32 bias p6), residual add, or logit (tracking this warp's argmax).
 template <int OUT>
 __device__ __forceinline__ void store_row(const Op& op, int row, float a, float& best, int& bi) {
     if (OUT == OUT_LOGITS) {
@@ -384,7 +401,10 @@ __device__ __forceinline__ void store_row(const Op& op, int row, float a, float&
         if (l > best) { best = l; bi = row; }  // rows increase per warp
     } else if ((threadIdx.x & 31) == 0) {
         bf16* y = (bf16*)op.y;
-        if (OUT == OUT_BF16) y[row] = f2bf(a);
+        if (OUT == OUT_BF16) {
+            const float* bias = (const float*)op.p[6];
+            y[row] = f2bf(bias ? a + __ldg(bias + row) : a);
+        }
         else y[row] = f2bf(ldf(y + row) + bfr(a));
     }
 }
@@ -721,6 +741,120 @@ void attn_op(const Op& op, float* sm, float* red) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Standard attention (Llama-like), one work item per q head h; hd in {64, 128, 256},
+// threads t < hd hold one channel. Optional per-head RMSNorm of q and k (transformers
+// rounding: bf16(x * inv) * w), rotate-half RoPE over the whole head, k/v of kv head
+// h / (nh / nkv) at pos written to the cache (blocks sharing a kv head write the same
+// values); then online-softmax attention over max(0, T - window) .. pos: a key takes
+// hd / 8 lanes, so a warp scores 256 / hd keys at once.
+// x = proj [q | k | v]; y = out; p0 / p1 = q / k norm weight (f32, or null); p2 = inv_freq;
+// p3 = pos; p4 = kc; p5 = vc; i0 = nh, i1 = nkv, i2 = hd; N = max context;
+// K = window (0: none); f0 = eps, f1 = scale.
+// ---------------------------------------------------------------------------
+__device__ float norm_rope(float x, const float* w, float eps, int t, int hd, const float* inv_freq, int pos, float* buf, float* red) {
+    float n = x;  // x == 0 for t >= hd
+    if (w) {
+        float inv = rsqrtf(block_sum(x * x, red) / (float)hd + eps);
+        n = t < hd ? bfr(bfr(x * inv) * w[t]) : 0.0f;
+    }
+    if (t < hd) buf[t] = n;
+    __syncthreads();
+    if (t < hd) {
+        int half = hd / 2, f = t % half;
+        float ang = (float)pos * inv_freq[f];
+        float c = bfr(cosf(ang)), s = bfr(sinf(ang));
+        float other = t < half ? -buf[t + half] : buf[t - half];
+        n = bfr(bfr(n * c) + bfr(other * s));
+    }
+    __syncthreads();  // buf is reused by the next call
+    return n;
+}
+
+#ifdef HZ  // as attn_op: inlined, it makes the HZ build spill
+__device__ __noinline__
+#else
+__device__
+#endif
+void attn_std_op(const Op& op, float* sm, float* red) {
+    const int nh = op.i0, nkv = op.i1, hd = op.i2, maxt = op.N, t = threadIdx.x;
+    const int lane = t & 31, w = t >> 5, pos = __ldcg((const int*)op.p[3]), T = pos + 1;
+    const int j0 = op.K > 0 ? max(0, T - op.K) : 0;
+    const int L = hd >> 3, KPW = 32 / L, sub = lane / L, d0 = (lane % L) * 8;
+    const bf16* proj = (const bf16*)op.x;
+    float* qs = sm;              // 256
+    float* buf = sm + 256;       // 256
+    float* wm = sm + 512;        // 32 slots (warp, key lane group)
+    float* ws = wm + 32;         // 32
+    float* wacc = ws + 32;       // 32 slots x hd = 2048
+    bf16* kc = (bf16*)op.p[4];
+    bf16* vc = (bf16*)op.p[5];
+    for (int h = blockIdx.x; h < nh; h += gridDim.x) {
+        const int kh = h / (nh / nkv);
+        const bf16* kp = proj + nh * hd;
+        const float qx = t < hd ? ldf(proj + h * hd + t) : 0.0f;
+        const float kx = t < hd ? ldf(kp + kh * hd + t) : 0.0f;
+        const bf16 vx = t < hd ? __ldcg(kp + nkv * hd + kh * hd + t) : (bf16)0;
+        const float qn = norm_rope(qx, (const float*)op.p[0], op.f0, t, hd, (const float*)op.p[2], pos, buf, red);
+        if (t < hd) qs[t] = qn;
+        const float kr = norm_rope(kx, (const float*)op.p[1], op.f0, t, hd, (const float*)op.p[2], pos, buf, red);
+        if (t < hd) {
+            size_t o = ((size_t)kh * maxt + pos) * hd + t;
+            kc[o] = f2bf(kr);
+            vc[o] = vx;
+        }
+        __syncthreads();  // our cache writes (and q) are visible to the whole block
+
+        float qf[8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) qf[j] = qs[d0 + j];
+        const bf16* Kc = kc + (size_t)kh * maxt * hd + d0;
+        const bf16* Vc = vc + (size_t)kh * maxt * hd + d0;
+        float m = -INFINITY, s = 0.0f, acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int jb = j0 + w * KPW; jb < T; jb += WPB * KPW) {
+            const int j = jb + sub;
+            const bool ok = j < T;
+            float sc = 0.0f;
+            uint4 vv = make_uint4(0, 0, 0, 0);
+            if (ok) {
+                uint4 kk = __ldcg(reinterpret_cast<const uint4*>(Kc + (size_t)j * hd));
+                vv = __ldcg(reinterpret_cast<const uint4*>(Vc + (size_t)j * hd));
+                sc = dot8(kk, qf);
+            }
+            for (int o = L >> 1; o > 0; o >>= 1) sc += __shfl_xor_sync(0xffffffffu, sc, o);
+            if (ok) {
+                sc *= op.f1;
+                float mn = fmaxf(m, sc), corr = expf(m - mn), p = expf(sc - mn);
+                s = s * corr + p;
+                const unsigned* vw = reinterpret_cast<const unsigned*>(&vv);
+#pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    acc[2 * k] = acc[2 * k] * corr + p * __uint_as_float(vw[k] << 16);
+                    acc[2 * k + 1] = acc[2 * k + 1] * corr + p * __uint_as_float(vw[k] & 0xffff0000u);
+                }
+                m = mn;
+            }
+        }
+        const int slot = w * KPW + sub, ns = WPB * KPW;
+        if (lane % L == 0) { wm[slot] = m; ws[slot] = s; }
+#pragma unroll
+        for (int j = 0; j < 8; j++) wacc[slot * hd + d0 + j] = acc[j];
+        __syncthreads();
+        if (t < hd) {
+            float M = -INFINITY;
+            for (int k = 0; k < ns; k++) M = fmaxf(M, wm[k]);
+            float S = 0.0f, ov = 0.0f;
+            for (int k = 0; k < ns; k++) {
+                float e = expf(wm[k] - M);
+                S += ws[k] * e;
+                ov += wacc[k * hd + t] * e;
+            }
+            ((bf16*)op.y)[h * hd + t] = f2bf(ov / S);
+        }
+        __syncthreads();
+    }
+}
+
 // p3/p4 = per-block partials of the lm_head GEMV, N = their count; p0 = tok; p1 = pos.
 __device__ void argmax_op(const Op& op) {
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
@@ -774,6 +908,7 @@ extern "C" __global__ void __launch_bounds__(NT, 2) mega_step(const Op* ops, int
                 break;
             case OP_DELTA: delta_op(op, sm, red); break;
             case OP_ATTN: attn_op(op, sm, red); break;
+            case OP_ATTN_STD: attn_std_op(op, sm, red); break;
             case OP_NOP: break;
             default: __trap();
         }
