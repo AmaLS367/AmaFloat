@@ -1,80 +1,80 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="480" viewBox="0 0 1440 480" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="550" viewBox="0 0 1440 550" role="img" aria-labelledby="title desc">
 <title id="title">RTX 3050 Laptop · BF16 vs AmaFloat</title><desc id="desc">4 GB · batch 1 · greedy · 400 tokens · gray: BF16 · teal: AmaFloat --hz. All axes start at zero. Exact values appear beside bars.</desc>
-<rect width="1440" height="480" fill="#0d1117"/>
+<rect width="1440" height="550" fill="#0d1117"/>
 <g font-family="DejaVu Sans, Arial, sans-serif">
-<text x="30" y="40" font-size="26" fill="#e6edf3" font-weight="700" text-anchor="start">RTX 3050 Laptop · BF16 vs AmaFloat</text>
-<text x="30" y="69" font-size="17" fill="#a3adba" font-weight="400" text-anchor="start">4 GB · batch 1 · greedy · 400 tokens · gray: BF16 · teal: AmaFloat --hz</text>
-<text x="28" y="110" font-size="20" fill="#e6edf3" font-weight="700" text-anchor="start">Total GPU memory · MiB · lower is better</text>
-<line x1="230.0" y1="134" x2="230.0" y2="413" stroke="#27303b"/>
-<text x="230.0" y="437" font-size="15" fill="#a3adba" font-weight="400" text-anchor="middle">0</text>
-<line x1="327.5" y1="134" x2="327.5" y2="413" stroke="#27303b"/>
-<text x="327.5" y="437" font-size="15" fill="#a3adba" font-weight="400" text-anchor="middle">1000</text>
-<line x1="425.0" y1="134" x2="425.0" y2="413" stroke="#27303b"/>
-<text x="425.0" y="437" font-size="15" fill="#a3adba" font-weight="400" text-anchor="middle">2000</text>
-<line x1="522.5" y1="134" x2="522.5" y2="413" stroke="#27303b"/>
-<text x="522.5" y="437" font-size="15" fill="#a3adba" font-weight="400" text-anchor="middle">3000</text>
-<line x1="620.0" y1="134" x2="620.0" y2="413" stroke="#27303b"/>
-<text x="620.0" y="437" font-size="15" fill="#a3adba" font-weight="400" text-anchor="middle">4000</text>
-<text x="216" y="167" font-size="17" fill="#e6edf3" font-weight="400" text-anchor="end">SmolLM2-360M</text>
-<rect x="230" y="145" width="91.065000" height="17" rx="2" fill="#7d8794" data-value="934.0" data-limit="4000" data-plot-width="390"/>
-<text x="328.065" y="159" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">934</text>
-<rect x="230" y="168" width="75.465000" height="17" rx="2" fill="#19b6a2" data-value="774.0" data-limit="4000" data-plot-width="390"/>
-<text x="312.46500000000003" y="182" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">774</text>
-<text x="216" y="222" font-size="17" fill="#e6edf3" font-weight="400" text-anchor="end">Qwen2.5-0.5B</text>
-<rect x="230" y="200" width="103.545000" height="17" rx="2" fill="#7d8794" data-value="1062.0" data-limit="4000" data-plot-width="390"/>
-<text x="340.545" y="214" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">1062</text>
-<rect x="230" y="223" width="78.585000" height="17" rx="2" fill="#19b6a2" data-value="806.0" data-limit="4000" data-plot-width="390"/>
-<text x="315.58500000000004" y="237" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">806</text>
-<text x="216" y="277" font-size="17" fill="#e6edf3" font-weight="400" text-anchor="end">Qwen3-0.6B</text>
-<rect x="230" y="255" width="162.825000" height="17" rx="2" fill="#7d8794" data-value="1670.0" data-limit="4000" data-plot-width="390"/>
-<text x="399.825" y="269" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">1670</text>
-<rect x="230" y="278" width="131.625000" height="17" rx="2" fill="#19b6a2" data-value="1350.0" data-limit="4000" data-plot-width="390"/>
-<text x="368.625" y="292" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">1350</text>
-<text x="216" y="332" font-size="17" fill="#e6edf3" font-weight="400" text-anchor="end">Qwen3.5-0.8B</text>
-<rect x="230" y="310" width="159.705000" height="17" rx="2" fill="#7d8794" data-value="1638.0" data-limit="4000" data-plot-width="390"/>
-<text x="396.705" y="324" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">1638</text>
-<rect x="230" y="333" width="119.145000" height="17" rx="2" fill="#19b6a2" data-value="1222.0" data-limit="4000" data-plot-width="390"/>
-<text x="356.145" y="347" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">1222</text>
-<text x="216" y="387" font-size="17" fill="#e6edf3" font-weight="400" text-anchor="end">LFM3-1.7B</text>
-<rect x="230" y="365" width="337.545000" height="17" rx="2" fill="#7d8794" data-value="3462.0" data-limit="4000" data-plot-width="390"/>
-<text x="574.5450000000001" y="379" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">3462</text>
-<rect x="230" y="388" width="237.705000" height="17" rx="2" fill="#19b6a2" data-value="2438.0" data-limit="4000" data-plot-width="390"/>
-<text x="474.70500000000004" y="402" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">2438</text>
-<text x="740" y="110" font-size="20" fill="#e6edf3" font-weight="700" text-anchor="start">Decode · tokens/s · higher is better</text>
-<line x1="942.0" y1="134" x2="942.0" y2="413" stroke="#27303b"/>
-<text x="942.0" y="437" font-size="15" fill="#a3adba" font-weight="400" text-anchor="middle">0</text>
-<line x1="1030.6363636363637" y1="134" x2="1030.6363636363637" y2="413" stroke="#27303b"/>
-<text x="1030.6363636363637" y="437" font-size="15" fill="#a3adba" font-weight="400" text-anchor="middle">50</text>
-<line x1="1119.2727272727273" y1="134" x2="1119.2727272727273" y2="413" stroke="#27303b"/>
-<text x="1119.2727272727273" y="437" font-size="15" fill="#a3adba" font-weight="400" text-anchor="middle">100</text>
-<line x1="1207.909090909091" y1="134" x2="1207.909090909091" y2="413" stroke="#27303b"/>
-<text x="1207.909090909091" y="437" font-size="15" fill="#a3adba" font-weight="400" text-anchor="middle">150</text>
-<line x1="1296.5454545454545" y1="134" x2="1296.5454545454545" y2="413" stroke="#27303b"/>
-<text x="1296.5454545454545" y="437" font-size="15" fill="#a3adba" font-weight="400" text-anchor="middle">200</text>
-<text x="928" y="167" font-size="17" fill="#e6edf3" font-weight="400" text-anchor="end">SmolLM2-360M</text>
-<rect x="942" y="145" width="343.731818" height="17" rx="2" fill="#7d8794" data-value="193.9" data-limit="220" data-plot-width="390"/>
-<text x="1292.7318181818182" y="159" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">193.9</text>
-<rect x="942" y="168" width="342.490909" height="17" rx="2" fill="#19b6a2" data-value="193.2" data-limit="220" data-plot-width="390"/>
-<text x="1291.490909090909" y="182" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">193.2</text>
-<text x="928" y="222" font-size="17" fill="#e6edf3" font-weight="400" text-anchor="end">Qwen2.5-0.5B</text>
-<rect x="942" y="200" width="271.050000" height="17" rx="2" fill="#7d8794" data-value="152.9" data-limit="220" data-plot-width="390"/>
-<text x="1220.05" y="214" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">152.9</text>
-<rect x="942" y="223" width="289.309091" height="17" rx="2" fill="#19b6a2" data-value="163.2" data-limit="220" data-plot-width="390"/>
-<text x="1238.3090909090909" y="237" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">163.2</text>
-<text x="928" y="277" font-size="17" fill="#e6edf3" font-weight="400" text-anchor="end">Qwen3-0.6B</text>
-<rect x="942" y="255" width="219.995455" height="17" rx="2" fill="#7d8794" data-value="124.1" data-limit="220" data-plot-width="390"/>
-<text x="1168.9954545454545" y="269" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">124.1</text>
-<rect x="942" y="278" width="249.245455" height="17" rx="2" fill="#19b6a2" data-value="140.6" data-limit="220" data-plot-width="390"/>
-<text x="1198.2454545454545" y="292" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">140.6</text>
-<text x="928" y="332" font-size="17" fill="#e6edf3" font-weight="400" text-anchor="end">Qwen3.5-0.8B</text>
-<rect x="942" y="310" width="180.818182" height="17" rx="2" fill="#7d8794" data-value="102.0" data-limit="220" data-plot-width="390"/>
-<text x="1129.8181818181818" y="324" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">102.0</text>
-<rect x="942" y="333" width="208.650000" height="17" rx="2" fill="#19b6a2" data-value="117.7" data-limit="220" data-plot-width="390"/>
-<text x="1157.65" y="347" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">117.7</text>
-<text x="928" y="387" font-size="17" fill="#e6edf3" font-weight="400" text-anchor="end">LFM3-1.7B</text>
-<rect x="942" y="365" width="83.672727" height="17" rx="2" fill="#7d8794" data-value="47.2" data-limit="220" data-plot-width="390"/>
-<text x="1032.6727272727273" y="379" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">47.2</text>
-<rect x="942" y="388" width="99.981818" height="17" rx="2" fill="#19b6a2" data-value="56.4" data-limit="220" data-plot-width="390"/>
-<text x="1048.9818181818182" y="402" font-size="16" fill="#e6edf3" font-weight="400" text-anchor="start">56.4</text>
-<text x="30" y="461" font-size="16" fill="#a3adba" font-weight="400" text-anchor="start">Three interleaved rounds. Five measured BF16 baselines; Gemma fit and host-RAM notes are in the report.</text>
+<text x="30" y="40" font-size="28" fill="#e6edf3" font-weight="700" text-anchor="start">RTX 3050 Laptop · BF16 vs AmaFloat</text>
+<text x="30" y="69" font-size="19" fill="#a3adba" font-weight="400" text-anchor="start">4 GB · batch 1 · greedy · 400 tokens · gray: BF16 · teal: AmaFloat --hz</text>
+<text x="28" y="120" font-size="22" fill="#e6edf3" font-weight="700" text-anchor="start">Total GPU memory · MiB · lower is better</text>
+<line x1="230.0" y1="144" x2="230.0" y2="468" stroke="#27303b"/>
+<text x="230.0" y="497" font-size="17" fill="#a3adba" font-weight="400" text-anchor="middle">0</text>
+<line x1="327.5" y1="144" x2="327.5" y2="468" stroke="#27303b"/>
+<text x="327.5" y="497" font-size="17" fill="#a3adba" font-weight="400" text-anchor="middle">1000</text>
+<line x1="425.0" y1="144" x2="425.0" y2="468" stroke="#27303b"/>
+<text x="425.0" y="497" font-size="17" fill="#a3adba" font-weight="400" text-anchor="middle">2000</text>
+<line x1="522.5" y1="144" x2="522.5" y2="468" stroke="#27303b"/>
+<text x="522.5" y="497" font-size="17" fill="#a3adba" font-weight="400" text-anchor="middle">3000</text>
+<line x1="620.0" y1="144" x2="620.0" y2="468" stroke="#27303b"/>
+<text x="620.0" y="497" font-size="17" fill="#a3adba" font-weight="400" text-anchor="middle">4000</text>
+<text x="216" y="180" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">SmolLM2-360M</text>
+<rect x="230" y="155" width="91.065000" height="20" rx="2" fill="#7d8794" data-value="934.0" data-limit="4000" data-plot-width="390"/>
+<text x="328.065" y="171" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">934</text>
+<rect x="230" y="182" width="75.465000" height="20" rx="2" fill="#19b6a2" data-value="774.0" data-limit="4000" data-plot-width="390"/>
+<text x="312.46500000000003" y="198" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">774</text>
+<text x="216" y="244" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">Qwen2.5-0.5B</text>
+<rect x="230" y="219" width="103.545000" height="20" rx="2" fill="#7d8794" data-value="1062.0" data-limit="4000" data-plot-width="390"/>
+<text x="340.545" y="235" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">1062</text>
+<rect x="230" y="246" width="78.585000" height="20" rx="2" fill="#19b6a2" data-value="806.0" data-limit="4000" data-plot-width="390"/>
+<text x="315.58500000000004" y="262" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">806</text>
+<text x="216" y="308" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">Qwen3-0.6B</text>
+<rect x="230" y="283" width="162.825000" height="20" rx="2" fill="#7d8794" data-value="1670.0" data-limit="4000" data-plot-width="390"/>
+<text x="399.825" y="299" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">1670</text>
+<rect x="230" y="310" width="131.625000" height="20" rx="2" fill="#19b6a2" data-value="1350.0" data-limit="4000" data-plot-width="390"/>
+<text x="368.625" y="326" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">1350</text>
+<text x="216" y="372" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">Qwen3.5-0.8B</text>
+<rect x="230" y="347" width="159.705000" height="20" rx="2" fill="#7d8794" data-value="1638.0" data-limit="4000" data-plot-width="390"/>
+<text x="396.705" y="363" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">1638</text>
+<rect x="230" y="374" width="119.145000" height="20" rx="2" fill="#19b6a2" data-value="1222.0" data-limit="4000" data-plot-width="390"/>
+<text x="356.145" y="390" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">1222</text>
+<text x="216" y="436" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">LFM3-1.7B</text>
+<rect x="230" y="411" width="337.545000" height="20" rx="2" fill="#7d8794" data-value="3462.0" data-limit="4000" data-plot-width="390"/>
+<text x="574.5450000000001" y="427" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">3462</text>
+<rect x="230" y="438" width="237.705000" height="20" rx="2" fill="#19b6a2" data-value="2438.0" data-limit="4000" data-plot-width="390"/>
+<text x="474.70500000000004" y="454" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">2438</text>
+<text x="740" y="120" font-size="22" fill="#e6edf3" font-weight="700" text-anchor="start">Decode · tokens/s · higher is better</text>
+<line x1="942.0" y1="144" x2="942.0" y2="468" stroke="#27303b"/>
+<text x="942.0" y="497" font-size="17" fill="#a3adba" font-weight="400" text-anchor="middle">0</text>
+<line x1="1030.6363636363637" y1="144" x2="1030.6363636363637" y2="468" stroke="#27303b"/>
+<text x="1030.6363636363637" y="497" font-size="17" fill="#a3adba" font-weight="400" text-anchor="middle">50</text>
+<line x1="1119.2727272727273" y1="144" x2="1119.2727272727273" y2="468" stroke="#27303b"/>
+<text x="1119.2727272727273" y="497" font-size="17" fill="#a3adba" font-weight="400" text-anchor="middle">100</text>
+<line x1="1207.909090909091" y1="144" x2="1207.909090909091" y2="468" stroke="#27303b"/>
+<text x="1207.909090909091" y="497" font-size="17" fill="#a3adba" font-weight="400" text-anchor="middle">150</text>
+<line x1="1296.5454545454545" y1="144" x2="1296.5454545454545" y2="468" stroke="#27303b"/>
+<text x="1296.5454545454545" y="497" font-size="17" fill="#a3adba" font-weight="400" text-anchor="middle">200</text>
+<text x="928" y="180" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">SmolLM2-360M</text>
+<rect x="942" y="155" width="343.731818" height="20" rx="2" fill="#7d8794" data-value="193.9" data-limit="220" data-plot-width="390"/>
+<text x="1292.7318181818182" y="171" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">193.9</text>
+<rect x="942" y="182" width="342.490909" height="20" rx="2" fill="#19b6a2" data-value="193.2" data-limit="220" data-plot-width="390"/>
+<text x="1291.490909090909" y="198" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">193.2</text>
+<text x="928" y="244" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">Qwen2.5-0.5B</text>
+<rect x="942" y="219" width="271.050000" height="20" rx="2" fill="#7d8794" data-value="152.9" data-limit="220" data-plot-width="390"/>
+<text x="1220.05" y="235" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">152.9</text>
+<rect x="942" y="246" width="289.309091" height="20" rx="2" fill="#19b6a2" data-value="163.2" data-limit="220" data-plot-width="390"/>
+<text x="1238.3090909090909" y="262" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">163.2</text>
+<text x="928" y="308" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">Qwen3-0.6B</text>
+<rect x="942" y="283" width="219.995455" height="20" rx="2" fill="#7d8794" data-value="124.1" data-limit="220" data-plot-width="390"/>
+<text x="1168.9954545454545" y="299" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">124.1</text>
+<rect x="942" y="310" width="249.245455" height="20" rx="2" fill="#19b6a2" data-value="140.6" data-limit="220" data-plot-width="390"/>
+<text x="1198.2454545454545" y="326" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">140.6</text>
+<text x="928" y="372" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">Qwen3.5-0.8B</text>
+<rect x="942" y="347" width="180.818182" height="20" rx="2" fill="#7d8794" data-value="102.0" data-limit="220" data-plot-width="390"/>
+<text x="1129.8181818181818" y="363" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">102.0</text>
+<rect x="942" y="374" width="208.650000" height="20" rx="2" fill="#19b6a2" data-value="117.7" data-limit="220" data-plot-width="390"/>
+<text x="1157.65" y="390" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">117.7</text>
+<text x="928" y="436" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">LFM3-1.7B</text>
+<rect x="942" y="411" width="83.672727" height="20" rx="2" fill="#7d8794" data-value="47.2" data-limit="220" data-plot-width="390"/>
+<text x="1032.6727272727273" y="427" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">47.2</text>
+<rect x="942" y="438" width="99.981818" height="20" rx="2" fill="#19b6a2" data-value="56.4" data-limit="220" data-plot-width="390"/>
+<text x="1048.9818181818182" y="454" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">56.4</text>
+<text x="30" y="528" font-size="18" fill="#a3adba" font-weight="400" text-anchor="start">Three interleaved rounds. Five measured BF16 baselines; Gemma fit and host-RAM notes are in the report.</text>
 </g></svg>
