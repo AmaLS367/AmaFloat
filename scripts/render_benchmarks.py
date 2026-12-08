@@ -7,6 +7,7 @@ Tables are the source of truth. This script does not run benchmarks.
 from pathlib import Path
 from html import escape
 import re
+import json
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,9 +16,8 @@ ASSETS = ROOT / 'docs/assets'
 BF, HZ = '#7d8794', '#19b6a2'
 
 def table(text, header):
-    body = text.split(header+'\n',1)[1].split('\n\n',1)[0]
-    return [[c.strip().replace('**','') for c in line.strip('|').split('|')]
-            for line in body.splitlines()[1:] if line.startswith('|')]
+    return json.loads(text)[header]
+
 
 def number(value):
     return float(re.search(r'\d+(?:\.\d+)?',value).group())
@@ -58,7 +58,7 @@ class Chart:
         (ASSETS/name).write_text(content)
 
 def render():
-    text=SOURCE.read_text()
+    text=re.search(r"<!-- benchmark-chart-data\n(.*?)\n-->", SOURCE.read_text(), re.S).group(1)
     memory=table(text,'| Model | BF16 · MiB | `--hz` · MiB | Saved · MiB |')
     speed=table(text,'| Model | BF16 · tok/s | `--hz` · tok/s | Change |')
     def paired(rows,decimals):
