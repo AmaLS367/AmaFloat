@@ -551,9 +551,13 @@ __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
 // W = S state f32 [nh][128][128]; p0 = conv ring [conv_dim][4] (slot = pos % 4);
 // p1 = conv weight [conv_dim][4]; p2 = -exp(A_log); p3 = dt_bias; p4 = pos; i0 = nh.
 // ---------------------------------------------------------------------------
+__device__ __forceinline__ float ring_at(float4 v, int i) { return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w; }
+
+// st: this channel's 4 slots (16-byte aligned), one vector load.
 __device__ __forceinline__ float conv_ring(float x, float* st, const float* w, int pos, bool write) {
-    float o = w[0] * __ldcg(st + ((pos + 1) & 3)) + w[1] * __ldcg(st + ((pos + 2) & 3)) +
-              w[2] * __ldcg(st + ((pos + 3) & 3)) + w[3] * x;
+    const float4 r = __ldcg(reinterpret_cast<const float4*>(st));
+    float o = w[0] * ring_at(r, (pos + 1) & 3) + w[1] * ring_at(r, (pos + 2) & 3) +
+              w[2] * ring_at(r, (pos + 3) & 3) + w[3] * x;
     if (write) st[pos & 3] = x;
     return bfr(silu(bfr(o)));
 }

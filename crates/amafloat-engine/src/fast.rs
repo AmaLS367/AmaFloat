@@ -331,11 +331,11 @@ impl FastModel {
                         n,
                     ));
                 }
-                let l = amafloat_core::hgemv::encode_u8(&raw, dt, n, k_dim, HZ_ROWS, slices, 0)?;
+                let (l, go) = amafloat_core::hgemv::encode_u8_with_offsets(&raw, dt, n, k_dim, HZ_ROWS, slices, 0, if rows { HZ_EVERY } else { 0 })?;
                 let st = stream.clone_htod(&l.stream)?;
                 let off = stream.clone_htod(&l.slice_off)?;
                 let lut = stream.clone_htod(&l.lut)?;
-                let goff = if rows { Some(stream.clone_htod(&amafloat_core::hgemv::group_offsets_u8(&raw, &l, HZ_EVERY)?)?) } else { None };
+                let goff = if rows { Some(stream.clone_htod(&go)?) } else { None };
                 let bytes = l.bytes() + scales.len() * 4 + goff.as_ref().map_or(0, |g| g.len() * 2);
                 return Ok((
                     Mat::Hz8(Hz8Mat { stream: st, off, lut, val_lut: val_lut_d, scale: scale_d, goff, slices: slices as i32, lb: l.lb, bytes }),
@@ -352,9 +352,9 @@ impl FastModel {
             }
             let g_cnt = n / HZ_ROWS;
             let slices = (nw * ((g_cnt as f64 / (nw * gps) as f64).round() as usize).max(1)).min(g_cnt);
-            let l = amafloat_core::hgemv::encode(&v, n, k_dim, HZ_ROWS, slices, HZ_LB)?;
+            let (l, go) = amafloat_core::hgemv::encode_with_offsets(&v, n, k_dim, HZ_ROWS, slices, HZ_LB, if rows { HZ_EVERY } else { 0 })?;
             let (st, off, lo, lut) = (stream.clone_htod(&l.stream)?, stream.clone_htod(&l.slice_off)?, stream.clone_htod(&l.lo)?, stream.clone_htod(&l.lut)?);
-            let goff = if rows { Some(stream.clone_htod(&amafloat_core::hgemv::group_offsets(&v, &l, HZ_EVERY)?)?) } else { None };
+            let goff = if rows { Some(stream.clone_htod(&go)?) } else { None };
             let desc = [st.device_ptr(&stream).0, off.device_ptr(&stream).0, lo.device_ptr(&stream).0, lut.device_ptr(&stream).0,
                         slices as u64 | (n as u64) << 32, goff.as_ref().map_or(0, |g| g.device_ptr(&stream).0)];
             let bytes = l.bytes() + goff.as_ref().map_or(0, |g| g.len() * 2);

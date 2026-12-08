@@ -28,6 +28,11 @@ impl BitWriter {
         }
     }
 
+    /// Bits written so far.
+    pub fn bits(&self) -> usize {
+        self.words.len() * 32 + self.n as usize
+    }
+
     /// Flush, zero-padding the last word.
     pub fn finish(mut self) -> Vec<u32> {
         if self.n > 0 {
