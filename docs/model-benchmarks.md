@@ -1,4 +1,6 @@
-# Model benchmarks
+<a id="model-benchmarks"></a>
+
+# 📊 Model benchmarks
 
 **Smaller files. Lower VRAM use. Hardware-dependent decode speed.**
 
@@ -7,14 +9,18 @@ Benchmarks of the standalone `amafloat-run` megakernel, comparing original BF16 
 > [!IMPORTANT]
 > These are results for the tested models, hardware and settings below—not a universal speedup claim. File compression, GPU memory savings and decode speed are separate measurements.
 
-## At a glance
+<a id="at-a-glance"></a>
+
+## ✨ At a glance
 
 - **Disk:** `.amaf` files are about **33% smaller** than the original BF16 `.safetensors` checkpoints. Decoding was verified byte for byte.
 - **RTX 3050 Laptop · 4 GB:** compressed inference saves **160–1024 MiB** of total VRAM on models with a working BF16 baseline. Decode speed changes range from **−0.4% to +19.5%**.
 - **Gemma-4-E2B-it · 4 GB:** runs at **40.8 tok/s** with **3174 MiB** total VRAM; BF16 does not fit. Its **4.7 GB per-layer embedding table stays in host RAM** in both modes.
 - **Tesla T4 · 16 GB:** the tested **7–9B models fit with AmaFloat**, while their BF16 runs do not. This is a capacity benefit: small-model comparisons on the T4 show `--hz` is about **10% slower** than BF16.
 
-## On this page
+<a id="on-this-page"></a>
+
+## 🧭 On this page
 
 - [Choose a mode](#choose-a-mode)
 - [RTX 3050 Laptop: memory and speed](#rtx-3050-laptop-memory-and-speed)
@@ -25,7 +31,9 @@ Benchmarks of the standalone `amafloat-run` megakernel, comparing original BF16 
 - [Methodology](#methodology)
 - [Reproduce](#reproduce)
 
-## Choose a mode
+<a id="choose-a-mode"></a>
+
+## ⚙️ Choose a mode
 
 | Mode | On disk | Weights in VRAM | Main benefit |
 | :--- | :--- | :--- | :--- |
@@ -35,9 +43,13 @@ Benchmarks of the standalone `amafloat-run` megakernel, comparing original BF16 
 
 Use `--weights model.amaf` for AmaFloat → BF16. Add `--hz` for compressed inference.
 
-## RTX 3050 Laptop: memory and speed
+<a id="rtx-3050-laptop-memory-and-speed"></a>
 
-### How much VRAM does it use?
+## 💻 RTX 3050 Laptop: memory and speed
+
+<a id="how-much-vram-does-it-use"></a>
+
+### 🧠 How much VRAM does it use?
 
 Total VRAM includes weights, KV cache, activations and the CUDA context—not just compressed matrices. On the five models with a BF16 baseline, GEMV weight memory drops by about 24–31%.
 
@@ -52,7 +64,9 @@ Total VRAM includes weights, KV cache, activations and the CUDA context—not ju
 
 **Gemma caveat:** the per-layer embedding table is in pinned host memory. This is not a fully GPU-resident model; see the detailed breakdown below.
 
-### How fast does it decode?
+<a id="how-fast-does-it-decode"></a>
+
+### ⚡ How fast does it decode?
 
 Mean decode throughput; all comparisons here are on the RTX 3050 Laptop. Ranges are available in the full measurements.
 
@@ -71,7 +85,7 @@ Loading `--hz` is about 0.4–1.3 s slower here because the matrices are re-enco
 
 <a id="tesla-t4-fitting-79b-models"></a>
 
-## Tesla T4: fitting 7–9B models
+## 🖥️ Tesla T4: fitting 7–9B models
 
 **The benefit here is fitting the model, not a measured speedup over BF16.** None of the three BF16 runs below fits the tested T4 configuration.
 
@@ -84,7 +98,9 @@ Loading `--hz` is about 0.4–1.3 s slower here because the matrices are re-enco
 > [!NOTE]
 > Qwen2.5-7B and Qwen3-8B were measured over three runs. **Qwen3.5-9B has one run**, so its speed result has no measured run-to-run range.
 
-### Trade-off: small models on T4
+<a id="trade-off-small-models-on-t4"></a>
+
+### ⚖️ Trade-off: small models on T4
 
 | Model | BF16 · tok/s | `--hz` · tok/s |
 | :--- | ---: | ---: |
@@ -95,7 +111,9 @@ On these T4 comparisons, `--hz` is about 10% slower. The T4 has little compute p
 
 Load time on the T4 VM is **130–150 s**, including re-encoding on two CPU cores. Peak host RAM is **7–8 GB**: tensors are read from mapped `.safetensors` or decoded one at a time from `.amaf`, allowing models larger than host RAM to load.
 
-## File sizes
+<a id="file-sizes"></a>
+
+## 📦 File sizes
 
 The percentage is **space remaining**, not space saved: 67% of the original size means about 33% saved. MB/GB are disk units; GPU memory elsewhere is in MiB.
 
@@ -120,7 +138,9 @@ The Gemma 4 file includes the vision and audio towers; the megakernel loads only
 | Qwen3-8B | 16.382 | 11.088 | 67.7% |
 | Qwen3.5-9B | 19.306 | 12.938 | 67.0% |
 
-## Quality and verification
+<a id="quality-and-verification"></a>
+
+## 🔍 Quality and verification
 
 **Lossless file storage and inference equivalence are different checks.** The evidence depends on which baseline fits.
 
@@ -144,7 +164,9 @@ The full reported WikiText sample gives **69.94 PPL** for `--hz`. This is a diff
 - `--hz` loaded from `.amaf` gives the same logits as `--hz` loaded from the original `.safetensors`. **This compares two inputs to the compressed path, not compressed inference against a BF16 run.**
 - Qwen3.5-9B uses grouped DeltaNet heads: 32 value heads on 16 key heads. The same kernel path was checked on **Qwen3.5-4B**, which fits in BF16 and has the same grouping, against `transformers` on T4: matching top-5 next tokens, logits within **0.16** (BF16 rounding at logit ≈18), and PPL **5.6205 vs 5.6339** over 1023 WikiText tokens.
 
-## Full measurements
+<a id="full-measurements"></a>
+
+## 📋 Full measurements
 
 Expand a model for load time, weight memory, throughput ranges and quality metrics. All original measurements are retained below; **— means no value was reported**, not zero.
 
@@ -281,7 +303,9 @@ BF16 GEMV sizes marked **~** are computed from tensor shapes; the BF16 run stops
 
 </details>
 
-## Methodology
+<a id="methodology"></a>
+
+## 🧪 Methodology
 
 ### RTX 3050 Laptop
 
@@ -299,7 +323,9 @@ BF16 GEMV sizes marked **~** are computed from tensor shapes; the BF16 run stops
 - Qwen3.5-9B: one run.
 - File and logits checks are described in [Quality and verification](#quality-and-verification).
 
-## Reproduce
+<a id="reproduce"></a>
+
+## 🔁 Reproduce
 
 The commands below reproduce the three execution modes for Qwen3-0.6B. They are an example, not a script that reproduces every table automatically.
 
