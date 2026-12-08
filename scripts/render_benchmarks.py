@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate compact benchmark SVGs from docs/benchmark-details.md.
+"""Generate compact benchmark SVGs from docs/model-benchmarks.md.
 
 Python 3 standard library only. Run: python3 scripts/render_benchmarks.py
 Tables are the source of truth. This script does not run benchmarks.
@@ -10,7 +10,7 @@ import re
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / 'docs/benchmark-details.md'
+SOURCE = ROOT / 'docs/model-benchmarks.md'
 ASSETS = ROOT / 'docs/assets'
 BF, HZ = '#7d8794', '#19b6a2'
 
@@ -82,7 +82,7 @@ def render():
     c.panel(28,'Smaller checkpoints · % of original',diskrows(disk),140,[0,25,50,75,100],step=64)
     c.panel(740,'Larger checkpoints · % of original',diskrows(large,True),140,[0,25,50,75,100],step=64)
     c.save('checkpoint-sizes.svg')
-    print('Rendered 3 compact SVG charts from benchmark-details.md.')
+    print('Rendered 3 compact SVG charts from model-benchmarks.md.')
 
 if __name__=='__main__':
     render()
