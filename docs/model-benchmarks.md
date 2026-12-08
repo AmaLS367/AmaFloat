@@ -175,94 +175,206 @@ Expand a model for load time, weight memory, throughput ranges and quality metri
 <details>
 <summary><strong>SmolLM2-360M</strong> — all three modes</summary>
 
-| Metric | Original BF16 | AmaFloat → BF16 | AmaFloat `--hz` |
-| :--- | ---: | ---: | ---: |
-| Load time | 0.64 s | 0.67 s | 1.03 s |
-| Total VRAM | 934 MiB | 934 MiB | **774 MiB** |
-| GEMV weights | 690 MiB | 690 MiB | 525 MiB |
-| Decode · tok/s (min–max) | 193.9 (193.6–194.6) | 194.1 (193.7–194.8) | 193.2 (187.3–196.2) |
-| Decode change vs BF16 | — | +0.1 % | −0.4 % |
-| WikiText-2 PPL | 9.2723 | — | 9.2723 |
-| Logits vs BF16 | — | identical | identical |
+> **Original BF16**
+>
+> 🧠 Total VRAM: **934 MiB** · ⚡ Decode: **193.9 tok/s**
+>
+> Load: 0.64 s · GEMV weights: 690 MiB
+>
+> Decode range: 193.6–194.6 tok/s
+>
+> WikiText-2 PPL: 9.2723 · Logits vs BF16: —
+
+> **AmaFloat → BF16**
+>
+> 🧠 Total VRAM: **934 MiB** · ⚡ Decode: **194.1 tok/s** (+0.1 % vs BF16)
+>
+> Load: 0.67 s · GEMV weights: 690 MiB
+>
+> Decode range: 193.7–194.8 tok/s
+>
+> WikiText-2 PPL: — · Logits vs BF16: identical
+
+> **AmaFloat `--hz`**
+>
+> 🧠 Total VRAM: **774 MiB** · ⚡ Decode: **193.2 tok/s** (−0.4 % vs BF16)
+>
+> Load: 1.03 s · GEMV weights: 525 MiB
+>
+> Decode range: 187.3–196.2 tok/s
+>
+> WikiText-2 PPL: 9.2723 · Logits vs BF16: identical
+
 
 </details>
 
 <details>
 <summary><strong>Qwen2.5-0.5B</strong> — all three modes</summary>
 
-| Metric | Original BF16 | AmaFloat → BF16 | AmaFloat `--hz` |
-| :--- | ---: | ---: | ---: |
-| Load time | 0.88 s | 0.85 s | 1.28 s |
-| Total VRAM | 1062 MiB | 1062 MiB | **806 MiB** |
-| GEMV weights | 942 MiB | 942 MiB | 664 MiB |
-| Decode · tok/s (min–max) | 152.9 (152.9–152.9) | 152.5 (152.4–152.6) | **163.2** (161.5–164.5) |
-| Decode change vs BF16 | — | −0.3 % | +6.7 % |
-| WikiText-2 PPL | 8.2040 | — | 8.2040 |
-| Logits vs BF16 | — | identical | identical |
+> **Original BF16**
+>
+> 🧠 Total VRAM: **1062 MiB** · ⚡ Decode: **152.9 tok/s**
+>
+> Load: 0.88 s · GEMV weights: 942 MiB
+>
+> Decode range: 152.9–152.9 tok/s
+>
+> WikiText-2 PPL: 8.2040 · Logits vs BF16: —
+
+> **AmaFloat → BF16**
+>
+> 🧠 Total VRAM: **1062 MiB** · ⚡ Decode: **152.5 tok/s** (−0.3 % vs BF16)
+>
+> Load: 0.85 s · GEMV weights: 942 MiB
+>
+> Decode range: 152.4–152.6 tok/s
+>
+> WikiText-2 PPL: — · Logits vs BF16: identical
+
+> **AmaFloat `--hz`**
+>
+> 🧠 Total VRAM: **806 MiB** · ⚡ Decode: **163.2 tok/s** (+6.7 % vs BF16)
+>
+> Load: 1.28 s · GEMV weights: 664 MiB
+>
+> Decode range: 161.5–164.5 tok/s
+>
+> WikiText-2 PPL: 8.2040 · Logits vs BF16: identical
+
 
 </details>
 
 <details>
 <summary><strong>Qwen3-0.6B</strong> — all three modes</summary>
 
-| Metric | Original BF16 | AmaFloat → BF16 | AmaFloat `--hz` |
-| :--- | ---: | ---: | ---: |
-| Load time | 0.98 s | 1.08 s | 1.60 s |
-| Total VRAM | 1670 MiB | 1670 MiB | **1350 MiB** |
-| GEMV weights | 1137 MiB | 1137 MiB | 802 MiB |
-| Decode · tok/s (min–max) | 124.1 (124.1–124.2) | 123.8 (123.5–124.3) | **140.6** (140.0–141.1) |
-| Decode change vs BF16 | — | −0.2 % | +13.3 % |
-| WikiText-2 PPL | 12.2372 | — | 12.2372 |
-| Logits vs BF16 | — | identical | identical |
+> **Original BF16**
+>
+> 🧠 Total VRAM: **1670 MiB** · ⚡ Decode: **124.1 tok/s**
+>
+> Load: 0.98 s · GEMV weights: 1137 MiB
+>
+> Decode range: 124.1–124.2 tok/s
+>
+> WikiText-2 PPL: 12.2372 · Logits vs BF16: —
+
+> **AmaFloat → BF16**
+>
+> 🧠 Total VRAM: **1670 MiB** · ⚡ Decode: **123.8 tok/s** (−0.2 % vs BF16)
+>
+> Load: 1.08 s · GEMV weights: 1137 MiB
+>
+> Decode range: 123.5–124.3 tok/s
+>
+> WikiText-2 PPL: — · Logits vs BF16: identical
+
+> **AmaFloat `--hz`**
+>
+> 🧠 Total VRAM: **1350 MiB** · ⚡ Decode: **140.6 tok/s** (+13.3 % vs BF16)
+>
+> Load: 1.60 s · GEMV weights: 802 MiB
+>
+> Decode range: 140.0–141.1 tok/s
+>
+> WikiText-2 PPL: 12.2372 · Logits vs BF16: identical
+
 
 </details>
 
 <details>
 <summary><strong>Qwen3.5-0.8B</strong> — all three modes</summary>
 
-| Metric | Original BF16 | AmaFloat → BF16 | AmaFloat `--hz` |
-| :--- | ---: | ---: | ---: |
-| Load time | 1.30 s | 1.38 s | 1.94 s |
-| Total VRAM | 1638 MiB | 1638 MiB | **1222 MiB** |
-| GEMV weights | 1434 MiB | 1434 MiB | 1006 MiB |
-| Decode · tok/s (min–max) | 102.0 (102.0–102.1) | 102.0 (101.9–102.0) | **117.7** (117.3–118.2) |
-| Decode change vs BF16 | — | 0.0 % | +15.4 % |
-| WikiText-2 PPL | 10.7724 | — | 10.7724 |
-| Logits vs BF16 | — | identical | identical |
+> **Original BF16**
+>
+> 🧠 Total VRAM: **1638 MiB** · ⚡ Decode: **102.0 tok/s**
+>
+> Load: 1.30 s · GEMV weights: 1434 MiB
+>
+> Decode range: 102.0–102.1 tok/s
+>
+> WikiText-2 PPL: 10.7724 · Logits vs BF16: —
+
+> **AmaFloat → BF16**
+>
+> 🧠 Total VRAM: **1638 MiB** · ⚡ Decode: **102.0 tok/s** (0.0 % vs BF16)
+>
+> Load: 1.38 s · GEMV weights: 1434 MiB
+>
+> Decode range: 101.9–102.0 tok/s
+>
+> WikiText-2 PPL: — · Logits vs BF16: identical
+
+> **AmaFloat `--hz`**
+>
+> 🧠 Total VRAM: **1222 MiB** · ⚡ Decode: **117.7 tok/s** (+15.4 % vs BF16)
+>
+> Load: 1.94 s · GEMV weights: 1006 MiB
+>
+> Decode range: 117.3–118.2 tok/s
+>
+> WikiText-2 PPL: 10.7724 · Logits vs BF16: identical
+
 
 </details>
 
 <details>
 <summary><strong>LFM3-1.7B</strong> — all three modes</summary>
 
-| Metric | Original BF16 | AmaFloat → BF16 | AmaFloat `--hz` |
-| :--- | ---: | ---: | ---: |
-| Load time | 4.38 s | 3.95 s | 5.23 s |
-| Total VRAM | 3462 MiB | 3462 MiB | **2438 MiB** |
-| GEMV weights | 3297 MiB | 3297 MiB | 2273 MiB |
-| Decode · tok/s (min–max) | 47.2 (47.2–47.2) | 47.2 (47.2–47.2) | **56.4** (56.2–56.6) |
-| Decode change vs BF16 | — | 0.0 % | +19.5 % |
-| WikiText-2 PPL | 9.6433 | — | 9.6433 |
-| Logits vs BF16 | — | identical | identical |
+> **Original BF16**
+>
+> 🧠 Total VRAM: **3462 MiB** · ⚡ Decode: **47.2 tok/s**
+>
+> Load: 4.38 s · GEMV weights: 3297 MiB
+>
+> Decode range: 47.2–47.2 tok/s
+>
+> WikiText-2 PPL: 9.6433 · Logits vs BF16: —
+
+> **AmaFloat → BF16**
+>
+> 🧠 Total VRAM: **3462 MiB** · ⚡ Decode: **47.2 tok/s** (0.0 % vs BF16)
+>
+> Load: 3.95 s · GEMV weights: 3297 MiB
+>
+> Decode range: 47.2–47.2 tok/s
+>
+> WikiText-2 PPL: — · Logits vs BF16: identical
+
+> **AmaFloat `--hz`**
+>
+> 🧠 Total VRAM: **2438 MiB** · ⚡ Decode: **56.4 tok/s** (+19.5 % vs BF16)
+>
+> Load: 5.23 s · GEMV weights: 2273 MiB
+>
+> Decode range: 56.2–56.6 tok/s
+>
+> WikiText-2 PPL: 9.6433 · Logits vs BF16: identical
+
 
 </details>
 
 <details>
-<summary><strong>Gemma-4-E2B-it</strong> — all three modes</summary>
+<summary><strong>Gemma-4-E2B-it</strong> — compressed inference; BF16 does not fit</summary>
 
-| Metric | Original BF16 | AmaFloat → BF16 | AmaFloat `--hz` |
-| :--- | ---: | ---: | ---: |
-| Load time | — | — | 10.95 s |
-| Total VRAM | does not fit | does not fit | **3174 MiB** |
-| GEMV weights | 4384 MiB | 4384 MiB | 2959 MiB |
-| Decode · tok/s (min–max) | — | — | **40.8** (40.6–41.1) |
-| Decode change vs BF16 | — | — | — |
-| WikiText-2 PPL | — | — | 69.94 |
-| Logits vs BF16 | — | — | see below |
+> **Original BF16 / AmaFloat → BF16**
+>
+> Does not fit in 4 GB. BF16 GEMV weights alone require **4384 MiB**.
+
+> **AmaFloat `--hz`**
+>
+> 🧠 Total VRAM: **3174 MiB** · ⚡ Decode: **40.8 tok/s**
+>
+> Load: 10.95 s · GEMV weights: 2959 MiB
+>
+> Decode range: 40.6–41.1 tok/s
+>
+> WikiText-2 PPL: 69.94 · Logits vs BF16: see below
+
+See [Quality and verification](#quality-and-verification) for the independent Gemma check; no same-GPU BF16 inference comparison was available.
+
 
 </details>
 
-“GEMV weights” counts matrices streamed per token (layers plus embedding / `lm_head`). Total VRAM adds KV cache (4096 tokens for Llama-like models), activations and the CUDA context. For Gemma's “see below” logits entry, use the quality discussion above.
+“GEMV weights” counts matrices streamed per token (layers plus embedding / `lm_head`). Total VRAM adds KV cache (4096 tokens for Llama-like models), activations and the CUDA context. For Gemma's logits check, use the quality discussion above.
 
 ### Gemma-4-E2B-it · memory breakdown
 
@@ -271,14 +383,30 @@ Expand a model for load time, weight memory, throughput ranges and quality metri
 
 "E2B" counts the *effective* parameters (about 2 B per token). The text decoder holds about 4.7 B:
 
-| Part | Parameters | BF16 | With AmaFloat `--hz` |
-| :--- | ---: | ---: | ---: |
-| 35 decoder layers | ~1.9 B | 3590 MiB | |
-| Embedding (262144 × 1536, tied `lm_head`) | ~0.4 B | 768 MiB | |
-| Per-layer input projection | ~14 M | 26 MiB | |
-| **GEMV weights read every token (VRAM)** | | **4384 MiB** | **2959 MiB** |
-| Per-layer embedding table (one row per token) | ~2.35 B | 4.7 GB, pinned host memory | same |
-| **Total VRAM** | | **does not fit in 4 GB** (out of memory) | **3174 MiB** (≈ 600 MiB free) |
+> **35 decoder layers**
+>
+> Parameters: ~1.9 B · BF16: 3590 MiB
+
+> **Embedding (262144 × 1536, tied `lm_head`)**
+>
+> Parameters: ~0.4 B · BF16: 768 MiB
+
+> **Per-layer input projection**
+>
+> Parameters: ~14 M · BF16: 26 MiB
+
+> **GEMV weights read every token (VRAM)**
+>
+> BF16: 4384 MiB · With AmaFloat `--hz`: 2959 MiB
+
+> **Per-layer embedding table (one row per token)**
+>
+> Parameters: ~2.35 B · BF16: 4.7 GB, pinned host memory · With AmaFloat `--hz`: same
+
+> **Total VRAM**
+>
+> BF16: does not fit in 4 GB (out of memory) · With AmaFloat `--hz`: 3174 MiB (≈ 600 MiB free)
+
 
 The per-layer embedding table is read one 17.5 KB row per token, so it stays in host memory in both cases. Even without it, BF16 exceeds the 4 GB card before any KV cache or activations. AmaFloat stores the same weights losslessly in 67 % of the space, so the model fits with room to spare and decodes at 40.8 tok/s.
 
@@ -289,15 +417,54 @@ The per-layer embedding table is read one 17.5 KB row per token, so it stays in 
 <details>
 <summary><strong>7–9B models</strong> — weight memory, throughput ranges and perplexity</summary>
 
-| Metric | Qwen2.5-7B-Instruct | Qwen3-8B | Qwen3.5-9B |
-| :--- | ---: | ---: | ---: |
-| BF16 GEMV weights · MiB | 14525 | ~15620 | ~17400 |
-| BF16 run | Does not fit | Out of memory | Out of memory |
-| `--hz` GEMV weights · MiB | 9990 | 10834 | 11681 |
-| `--hz` total VRAM · MiB | 10344 | 11528 | 12104 |
-| `--hz` decode · tok/s | 16.7 (16.5–16.9) | 15.4 (15.35–15.36) | 15.2 |
-| Runs | 3 | 3 | 1 |
-| `--hz` PPL | 5.5902 | 5.8158 | 5.4372 |
+> **Qwen2.5-7B-Instruct**
+>
+> BF16 GEMV weights · MiB: **14525**
+>
+> BF16 run: **Does not fit**
+>
+> `--hz` GEMV weights · MiB: **9990**
+>
+> `--hz` total VRAM · MiB: **10344**
+>
+> `--hz` decode · tok/s: **16.7 (16.5–16.9)**
+>
+> Runs: **3**
+>
+> `--hz` PPL: **5.5902**
+
+> **Qwen3-8B**
+>
+> BF16 GEMV weights · MiB: **~15620**
+>
+> BF16 run: **Out of memory**
+>
+> `--hz` GEMV weights · MiB: **10834**
+>
+> `--hz` total VRAM · MiB: **11528**
+>
+> `--hz` decode · tok/s: **15.4 (15.35–15.36)**
+>
+> Runs: **3**
+>
+> `--hz` PPL: **5.8158**
+
+> **Qwen3.5-9B**
+>
+> BF16 GEMV weights · MiB: **~17400**
+>
+> BF16 run: **Out of memory**
+>
+> `--hz` GEMV weights · MiB: **11681**
+>
+> `--hz` total VRAM · MiB: **12104**
+>
+> `--hz` decode · tok/s: **15.2**
+>
+> Runs: **1**
+>
+> `--hz` PPL: **5.4372**
+
 
 BF16 GEMV sizes marked **~** are computed from tensor shapes; the BF16 run stops before printing them. Throughput means and ranges are reproduced as reported; the original rounded mean for Qwen3-8B is 15.4, with a reported range of 15.35–15.36.
 
