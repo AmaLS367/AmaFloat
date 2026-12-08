@@ -50,8 +50,7 @@ class Chart:
                 w=value/limit*width
                 self.rect(left,yy+j*27,w,20,color,data_value=value,data_limit=limit,data_plot_width=width)
                 self.text(left+w+7,yy+j*27+16,label,18)
-    def save(self,name,footer,height):
-        self.text(30,height-22,footer,18,color='#a3adba')
+    def save(self,name):
         self.parts+=['</g></svg>']
         content='\n'.join(self.parts)+'\n'
         ET.fromstring(content)
@@ -67,14 +66,14 @@ def render():
     c=Chart('RTX 3050 Laptop · BF16 vs AmaFloat','4 GB · batch 1 · greedy · 400 tokens · gray: BF16 · teal: AmaFloat --hz',550)
     c.panel(28,'Total GPU memory · MiB · lower is better',paired(memory,0),4000,[0,1000,2000,3000,4000])
     c.panel(740,'Decode · tokens/s · higher is better',paired(speed,1),220,[0,50,100,150,200])
-    c.save('rtx-3050-benchmarks.svg','Three interleaved rounds. Five measured BF16 baselines; Gemma fit and host-RAM notes are in the report.',550)
+    c.save('rtx-3050-benchmarks.svg')
     t4=table(text,'| Model | BF16 | `--hz` · total MiB | `--hz` · tok/s |')
     def single(col):
         return [(r[0].replace('-Instruct',''),[(number(r[col]),str(number(r[col])).removesuffix('.0'),HZ)]) for r in t4]
     c=Chart('Tesla T4 · AmaFloat capacity results','15360 MiB available · BF16 runs do not fit · no BF16 speedup implied',400)
     c.panel(28,'Total GPU memory · MiB',single(2),15000,[0,5000,10000,15000],step=56)
     c.panel(740,'Decode · tokens/s',single(3),20,[0,5,10,15,20],step=56)
-    c.save('t4-benchmarks.svg','7B and 8B: three runs. 9B: one run. Small-model T4 slowdown and load-time caveats remain in the report.',400)
+    c.save('t4-benchmarks.svg')
     disk=table(text,'| Model | `.safetensors` | `.amaf` | Ratio | `verify` decode |')
     large=table(text,'| Model | `.safetensors` · GB | `.amaf` · GB | Space remaining |')
     def diskrows(rows,large=False):
@@ -82,7 +81,7 @@ def render():
     c=Chart('Checkpoint storage · about 33% smaller','Each original file = 100% · gray: original · teal: AmaFloat · labels show exact file sizes',610)
     c.panel(28,'Smaller checkpoints · % of original',diskrows(disk),140,[0,25,50,75,100],step=64)
     c.panel(740,'Larger checkpoints · % of original',diskrows(large,True),140,[0,25,50,75,100],step=64)
-    c.save('checkpoint-sizes.svg','Bars are normalized per checkpoint, not absolute sizes. AmaFloat uses 67.0–67.7% of original space. Byte-verified.',610)
+    c.save('checkpoint-sizes.svg')
     print('Rendered 3 compact SVG charts from benchmark-details.md.')
 
 if __name__=='__main__':

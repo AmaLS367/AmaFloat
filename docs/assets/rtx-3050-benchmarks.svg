@@ -76,5 +76,4 @@
 <text x="1032.6727272727273" y="427" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">47.2</text>
 <rect x="942" y="438" width="99.981818" height="20" rx="2" fill="#19b6a2" data-value="56.4" data-limit="220" data-plot-width="390"/>
 <text x="1048.9818181818182" y="454" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">56.4</text>
-<text x="30" y="528" font-size="18" fill="#a3adba" font-weight="400" text-anchor="start">Three interleaved rounds. Five measured BF16 baselines; Gemma fit and host-RAM notes are in the report.</text>
 </g></svg>

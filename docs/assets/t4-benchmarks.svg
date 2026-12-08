@@ -42,5 +42,4 @@
 <text x="928" y="292" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">Qwen3.5-9B</text>
 <rect x="942" y="267" width="296.400000" height="20" rx="2" fill="#19b6a2" data-value="15.2" data-limit="20" data-plot-width="390"/>
 <text x="1245.4" y="283" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">15.2</text>
-<text x="30" y="378" font-size="18" fill="#a3adba" font-weight="400" text-anchor="start">7B and 8B: three runs. 9B: one run. Small-model T4 slowdown and load-time caveats remain in the report.</text>
 </g></svg>

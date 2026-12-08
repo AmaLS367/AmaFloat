@@ -71,5 +71,4 @@
 <text x="1227.5714285714284" y="299" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">19.306 GB</text>
 <rect x="942" y="310" width="186.642857" height="20" rx="2" fill="#19b6a2" data-value="67.0" data-limit="140" data-plot-width="390"/>
 <text x="1135.642857142857" y="326" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">12.938 GB</text>
-<text x="30" y="588" font-size="18" fill="#a3adba" font-weight="400" text-anchor="start">Bars are normalized per checkpoint, not absolute sizes. AmaFloat uses 67.0–67.7% of original space. Byte-verified.</text>
 </g></svg>

@@ -8,6 +8,8 @@
 
 <img src="assets/rtx-3050-benchmarks.svg" alt="RTX 3050: BF16 and AmaFloat total VRAM and decode speed for five models; exact measured values on each bar" width="900">
 
+**Measurement:** three interleaved rounds per variant.
+
 **Five models with a BF16 baseline:** total VRAM drops by **160–1024 MiB**; decode changes range from **−0.4% to +19.5%**. These are hardware-specific results, not a universal speedup claim.
 
 **Gemma-4-E2B-it:** BF16 does not fit; `--hz` uses **3174 MiB** at **40.8 tok/s**. Its **4.7 GB per-layer embedding table stays in host RAM**—not a fully GPU-resident run. [Memory breakdown](benchmark-details.md#gemma-4-e2b-it--memory-breakdown)
