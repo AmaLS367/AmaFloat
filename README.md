@@ -54,6 +54,10 @@ All GPU measurements were taken on an **NVIDIA GeForce RTX 3050 Laptop GPU (4 GB
 
 ### Lossless Weight Compression (`.safetensors` → `.amaf`)
 
+<p align="center">
+  <img src="docs/readme/compression.webp" width="960" alt="BF16 .safetensors weights compressed to .amaf: Qwen3.5-0.8B 1.747 → 1.177 GB, LFM3-1.7B 3.458 → 2.325 GB, SHA-256 bit-identical roundtrip">
+</p>
+
 | Model | BF16 Size | `.amaf` Size | Ratio | Roundtrip Verification |
 | :--- | :--- | :--- | :--- | :--- |
 | **Qwen3.5-0.8B** | `1.747 GB` | `1.177 GB` | **67.4 %** | Bit-identical (SHA-256) |
@@ -70,6 +74,10 @@ Integrated as `IsqType::AmaFloat` (`--isq amaf`), compressing linear projections
 
 #### Qwen3.5-0.8B (`ISQ AmaFloat x187`, 0 skipped, CUDA Graphs active)
 
+<p align="center">
+  <img src="docs/readme/mistral-qwen.webp" width="960" alt="Qwen3.5-0.8B in mistral.rs: 512 MiB less VRAM, 420 MiB more free, 2.2–2.6x KV cache context, decode 6.8% faster">
+</p>
+
 | Metric | Pure BF16 (`--dtype bf16`) | AmaFloat (`--dtype bf16 --isq amaf`) | Delta |
 | :--- | :--- | :--- | :--- |
 | **VRAM occupancy (startup)** | `2031 MiB` | `1519 MiB` | **−512 MiB** |
@@ -80,6 +88,10 @@ Integrated as `IsqType::AmaFloat` (`--isq amaf`), compressing linear projections
 | **Prefill / TTFT (`bench`, 256 tok)** | `58.53 ms` (`4374.3 T/s`) | `76.94 ms` (`3327.2 T/s`) | +18.41 ms (temp unpack) |
 
 #### LFM3-1.7B (`3.3 GB` BF16 — 4 GB VRAM Fit Showcase)
+
+<p align="center">
+  <img src="docs/readme/mistral-lfm3.webp" width="960" alt="LFM3-1.7B on a 4 GB GPU: BF16 offloads 6 of 24 layers to CPU, AmaFloat keeps all 24 on GPU, decode 16.7x faster">
+</p>
 
 | Metric | Pure BF16 (`--dtype bf16`) | AmaFloat (`--dtype bf16 --isq amaf -n 0:24`) | Delta |
 | :--- | :--- | :--- | :--- |
@@ -98,6 +110,10 @@ Integrated as `IsqType::AmaFloat` (`--isq amaf`), compressing linear projections
 
 #### CPU (`mistral.rs --cpu --dtype bf16`, Qwen3.5-0.8B on Intel Core i5-11400H, 6C/12T)
 
+<p align="center">
+  <img src="docs/readme/cpu.webp" width="960" alt="Qwen3.5-0.8B on CPU: 46% less RAM, same decode speed">
+</p>
+
 Measured with `mistralrs bench --cpu --dtype bf16 --prompt-len 64 --gen-len 32` (`ISQ AmaFloat x187`); memory sampled via `/proc/<pid>/status` (`--prompt-len 16 --gen-len 16`). On CPU, the main benefit is **~46 % lower steady-state RAM**, while decode throughput matches BF16 and prefill is ~25 % slower due to temporary BF16 unpacking.
 
 | Metric | Pure BF16 (`--dtype bf16`) | AmaFloat (`--dtype bf16 --isq amaf`) | Delta |
@@ -110,6 +126,10 @@ Measured with `mistralrs bench --cpu --dtype bf16 --prompt-len 64 --gen-len 32` 
 <a id="megakernel"></a>
 
 ### Standalone Persistent Megakernel (`amafloat-run --hz`)
+
+<p align="center">
+  <img src="docs/readme/megakernel.webp" width="960" alt="Standalone megakernel decode: Huffman-coded weights reach ~120 tok/s, above the BF16 memory roofline">
+</p>
 
 Qwen3.5-0.8B decode, batch 1, BF16, RTX 3050 Laptop 4 GB (~172 GB/s measured peak):
 
