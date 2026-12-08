@@ -16,6 +16,8 @@ __device__ __forceinline__ bf16 f2bf(float f) {
 __device__ __forceinline__ float bfr(float f) { return bf2f(f2bf(f)); }
 __device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
+// GELU, tanh approximation (gelu_pytorch_tanh).
+__device__ __forceinline__ float gelu_t(float x) { return 0.5f * x * (1.0f + tanhf(0.7978845608f * (x + 0.044715f * x * x * x))); }
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll

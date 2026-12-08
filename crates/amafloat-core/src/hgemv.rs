@@ -1,12 +1,17 @@
 //! GPU layout for a GEMV that decodes Huffman-coded BF16 weights on the fly.
 //!
-//! The matrix `W[N][K]` (K % 256 == 0, N % R == 0) is split into `slices` of
-//! consecutive row groups of `R` rows; a warp decodes a slice. In a slice, lane
-//! `l` handles 8-value chunks `c = l + 32 u` of every row; for row `r` of the
-//! group it keeps a separate bit stream (canonical Huffman, MSB-first) of the
-//! high bytes it visits (groups ascending, then `u`, then the chunk's 8 values),
-//! so each lane decodes `R` independent streams in parallel. Low bytes stay raw
-//! in `lo`, in natural row-major order.
+//! The matrix `W[N][K]` (K % 8 == 0, K >= 256, N % R == 0) is split into `slices`
+//! of consecutive row groups of `R` rows; a warp decodes a slice. Number the
+//! 8-value chunks of row `r` of every group `g` as `j = g * K / 8 + p` (`p` = chunk
+//! in the row): lane `j % 32` owns chunk `j`, and keeps, for each row `r` of the
+//! group, a separate bit stream (canonical Huffman, MSB-first) of the high bytes
+//! of its chunks in increasing `j` (then the chunk's 8 values), so each lane
+//! decodes `R` independent streams in parallel. A warp walks a slice in 32-chunk
+//! windows from `j0 = g0 * K / 8` rounded down to a multiple of 32; a lane whose
+//! first-window chunk lies before `j0` starts its streams with 8 dummy symbols
+//! ([`dummy_sym`], decoded and dropped). With K % 256 == 0 there are none and a
+//! lane holds chunks `p = l + 32 u` of every row. Low bytes stay raw in `lo`, in
+//! natural row-major order.
 //!
 //! The `32 R` streams of a slice are stored as columns: word `i` of stream
 //! `r * 32 + l` is at `slice_off[s] + 32 R i + 32 r + l`, every stream zero-padded
@@ -206,16 +211,59 @@ pub fn slice_groups(n: usize, rows: usize, slices: usize, s: usize) -> (usize, u
     (s * g / slices, (s + 1) * g / slices)
 }
 
-/// Elements of stream `r * 32 + lane` of a slice of groups `[g0, g1)`, in order.
-fn stream_elems(k: usize, rows: usize, g0: usize, g1: usize, c: usize) -> impl Iterator<Item = usize> {
-    let (r, lane) = (c / 32, c % 32);
-    let nu = k / 256;
-    (g0..g1).flat_map(move |g| {
-        (0..nu).flat_map(move |u| {
-            let base = (g * rows + r) * k + (lane + 32 * u) * 8;
-            base..base + 8
-        })
-    })
+/// Symbol of the dummy chunks: the shortest code (lowest symbol on ties).
+pub fn dummy_sym(lengths: &[u8; 256]) -> u8 {
+    (0..256).filter(|&i| lengths[i] > 0).min_by_key(|&i| lengths[i]).unwrap_or(0) as u8
+}
+
+/// First chunk index (a multiple of 32) of a slice starting at group `g0`.
+pub fn slice_window0(k: usize, g0: usize) -> usize {
+    g0 * (k / 8) & !31
+}
+
+/// Decode work of a GEMV on `warps` warps, in 32-chunk windows: max(total / warps,
+/// longest slice). A slice walks `ceil((g1 * K / 8 - slice_window0) / 32)` windows.
+pub fn gemv_windows(n: usize, k: usize, rows: usize, slices: usize, warps: usize) -> usize {
+    let w = (0..slices).map(|s| {
+        let (g0, g1) = slice_groups(n, rows, slices, s);
+        if g0 == g1 { 0 } else { (g1 * (k / 8)).div_ceil(32) - slice_window0(k, g0) / 32 }
+    });
+    let (sum, max) = w.fold((0, 0), |(a, b), x| (a + x, b.max(x)));
+    sum.div_ceil(warps.max(1)).max(max)
+}
+
+/// Slice count for about `want` slices on `warps` warps: with K % 256 != 0, the count
+/// in `[3/4 want, want]` with the least [`gemv_windows`] (the larger on ties).
+pub fn best_slices(n: usize, k: usize, rows: usize, want: usize, warps: usize) -> usize {
+    if k % 256 == 0 {
+        return want;
+    }
+    (want * 3 / 4..=want).filter(|&s| s > 0).rev().min_by_key(|&s| gemv_windows(n, k, rows, s, warps)).unwrap_or(want)
+}
+
+/// Number of chunks `j` in `[0, x)` with `j % 32 == lane`.
+pub fn lane_chunks(x: usize, lane: usize) -> usize {
+    (x + 31 - lane) / 32
+}
+
+/// First element of every chunk of stream `r * 32 + lane` of a slice of groups `[g0, g1)`,
+/// in order; `None` for a dummy chunk (before the slice, in its first window).
+pub fn stream_chunks(k: usize, rows: usize, g0: usize, g1: usize, c: usize) -> impl Iterator<Item = Option<usize>> {
+    let (r, lane, kc) = (c / 32, c % 32, k / 8);
+    (slice_window0(k, g0) + lane..g1 * kc)
+        .step_by(32)
+        .map(move |j| (j >= g0 * kc).then(|| ((j / kc) * rows + r) * k + (j % kc) * 8))
+}
+
+/// Elements of stream `r * 32 + lane` of a slice of groups `[g0, g1)`, in order (`None`: dummy).
+fn stream_elems(k: usize, rows: usize, g0: usize, g1: usize, c: usize) -> impl Iterator<Item = Option<usize>> {
+    stream_chunks(k, rows, g0, g1, c).flat_map(|b| (0..8).map(move |e| b.map(|b| b + e)))
+}
+
+/// Chunks `p` (in the row) of row group `g` that `lane` owns, in order.
+pub fn row_chunks(k: usize, g: usize, lane: usize) -> impl Iterator<Item = usize> {
+    let kc = k / 8;
+    ((lane + 32 - g * kc % 32) % 32..kc).step_by(32)
 }
 
 /// `w`: BF16 bits, row-major `[n][k]`. Pass `lb = 0` to auto-select `8` or `12`.
@@ -257,7 +305,7 @@ pub fn decode(h: &HgemvLayout) -> Vec<u16> {
             let mut buf = (st[c] as u64) << 32 | st[nc + c] as u64;
             let mut cnt = 64u32;
             let mut next = 2usize;
-            let elems: Vec<usize> = stream_elems(h.k, h.rows, g0, g1, c).collect();
+            let elems: Vec<Option<usize>> = stream_elems(h.k, h.rows, g0, g1, c).collect();
             for grp in elems.chunks(gs) {
                 if cnt < (gs as u32) * h.lb {
                     buf |= (st[nc * next + c] as u64) << (32 - cnt);
@@ -269,7 +317,9 @@ pub fn decode(h: &HgemvLayout) -> Vec<u16> {
                     let len = (ent & 0xff) as u32;
                     buf <<= len;
                     cnt -= len;
-                    put.push((e, ent & 0xff00 | h.lo[e] as u16));
+                    if let Some(e) = e {
+                        put.push((e, ent & 0xff00 | h.lo[e] as u16));
+                    }
                 }
             }
         }
@@ -296,7 +346,7 @@ pub fn group_offsets(w: &[u16], h: &HgemvLayout, every: usize) -> Result<Vec<u16
         .into_par_iter()
         .map(|s| {
             let (g0, g1) = slice_groups(h.n, rows, h.slices, s);
-            let mut bits = vec![0u64; nc];
+            let mut bits = dummy_bits(k, g0, nc, h.lengths[dummy_sym(&h.lengths) as usize]);
             let mut res = Vec::new();
             for g in g0..g1 {
                 if g % every == 0 {
@@ -306,7 +356,7 @@ pub fn group_offsets(w: &[u16], h: &HgemvLayout, every: usize) -> Result<Vec<u16
                 for r in 0..rows {
                     let row = (g * rows + r) * k;
                     for i in 0..k {
-                        bits[r * 32 + (i / 8) % 32] += h.lengths[hi(row + i)] as u64;
+                        bits[r * 32 + (g * k / 8 + i / 8) % 32] += h.lengths[hi(row + i)] as u64;
                     }
                 }
             }
@@ -342,19 +392,24 @@ pub fn decode_row(h: &HgemvLayout, goff: &[u16], every: usize, t: usize) -> Vec<
             pos += (e & 0xff) as usize;
             (e >> 8) as u16
         };
-        for _ in a..g {
-            for _ in 0..k / 32 {
-                next();
-            }
+        let from = if a == g0 { slice_window0(k, g0) } else { a * k / 8 };
+        for _ in 0..8 * (lane_chunks(g * k / 8, lane) - lane_chunks(from, lane)) {
+            next();
         }
-        for u in 0..k / 256 {
+        for p in row_chunks(k, g, lane) {
             for e in 0..8 {
-                let i = (lane + 32 * u) * 8 + e;
+                let i = p * 8 + e;
                 row[i] = next() << 8 | h.lo[t * k + i] as u16;
             }
         }
     }
     row
+}
+
+/// Bits of the dummy chunks at the start of each of the `nc` streams of a slice from group `g0`.
+fn dummy_bits(k: usize, g0: usize, nc: usize, len: u8) -> Vec<u64> {
+    let skip = g0 * (k / 8) - slice_window0(k, g0);
+    (0..nc).map(|c| if c % 32 < skip { 8 * len as u64 } else { 0 }).collect()
 }
 
 /// Output of [`encode_sym_streams`].
@@ -383,7 +438,7 @@ fn encode_sym_streams(
     sym_at: impl Fn(usize) -> u8 + Sync,
 ) -> Result<SymStreams> {
     ensure!(lb == 0 || lb == 8 || lb == 12, "code length limit must be 0 (auto), 8, or 12");
-    ensure!(k % 256 == 0, "K must be a multiple of 256");
+    ensure!(k % 8 == 0 && k >= 256, "K must be a multiple of 8 and at least 256");
     ensure!(rows > 0 && n % rows == 0, "N must be a multiple of the row group");
     ensure!(slices > 0, "need at least one slice");
     let lb = if lb == 0 { choose_lb(hist) } else { lb };
@@ -401,14 +456,14 @@ fn encode_sym_streams(
     let total: u64 = hist.iter().sum::<u64>().max(1);
     let avg_bits = hist.iter().zip(&lengths).map(|(&f, &l)| f * l as u64).sum::<u64>() as f64 / total as f64;
 
-    let (g_all, nc, nu) = (n / rows, 32 * rows, k / 256);
+    let (g_all, nc, kc) = (n / rows, 32 * rows, k / 8);
     // Per slice: interleaved words, and (anchor, bit offsets of its nc streams).
     type Part = (Vec<u32>, Vec<(usize, Vec<u16>)>);
     let parts: Vec<Result<Part>> = (0..slices)
         .into_par_iter()
         .map(|s| {
             let (g0, g1) = slice_groups(n, rows, slices, s);
-            let elems = (g1 - g0) * nu * 8;
+            let elems = (g1 - g0) * k / 32 + 8;
             let cap = (elems as f64 * avg_bits * 1.05 / 32.0) as usize + 4;
             let anchors: Vec<usize> = if every > 0 { (g0..g1).filter(|g| g % every == 0).collect() } else { Vec::new() };
             let mut offs: Vec<Vec<u16>> = vec![vec![0u16; nc]; anchors.len()];
@@ -417,19 +472,26 @@ fn encode_sym_streams(
                 let (r, lane) = (c / 32, c % 32);
                 let mut bw = BitWriter::with_capacity(cap);
                 let mut ai = 0;
-                for g in g0..g1 {
+                // Every lane owns >= 1 chunk of each row (K / 8 >= 32): anchors land on a group's first.
+                let ds = dummy_sym(&lengths) as usize;
+                for j in (slice_window0(k, g0) + lane..g1 * kc).step_by(32) {
+                    if j < g0 * kc {
+                        for _ in 0..8 {
+                            bw.put(cb.codes[ds] as u32, cb.lengths[ds] as u32);
+                        }
+                        continue;
+                    }
+                    let g = j / kc;
                     if ai < anchors.len() && anchors[ai] == g {
                         let b = bw.bits();
                         ensure!(b <= u16::MAX as usize, "slice longer than 65535 bits per stream");
                         offs[ai][c] = b as u16;
                         ai += 1;
                     }
-                    for u in 0..nu {
-                        let base = (g * rows + r) * k + (lane + 32 * u) * 8;
-                        for e in base..base + 8 {
-                            let sym = sym_at(e) as usize;
-                            bw.put(cb.codes[sym] as u32, cb.lengths[sym] as u32);
-                        }
+                    let base = (g * rows + r) * k + (j % kc) * 8;
+                    for e in base..base + 8 {
+                        let sym = sym_at(e) as usize;
+                        bw.put(cb.codes[sym] as u32, cb.lengths[sym] as u32);
                     }
                 }
                 words.push(bw.finish());
@@ -483,7 +545,7 @@ fn group_offsets_sym(
         .into_par_iter()
         .map(|s| {
             let (g0, g1) = slice_groups(n, rows, slices, s);
-            let mut bits = vec![0u64; nc];
+            let mut bits = dummy_bits(k, g0, nc, lengths[dummy_sym(lengths) as usize]);
             let mut res = Vec::new();
             for g in g0..g1 {
                 if g % every == 0 {
@@ -492,7 +554,7 @@ fn group_offsets_sym(
                 for r in 0..rows {
                     let row = (g * rows + r) * k;
                     for i in 0..k {
-                        bits[r * 32 + (i / 8) % 32] += lengths[sym_at(row + i) as usize] as u64;
+                        bits[r * 32 + (g * k / 8 + i / 8) % 32] += lengths[sym_at(row + i) as usize] as u64;
                     }
                 }
             }
@@ -595,7 +657,7 @@ pub fn decode_u8(h: &Hgemv8Layout) -> Vec<u8> {
             let mut buf = (st[c] as u64) << 32 | st[nc + c] as u64;
             let mut cnt = 64u32;
             let mut next = 2usize;
-            let elems: Vec<usize> = stream_elems(h.k, h.rows, g0, g1, c).collect();
+            let elems: Vec<Option<usize>> = stream_elems(h.k, h.rows, g0, g1, c).collect();
             for grp in elems.chunks(gs) {
                 if cnt < (gs as u32) * h.lb {
                     buf |= (st[nc * next + c] as u64) << (32 - cnt);
@@ -607,7 +669,9 @@ pub fn decode_u8(h: &Hgemv8Layout) -> Vec<u8> {
                     let len = (ent & 0xff) as u32;
                     buf <<= len;
                     cnt -= len;
-                    out[e] = (ent >> 8) as u8;
+                    if let Some(e) = e {
+                        out[e] = (ent >> 8) as u8;
+                    }
                 }
             }
         }
@@ -642,14 +706,13 @@ pub fn decode_row_u8(h: &Hgemv8Layout, goff: &[u16], every: usize, t: usize) -> 
             pos += (e & 0xff) as usize;
             (e >> 8) as u8
         };
-        for _ in a..g {
-            for _ in 0..k / 32 {
-                next();
-            }
+        let from = if a == g0 { slice_window0(k, g0) } else { a * k / 8 };
+        for _ in 0..8 * (lane_chunks(g * k / 8, lane) - lane_chunks(from, lane)) {
+            next();
         }
-        for u in 0..k / 256 {
+        for p in row_chunks(k, g, lane) {
             for e in 0..8 {
-                let i = (lane + 32 * u) * 8 + e;
+                let i = p * 8 + e;
                 row[i] = next();
             }
         }
@@ -717,7 +780,7 @@ pub fn decode_f32(h: &Hgemv32Layout) -> Vec<f32> {
             let mut buf = (st[c] as u64) << 32 | st[nc + c] as u64;
             let mut cnt = 64u32;
             let mut next = 2usize;
-            let elems: Vec<usize> = stream_elems(h.k, h.rows, g0, g1, c).collect();
+            let elems: Vec<Option<usize>> = stream_elems(h.k, h.rows, g0, g1, c).collect();
             for grp in elems.chunks(gs) {
                 if cnt < (gs as u32) * h.lb {
                     buf |= (st[nc * next + c] as u64) << (32 - cnt);
@@ -729,8 +792,10 @@ pub fn decode_f32(h: &Hgemv32Layout) -> Vec<f32> {
                     let len = (ent & 0xff) as u32;
                     buf <<= len;
                     cnt -= len;
-                    let lo = &h.lo[e * 3..e * 3 + 3];
-                    out[e] = f32::from_le_bytes([lo[0], lo[1], lo[2], (ent >> 8) as u8]);
+                    if let Some(e) = e {
+                        let lo = &h.lo[e * 3..e * 3 + 3];
+                        out[e] = f32::from_le_bytes([lo[0], lo[1], lo[2], (ent >> 8) as u8]);
+                    }
                 }
             }
         }
@@ -765,14 +830,13 @@ pub fn decode_row_f32(h: &Hgemv32Layout, goff: &[u16], every: usize, t: usize) -
             pos += (e & 0xff) as usize;
             (e >> 8) as u8
         };
-        for _ in a..g {
-            for _ in 0..k / 32 {
-                next();
-            }
+        let from = if a == g0 { slice_window0(k, g0) } else { a * k / 8 };
+        for _ in 0..8 * (lane_chunks(g * k / 8, lane) - lane_chunks(from, lane)) {
+            next();
         }
-        for u in 0..k / 256 {
+        for p in row_chunks(k, g, lane) {
             for e in 0..8 {
-                let i = (lane + 32 * u) * 8 + e;
+                let i = p * 8 + e;
                 let lo = &h.lo[(t * k + i) * 3..(t * k + i) * 3 + 3];
                 row[i] = f32::from_le_bytes([lo[0], lo[1], lo[2], next()]);
             }
@@ -801,7 +865,8 @@ mod tests {
 
     #[test]
     fn roundtrip_shapes() {
-        for (n, k, rows, slices) in [(64, 256, 2, 4), (70, 512, 2, 7), (36, 768, 4, 9), (8, 256, 2, 4), (6, 256, 2, 5)] {
+        for (n, k, rows, slices) in [(64, 256, 2, 4), (70, 512, 2, 7), (36, 768, 4, 9), (8, 256, 2, 4), (6, 256, 2, 5),
+                                     (64, 960, 4, 5), (72, 896, 4, 9), (40, 264, 4, 3), (96, 1000, 4, 2)] {
             let w = weights(n * k, (n * k) as u64);
             for lb in [8, 12] {
                 let h = encode(&w, n, k, rows, slices, lb).unwrap();
@@ -812,7 +877,7 @@ mod tests {
 
     #[test]
     fn random_rows() {
-        for (n, k, slices, every) in [(64, 256, 3, 4), (72, 512, 5, 3), (36, 768, 9, 1), (40, 256, 1, 4)] {
+        for (n, k, slices, every) in [(64, 256, 3, 4), (72, 512, 5, 3), (36, 768, 9, 1), (40, 256, 1, 4), (128, 960, 3, 4), (96, 264, 2, 3)] {
             let w = weights(n * k, (n + k) as u64);
             let h = encode(&w, n, k, 4, slices, 8).unwrap();
             let go = group_offsets(&w, &h, every).unwrap();
@@ -821,6 +886,9 @@ mod tests {
             assert_eq!(h2.stream, h.stream);
             for t in 0..n {
                 assert_eq!(decode_row(&h, &go, every, t), w[t * k..(t + 1) * k], "{n}x{k} slices {slices} every {every} row {t}");
+            }
+            if k % 256 != 0 {
+                continue;  // the CPU decoder needs K % 256 == 0
             }
             let ids: Vec<u32> = (0..n as u32).collect();
             let mut out = vec![0u16; n * k];

@@ -33,6 +33,7 @@ impl Arch {
     pub fn prefix(&self) -> &'static str {
         match self {
             Arch::Qwen35 { .. } => "model.language_model.",
+            Arch::Llama(c) if c.family == llama::Family::Gemma4 => "model.language_model.",
             Arch::Llama(_) => "",
         }
     }

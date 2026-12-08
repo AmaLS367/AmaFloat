@@ -32,6 +32,7 @@ Each BF16 weight gets only the bits its exponent actually needs instead of a fla
 
 - 🎯 **Bit-exact lossless BF16.** Compresses weights to **~67%** of their BF16 size with a **SHA-256 bit-identical** roundtrip, zero perplexity loss, and no calibration dataset.
 - 🚀 **Faster decode on memory-bound GPUs.** Beats the BF16 memory roofline by **+17%** in the standalone persistent megakernel (Qwen3.5 and Llama-like models), speeds up `mistral.rs` decode by **+6.8%** on Qwen3.5-0.8B, and achieves **×16.7** faster decode on LFM3-1.7B by keeping all 24 layers inside 4 GB VRAM without CPU offload.
+- 💾 **Gemma 4 E2B on a 4 GB GPU.** In BF16 its decoder streams 4384 MiB of weights per token and does not fit in 4 GB at all; with AmaFloat (`--hz`) the same weights take 2959 MiB, the whole model 3174 MiB, and it decodes at **40.8 tok/s** on an RTX 3050 4 GB, losslessly ([details](docs/model-benchmarks.md#gemma-4-e2b-in-4-gb)).
 - 🧩 **Drop-in `mistral.rs` ISQ codec (`--isq amaf`).** Integrated as `QuantMethod` / `IsqType::AmaFloat` so every `mistral.rs` architecture (Qwen, LFM3, Llama, Gemma, etc.) works out of the box with CUDA Graphs, PagedAttention, `M == 1` compressed GEMV, `M > 1` temporary BF16 prefill, and O(1) embedding row gather.
 - 🦀 **Zero-dependency core codec.** `amafloat-core` is pure Rust (no CUDA or candle dependencies) with an independent 4096-weight block container (`.amaf`) and warp-level GPU layout (`hgemv.rs`).
 
@@ -144,21 +145,23 @@ Qwen3.5-0.8B decode, batch 1, BF16, RTX 3050 Laptop 4 GB (~172 GB/s measured pea
 - **WikiText-2 perplexity (2048 tokens)**: `9.52` megakernel, `9.52` `--hz`, `9.52` per-op, `9.48` candle.
 - **Bit-exactness & VRAM (`--hz`)**: Logits and 400-token greedy text are bit-identical to BF16; VRAM `1638 -> 1222 MiB` (matrices `1434 -> 1006 MiB`), **+17% decode speed** (interleaved A/B, 3 × 400 tokens: `102.7 vs 120.3 tok/s`).
 
-#### Llama-like models (Llama, Mistral, Qwen2/2.5, Qwen3)
+#### Llama-like models (Llama, Mistral, Qwen2/2.5, Qwen3), LFM3, Gemma 4
 
-The same megakernel runs any Llama-like decoder (`model_type` `llama`, `mistral`, `qwen2`, `qwen3`): RMSNorm → attention (RoPE with `default` / `linear` / `llama3` scaling, GQA, optional q/k/v bias, optional per-head q/k RMSNorm, sliding window; `head_dim` 64 / 128 / 256) → SwiGLU MLP. With `--hz`, GEMV inputs whose K is not a multiple of 256 are zero-padded. `--ctx` sets the KV cache length (default 4096).
+The same megakernel runs any Llama-like decoder (`model_type` `llama`, `mistral`, `qwen2`, `qwen3`): RMSNorm → attention (RoPE with `default` / `linear` / `llama3` scaling, GQA, optional q/k/v bias, optional per-head q/k RMSNorm, sliding window; `head_dim` 64 / 128 / 256) → SwiGLU MLP. With `--hz`, any K % 8 == 0 (K ≥ 256) is coded natively (see below). `--ctx` sets the KV cache length (default 4096).
 
-Decode, batch 1, interleaved A/B, 3 × 400 tokens; perplexity on WikiText-2 (1023 tokens):
+Decode, batch 1, interleaved A/B, 3 × 400 tokens; perplexity on WikiText-2 (1023 tokens). All models side by side, BF16 `.safetensors` vs `.amaf` (on disk only, and `--hz`): [docs/model-benchmarks.md](docs/model-benchmarks.md).
 
 | Model | BF16 megakernel | `--hz` | VRAM BF16 → `--hz` | PPL candle / megakernel / `--hz` |
 | :--- | :--- | :--- | :--- | :--- |
 | **Qwen3-0.6B** | `124.2 tok/s` | **`136.8 tok/s` (+10 %)** | `1670 -> 1350 MiB` | `12.25` / `12.24` / `12.24` |
 | **SmolLM2-360M** (Llama) | `194.7 tok/s` | `189.6 tok/s` (−2.6 %) | `934 -> 774 MiB` | `9.26` / `9.27` / `9.27` |
-| **Qwen2.5-0.5B** | `152.1 tok/s` | `147.7 tok/s` (−2.9 %) | `1062 -> 870 MiB` | `8.22` / `8.20` / `8.20` |
+| **Qwen2.5-0.5B** | `151.5 tok/s` | **`158.2 tok/s` (+4.4 %)** | `1062 -> 806 MiB` | `8.22` / `8.20` / `8.20` |
 
 - `--hz` logits are bit-identical to the BF16 megakernel on all three models.
-- SmolLM2 (hidden 960) and Qwen2.5 (hidden 896) pay for the zero padding to K = 1024 (+7–14 % decode work on those GEMVs) and for small attention matrices; native K % 256 ≠ 0 in `HgemvLayout` is on the roadmap.
-- Not yet supported: Gemma (GELU, extra norms), `head_dim` other than 64 / 128 / 256, `yarn` RoPE, hidden > 4096, 8-bit weights and the per-op path (`--no-mega`) for Llama-like models.
+- **K % 256 ≠ 0** (SmolLM2 hidden 960, Qwen2.5 hidden 896): `HgemvLayout` numbers the 8-value chunks of a row group's rows consecutively and lane `j % 32` owns chunk `j`, so no zero padding is stored or decoded; a slice that starts mid-window gives its first lanes 8 dummy symbols (masked). BF16 GEMVs use the same lane rotation, so logits stay bit-identical. This build (`mega_hz_anyk`) costs ~5 % more per decoded window, so the engine estimates decode windows per model and picks native or zero-padded K (`AMAF_HZ_KPAD=0/1` forces it): Qwen2.5 goes native (`147.7 -> 158.2 tok/s`, `870 -> 806 MiB` vs padded); SmolLM2 stays padded (native: `-2 %` speed, `-32 MiB`).
+- **LFM3** (`model_type` `lfm3`, own builds `mega_*_sw`): gated short-conv layers (`conv` op, width ≤ 8, ring of the last 8 positions), attention with a per-head sigmoid output gate, partial-rotary / sliding layers with their own RoPE, sandwich norms (the post-norm of each block is fused into the next GEMV's input stage). LFM3-1.7B: BF16 `47.2 tok/s` / `3462 MiB` → `--hz` **`56.4 tok/s` (+19.5 %)** / `2438 MiB`; PPL `9.64` / `9.64` (logits bit-identical); next-token log-probs match an independent `f32` NumPy reference within bf16 noise.
+- **Gemma 4** (`model_type` `gemma4`, dense text decoder; same `_sw` builds): GeGLU (`gelu_pytorch_tanh`), sandwich norms, q/k/v RMSNorm, sliding (head_dim 256) and global (head_dim 512, `proportional` RoPE) layers, KV shared by the last layers, double-wide MLP, per-layer inputs (the 4.7 GB `embed_tokens_per_layer` table stays in pinned host memory, one row per token), `layer_scalar`, final logit softcap; `<bos>` is prepended. Gemma-4-E2B-it does not fit in BF16 (4384 MiB of GEMV weights); `--hz`: **`40.8 tok/s`**, `3174 MiB`, matching an independent `f32` NumPy reference of the `transformers` model within bf16 rounding.
+- Not yet supported: Gemma 4 MoE / `attention_k_eq_v` variants, `head_dim` other than 64 / 128 / 256, `yarn` RoPE, hidden > 4096, 8-bit weights and the per-op path (`--no-mega`) for Llama-like models.
 
 ---
 
@@ -297,7 +300,9 @@ cargo build --release -p mistralrs-cli --bin mistralrs --features cuda
 - [x] Codec: `.safetensors` ↔ `.amaf`, CPU reference (`amafloat-core`)
 - [x] Qwen3.5 inference baseline in Rust (`candle`)
 - [x] Megakernel for Llama-like models (Llama, Mistral, Qwen2/2.5, Qwen3), BF16 and `--hz`
-- [ ] Megakernel: Gemma, LFM, native K % 256 ≠ 0 in `HgemvLayout` (no zero padding)
+- [x] Megakernel: native K % 256 ≠ 0 in `HgemvLayout` (no zero padding)
+- [x] Megakernel: LFM3
+- [x] Megakernel: Gemma 4
 - [x] Fast BF16 baseline: hand-written CUDA, persistent megakernel (`~90%` of roofline)
 - [x] Compressed weights in VRAM, decoded inside the matvec kernel (`--hz`)
 - [x] `mistral.rs` integration: `QuantMethod` / `IsqType::AmaFloat` (`--isq amaf`) across architectures

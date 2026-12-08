@@ -8,8 +8,42 @@ use candle_core::{D, DType, Device, Module, Tensor};
 use candle_nn::{Embedding, Linear, VarBuilder, linear_b, linear_no_bias};
 use serde::Deserialize;
 
-/// Model types this module (and the megakernel) accept.
-pub const MODEL_TYPES: &[&str] = &["llama", "mistral", "qwen2", "qwen3"];
+/// Model types this module (and the megakernel) accept; `lfm3` runs only in the megakernel.
+pub const MODEL_TYPES: &[&str] = &["llama", "mistral", "qwen2", "qwen3", "lfm3", "gemma4"];
+
+/// Decoder family: tensor names, norm placement and rounding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    /// Llama, Mistral, Qwen2/2.5, Qwen3: pre-norm, `transformers` RMSNorm rounding.
+    Llama,
+    /// LFM3: gated short-conv and gated attention layers, sandwich norms (a norm on each
+    /// block's output before the residual add), RMSNorm rounded once (`mistral.rs`).
+    Lfm3,
+    /// Gemma 4 (text decoder of `gemma4`, dense): sandwich norms, GeGLU, per-layer inputs,
+    /// KV shared by the last layers, global layers with their own head_dim.
+    Gemma4,
+}
+
+/// Gemma 4 specifics.
+#[derive(Debug, Clone)]
+pub struct Gemma4 {
+    /// Per layer: head_dim, KV donor layer (shared KV), MLP width.
+    pub layer_hd: Vec<usize>,
+    pub kv_donor: Vec<Option<usize>>,
+    pub layer_inter: Vec<usize>,
+    /// Per-layer input width.
+    pub ple_dim: usize,
+    pub softcap: f32,
+}
+
+/// One decoder layer's mixer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayerKind {
+    /// Attention; `window` = 0: full; `rope` indexes `Config::ropes`.
+    Attn { window: usize, rope: usize },
+    /// LFM3 gated short convolution.
+    Conv,
+}
 
 #[derive(Deserialize, Debug, Clone)]
 struct RawConfig {
@@ -49,10 +83,24 @@ pub struct Config {
     pub sliding_window: Option<usize>,
     /// RoPE inverse frequencies (`head_dim / 2`), scaling applied.
     pub inv_freq: Vec<f32>,
+    pub family: Family,
+    pub layers: Vec<LayerKind>,
+    /// RoPE tables of the attention layers (`head_dim / 2` each; zeros = partial rotary).
+    pub ropes: Vec<Vec<f32>>,
+    /// LFM3 short convolution width.
+    pub conv_width: usize,
+    pub gemma: Option<Gemma4>,
 }
 
 impl Config {
     pub fn from_file(path: &std::path::Path) -> Result<Self> {
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?).context("parse config.json")?;
+        if v["model_type"] == "lfm3" {
+            return Self::lfm3(&v);
+        }
+        if v["model_type"] == "gemma4" {
+            return Self::gemma4(&v["text_config"]);
+        }
         let r: RawConfig = serde_json::from_slice(&std::fs::read(path)?).context("parse config.json")?;
         ensure!(MODEL_TYPES.contains(&r.model_type.as_str()), "model_type {:?} is not Llama-like ({MODEL_TYPES:?})", r.model_type);
         ensure!(r.hidden_act.as_deref().unwrap_or("silu") == "silu", "only SwiGLU (silu) MLPs are supported");
@@ -77,7 +125,137 @@ impl Config {
             vocab_size: r.vocab_size,
             tie_word_embeddings: r.tie_word_embeddings,
             sliding_window,
+            layers: vec![LayerKind::Attn { window: sliding_window.unwrap_or(0), rope: 0 }; r.num_hidden_layers],
+            ropes: vec![inv_freq.clone()],
             inv_freq,
+            family: Family::Llama,
+            conv_width: 0,
+            gemma: None,
+        })
+    }
+
+    /// LFM3 (`modeling_lfm3`, as in `mistral.rs`): `layer_types` of `conv`,
+    /// `full_attention` and `sliding_attention`, per-type RoPE (`partial_rotary_factor`
+    /// rotates the first pairs of the rotate-half layout).
+    fn lfm3(v: &serde_json::Value) -> Result<Self> {
+        let u = |k: &str| v[k].as_u64().map(|x| x as usize).with_context(|| format!("config.json: {k}"));
+        ensure!(v["use_sandwich_norm"].as_bool().unwrap_or(false), "LFM3 without sandwich norms is not supported");
+        ensure!(!v["conv_bias"].as_bool().unwrap_or(false), "LFM3 conv bias is not supported");
+        let (hidden, nh) = (u("hidden_size")?, u("num_attention_heads")?);
+        let hd = v["head_dim"].as_u64().map_or(hidden / nh, |x| x as usize);
+        let window = u("sliding_window")?;
+        let rope = |ty: &str| -> Result<Vec<f32>> {
+            let p = &v["rope_parameters"][ty];
+            ensure!(p["rope_type"].as_str().unwrap_or("default") == "default", "LFM3 {ty}: only default RoPE");
+            let theta = p["rope_theta"].as_f64().with_context(|| format!("rope_parameters.{ty}.rope_theta"))?;
+            let pairs = (p["partial_rotary_factor"].as_f64().unwrap_or(1.0) * hd as f64) as usize / 2;
+            Ok((0..hd / 2).map(|i| if i < pairs { 1.0 / (theta as f32).powf((2 * i) as f32 / hd as f32) } else { 0.0 }).collect())
+        };
+        let ropes = vec![rope("full_attention")?, rope("sliding_attention")?];
+        let layers = v["layer_types"]
+            .as_array()
+            .context("config.json: layer_types")?
+            .iter()
+            .map(|t| match t.as_str() {
+                Some("conv") => Ok(LayerKind::Conv),
+                Some("full_attention") => Ok(LayerKind::Attn { window: 0, rope: 0 }),
+                Some("sliding_attention") => Ok(LayerKind::Attn { window, rope: 1 }),
+                other => bail!("LFM3 layer type {other:?}"),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(layers.len() == u("num_hidden_layers")?, "layer_types length");
+        Ok(Self {
+            model_type: "lfm3".into(),
+            hidden_size: hidden,
+            intermediate_size: u("intermediate_size")?,
+            num_hidden_layers: layers.len(),
+            num_attention_heads: nh,
+            num_key_value_heads: u("num_key_value_heads")?,
+            head_dim: hd,
+            rms_norm_eps: v["norm_eps"].as_f64().unwrap_or(1e-5),
+            vocab_size: u("vocab_size")?,
+            tie_word_embeddings: v["tie_word_embeddings"].as_bool().unwrap_or(true),
+            sliding_window: Some(window),
+            inv_freq: ropes[0].clone(),
+            family: Family::Lfm3,
+            layers,
+            ropes,
+            conv_width: v["conv_L_cache"].as_u64().unwrap_or(3) as usize,
+            gemma: None,
+        })
+    }
+
+    /// Gemma 4 text decoder (`text_config`; dense, `transformers` `modeling_gemma4`):
+    /// `sliding_attention` layers (head_dim, default RoPE) and `full_attention` layers
+    /// (global_head_dim, `proportional` RoPE: the first partial_rotary_factor of the pairs,
+    /// exponent over the full head_dim); the last num_kv_shared_layers reuse the KV of the
+    /// last earlier layer of their type and have a double-wide MLP (use_double_wide_mlp).
+    fn gemma4(v: &serde_json::Value) -> Result<Self> {
+        let u = |k: &str| v[k].as_u64().map(|x| x as usize).with_context(|| format!("text_config: {k}"));
+        ensure!(v["model_type"] == "gemma4_text", "gemma4: text_config.model_type {}", v["model_type"]);
+        for k in ["enable_moe_block", "attention_k_eq_v", "attention_bias"] {
+            ensure!(!v[k].as_bool().unwrap_or(false), "Gemma 4 with {k} is not supported");
+        }
+        ensure!(v["use_bidirectional_attention"].is_null(), "Gemma 4 bidirectional attention is not supported");
+        ensure!(v["hidden_activation"] == "gelu_pytorch_tanh", "Gemma 4 activation {}", v["hidden_activation"]);
+        let (hidden, nh, nl) = (u("hidden_size")?, u("num_attention_heads")?, u("num_hidden_layers")?);
+        let (hd, ghd) = (u("head_dim")?, v["global_head_dim"].as_u64().map_or(u("head_dim")?, |x| x as usize));
+        let rope = |ty: &str, hd: usize| -> Result<Vec<f32>> {
+            let p = &v["rope_parameters"][ty];
+            let kind = p["rope_type"].as_str().unwrap_or("default");
+            ensure!(matches!(kind, "default" | "proportional"), "Gemma 4 {ty}: RoPE {kind}");
+            let theta = p["rope_theta"].as_f64().with_context(|| format!("rope_parameters.{ty}.rope_theta"))? as f32;
+            let pairs = (p["partial_rotary_factor"].as_f64().unwrap_or(1.0) * hd as f64 / 2.0) as usize;
+            Ok((0..hd / 2).map(|i| if i < pairs { 1.0 / theta.powf((2 * i) as f32 / hd as f32) } else { 0.0 }).collect())
+        };
+        let ropes = vec![rope("full_attention", ghd)?, rope("sliding_attention", hd)?];
+        let window = u("sliding_window")?;
+        let types: Vec<&str> = v["layer_types"].as_array().context("text_config: layer_types")?.iter().map(|t| t.as_str().unwrap_or("")).collect();
+        ensure!(types.len() == nl, "layer_types length");
+        let first_shared = nl - u("num_kv_shared_layers").unwrap_or(0);
+        let mut layers = Vec::new();
+        let (mut layer_hd, mut kv_donor, mut layer_inter) = (Vec::new(), Vec::new(), Vec::new());
+        let inter = u("intermediate_size")?;
+        for (i, &t) in types.iter().enumerate() {
+            let full = match t {
+                "full_attention" => true,
+                "sliding_attention" => false,
+                other => bail!("Gemma 4 layer type {other}"),
+            };
+            layers.push(LayerKind::Attn { window: if full { 0 } else { window }, rope: if full { 0 } else { 1 } });
+            layer_hd.push(if full { ghd } else { hd });
+            let donor = if i >= first_shared && first_shared > 0 {
+                Some(types[..first_shared].iter().rposition(|x| *x == t).context("Gemma 4: no KV donor layer")?)
+            } else {
+                None
+            };
+            layer_inter.push(if donor.is_some() && v["use_double_wide_mlp"].as_bool().unwrap_or(false) { 2 * inter } else { inter });
+            kv_donor.push(donor);
+        }
+        Ok(Self {
+            model_type: "gemma4".into(),
+            hidden_size: hidden,
+            intermediate_size: inter,
+            num_hidden_layers: nl,
+            num_attention_heads: nh,
+            num_key_value_heads: u("num_key_value_heads")?,
+            head_dim: hd,
+            rms_norm_eps: v["rms_norm_eps"].as_f64().unwrap_or(1e-6),
+            vocab_size: u("vocab_size")?,
+            tie_word_embeddings: v["tie_word_embeddings"].as_bool().unwrap_or(true),
+            sliding_window: Some(window),
+            inv_freq: ropes[1].clone(),
+            family: Family::Gemma4,
+            layers,
+            ropes,
+            conv_width: 0,
+            gemma: Some(Gemma4 {
+                layer_hd,
+                kv_donor,
+                layer_inter,
+                ple_dim: v["hidden_size_per_layer_input"].as_u64().unwrap_or(0) as usize,
+                softcap: v["final_logit_softcapping"].as_f64().unwrap_or(0.0) as f32,
+            }),
         })
     }
 }
@@ -249,6 +427,7 @@ pub struct Cache {
 impl Model {
     /// `vb` rooted at the checkpoint top level (`model.*`, `lm_head.*`).
     pub fn new(cfg: Config, vb: VarBuilder, dev: &Device) -> Result<Self> {
+        ensure!(cfg.family == Family::Llama, "{}: no candle reference (fast engine only)", cfg.model_type);
         let m = vb.pp("model");
         let (h, i) = (cfg.hidden_size, cfg.intermediate_size);
         let embed_w = m.get((cfg.vocab_size, h), "embed_tokens.weight")?;

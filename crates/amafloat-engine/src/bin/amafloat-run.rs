@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use amafloat_engine::{Arch, fast::FastModel, llama, loader, qwen35};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use candle_core::{D, Device, Tensor};
 use clap::{Parser, ValueEnum};
 use tokenizers::Tokenizer;
@@ -219,7 +219,7 @@ fn main() -> Result<()> {
     println!("load: {:.2}s, VRAM: {}", t0.elapsed().as_secs_f64(), vram_mib());
 
     if let Some(path) = &a.ppl {
-        return perplexity(&mut r, &tok, &std::fs::read_to_string(path)?, a.ppl_tokens);
+        return perplexity(&mut r, &tok, &std::fs::read_to_string(path)?, a.ppl_tokens, &model_type);
     }
 
     let text = if !a.chat {
@@ -232,10 +232,9 @@ fn main() -> Result<()> {
     } else {
         anyhow::bail!("--chat: unknown chat format for this tokenizer");
     };
-    // With special tokens: Llama-style tokenizers prepend BOS.
-    let ids = tok.encode(text.as_str(), true).map_err(anyhow::Error::msg)?.get_ids().to_vec();
+    let ids = encode(&tok, &text, &model_type)?;
     ensure!(!ids.is_empty(), "empty prompt");
-    let eos: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>", "</s>"]
+    let eos: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>", "</s>", "<eos>"]
         .iter()
         .filter_map(|s| tok.token_to_id(s))
         .collect();
@@ -326,8 +325,21 @@ fn compare_logits(v: &[f32], path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn perplexity(r: &mut Runner, tok: &Tokenizer, text: &str, max: usize) -> Result<()> {
+/// With special tokens: Llama-style tokenizers prepend BOS. Gemma's tokenizer.json does
+/// not (its chat template writes `<bos>`), and the model degenerates without it.
+fn encode(tok: &Tokenizer, text: &str, model_type: &str) -> Result<Vec<u32>> {
     let mut ids = tok.encode(text, true).map_err(anyhow::Error::msg)?.get_ids().to_vec();
+    if model_type.starts_with("gemma") {
+        let bos = tok.token_to_id("<bos>").context("gemma tokenizer without <bos>")?;
+        if ids.first() != Some(&bos) {
+            ids.insert(0, bos);
+        }
+    }
+    Ok(ids)
+}
+
+fn perplexity(r: &mut Runner, tok: &Tokenizer, text: &str, max: usize, model_type: &str) -> Result<()> {
+    let mut ids = encode(tok, text, model_type)?;
     ids.truncate(max);
     ensure!(ids.len() >= 2, "text too short");
     let t = Instant::now();

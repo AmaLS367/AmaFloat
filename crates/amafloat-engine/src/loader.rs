@@ -26,7 +26,22 @@ pub struct RawTensor {
     pub dtype: String,
     pub shape: Vec<usize>,
     pub bytes: Vec<u8>,
+    /// Not read (`bytes` empty, see `LAZY`): where to read it with `read_into`.
+    pub file: Option<Lazy>,
 }
+
+/// Source of a tensor left on disk.
+#[derive(Clone, Debug)]
+pub enum Lazy {
+    /// .safetensors: file and byte offset of the data.
+    St(std::path::PathBuf, u64),
+    /// .amaf: file and tensor name.
+    Amaf(std::path::PathBuf, String),
+}
+
+/// Tensors too large to copy to host memory here, read later by their user
+/// (Gemma 4 per-layer embeddings, 4.7 GB in E2B).
+const LAZY: &[&str] = &["embed_tokens_per_layer.weight"];
 
 /// Host copies of all tensors whose names start with `prefix`.
 pub fn load_raw(paths: &[impl AsRef<Path>], prefix: &str) -> Result<HashMap<String, RawTensor>> {
@@ -36,16 +51,27 @@ pub fn load_raw(paths: &[impl AsRef<Path>], prefix: &str) -> Result<HashMap<Stri
         if p.extension().is_some_and(|e| e == "amaf") {
             let f = AmafFile::open(p)?;
             for t in f.manifest.tensors.iter().filter(|t| t.name.starts_with(prefix)) {
+                if LAZY.iter().any(|s| t.name.ends_with(s)) {
+                    let shape = t.shape.iter().map(|&d| d as usize).collect();
+                    let file = Some(Lazy::Amaf(p.to_path_buf(), t.name.clone()));
+                    map.insert(t.name.clone(), RawTensor { dtype: t.dtype.clone(), shape, bytes: Vec::new(), file });
+                    continue;
+                }
                 let mut bytes = vec![0u8; (t.src_end - t.src_start) as usize];
                 f.decode_tensor(t, &mut bytes)?;
                 let shape = t.shape.iter().map(|&d| d as usize).collect();
-                map.insert(t.name.clone(), RawTensor { dtype: t.dtype.clone(), shape, bytes });
+                map.insert(t.name.clone(), RawTensor { dtype: t.dtype.clone(), shape, bytes, file: None });
             }
         } else {
             let f = amafloat_core::safetensors::SafeTensorsFile::open(p)?;
             for t in f.tensors.iter().filter(|t| t.name.starts_with(prefix)) {
                 let shape = t.shape.iter().map(|&d| d as usize).collect();
-                map.insert(t.name.clone(), RawTensor { dtype: t.dtype.clone(), shape, bytes: f.data(t).to_vec() });
+                if LAZY.iter().any(|s| t.name.ends_with(s)) {
+                    let file = Some(Lazy::St(p.to_path_buf(), (f.data_start as u64) + t.start));
+                    map.insert(t.name.clone(), RawTensor { dtype: t.dtype.clone(), shape, bytes: Vec::new(), file });
+                    continue;
+                }
+                map.insert(t.name.clone(), RawTensor { dtype: t.dtype.clone(), shape, bytes: f.data(t).to_vec(), file: None });
             }
         }
     }
@@ -53,6 +79,27 @@ pub fn load_raw(paths: &[impl AsRef<Path>], prefix: &str) -> Result<HashMap<Stri
 }
 
 impl RawTensor {
+    /// Data of a lazily loaded tensor into `dst` (its exact size).
+    pub fn read_into(&self, dst: &mut [u8]) -> Result<()> {
+        match self.file.as_ref() {
+            Some(Lazy::St(path, off)) => {
+                use std::os::unix::fs::FileExt;
+                std::fs::File::open(path)?.read_exact_at(dst, *off)?;
+            }
+            Some(Lazy::Amaf(path, name)) => {
+                let f = AmafFile::open(path)?;
+                let t = f.manifest.tensors.iter().find(|t| &t.name == name).with_context(|| format!("{name} not in {}", path.display()))?;
+                anyhow::ensure!((t.src_end - t.src_start) as usize == dst.len(), "{name}: size");
+                f.decode_tensor(t, dst)?;
+            }
+            None => {
+                anyhow::ensure!(self.bytes.len() == dst.len(), "tensor size");
+                dst.copy_from_slice(&self.bytes);
+            }
+        }
+        Ok(())
+    }
+
     /// Values as BF16 bits.
     pub fn bf16(&self) -> Result<Vec<u16>> {
         match self.dtype.as_str() {

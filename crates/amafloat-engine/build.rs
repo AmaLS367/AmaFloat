@@ -12,8 +12,18 @@ fn main() {
     }
     let cap = env::var("CUDA_COMPUTE_CAP").unwrap_or_else(|_| "86".into());
     let nvcc = env::var("CUDA_ROOT").map(|r| PathBuf::from(r).join("bin/nvcc")).unwrap_or_else(|_| "nvcc".into());
-    // mega_hz: the megakernel with Huffman-coded weights.
-    for (name, src, defs) in [("decode", "decode", ""), ("mega", "mega", ""), ("mega_hz", "mega", "-DHZ"), ("hgemv", "hgemv", "")] {
+    // mega_hz: the megakernel with Huffman-coded weights; mega_hz_anyk: also K % 256 != 0.
+    for (name, src, defs) in [
+        ("decode", "decode", ""),
+        ("mega", "mega", ""),
+        ("mega_hz", "mega", "-DHZ"),
+        ("mega_hz_anyk", "mega", "-DHZ -DHZ_ANYK"),
+        // _sw: sandwich-norm models (LFM3).
+        ("mega_sw", "mega", "-DSW"),
+        ("mega_hz_sw", "mega", "-DHZ -DSW"),
+        ("mega_hz_anyk_sw", "mega", "-DHZ -DHZ_ANYK -DSW"),
+        ("hgemv", "hgemv", ""),
+    ] {
         let src = format!("kernels/{src}.cu");
         let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join(format!("{name}.ptx"));
         let status = Command::new(&nvcc)
