@@ -1,0 +1,516 @@
+// AmaFloat Vulkan compute kernels: port of kernels/hgemv.cu and the mistral.rs
+// amafloat.cu kernel set (layout: amafloat-core hgemv.rs, R = 4).
+//
+// One source, one kernel per build (glslc -DKERNEL=...):
+//   K_HGEMV    Huffman BF16 GEMV (+ optional bias)    HX: x staged as bf16
+//   K_PGEMV    plain BF16 GEMV, same slices and summation order (bit-identical)
+//   K_HGEMV8   Huffman 8-bit GEMV (LB = 8 or 12), row scales, out mode
+//   K_PGEMV8   plain 8-bit GEMV, same order as K_HGEMV8
+//   K_DEQUANT  Huffman BF16 -> dense BF16 matrix
+//   K_GATHER   Huffman BF16 rows by id (embedding lookup), optional scale
+//
+// A "warp" is a cluster of 32 invocations of a subgroup (subgroup size >= 32;
+// the host requests 32 where it can). Row sums use the xor butterfly 16..1 of
+// CUDA's warp_sum (same order as the CUDA kernels and reference.rs).
+//
+// A stream is a 64-bit left-aligned buffer (hi:lo) with cnt valid bits; before
+// each group of GS codes it appends one word if cnt < GS * LB. LUT entries are
+// len | sym << 8 indexed by the next LB bits; len >= 1, so the shifts below
+// never reach 32.
+//
+// Devices without f32 DenormPreserve (NVIDIA) flush denormals; outputs then
+// differ from CUDA only where FMA chains pass through the denormal range.
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#ifdef DENORM_PRESERVE
+// Keep f32 denormals (as CUDA without -ftz); built only for devices that support it.
+#extension GL_EXT_spirv_intrinsics : require
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 32);
+#endif
+
+#define K_HGEMV 1
+#define K_PGEMV 2
+#define K_HGEMV8 3
+#define K_PGEMV8 4
+#define K_DEQUANT 5
+#define K_GATHER 6
+
+#ifndef KERNEL
+#error "KERNEL not set"
+#endif
+#ifndef LB
+#define LB 8
+#endif
+#define GS (32 / LB)
+#define NT 256
+#define WPB (NT / 32)
+#define R 4
+#define NEXT 2
+
+layout(local_size_x = NT) in;
+// x staging: floats (f32 path) or bf16 pairs (HX path).
+layout(constant_id = 0) const uint XS_LEN = 4;
+
+layout(push_constant) uniform P {
+    int N;
+    int K;
+    int S;
+    int mode;      // K_HGEMV: 1 = add bias; K_HGEMV8/PGEMV8: 0 store bf16, 1 residual add, 2 store f32
+    int has_scale; // row scales (8-bit) / scale (gather)
+    int num_ids;
+    float scale;
+    int pad;
+} pc;
+
+layout(std430, binding = 0) restrict readonly buffer Stream { uint stream[]; };
+layout(std430, binding = 1) restrict readonly buffer Off { uint off[]; };
+layout(std430, binding = 2) restrict readonly buffer Lo { uvec2 lo2[]; };   // low bytes / 8-bit weights
+layout(std430, binding = 3) restrict readonly buffer Lut { uint lutw[]; };  // u16 pairs
+layout(std430, binding = 4) restrict readonly buffer X { uvec4 x8[]; };     // bf16 x 8 / bf16 W (pgemv)
+layout(std430, binding = 5) restrict buffer Y { uint yw[]; };
+layout(std430, binding = 6) restrict readonly buffer Aux { uint aux[]; };   // bias bf16 / ids / val_lut f32
+layout(std430, binding = 7) restrict readonly buffer Rs { float row_scale[]; };
+
+// LUT entries widened to 32 bits: len | sym << 24 (BF16 kernels, the symbol is
+// the f32's top byte) or len | sym << 8 (8-bit kernels).
+shared uint lut[1 << LB];
+#if KERNEL == K_HGEMV || KERNEL == K_PGEMV || KERNEL == K_HGEMV8 || KERNEL == K_PGEMV8
+#ifdef HX
+shared uvec4 xs[XS_LEN / 8];
+#else
+shared vec4 xs[XS_LEN / 4];
+#endif
+#endif
+#if KERNEL == K_HGEMV8 || KERNEL == K_PGEMV8
+shared float val_lut[256];
+#endif
+
+float bf2f(uint b) { return uintBitsToFloat(b << 16); }
+
+uint f2bf(float f) {
+    uint u = floatBitsToUint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (u >> 16) | 0x40u;  // NaN
+    u += 0x7fffu + ((u >> 16) & 1u);  // round to nearest even
+    return u >> 16;
+}
+
+float warp_sum(float v) {
+    [[unroll]] for (uint o = 16; o > 0; o >>= 1) v += subgroupShuffleXor(v, o);
+    return v;
+}
+
+void slice_of(int w, out int g0, out int g1) {
+    int G = pc.N / R;
+    g0 = int((int64_t(w) * G) / pc.S);
+    g1 = int((int64_t(w + 1) * G) / pc.S);
+}
+
+uint lane_id() { return gl_SubgroupInvocationID & 31u; }
+// Warp index in the workgroup, independent of how invocations map to subgroups.
+uint warp_in_wg() { return (gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID) >> 5; }
+
+void load_lut() {
+    for (uint i = gl_LocalInvocationIndex; i < (1u << LB) / 2u; i += NT) {
+        uint p = lutw[i];
+#if KERNEL == K_HGEMV8
+        lut[2 * i] = p & 0xffffu;
+        lut[2 * i + 1] = p >> 16;
+#else
+        lut[2 * i] = (p & 0xffu) | ((p << 16) & 0xff000000u);
+        lut[2 * i + 1] = ((p >> 16) & 0xffu) | (p & 0xff000000u);
+#endif
+    }
+}
+
+#if KERNEL == K_HGEMV || KERNEL == K_PGEMV || KERNEL == K_HGEMV8 || KERNEL == K_PGEMV8
+void stage_x() {
+    for (uint i = gl_LocalInvocationIndex; i < uint(pc.K >> 3); i += NT) {
+        uvec4 v = x8[i];
+#ifdef HX
+        xs[i] = v;
+#else
+        xs[2 * i] = vec4(uintBitsToFloat(v.x << 16), uintBitsToFloat(v.x & 0xffff0000u), uintBitsToFloat(v.y << 16), uintBitsToFloat(v.y & 0xffff0000u));
+        xs[2 * i + 1] = vec4(uintBitsToFloat(v.z << 16), uintBitsToFloat(v.z & 0xffff0000u), uintBitsToFloat(v.w << 16), uintBitsToFloat(v.w & 0xffff0000u));
+#endif
+    }
+}
+
+void load_x8(uint c, out float xv[8]) {
+#ifdef HX
+    uvec4 q = xs[c];
+    xv[0] = uintBitsToFloat(q.x << 16); xv[1] = uintBitsToFloat(q.x & 0xffff0000u);
+    xv[2] = uintBitsToFloat(q.y << 16); xv[3] = uintBitsToFloat(q.y & 0xffff0000u);
+    xv[4] = uintBitsToFloat(q.z << 16); xv[5] = uintBitsToFloat(q.z & 0xffff0000u);
+    xv[6] = uintBitsToFloat(q.w << 16); xv[7] = uintBitsToFloat(q.w & 0xffff0000u);
+#else
+    vec4 a = xs[2 * c], b = xs[2 * c + 1];
+    xv[0] = a.x; xv[1] = a.y; xv[2] = a.z; xv[3] = a.w;
+    xv[4] = b.x; xv[5] = b.y; xv[6] = b.z; xv[7] = b.w;
+#endif
+}
+#endif
+
+// Row sums of a finished group, written by lane 0 as 4 bf16 (rows row0..row0+3).
+#if KERNEL == K_HGEMV || KERNEL == K_PGEMV
+void store_rows(inout float acc[R], int row0) {
+    float s[R];
+    [[unroll]] for (int r = 0; r < R; r++) { s[r] = warp_sum(acc[r]); acc[r] = 0.0; }
+    if (lane_id() == 0u) {
+        uint o[R];
+        [[unroll]] for (int r = 0; r < R; r++) o[r] = f2bf(s[r]);
+        if (pc.mode == 1) {
+            uint b0 = aux[row0 >> 1], b1 = aux[(row0 >> 1) + 1];
+            o[0] = f2bf(bf2f(o[0]) + bf2f(b0 & 0xffffu));
+            o[1] = f2bf(bf2f(o[1]) + bf2f(b0 >> 16));
+            o[2] = f2bf(bf2f(o[2]) + bf2f(b1 & 0xffffu));
+            o[3] = f2bf(bf2f(o[3]) + bf2f(b1 >> 16));
+        }
+        yw[row0 >> 1] = o[0] | (o[1] << 16);
+        yw[(row0 >> 1) + 1] = o[2] | (o[3] << 16);
+    }
+}
+#endif
+
+#if KERNEL == K_HGEMV8 || KERNEL == K_PGEMV8
+void store_rows_mode(inout float acc[R], int row0) {
+    precise float s[R];  // no contraction of scale and residual add
+    [[unroll]] for (int r = 0; r < R; r++) {
+        s[r] = warp_sum(acc[r]);
+        acc[r] = 0.0;
+    }
+    if (lane_id() == 0u) {
+        if (pc.has_scale != 0) {
+            [[unroll]] for (int r = 0; r < R; r++) s[r] *= row_scale[row0 + r];
+        }
+        if (pc.mode == 2) {
+            [[unroll]] for (int r = 0; r < R; r++) yw[row0 + r] = floatBitsToUint(s[r]);
+        } else {
+            uint o[R];
+            if (pc.mode == 1) {
+                uint y0 = yw[row0 >> 1], y1 = yw[(row0 >> 1) + 1];
+                o[0] = f2bf(bf2f(y0 & 0xffffu) + s[0]);
+                o[1] = f2bf(bf2f(y0 >> 16) + s[1]);
+                o[2] = f2bf(bf2f(y1 & 0xffffu) + s[2]);
+                o[3] = f2bf(bf2f(y1 >> 16) + s[3]);
+            } else {
+                [[unroll]] for (int r = 0; r < R; r++) o[r] = f2bf(s[r]);
+            }
+            yw[row0 >> 1] = o[0] | (o[1] << 16);
+            yw[(row0 >> 1) + 1] = o[2] | (o[3] << 16);
+        }
+    }
+}
+#endif
+
+// ---- Huffman stream state (R streams per lane) ----
+#if KERNEL == K_HGEMV || KERNEL == K_HGEMV8 || KERNEL == K_DEQUANT
+#define STREAMS
+#ifdef U64
+// A stream: 64-bit left-aligned buffer with cnt valid bits.
+uint64_t buf[R];
+#else
+uint hi[R], lw_[R];
+#endif
+uint nw0[R], nw1[R];
+int cnt[R], wi[R];
+uint sbase;
+
+void init_streams(int w) {
+    sbase = off[w] + lane_id();
+    [[unroll]] for (int r = 0; r < R; r++) {
+        uint p = sbase + uint(r) * 32u;
+#ifdef U64
+        buf[r] = packUint2x32(uvec2(stream[p + 32u * R], stream[p]));
+#else
+        hi[r] = stream[p];
+        lw_[r] = stream[p + 32u * R];
+#endif
+        nw0[r] = stream[p + 64u * R];
+        nw1[r] = stream[p + 96u * R];
+        cnt[r] = 64;
+        wi[r] = NEXT + 2;
+    }
+}
+
+void refill() {
+    [[unroll]] for (int r = 0; r < R; r++) {
+        if (cnt[r] < GS * LB) {
+#ifdef U64
+            buf[r] |= uint64_t(nw0[r]) << uint(32 - cnt[r]);
+#else
+            hi[r] |= nw0[r] >> uint(cnt[r]);
+            lw_[r] |= cnt[r] == 0 ? 0u : nw0[r] << uint(32 - cnt[r]);
+#endif
+            cnt[r] += 32;
+            uint nx = stream[sbase + uint(wi[r]) * (32u * R) + uint(r) * 32u];
+            nw0[r] = nw1[r];
+            nw1[r] = nx;
+            wi[r]++;
+        }
+    }
+}
+
+// Next LUT entry of stream r (len in bits 0..7).
+uint next_code(int r) {
+#ifdef U64
+    uint en = lut[uint(buf[r] >> (64 - LB))];
+    buf[r] <<= (en & 31u);
+#else
+    uint en = lut[hi[r] >> (32 - LB)];
+    uint s = en & 31u;
+    hi[r] = (hi[r] << s) | (lw_[r] >> (32u - s));
+    lw_[r] <<= s;
+#endif
+    return en;
+}
+#endif
+
+void main() {
+    const uint lane = lane_id();
+    const int w0 = int(gl_WorkGroupID.x) * WPB + int(warp_in_wg());
+    const int wstep = int(gl_NumWorkGroups.x) * WPB;
+    const int K = pc.K;
+    const int nu = K >> 8;
+
+#if KERNEL == K_HGEMV || KERNEL == K_HGEMV8 || KERNEL == K_DEQUANT || KERNEL == K_GATHER
+    load_lut();
+#endif
+#if KERNEL == K_HGEMV8 || KERNEL == K_PGEMV8
+    for (uint i = gl_LocalInvocationIndex; i < 256u; i += NT) val_lut[i] = uintBitsToFloat(aux[i]);
+#endif
+#if KERNEL == K_HGEMV || KERNEL == K_PGEMV || KERNEL == K_HGEMV8 || KERNEL == K_PGEMV8
+    stage_x();
+#endif
+    barrier();
+
+#if KERNEL == K_HGEMV
+    for (int w = w0; w < pc.S; w += wstep) {
+        int g0, g1;
+        slice_of(w, g0, g1);
+        const int total = (g1 - g0) * nu;
+        init_streams(w);
+        // Low bytes one iteration ahead; cursor (prow, pu) = next chunk to load.
+        uint prow = uint(g0) * R * uint(K), pu = 0u;
+        uvec2 lb[R];
+        [[unroll]] for (int r = 0; r < R; r++)
+            if (total > 0) lb[r] = lo2[(prow + uint(r) * uint(K) + lane * 8u) >> 3];
+        if (++pu == uint(nu)) { pu = 0u; prow += R * uint(K); }
+
+        precise float acc[R];
+        [[unroll]] for (int r = 0; r < R; r++) acc[r] = 0.0;
+        int u = 0, row0 = g0 * R;
+        for (int it = 0; it < total; it++) {
+            uvec2 cl[R];
+            [[unroll]] for (int r = 0; r < R; r++) {
+                cl[r] = lb[r];
+                if (it + 1 < total) lb[r] = lo2[(prow + uint(r) * uint(K) + pu * 256u + lane * 8u) >> 3];
+            }
+            if (++pu == uint(nu)) { pu = 0u; prow += R * uint(K); }
+            float xv[8];
+            load_x8(lane + 32u * uint(u), xv);
+            [[unroll]] for (int e = 0; e < 8; e += GS) {
+                refill();
+                uint used[R];
+                [[unroll]] for (int r = 0; r < R; r++) used[r] = 0u;
+                [[unroll]] for (int h = 0; h < GS; h++) {
+                    const int ee = e + h;
+                    [[unroll]] for (int r = 0; r < R; r++) {
+                        uint en = next_code(r);
+                        used[r] += en;
+                        // f32 bits of bf16 sym:lo_byte.
+                        uint lwd = ee < 4 ? cl[r].x : cl[r].y;
+                        float wv = uintBitsToFloat((en & 0xff000000u) | (bitfieldExtract(lwd, (ee & 3) * 8, 8) << 16));
+                        acc[r] = fma(wv, xv[ee], acc[r]);
+                    }
+                }
+                [[unroll]] for (int r = 0; r < R; r++) cnt[r] -= int(used[r] & 0xffu);
+            }
+            if (++u == nu) {
+                u = 0;
+                store_rows(acc, row0);
+                row0 += R;
+            }
+        }
+    }
+#elif KERNEL == K_PGEMV
+    // x8 binding = x, aux binding unused except bias; W comes in Lo as bf16 pairs (uvec2 = 4 bf16).
+    for (int w = w0; w < pc.S; w += wstep) {
+        int g0, g1;
+        slice_of(w, g0, g1);
+        const int total = (g1 - g0) * nu;
+        precise float acc[R];
+        [[unroll]] for (int r = 0; r < R; r++) acc[r] = 0.0;
+        for (int it = 0; it < total; it++) {
+            const int gi = it / nu, u = it - gi * nu;
+            float xv[8];
+            load_x8(lane + 32u * uint(u), xv);
+            [[unroll]] for (int r = 0; r < R; r++) {
+                // 8 bf16 = 16 bytes = 2 uvec2.
+                uint base = ((uint((g0 + gi) * R + r) * uint(K) + (lane + 32u * uint(u)) * 8u) * 2u) >> 3;
+                uvec2 a = lo2[base], b = lo2[base + 1u];
+                uint q[4] = uint[4](a.x, a.y, b.x, b.y);
+                [[unroll]] for (int e = 0; e < 8; e++) {
+                    float wv = uintBitsToFloat((e & 1) != 0 ? q[e >> 1] & 0xffff0000u : q[e >> 1] << 16);
+                    acc[r] = fma(wv, xv[e], acc[r]);
+                }
+            }
+            if (u == nu - 1) store_rows(acc, (g0 + gi) * R);
+        }
+    }
+#elif KERNEL == K_HGEMV8
+    for (int w = w0; w < pc.S; w += wstep) {
+        int g0, g1;
+        slice_of(w, g0, g1);
+        const int total = (g1 - g0) * nu;
+        init_streams(w);
+        precise float acc[R];
+        [[unroll]] for (int r = 0; r < R; r++) acc[r] = 0.0;
+        int u = 0, row0 = g0 * R;
+        for (int it = 0; it < total; it++) {
+            float xv[8];
+            load_x8(lane + 32u * uint(u), xv);
+            [[unroll]] for (int e = 0; e < 8; e += GS) {
+                refill();
+                uint used[R];
+                [[unroll]] for (int r = 0; r < R; r++) used[r] = 0u;
+                [[unroll]] for (int h = 0; h < GS; h++) {
+                    [[unroll]] for (int r = 0; r < R; r++) {
+                        uint en = next_code(r);
+                        used[r] += en;
+                        acc[r] = fma(val_lut[en >> 8], xv[e + h], acc[r]);
+                    }
+                }
+                [[unroll]] for (int r = 0; r < R; r++) cnt[r] -= int(used[r] & 0xffu);
+            }
+            if (++u == nu) {
+                u = 0;
+                store_rows_mode(acc, row0);
+                row0 += R;
+            }
+        }
+    }
+#elif KERNEL == K_PGEMV8
+    for (int w = w0; w < pc.S; w += wstep) {
+        int g0, g1;
+        slice_of(w, g0, g1);
+        const int total = (g1 - g0) * nu;
+        precise float acc[R];
+        [[unroll]] for (int r = 0; r < R; r++) acc[r] = 0.0;
+        for (int it = 0; it < total; it++) {
+            const int gi = it / nu, u = it - gi * nu;
+            float xv[8];
+            load_x8(lane + 32u * uint(u), xv);
+            [[unroll]] for (int r = 0; r < R; r++) {
+                uvec2 cw = lo2[(uint((g0 + gi) * R + r) * uint(K) + (lane + 32u * uint(u)) * 8u) >> 3];
+                [[unroll]] for (int e = 0; e < 8; e++) {
+                    uint sym = bitfieldExtract(e < 4 ? cw.x : cw.y, (e & 3) * 8, 8);
+                    acc[r] = fma(val_lut[sym], xv[e], acc[r]);
+                }
+            }
+            if (u == nu - 1) store_rows_mode(acc, (g0 + gi) * R);
+        }
+    }
+#elif KERNEL == K_DEQUANT
+    for (int w = w0; w < pc.S; w += wstep) {
+        int g0, g1;
+        slice_of(w, g0, g1);
+        const int total = (g1 - g0) * nu;
+        init_streams(w);
+        uint prow = uint(g0) * R * uint(K), pu = 0u;
+        uvec2 lb[R];
+        [[unroll]] for (int r = 0; r < R; r++)
+            if (total > 0) lb[r] = lo2[(prow + uint(r) * uint(K) + lane * 8u) >> 3];
+        if (++pu == uint(nu)) { pu = 0u; prow += R * uint(K); }
+        int u = 0, row0 = g0 * R;
+        for (int it = 0; it < total; it++) {
+            uvec2 cl[R];
+            [[unroll]] for (int r = 0; r < R; r++) {
+                cl[r] = lb[r];
+                if (it + 1 < total) lb[r] = lo2[(prow + uint(r) * uint(K) + pu * 256u + lane * 8u) >> 3];
+            }
+            if (++pu == uint(nu)) { pu = 0u; prow += R * uint(K); }
+            uint packed[R][4];
+            [[unroll]] for (int e = 0; e < 8; e += GS) {
+                refill();
+                uint used[R];
+                [[unroll]] for (int r = 0; r < R; r++) used[r] = 0u;
+                [[unroll]] for (int h = 0; h < GS; h++) {
+                    const int ee = e + h;
+                    [[unroll]] for (int r = 0; r < R; r++) {
+                        uint en = next_code(r);
+                        used[r] += en;
+                        uint lwd = ee < 4 ? cl[r].x : cl[r].y;
+                        uint v = (en >> 16) & 0xff00u | bitfieldExtract(lwd, (ee & 3) * 8, 8);
+                        if ((ee & 1) == 0) packed[r][ee >> 1] = v; else packed[r][ee >> 1] |= v << 16;
+                    }
+                }
+                [[unroll]] for (int r = 0; r < R; r++) cnt[r] -= int(used[r] & 0xffu);
+            }
+            const uint col = (lane + 32u * uint(u)) * 8u;
+            [[unroll]] for (int r = 0; r < R; r++) {
+                uint o = ((uint(row0 + r) * uint(K) + col) >> 1);
+                yw[o] = packed[r][0]; yw[o + 1u] = packed[r][1]; yw[o + 2u] = packed[r][2]; yw[o + 3u] = packed[r][3];
+            }
+            if (++u == nu) { u = 0; row0 += R; }
+        }
+    }
+#elif KERNEL == K_GATHER
+    // One warp per id.
+    const int warp = int(gl_WorkGroupID.x) * WPB + int(warp_in_wg());
+    if (warp >= pc.num_ids) return;
+    const int t = int(aux[warp]);
+    if (t < 0 || t >= pc.N) return;
+    const int G = pc.N / R;
+    const int g = t / R, r = t % R;
+    const int s = int((int64_t(g + 1) * pc.S - 1) / G);
+    const int g0 = int((int64_t(s) * G) / pc.S);
+    const uint sb = off[s] + uint(r) * 32u + lane;
+    uint h = stream[sb], l = stream[sb + 32u * R], n0 = stream[sb + 64u * R], n1 = stream[sb + 96u * R];
+    int c = 64, wix = NEXT + 2;
+    const int skip = (g - g0) * nu;
+    for (int it = 0; it < skip + nu; it++) {
+        uvec2 cl = uvec2(0u);
+        const int uu = it - skip;
+        if (uu >= 0) cl = lo2[(uint(t) * uint(K) + uint(uu) * 256u + lane * 8u) >> 3];
+        uint packed[4];
+        [[unroll]] for (int e = 0; e < 8; e += GS) {
+            if (c < GS * LB) {
+                h |= n0 >> uint(c);
+                l |= c == 0 ? 0u : n0 << uint(32 - c);
+                c += 32;
+                uint nx = stream[sb + uint(wix) * (32u * R)];
+                n0 = n1;
+                n1 = nx;
+                wix++;
+            }
+            uint used = 0u;
+            [[unroll]] for (int hh = 0; hh < GS; hh++) {
+                uint en = lut[h >> (32 - LB)];
+                uint sh = en & 31u;
+                h = (h << sh) | (l >> (32u - sh));
+                l <<= sh;
+                used += en;
+                const int ee = e + hh;
+                uint lwd = ee < 4 ? cl.x : cl.y;
+                uint v = (en >> 16) & 0xff00u | bitfieldExtract(lwd, (ee & 3) * 8, 8);
+                if ((ee & 1) == 0) packed[ee >> 1] = v; else packed[ee >> 1] |= v << 16;
+            }
+            c -= int(used & 0xffu);
+        }
+        if (uu >= 0) {
+            if (pc.has_scale != 0) {
+                [[unroll]] for (int i = 0; i < 4; i++) {
+                    uint a = f2bf(bf2f(packed[i] & 0xffffu) * pc.scale);
+                    uint b = f2bf(bf2f(packed[i] >> 16) * pc.scale);
+                    packed[i] = a | (b << 16);
+                }
+            }
+            uint o = (uint(warp) * uint(K) + (lane + 32u * uint(uu)) * 8u) >> 1;
+            yw[o] = packed[0]; yw[o + 1u] = packed[1]; yw[o + 2u] = packed[2]; yw[o + 3u] = packed[3];
+        }
+    }
+#endif
+}

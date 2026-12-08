@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/amafloat-core", "crates/amafloat-cli", "crates/amafloat-engine"]
+members = ["crates/amafloat-core", "crates/amafloat-cli", "crates/amafloat-engine", "crates/amafloat-gpu"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,7 +10,7 @@ license = "Apache-2.0"
 [workspace.dependencies]
 amafloat-core = { path = "crates/amafloat-core" }
 anyhow = "1"
-bytemuck = "1"
+bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
 memmap2 = "0.9"
 rayon = "1"
