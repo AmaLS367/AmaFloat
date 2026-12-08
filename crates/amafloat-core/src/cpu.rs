@@ -143,6 +143,8 @@ fn walk_all<const R: usize, const LB: u32>(p: &Plane, mut f: impl FnMut(usize, u
 /// and the AVX2 + FMA + BMI2 build when the CPU has it.
 macro_rules! dispatch {
     ($rows:expr, $lb:expr, $f:ident, $avx:ident, ($($a:expr),*)) => {{
+        // The decoders index the LUT unchecked with LB bits: only 8 and 12 are instantiated.
+        assert!($lb == 8 || $lb == 12, "code length limit must be 8 or 12, got {}", $lb);
         #[cfg(target_arch = "x86_64")]
         {
             if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") && std::arch::is_x86_feature_detected!("bmi2") {
@@ -634,6 +636,16 @@ mod tests {
                 assert_eq!(dequant(&h), w, "{n}x{k} rows {rows} slices {slices} lb {lb}");
             }
         }
+    }
+
+    /// A hand-edited layout with an unsupported `lb` must panic, not read past the LUT.
+    #[test]
+    #[should_panic(expected = "code length limit must be 8 or 12")]
+    fn rejects_unsupported_lb() {
+        let mut h = hgemv::encode(&weights(8 * 256, 1), 8, 256, 2, 1, 12).unwrap();
+        h.lb = 9;
+        h.lut.truncate(1 << 9);
+        dequant(&h);
     }
 
     /// Wide row groups: the speculative refill load must stay inside the stream padding.

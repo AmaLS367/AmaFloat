@@ -138,6 +138,10 @@ pub struct Vulkan {
     pub name: String,
     /// ns per timestamp tick.
     pub timestamp_period: f64,
+    /// Mask of the queue's valid timestamp bits.
+    timestamp_mask: u64,
+    /// `maxStorageBufferRange`: the largest buffer a dispatch can bind.
+    pub max_storage_range: u64,
     /// Multiprocessors / compute units (NV / AMD extensions), else a guess.
     pub cores: u32,
     /// Max shared memory per workgroup.
@@ -365,6 +369,8 @@ impl Vulkan {
             mem_props,
             name,
             timestamp_period: props.limits.timestamp_period as f64,
+            timestamp_mask: u64::MAX >> (64 - qf[qfi as usize].timestamp_valid_bits.min(64)),
+            max_storage_range: props.limits.max_storage_buffer_range as u64,
             cores,
             max_shared: props.limits.max_compute_shared_memory_size,
             denorm_preserve,
@@ -436,8 +442,15 @@ impl Vulkan {
         Ok(b)
     }
 
+    /// `b` was created on this device.
+    fn owns(&self, b: &Buffer) -> Result<()> {
+        ensure!(Arc::ptr_eq(&b.inner, &self.inner), "buffer belongs to another Vulkan device");
+        Ok(())
+    }
+
     /// Copy `data` to the start of `b`.
     pub fn write<T: Pod>(&self, b: &Buffer, data: &[T]) -> Result<()> {
+        self.owns(b)?;
         let bytes: &[u8] = bytemuck::cast_slice(data);
         ensure!(bytes.len() as u64 <= b.size, "write past the buffer end");
         if bytes.is_empty() {
@@ -456,6 +469,7 @@ impl Vulkan {
 
     /// The first `len` elements of `b`.
     pub fn read<T: Pod>(&self, b: &Buffer, len: usize) -> Result<Vec<T>> {
+        self.owns(b)?;
         let bytes = (len * size_of::<T>()) as u64;
         ensure!(bytes <= b.size, "read past the buffer end");
         let mut out = vec![T::zeroed(); len];
@@ -593,6 +607,15 @@ impl Vulkan {
     /// Run `list` `repeat` times in one command buffer (a barrier after each
     /// dispatch, like launches on one CUDA stream) and wait. Returns GPU time in ns.
     pub fn run(&self, list: &[Dispatch], repeat: usize) -> Result<f64> {
+        for b in list.iter().flat_map(|x| x.bufs.iter().flatten()) {
+            self.owns(b)?;
+            ensure!(
+                b.size <= self.max_storage_range,
+                "{} B buffer exceeds maxStorageBufferRange ({} B)",
+                b.size,
+                self.max_storage_range
+            );
+        }
         let d = &self.inner.device;
         let pipes: Vec<_> = list.iter().map(|x| self.pipeline(x.kernel, x.xs_len)).collect::<Result<_>>()?;
         unsafe {
@@ -663,7 +686,7 @@ impl Vulkan {
                 r?;
                 let mut ts = [0u64; 2];
                 d.get_query_pool_results(qpool, 0, &mut ts, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT)?;
-                Ok(ts[1].wrapping_sub(ts[0]) as f64 * self.timestamp_period)
+                Ok((ts[1].wrapping_sub(ts[0]) & self.timestamp_mask) as f64 * self.timestamp_period)
             })();
             d.destroy_query_pool(qpool, None);
             d.destroy_descriptor_pool(dpool, None);
