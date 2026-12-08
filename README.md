@@ -54,6 +54,10 @@ All GPU measurements were taken on an **NVIDIA GeForce RTX 3050 Laptop GPU (4 GB
 
 ### Lossless Weight Compression (`.safetensors` → `.amaf`)
 
+<p align="center">
+  <img src="docs/readme/compression.webp" width="960" alt="BF16 .safetensors weights compressed to .amaf: Qwen3.5-0.8B 1.747 → 1.177 GB, LFM3-1.7B 3.458 → 2.325 GB, SHA-256 bit-identical roundtrip">
+</p>
+
 | Model | BF16 Size | `.amaf` Size | Ratio | Roundtrip Verification |
 | :--- | :--- | :--- | :--- | :--- |
 | **Qwen3.5-0.8B** | `1.747 GB` | `1.177 GB` | **67.4 %** | Bit-identical (SHA-256) |
