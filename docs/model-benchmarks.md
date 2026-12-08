@@ -47,6 +47,10 @@ Use `--weights model.amaf` for AmaFloat → BF16. Add `--hz` for compressed infe
 
 ## 💻 RTX 3050 Laptop: memory and speed
 
+![RTX 3050 Laptop: total VRAM and decode throughput, Original BF16 versus AmaFloat --hz](assets/rtx-3050-benchmarks.svg)
+
+*Five models with measured BF16 baselines. Exact values are in the tables below; Gemma is reported separately because BF16 does not fit.*
+
 <a id="how-much-vram-does-it-use"></a>
 
 ### 🧠 How much VRAM does it use?
@@ -504,4 +508,12 @@ amafloat-run --model models/qwen3-0.6b --max-tokens 400 --ignore-eos            
 amafloat-run --model models/qwen3-0.6b --weights out/bench/qwen3-0.6b.amaf --max-tokens 400 --ignore-eos       # .amaf -> BF16
 amafloat-run --model models/qwen3-0.6b --weights out/bench/qwen3-0.6b.amaf --hz --max-tokens 400 --ignore-eos  # .amaf -> --hz
 amafloat-run --model models/qwen3-0.6b --weights out/bench/qwen3-0.6b.amaf --hz --ppl wikitext2_test.txt --ppl-tokens 1024
+```
+
+### Regenerate the chart
+
+The SVG is generated from the RTX 3050 summary tables above using Python 3 (standard library only). No image generator or new benchmark run is involved. After updating measured results, run from the repository root:
+
+```bash
+python3 scripts/render_benchmarks.py
 ```
