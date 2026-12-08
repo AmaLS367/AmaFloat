@@ -2,6 +2,9 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
+
+use amafloat_core::safetensors::SafeTensorsFile;
 
 use amafloat_core::container::AmafFile;
 use anyhow::{Context, Result, bail};
@@ -21,11 +24,20 @@ fn dtype(s: &str) -> Result<DType> {
     })
 }
 
-/// A tensor's original bytes, decoded if it came from an `.amaf`.
+/// Where a tensor's bytes are. Nothing is copied at load: a `.safetensors` tensor is a
+/// view of the mapped file, an `.amaf` one is decoded when used, so a model larger than
+/// host RAM still loads.
+pub enum Bytes {
+    Owned(Vec<u8>),
+    Mapped(Arc<SafeTensorsFile>, usize),
+    Amaf(Arc<AmafFile>, usize),
+}
+
+/// A tensor's original bytes (see `RawTensor::data`).
 pub struct RawTensor {
     pub dtype: String,
     pub shape: Vec<usize>,
-    pub bytes: Vec<u8>,
+    pub bytes: Bytes,
     /// Not read (`bytes` empty, see `LAZY`): where to read it with `read_into`.
     pub file: Option<Lazy>,
 }
@@ -43,35 +55,39 @@ pub enum Lazy {
 /// (Gemma 4 per-layer embeddings, 4.7 GB in E2B).
 const LAZY: &[&str] = &["embed_tokens_per_layer.weight"];
 
-/// Host copies of all tensors whose names start with `prefix`.
+/// The model's tensors: names under `prefix`, and an untied `lm_head` (outside the
+/// `model.language_model.` prefix in Qwen3.5 / Gemma checkpoints).
+fn wanted(name: &str, prefix: &str) -> bool {
+    name.starts_with(prefix) || name.starts_with("lm_head.")
+}
+
+/// Views of all tensors `wanted` for the model.
 pub fn load_raw(paths: &[impl AsRef<Path>], prefix: &str) -> Result<HashMap<String, RawTensor>> {
     let mut map = HashMap::new();
     for p in paths {
         let p = p.as_ref();
         if p.extension().is_some_and(|e| e == "amaf") {
-            let f = AmafFile::open(p)?;
-            for t in f.manifest.tensors.iter().filter(|t| t.name.starts_with(prefix)) {
+            let f = Arc::new(AmafFile::open(p)?);
+            for (i, t) in f.manifest.tensors.iter().enumerate().filter(|(_, t)| wanted(&t.name, prefix)) {
                 if LAZY.iter().any(|s| t.name.ends_with(s)) {
                     let shape = t.shape.iter().map(|&d| d as usize).collect();
                     let file = Some(Lazy::Amaf(p.to_path_buf(), t.name.clone()));
-                    map.insert(t.name.clone(), RawTensor { dtype: t.dtype.clone(), shape, bytes: Vec::new(), file });
+                    map.insert(t.name.clone(), RawTensor { dtype: t.dtype.clone(), shape, bytes: Bytes::Owned(Vec::new()), file });
                     continue;
                 }
-                let mut bytes = vec![0u8; (t.src_end - t.src_start) as usize];
-                f.decode_tensor(t, &mut bytes)?;
                 let shape = t.shape.iter().map(|&d| d as usize).collect();
-                map.insert(t.name.clone(), RawTensor { dtype: t.dtype.clone(), shape, bytes, file: None });
+                map.insert(t.name.clone(), RawTensor { dtype: t.dtype.clone(), shape, bytes: Bytes::Amaf(f.clone(), i), file: None });
             }
         } else {
-            let f = amafloat_core::safetensors::SafeTensorsFile::open(p)?;
-            for t in f.tensors.iter().filter(|t| t.name.starts_with(prefix)) {
+            let f = Arc::new(SafeTensorsFile::open(p)?);
+            for (i, t) in f.tensors.iter().enumerate().filter(|(_, t)| wanted(&t.name, prefix)) {
                 let shape = t.shape.iter().map(|&d| d as usize).collect();
                 if LAZY.iter().any(|s| t.name.ends_with(s)) {
                     let file = Some(Lazy::St(p.to_path_buf(), (f.data_start as u64) + t.start));
-                    map.insert(t.name.clone(), RawTensor { dtype: t.dtype.clone(), shape, bytes: Vec::new(), file });
+                    map.insert(t.name.clone(), RawTensor { dtype: t.dtype.clone(), shape, bytes: Bytes::Owned(Vec::new()), file });
                     continue;
                 }
-                map.insert(t.name.clone(), RawTensor { dtype: t.dtype.clone(), shape, bytes: f.data(t).to_vec(), file: None });
+                map.insert(t.name.clone(), RawTensor { dtype: t.dtype.clone(), shape, bytes: Bytes::Mapped(f.clone(), i), file: None });
             }
         }
     }
@@ -79,6 +95,21 @@ pub fn load_raw(paths: &[impl AsRef<Path>], prefix: &str) -> Result<HashMap<Stri
 }
 
 impl RawTensor {
+    /// The tensor's bytes; decoded now if it is in an `.amaf`.
+    pub fn data(&self) -> Result<std::borrow::Cow<'_, [u8]>> {
+        use std::borrow::Cow;
+        Ok(match &self.bytes {
+            Bytes::Owned(v) => Cow::Borrowed(v.as_slice()),
+            Bytes::Mapped(f, i) => Cow::Borrowed(f.data(&f.tensors[*i])),
+            Bytes::Amaf(f, i) => {
+                let t = &f.manifest.tensors[*i];
+                let mut v = vec![0u8; (t.src_end - t.src_start) as usize];
+                f.decode_tensor(t, &mut v)?;
+                Cow::Owned(v)
+            }
+        })
+    }
+
     /// Data of a lazily loaded tensor into `dst` (its exact size).
     pub fn read_into(&self, dst: &mut [u8]) -> Result<()> {
         match self.file.as_ref() {
@@ -93,8 +124,9 @@ impl RawTensor {
                 f.decode_tensor(t, dst)?;
             }
             None => {
-                anyhow::ensure!(self.bytes.len() == dst.len(), "tensor size");
-                dst.copy_from_slice(&self.bytes);
+                let d = self.data()?;
+                anyhow::ensure!(d.len() == dst.len(), "tensor size");
+                dst.copy_from_slice(&d);
             }
         }
         Ok(())
@@ -103,7 +135,7 @@ impl RawTensor {
     /// Values as BF16 bits.
     pub fn bf16(&self) -> Result<Vec<u16>> {
         match self.dtype.as_str() {
-            "BF16" => Ok(self.bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()),
+            "BF16" => Ok(self.data()?.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()),
             d => bail!("expected BF16, got {d}"),
         }
     }
@@ -112,7 +144,7 @@ impl RawTensor {
     pub fn f32(&self) -> Result<Vec<f32>> {
         match self.dtype.as_str() {
             "BF16" => Ok(self.bf16()?.into_iter().map(|b| f32::from_bits((b as u32) << 16)).collect()),
-            "F32" => Ok(self.bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()),
+            "F32" => Ok(self.data()?.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()),
             d => bail!("expected BF16 or F32, got {d}"),
         }
     }

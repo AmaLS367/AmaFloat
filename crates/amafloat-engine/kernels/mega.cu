@@ -63,7 +63,15 @@ __shared__ unsigned long long* s_trace;
 
 __device__ __forceinline__ float ldf(const bf16* p) { return bf2f(__ldcg(p)); }
 
-// Staged input chunk c (8 values): f32, or packed bf16 for IN_GEGLU (see stage_x).
+// The MLP input is staged as packed bf16 (bf16-exact, half the smem) for IN_GEGLU, and for
+// IN_SWIGLU in the _pk builds (intermediate size > 12288: f32 would not fit in 64 KB).
+// Not in every build: the packed loads make the HZ GEMV loops spill.
+#ifdef SWIGLU_PK
+#define PACKED(IN) ((IN) == IN_GEGLU || (IN) == IN_SWIGLU)
+#else
+#define PACKED(IN) ((IN) == IN_GEGLU)
+#endif
+// Staged input chunk c (8 values): f32, or packed bf16 if PACKED (see stage_x).
 template <bool PK>
 __device__ __forceinline__ void load_x8(const float* xs, int c, float4& xa, float4& xb) {
     if (PK) {
@@ -317,11 +325,13 @@ __device__ void stage_x(const Op& op, float* xs, float* red) {
                     float f[8], u[8];
                     unpack8(a[j], f);
                     if (IN == IN_SWIGLU || IN == IN_GEGLU) unpack8(b[j], u);
-                    if constexpr (IN == IN_GEGLU) {  // bf16-exact values, kept packed: half the smem
+                    if constexpr (PACKED(IN)) {  // bf16-exact values, kept packed: half the smem
                         unsigned pk[4];
 #pragma unroll
-                        for (int e = 0; e < 8; e += 2)
-                            pk[e / 2] = (unsigned)f2bf(bfr(gelu_t(f[e])) * u[e]) | (unsigned)f2bf(bfr(gelu_t(f[e + 1])) * u[e + 1]) << 16;
+                        for (int e = 0; e < 8; e += 2) {
+                            float g0 = IN == IN_GEGLU ? gelu_t(f[e]) : silu(f[e]), g1 = IN == IN_GEGLU ? gelu_t(f[e + 1]) : silu(f[e + 1]);
+                            pk[e / 2] = (unsigned)f2bf(bfr(g0) * u[e]) | (unsigned)f2bf(bfr(g1) * u[e + 1]) << 16;
+                        }
                         reinterpret_cast<uint4*>(xs)[c] = make_uint4(pk[0], pk[1], pk[2], pk[3]);
                     } else {
 #pragma unroll
@@ -567,7 +577,7 @@ __device__ void gemv_op(const Op& op, float* xs, float* red, unsigned* cnt) {
                 int c = c0 + u * 32;
                 if (c < kc) {
                     float4 xv[2];
-                    load_x8<IN == IN_GEGLU>(xs, c, xv[0], xv[1]);
+                    load_x8<PACKED(IN)>(xs, c, xv[0], xv[1]);
                     const float* xp = reinterpret_cast<const float*>(xv);
 #pragma unroll
                     for (int r = 0; r < ROWS; r++) acc[r] += dot8(v[u][r], xp);
@@ -654,7 +664,7 @@ __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
             // Lanes past the slice end (last window) decode garbage that is never stored.
             float4 xa, xb;  // xzero: 8 zero floats, also zero as packed bf16
             if (lane < skip) load_x8<false>(xzero, 0, xa, xb);
-            else load_x8<IN == IN_GEGLU>(xs, lp, xa, xb);
+            else load_x8<PACKED(IN)>(xs, lp, xa, xb);
             skip = 0;
             unsigned lw[HR];
             float f[HR];
@@ -708,7 +718,7 @@ __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
             }
             if (++pu == nu) { pu = 0; pb += (size_t)HR * K; }
             float4 xa, xb;
-            load_x8<IN == IN_GEGLU>(xs, lane + 32 * u, xa, xb);
+            load_x8<PACKED(IN)>(xs, lane + 32 * u, xa, xb);
             unsigned lw[HR];
             float f[HR];
 #pragma unroll
@@ -755,8 +765,10 @@ __device__ __forceinline__ float conv_ring(float x, float* st, const float* w, i
     return bfr(silu(bfr(o)));
 }
 
+// i0 = value heads, i1 = key heads (value head h uses q / k of key head h / (i0 / i1)).
+// proj = [q (i1 heads) | k (i1) | v (i0) | z (i0) | b (i0) | a (i0)].
 __device__ void delta_op(const Op& op, float* sm, float* red) {
-    const int nh = op.i0, kd = nh * DH, t = threadIdx.x, lane = t & 31, w = t >> 5;
+    const int nh = op.i0, rep = nh / op.i1, kd = op.i1 * DH, vd = nh * DH, t = threadIdx.x, lane = t & 31, w = t >> 5;
     const bf16* proj = (const bf16*)op.x;
     float* ring = (float*)op.p[0];
     const float* cw = (const float*)op.p[1];
@@ -775,17 +787,19 @@ __device__ void delta_op(const Op& op, float* sm, float* red) {
 #pragma unroll
             for (int r = 0; r < 16; r++) s[r] = __ldcg(S0 + r * DH);
         }
-        // q (threads 0..127) and k (128..255) channels of head h; group 0 owns their ring slots.
-        int c = t < 128 ? h * DH + t : kd + h * DH + (t - 128);
-        float val = conv_ring(ldf(proj + c), ring + c * 4, cw + c * 4, pos, g == 0);
+        // q (threads 0..127) and k (128..255) channels of key head kh; group 0 of its first
+        // value head owns their ring slots (the slot written is never one read).
+        const int kh = h / rep;
+        int c = t < 128 ? kh * DH + t : kd + kh * DH + (t - 128);
+        float val = conv_ring(ldf(proj + c), ring + c * 4, cw + c * 4, pos, g == 0 && h % rep == 0);
         float ss = warp_sum(val * val);
         if (lane == 0) part[w] = ss;
         if (t < 32) {
-            int cv = 2 * kd + h * DH + g * 32 + t;
+            int cv = 2 * kd + h * DH + g * 32 + t;  // v of value head h
             vs[t] = conv_ring(ldf(proj + cv), ring + cv * 4, cw + cv * 4, pos, true);
         }
         if (t == 0) {
-            const bf16* ba = proj + 4 * kd;
+            const bf16* ba = proj + 2 * kd + 2 * vd;
             float b = ldf(ba + h), a = ldf(ba + nh + h);
             float x = a + ((const float*)op.p[3])[h];
             float sp = fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)));

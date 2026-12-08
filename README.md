@@ -17,6 +17,7 @@
 
 <p align="center">
   <a href="https://hf.co/collections/AmaLS367/amafloat"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Ready--to--run%20.amaf%20models-FFD21E?style=for-the-badge" alt="AmaFloat models on Hugging Face"></a>
+  <a href="https://colab.research.google.com/github/AmaLS367/AmaFloat/blob/master/notebooks/amafloat_colab.ipynb"><img src="https://img.shields.io/badge/Colab-Run%20on%20a%20free%20T4-F9AB00?style=for-the-badge&logo=googlecolab&logoColor=white" alt="Open in Colab"></a>
   <br>
   <sub>SmolLM2 · Qwen2.5 · Qwen3 · Qwen3.5 · LFM3 · Gemma 4 — lossless <code>.amaf</code> weights, download and run</sub>
 </p>

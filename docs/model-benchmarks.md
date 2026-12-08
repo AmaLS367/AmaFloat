@@ -76,6 +76,34 @@ The per-layer embedding table is read one 17.5 KB row per token, so it stays in 
 - SmolLM2-360M is too small to profit: its GEMVs are short, so fixed costs (barriers, attention, norms) dominate the step.
 - **Gemma-4-E2B-it only runs with `--hz` on a 4 GB card**: its BF16 GEMV weights (4384 MiB) do not fit. The per-layer embedding table (4.7 GB) stays in pinned host memory; each token reads one row of it over PCIe. With no BF16 run to compare against, the megakernel was checked against an independent `f32` NumPy implementation of the `transformers` model: the same top-5 next tokens on test prompts, log-probabilities within bf16 rounding of the logits, and perplexity 93.6 vs 93.2 on the first 64 tokens. The high WikiText perplexity comes from the instruction-tuned checkpoint scoring raw text, not from the kernel.
 
+## Tesla T4 16 GB: 7–9B models that only fit with AmaFloat
+
+Free Colab T4 (`sm_75`, 15360 MiB, ~320 GB/s), driver 580.82, CUDA 13.0, 2 CPU cores and 12 GB of host RAM.
+Decode: 400 tokens, greedy; Qwen2.5-7B and Qwen3-8B averaged over 3 runs (spread < 2.5 %), Qwen3.5-9B one run.
+`.amaf` files of every shard verified byte for byte, and `--hz` from the `.amaf` gives the same logits as
+`--hz` from the original `.safetensors`.
+
+| Model | `.safetensors` → `.amaf` | BF16 GEMV weights | BF16 | `--hz` GEMV weights | `--hz` VRAM (total) | `--hz` decode | PPL (`--hz`) |
+| :--- | :--- | ---: | :--- | ---: | ---: | ---: | ---: |
+| **Qwen2.5-7B-Instruct** | 15.231 → 10.257 GB (67.3 %) | 14525 MiB | **does not fit** | 9990 MiB | **10344 MiB** | **16.7 tok/s** (16.5–16.9) | 5.5902 |
+| **Qwen3-8B** | 16.382 → 11.088 GB (67.7 %) | ~15620 MiB | **does not fit** (out of memory) | 10834 MiB | **11528 MiB** | **15.4 tok/s** (15.35–15.36) | 5.8158 |
+| **Qwen3.5-9B** | 19.306 → 12.938 GB (67.0 %) | ~17400 MiB | **does not fit** (out of memory) | 11681 MiB | **12104 MiB** | **15.2 tok/s** | 5.4372 |
+
+BF16 GEMV sizes marked ~ are computed from the shapes (the BF16 run stops before printing them).
+Load takes 130–150 s on the T4 VM: the weights are re-encoded into the GEMV layout on 2 CPU cores.
+Host RAM peaks at 7–8 GB: tensors are read straight from the mapped `.safetensors`, or decoded one by one
+from the `.amaf`, so a model larger than RAM still loads.
+
+Qwen3.5-9B uses grouped DeltaNet heads (32 value heads on 16 key heads). The same kernel path was checked
+on Qwen3.5-4B, which has the same grouping and fits in BF16, against `transformers` on the T4: the same
+top-5 next tokens, logits within 0.16 (bf16 rounding at logit ~18), perplexity 5.6205 vs 5.6339 over
+1023 WikiText tokens.
+
+**Speed where BF16 fits.** On the T4 `--hz` decodes about 10 % *slower* than BF16 (Qwen3-0.6B: 171 →
+153 tok/s; Qwen3.5-0.8B: 144 → 132). The T4 has little compute per byte of bandwidth, so decoding
+the Huffman stream, not reading memory, becomes the limit. On the laptop RTX 3050 above the same
+kernels are 7–20 % faster than BF16. On a T4 the gain is memory: 7–9B models that do not fit otherwise.
+
 ## Reproduce
 
 ```bash

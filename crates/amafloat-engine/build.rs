@@ -22,6 +22,9 @@ fn main() {
         ("mega_sw", "mega", "-DSW"),
         ("mega_hz_sw", "mega", "-DHZ -DSW"),
         ("mega_hz_anyk_sw", "mega", "-DHZ -DHZ_ANYK -DSW"),
+        // _pk: SwiGLU MLP input staged as packed bf16 (intermediate size > 12288).
+        ("mega_hz_pk", "mega", "-DHZ -DSWIGLU_PK"),
+        ("mega_hz_anyk_pk", "mega", "-DHZ -DHZ_ANYK -DSWIGLU_PK"),
         ("hgemv", "hgemv", ""),
     ] {
         let src = format!("kernels/{src}.cu");

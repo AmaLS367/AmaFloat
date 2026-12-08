@@ -24,8 +24,9 @@ struct Args {
     /// Model directory (config.json, tokenizer.json, *.safetensors).
     #[arg(long)]
     model: PathBuf,
-    /// Weight files to use instead of the directory's *.safetensors (e.g. an .amaf).
-    #[arg(long)]
+    /// Weight files to use instead of the directory's *.safetensors: .amaf or .safetensors
+    /// files, or a directory of .amaf shards.
+    #[arg(long, num_args = 1..)]
     weights: Vec<PathBuf>,
     #[arg(long, value_enum, default_value_t = Engine::Fast)]
     engine: Engine,
@@ -167,11 +168,30 @@ impl Runner {
     }
 }
 
+/// Weight paths, a directory standing for its sorted *.amaf files.
+fn expand_weights(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for p in paths {
+        if !p.is_dir() {
+            out.push(p.clone());
+            continue;
+        }
+        let mut v: Vec<_> = std::fs::read_dir(p)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|f| f.extension().is_some_and(|e| e == "amaf"))
+            .collect();
+        v.sort();
+        anyhow::ensure!(!v.is_empty(), "no .amaf files in {}", p.display());
+        out.extend(v);
+    }
+    Ok(out)
+}
+
 fn main() -> Result<()> {
     let a = Args::parse();
     let arch = Arch::from_dir(&a.model)?;
     let tok = Tokenizer::from_file(a.model.join("tokenizer.json")).map_err(anyhow::Error::msg)?;
-    let weights = if a.weights.is_empty() { amafloat_core::safetensors::find_files(&a.model)? } else { a.weights.clone() };
+    let weights = if a.weights.is_empty() { amafloat_core::safetensors::find_files(&a.model)? } else { expand_weights(&a.weights)? };
     let prefix = arch.prefix();
     let model_type = match &arch {
         Arch::Qwen35 { .. } => "qwen3_5".to_string(),

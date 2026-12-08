@@ -81,7 +81,11 @@ fn pairs(input: &Path, output: &Path, ext: &str) -> Result<Vec<(PathBuf, PathBuf
         .into_iter()
         .map(|f| {
             let stem = f.file_stem().context("bad file name")?.to_owned();
-            Ok((f, output.join(stem).with_extension(ext)))
+            // Append, not replace: shards such as model.safetensors-00001-of-00004.safetensors
+            // have a dot in the stem, with_extension would map them all to model.amaf.
+            let mut name = stem;
+            name.push(format!(".{ext}"));
+            Ok((f, output.join(name)))
         })
         .collect()
 }

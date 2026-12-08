@@ -30,6 +30,10 @@ const MEGA_HZ_ANYK_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_hz_a
 const MEGA_SW_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_sw.ptx"));
 const MEGA_HZ_SW_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_hz_sw.ptx"));
 const MEGA_HZ_ANYK_SW_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_hz_anyk_sw.ptx"));
+/// SwiGLU MLP input staged as packed bf16, for intermediate sizes above `PK_IP` (f32 > 48 KB).
+const MEGA_HZ_PK_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_hz_pk.ptx"));
+const MEGA_HZ_ANYK_PK_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_hz_anyk_pk.ptx"));
+const PK_IP: usize = 12288;
 /// Huffman-coded matrices: rows per group (HR in mega.cu) and code length limit.
 const HZ_ROWS: usize = 4;
 const HZ_LB: u32 = 8;
@@ -61,8 +65,9 @@ struct Dims {
     rd: usize,
     eps: f32,
     vocab: usize,
-    /// Qwen3.5 DeltaNet value heads.
+    /// Qwen3.5 DeltaNet value and key heads (each key head serves nvh / nkh value heads).
     nvh: usize,
+    nkh: usize,
     /// KV cache length.
     ctx: usize,
     /// Llama-like with K % 256 != 0: GEMV inputs zero-padded to multiples of 256 (hp, ip,
@@ -426,7 +431,7 @@ impl FastModel {
         let mut d = match arch {
             Arch::Qwen35 { cfg, .. } => {
                 ensure!(cfg.linear_key_head_dim == 128 && cfg.linear_value_head_dim == 128, "delta kernel assumes 128-dim heads");
-                ensure!(cfg.linear_num_key_heads == cfg.linear_num_value_heads, "grouped delta heads not supported yet");
+                ensure!(cfg.linear_num_value_heads % cfg.linear_num_key_heads == 0, "value heads not a multiple of key heads");
                 ensure!(cfg.head_dim <= 256 && cfg.linear_conv_kernel_dim == 4, "unsupported attention/conv shape");
                 let qd = cfg.num_attention_heads * cfg.head_dim;
                 Dims {
@@ -443,6 +448,7 @@ impl FastModel {
                     eps: cfg.rms_norm_eps as f32,
                     vocab: cfg.vocab_size,
                     nvh: cfg.linear_num_value_heads,
+                    nkh: cfg.linear_num_key_heads,
                     ctx: MAX_CONTEXT,
                     kpad: false,
                     sandwich: false,
@@ -479,6 +485,7 @@ impl FastModel {
                     eps: c.rms_norm_eps as f32,
                     vocab: c.vocab_size,
                     nvh: 0,
+                    nkh: 0,
                     ctx: ctx.unwrap_or(DEFAULT_CONTEXT),
                     kpad: false,
                     sandwich: c.family != Family::Llama,
@@ -550,8 +557,9 @@ impl FastModel {
                 for name in names {
                     let t = g(name)?;
                     ensure!(t.dtype == first.dtype, "mixed dtypes in concat: {} vs {}", t.dtype, first.dtype);
-                    let n_part = t.bytes.len() / k_dim;
-                    raw.extend_from_slice(&t.bytes);
+                    let data = t.data()?;
+                    let n_part = data.len() / k_dim;
+                    raw.extend_from_slice(&data);
                     let sc_name = format!("{name}_scale");
                     if let Some(sc_t) = w.get(&sc_name) {
                         scales.extend(sc_t.f32()?);
@@ -649,7 +657,7 @@ impl FastModel {
                             None,
                         )?;
                         let nv = cfg.linear_num_value_heads;
-                        let conv_dim = 3 * nv * 128;
+                        let conv_dim = (2 * cfg.linear_num_key_heads + nv) * 128;
                         let (w_out, _) = load_mat(&[format!("{a}.out_proj.weight")], nv * 128, false, None)?;
                         Mixer::Delta(DeltaLayer {
                             w_in,
@@ -1030,6 +1038,7 @@ impl FastModel {
             for l in &mut self.layers {
                 match &mut l.mixer {
                     Mixer::Delta(d) => {
+                        ensure!(self.d.nkh == self.d.nvh, "grouped delta heads run only in the megakernel");
                         if d.w_in.is_u8() {
                             s.launch_builder(&self.k.rms_norm_bf16)
                                 .arg(&self.h).arg(&l.ln1).arg(&eps).arg(&mut self.tmp).arg(&hidden)
@@ -1160,7 +1169,10 @@ impl FastModel {
         let ctx = self._ctx.clone();
         let anyk = [self.d.hp, self.d.ip, self.d.qp].iter().any(|k| k % 256 != 0);
         ensure!(self.gemma.is_none() || self.d.sandwich, "Gemma 4 needs the sandwich builds");
+        let pk = self.hz && !self.d.sandwich && self.d.ip > PK_IP;
         let ptx = match (self.hz, anyk, self.d.sandwich) {
+            (true, false, false) if pk => MEGA_HZ_PK_PTX,
+            (true, true, false) if pk => MEGA_HZ_ANYK_PK_PTX,
             (false, _, false) => MEGA_PTX,
             (true, false, false) => MEGA_HZ_PTX,
             (true, true, false) => MEGA_HZ_ANYK_PTX,
@@ -1179,8 +1191,8 @@ impl FastModel {
         let embed_row = c.hp * 6 + 32 * 4 * ((4 * c.hp / 8).div_ceil(32) * 2 + 5) + 512;
         // attn_std_op: 512 + 64 + 2048 floats; attn_op / delta_op fit in that too.
         // attn_g_op (head_dim 512): 1088 + 8 * 512 floats.
-        // Gemma's MLP input (IN_GEGLU) is staged as packed bf16: half of ip.
-        let xs_ip = if self.gemma.is_some() { c.ip / 2 } else { c.ip };
+        // The MLP input is staged as packed bf16 for Gemma (GeGLU) and in the _pk builds.
+        let xs_ip = if self.gemma.is_some() || pk { c.ip / 2 } else { c.ip };
         let smem = (xs_ip.max(c.hp).max(c.qp).max(512 + 64 + 2048).max(1088 + 8 * 512) * 4).max(embed_row) as u32;
         // Above 48 KB (Gemma 4 double-wide MLP: 12288 staged floats) dynamic shared memory needs an opt-in.
         func.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem as i32)?;
@@ -1200,7 +1212,7 @@ impl FastModel {
         let (nh, nkv, hd) = (c.nh as i32, c.nkv as i32, c.hd as i32);
         let rd = c.rd as i32;
         let nvh = c.nvh as i32;
-        let kd = (nvh * 128) as u64;
+        let qkv_dim = ((2 * c.nkh + c.nvh) * 128) as u64;
         // RMS ops: i0 = true K (padding), i1 = transformers RMSNorm rounding (Llama-like).
         let (rk, rw) = if c.llama { (hidden, !c.norm_once as i32) } else { (0, 0) };
         // Sandwich norms: block outputs go to tmp; the next GEMV's input stage adds their
@@ -1304,9 +1316,9 @@ impl FastModel {
                 });
                 match &l.mixer {
                     Mixer::Delta(d) => {
-                        ops.push(Op { ty: OP_DELTA, i0: nvh, w: a!(d.state), x: a!(self.proj), y: a!(self.act),
+                        ops.push(Op { ty: OP_DELTA, i0: nvh, i1: c.nkh as i32, w: a!(d.state), x: a!(self.proj), y: a!(self.act),
                                       p: [a!(d.ring), a!(d.conv_w), a!(d.neg_a), a!(d.dt_bias), a!(self.pos), 0, 0], ..Default::default() });
-                        let z = a!(self.proj) + 3 * kd * 2;
+                        let z = a!(self.proj) + qkv_dim * 2;
                         ops.push(Op { ty: OP_GEMV, in_mode: IN_GATED, out_mode: OUT_RES, n: hidden, k: nvh * 128, f0: eps, w: d.w_out.ptr(s),
                                       x: a!(self.act), y: a!(self.h), p: [z, a!(d.norm_w), 0, 0, 0, 0, 0], ..Default::default() });
                         labels.extend(["delta.mix", "delta.out_proj"]);
