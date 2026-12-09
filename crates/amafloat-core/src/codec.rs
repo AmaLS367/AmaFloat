@@ -140,6 +140,39 @@ pub fn decode_bf16(v: &Bf16View, out: &mut [u8]) -> Result<()> {
     })
 }
 
+/// Decode values `start..start + out.len()` only, from the blocks that hold them
+/// (random access, e.g. one row of a table; `cb` from `v.lengths`).
+pub fn decode_bf16_range(v: &Bf16View, cb: &Codebook, start: u64, out: &mut [u16]) -> Result<()> {
+    let bs = v.block_size as u64;
+    ensure!(bs > 0, "block_size must be > 0");
+    ensure!(start + out.len() as u64 <= v.n, "range out of bounds");
+    let mut i = 0usize;
+    while i < out.len() {
+        let pos = start + i as u64;
+        let b = (pos / bs) as usize;
+        let (s, e) = (v.offsets[b] as usize, v.offsets[b + 1] as usize);
+        if s > e || e > v.stream.len() {
+            bail!("corrupt offset table at block {b}");
+        }
+        let mut r = BitReader::new(&v.stream[s..e]);
+        let skip = (pos % bs) as usize;
+        let take = (out.len() - i).min(bs as usize - skip);
+        for j in 0..skip + take {
+            let entry = cb.lut[r.peek(MAX_LEN) as usize];
+            let len = (entry >> 8) as u32;
+            if len == 0 {
+                bail!("invalid code in block {b}");
+            }
+            r.consume(len);
+            if j >= skip {
+                out[i + j - skip] = u16::from_le_bytes([v.lo[pos as usize + j - skip], entry as u8]);
+            }
+        }
+        i += take;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +221,20 @@ mod tests {
         roundtrip(&[0x3f; 2 * 777], 128); // single symbol
         let all: Vec<u8> = (0..=u16::MAX).flat_map(|v| v.to_le_bytes()).collect();
         roundtrip(&all, 4096); // every symbol, flat distribution
+    }
+
+    #[test]
+    fn range_decode() {
+        let data = fake_weights(10_007, 3);
+        let vals: Vec<u16> = data.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        for bs in [1, 64, 1000, 4096] {
+            let enc = encode_bf16(&data, bs).unwrap();
+            let cb = Codebook::from_lengths(&enc.lengths).unwrap();
+            for (start, len) in [(0, 0), (0, 1), (63, 2), (999, 1002), (5000, 5007), (10_006, 1), (0, 10_007)] {
+                let mut out = vec![0u16; len];
+                decode_bf16_range(&enc.view(), &cb, start as u64, &mut out).unwrap();
+                assert_eq!(out, vals[start..start + len], "bs {bs} start {start} len {len}");
+            }
+        }
     }
 }

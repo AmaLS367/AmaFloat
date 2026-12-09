@@ -104,6 +104,56 @@ top-5 next tokens, logits within 0.16 (bf16 rounding at logit ~18), perplexity 5
 the Huffman stream, not reading memory, becomes the limit. On the laptop RTX 3050 above the same
 kernels are 7–20 % faster than BF16. On a T4 the gain is memory: 7–9B models that do not fit otherwise.
 
+## Qwen4-35B-A3B: routed experts in host RAM
+
+Qwen4 MoE: 40 layers (Gated DeltaNet + QSA sparse attention), 4 hyper-connection streams, 256 experts
+(top 8) + a shared expert, n-gram embeddings. 114 GB in BF16, of which 64 GB are routed experts.
+The megakernel keeps everything except the experts in VRAM and places the experts layer by layer: in
+VRAM while `--expert-vram` (MiB) lasts, the rest in page-locked host RAM that the GPU reads over PCIe,
+only the 8 selected experts per layer and token. The n-gram tables (~40 GB) are not loaded: the
+16 rows a token needs are read from the mapped checkpoint; from an `.amaf` only the coded blocks that
+hold those rows are decoded.
+
+NVIDIA L40S 48 GB (`sm_89`, PCIe 4.0 x16) on Modal, driver 620.70, CUDA 12.8, 16 vCPU.
+Decode: batch 1, greedy, default prompt, 400 tokens (`--ignore-eos`), 3 rounds with the variants
+interleaved; mean, min–max in brackets. Perplexity: WikiText-2 test, 1023 tokens. Logits: last-position
+logits of the default prompt vs the safetensors BF16 run with the same expert placement.
+"RTX 5090 budget" emulates the 32 GB card: `--expert-vram 24000` gives the experts 24000 MiB, and the
+rest of the model, the cache and the CUDA context bring the total to ~28 GB.
+
+**Size on disk.** 33 shards, 113.647 GB → 76.309 GB `.amaf` (67.1 %); `amafloat verify`: every shard
+bit-identical, 113.6 GB decoded in 20.8 s.
+
+| Variant | Experts: VRAM + host RAM | VRAM (ours) | Host RAM (ours) | Load | Decode, tok/s | vs BF16 | PPL | Logits vs BF16 |
+| :--- | :--- | ---: | ---: | ---: | :--- | ---: | ---: | :--- |
+| safetensors → BF16, 5090 budget | 23040 + 38400 MiB | 28583 MiB | 38400 MiB | 34 s | 15.3 (14.3–15.9) | — | 4.3787 | — |
+| `.amaf` → BF16, 5090 budget | 23040 + 38400 MiB | 28583 MiB | 38400 MiB | 47 s | 15.4 (14.6–15.8) | +0.5 % | — | identical |
+| safetensors → `--hz`, 5090 budget | 23583 + 21337 MiB | 27712 MiB | **21337 MiB** | 60 s | **22.3** (22.31–22.35) | +46 % | — | identical |
+| `.amaf` → `--hz`, 5090 budget | 23583 + 21337 MiB | 27712 MiB | **21337 MiB** | 62 s | **22.3** (22.27–22.29) | +45 % | 4.3787 | identical |
+| `.amaf` → `--hz`, VRAM full (85 % of experts) | 38179 + 6741 MiB | 42308 MiB | 6741 MiB | 61 s | **42.6** (42.52–42.62) | | | identical |
+| `.amaf` → `--hz`, all experts in host RAM | 0 + 44920 MiB | **4129 MiB** | 44920 MiB | 67 s | 12.6 (12.57–12.59) | | | identical |
+
+- **Lossless end to end.** Every variant gives the BF16 logits bit for bit and the same perplexity.
+  The CPU reference implementation (`qwen4.rs`, checked against `transformers` on a small random Qwen4:
+  mean |diff| of the logits 0.005 vs fp32, the same as `transformers` BF16 itself) differs from the
+  megakernel by 0.11 on average (max 0.73) after 40 layers of different summation order, argmax the same.
+- **Experts compress to 73 %**: 44920 MiB instead of 61440 MiB. With the same VRAM budget that is
+  17 GB less host RAM (on a 64 GB machine: KV cache for ~800k more tokens at ~20 KB per token, as QSA
+  reads only the selected ~2k tokens per step), and 45 % faster decode, since fewer bytes cross PCIe.
+- **The PCIe reads are the limit.** The expert GEMVs on host RAM take most of the step; the zero-copy
+  reads reach about 10 GB/s of PCIe 4.0's 25 (`AMAF_Q4_PROFILE=1` for the time per op). With 85 % of
+  the experts in VRAM the same model decodes at 42.6 tok/s.
+- `.amaf` → `--hz` runs as fast as safetensors → `--hz`: reading the n-gram rows from the coded file
+  costs nothing measurable. `.amaf` → BF16 loads 13 s slower (decoding on load).
+- Chat (`--chat`, thinking off) answers coherently, e.g. "Explain in two sentences why the sky is blue."
+  gives the Rayleigh-scattering explanation in two sentences.
+
+```bash
+amafloat compress Qwen4-35B-A3B/model-00001-of-00033.safetensors amaf/model-00001-of-00033.amaf     # each shard
+amafloat-run --model Qwen4-35B-A3B --weights amaf --hz --expert-vram 24000 --max-tokens 400 --ignore-eos  # experts beyond 24000 MiB in host RAM
+amafloat-run --model Qwen4-35B-A3B --weights amaf --hz --expert-vram 24000 --ppl wikitext2_test.txt --ppl-tokens 1024
+```
+
 ## Reproduce
 
 ```bash

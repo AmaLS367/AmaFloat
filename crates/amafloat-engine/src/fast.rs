@@ -21,10 +21,10 @@ use cudarc::driver::sys as cu;
 use crate::loader::RawTensor;
 
 /// Compute capability the embedded PTX targets (build.rs); the driver JITs it for newer GPUs.
-const PTX_ARCH: &str = env!("AMAF_PTX_ARCH");
+pub(crate) const PTX_ARCH: &str = env!("AMAF_PTX_ARCH");
 
 /// The GPU must be at least the PTX target (sm_75 with CUDA 13, sm_70 with CUDA 12).
-fn check_device(ctx: &CudaContext) -> Result<()> {
+pub(crate) fn check_device(ctx: &CudaContext) -> Result<()> {
     use cudarc::driver::sys::CUdevice_attribute as A;
     let cap = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)? * 10
         + ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
@@ -39,7 +39,7 @@ fn check_device(ctx: &CudaContext) -> Result<()> {
 }
 
 /// Load PTX; a driver older than the toolkit cannot JIT its PTX version: say so.
-fn load_ptx(ctx: &Arc<CudaContext>, src: &str) -> Result<Arc<cudarc::driver::CudaModule>> {
+pub(crate) fn load_ptx(ctx: &Arc<CudaContext>, src: &str) -> Result<Arc<cudarc::driver::CudaModule>> {
     ctx.load_module(Ptx::from_src(src)).map_err(|e| {
         let e = anyhow::Error::from(e);
         if format!("{e:?}").contains("UNSUPPORTED_PTX_VERSION") {
@@ -63,14 +63,16 @@ const MEGA_HZ_ANYK_SW_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_h
 /// SwiGLU MLP input staged as packed bf16, for intermediate sizes above `PK_IP` (f32 > 48 KB).
 const MEGA_HZ_PK_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_hz_pk.ptx"));
 const MEGA_HZ_ANYK_PK_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_hz_anyk_pk.ptx"));
+pub(crate) const MEGA_Q4_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_q4.ptx"));
+pub(crate) const MEGA_HZ_Q4_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_hz_q4.ptx"));
 const MEGA_SP_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_sp.ptx"));
 const MEGA_SW_SP_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_sw_sp.ptx"));
 const PK_IP: usize = 12288;
 /// Huffman-coded matrices: rows per group (HR in mega.cu) and code length limit.
-const HZ_ROWS: usize = 4;
-const HZ_LB: u32 = 8;
+pub(crate) const HZ_ROWS: usize = 4;
+pub(crate) const HZ_LB: u32 = 8;
 /// Group offsets of the embedding for random row access: HZ_EVERY in mega.cu.
-const HZ_EVERY: usize = 4;
+pub(crate) const HZ_EVERY: usize = 4;
 const BLOCK: u32 = 256;
 const ROWS_PER_BLOCK: u32 = BLOCK / 32 * 2;
 const ARGMAX_PARTS: u32 = 256;
@@ -270,12 +272,33 @@ struct GemmaState {
 }
 
 /// Page-locked host buffer, mapped into the device address space.
-struct Pinned {
+pub(crate) struct Pinned {
     host: *mut std::ffi::c_void,
-    dev: u64,
+    pub(crate) dev: u64,
 }
 
 impl Pinned {
+    /// A copy of `b`.
+    pub(crate) fn from_bytes(b: &[u8]) -> Result<Self> {
+        let mut host = std::ptr::null_mut();
+        // SAFETY: plain driver calls; the context is current (bound by the caller).
+        unsafe { cu::cuMemHostAlloc(&mut host, b.len().max(1), cu::CU_MEMHOSTALLOC_DEVICEMAP).result()? };
+        let mut me = Self { host, dev: 0 };
+        // SAFETY: host points to b.len() writable bytes we own.
+        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), host as *mut u8, b.len()) };
+        let mut dev = 0;
+        // SAFETY: host was allocated with DEVICEMAP.
+        unsafe { cu::cuMemHostGetDevicePointer_v2(&mut dev, host, 0).result()? };
+        me.dev = dev;
+        Ok(me)
+    }
+
+    /// The host bytes.
+    pub(crate) fn bytes_mut(&mut self, len: usize) -> &mut [u8] {
+        // SAFETY: the caller passes the allocation's length.
+        unsafe { std::slice::from_raw_parts_mut(self.host as *mut u8, len) }
+    }
+
     /// A tensor's `len` bytes (read straight from its file when lazily loaded).
     fn from_tensor(t: &RawTensor, len: usize) -> Result<Self> {
         let mut host = std::ptr::null_mut();
@@ -397,29 +420,29 @@ pub struct FastModel {
 /// Op table entry, layout shared with `struct Op` in mega.cu.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct Op {
-    ty: i32,
-    in_mode: i32,
-    out_mode: i32,
-    n: i32,
-    k: i32,
-    i0: i32,
-    i1: i32,
-    i2: i32,
-    f0: f32,
-    f1: f32,
-    w: u64,
-    x: u64,
-    y: u64,
-    p: [u64; 7],
-    i3: i32,
-    i4: i32,
+pub(crate) struct Op {
+    pub(crate) ty: i32,
+    pub(crate) in_mode: i32,
+    pub(crate) out_mode: i32,
+    pub(crate) n: i32,
+    pub(crate) k: i32,
+    pub(crate) i0: i32,
+    pub(crate) i1: i32,
+    pub(crate) i2: i32,
+    pub(crate) f0: f32,
+    pub(crate) f1: f32,
+    pub(crate) w: u64,
+    pub(crate) x: u64,
+    pub(crate) y: u64,
+    pub(crate) p: [u64; 7],
+    pub(crate) i3: i32,
+    pub(crate) i4: i32,
     /// IN_SANDWICH: residual in, residual out, post-norm weight.
-    s: [u64; 3],
+    pub(crate) s: [u64; 3],
     /// GEMV split-K slices (0 = off) and the partial-sum buffer (see `split_slices`).
-    sp: i32,
-    sp_pad: i32,
-    part: u64,
+    pub(crate) sp: i32,
+    pub(crate) sp_pad: i32,
+    pub(crate) part: u64,
 }
 
 /// mega.cu SPLIT_GMAX / SPLIT_CMAX: row groups and slices per group of a split-K GEMV.
@@ -446,23 +469,23 @@ fn split_slices(n: usize, k: usize, warps: usize, factor: usize) -> usize {
     (warps * factor).min(g * nu / minv).max(g)
 }
 
-const OP_GEMV: i32 = 0;
-const OP_DELTA: i32 = 1;
+pub(crate) const OP_GEMV: i32 = 0;
+pub(crate) const OP_DELTA: i32 = 1;
 const OP_ATTN: i32 = 2;
 const OP_ATTN_STD: i32 = 3;
 const OP_CONV: i32 = 4;
 const OP_ATTN_G: i32 = 6;
 const OP_PLE: i32 = 7;
-const IN_PLAIN: i32 = 0;
+pub(crate) const IN_PLAIN: i32 = 0;
 const IN_RMS: i32 = 1;
 const IN_SWIGLU: i32 = 2;
-const IN_GATED: i32 = 3;
+pub(crate) const IN_GATED: i32 = 3;
 const IN_EMBED: i32 = 4;
 const IN_SANDWICH: i32 = 5;
 const IN_GEGLU: i32 = 6;
-const OUT_BF16: i32 = 0;
+pub(crate) const OUT_BF16: i32 = 0;
 const OUT_RES: i32 = 1;
-const OUT_LOGITS: i32 = 2;
+pub(crate) const OUT_LOGITS: i32 = 2;
 
 struct Mega {
     func: CudaFunction,
@@ -494,6 +517,7 @@ impl FastModel {
     /// `ctx`: KV cache length of Llama-like models (default `DEFAULT_CONTEXT`).
     pub fn new(arch: &Arch, hz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
         let mut d = match arch {
+            Arch::Qwen4(_) => anyhow::bail!("qwen4 runs in fast_q4::Q4Fast"),
             Arch::Qwen35 { cfg, .. } => {
                 ensure!(cfg.linear_key_head_dim == 128 && cfg.linear_value_head_dim == 128, "delta kernel assumes 128-dim heads");
                 ensure!(cfg.linear_num_value_heads % cfg.linear_num_key_heads == 0, "value heads not a multiple of key heads");
@@ -725,6 +749,7 @@ impl FastModel {
         let mut ropes = Vec::new();
         let mut gemma = None;
         match arch {
+            Arch::Qwen4(_) => unreachable!(),
             Arch::Qwen35 { cfg, tied } => {
                 let p = "model.language_model";
                 for i in 0..cfg.num_hidden_layers {

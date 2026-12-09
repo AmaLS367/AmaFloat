@@ -271,6 +271,23 @@ impl AmafFile {
         bytemuck::try_cast_slice(self.bytes(s)?).map_err(|e| anyhow::anyhow!("misaligned section: {e}"))
     }
 
+    /// A BF16 tensor's coded planes, for random access (`codec::decode_bf16_range`);
+    /// `None` if it is not stored with the BF16 codec.
+    pub fn bf16_view<'a>(&'a self, t: &'a TensorEntry) -> Result<Option<Bf16View<'a>>> {
+        let Payload::Bf16HiHuff { n, block_size, lengths, offsets, stream, lo } = &t.payload else {
+            return Ok(None);
+        };
+        let lengths: &[u8; 256] = lengths.as_slice().try_into().context("codebook must have 256 lengths")?;
+        Ok(Some(Bf16View {
+            n: *n,
+            block_size: *block_size,
+            lengths,
+            offsets: self.words(*offsets)?,
+            stream: self.words(*stream)?,
+            lo: self.bytes(*lo)?,
+        }))
+    }
+
     /// Decode one tensor into `out` (its original bytes).
     pub fn decode_tensor(&self, t: &TensorEntry, out: &mut [u8]) -> Result<()> {
         ensure!(out.len() as u64 == t.src_end - t.src_start, "output size mismatch for {}", t.name);

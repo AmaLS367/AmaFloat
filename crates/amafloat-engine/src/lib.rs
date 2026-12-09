@@ -3,9 +3,12 @@
 
 #[cfg(feature = "cuda")]
 pub mod fast;
+#[cfg(feature = "cuda")]
+pub mod fast_q4;
 pub mod llama;
 pub mod loader;
 pub mod qwen35;
+pub mod qwen4;
 
 use anyhow::Result;
 
@@ -15,6 +18,8 @@ pub enum Arch {
     Qwen35 { cfg: qwen35::Config, tied: bool },
     /// Llama-like: Llama, Mistral, Qwen2/2.5, Qwen3, ...
     Llama(llama::Config),
+    /// Qwen4 MoE: hyper-connections, Gated DeltaNet + QSA attention, routed experts, PLE.
+    Qwen4(qwen4::Config),
 }
 
 impl Arch {
@@ -22,6 +27,9 @@ impl Arch {
         let path = dir.join("config.json");
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
         let ty = v["model_type"].as_str().unwrap_or("");
+        if ty == "qwen4_moe" || ty == "qwen4_moe_text" {
+            return Ok(Arch::Qwen4(qwen4::Config::from_file(&path)?));
+        }
         if llama::MODEL_TYPES.contains(&ty) {
             return Ok(Arch::Llama(llama::Config::from_file(&path)?));
         }
@@ -32,7 +40,7 @@ impl Arch {
     /// Prefix of the decoder's tensor names (all tensors are loaded with it).
     pub fn prefix(&self) -> &'static str {
         match self {
-            Arch::Qwen35 { .. } => "model.language_model.",
+            Arch::Qwen35 { .. } | Arch::Qwen4(_) => "model.language_model.",
             Arch::Llama(c) if c.family == llama::Family::Gemma4 => "model.language_model.",
             Arch::Llama(_) => "",
         }

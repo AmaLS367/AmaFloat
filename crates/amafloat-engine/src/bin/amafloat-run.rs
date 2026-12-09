@@ -4,7 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use amafloat_engine::{Arch, fast::FastModel, llama, loader, qwen35};
+use amafloat_engine::fast_q4::{ExpertMem, Q4Fast};
+use amafloat_engine::{Arch, fast::FastModel, llama, loader, qwen4, qwen35};
 use anyhow::{Context, Result, ensure};
 use candle_core::{D, Device, Tensor};
 use clap::{Parser, ValueEnum};
@@ -63,6 +64,16 @@ struct Args {
     /// candle engine only.
     #[arg(long)]
     cpu: bool,
+    /// Qwen4 fast engine: VRAM for the routed experts in MiB (default: all free VRAM but
+    /// --reserve); the rest stay in host RAM, read over PCIe.
+    #[arg(long)]
+    expert_vram: Option<usize>,
+    /// Qwen4 fast engine: VRAM to leave free when placing the experts, MiB.
+    #[arg(long, default_value_t = 1024)]
+    reserve: usize,
+    /// Qwen4 fast engine: KV cache in host RAM (long contexts).
+    #[arg(long)]
+    kv_host: bool,
     /// Fast engine: time every kernel of a decode step (after the prompt) and exit.
     #[arg(long)]
     profile: bool,
@@ -100,22 +111,27 @@ fn vram_mib() -> String {
 /// One interface over both engines.
 enum Runner {
     Fast(Box<FastModel>),
+    Q4(Box<Q4Fast>),
     Candle { model: CandleModel, dev: Device, last: Option<Tensor> },
 }
 
 enum CandleModel {
     Qwen35(qwen35::Model, qwen35::Cache),
     Llama(llama::Model, llama::Cache),
+    /// CPU reference (not candle): one token at a time.
+    Qwen4(Box<qwen4::Model>, qwen4::Cache),
 }
 
 impl Runner {
     fn reset(&mut self) -> Result<()> {
         match self {
             Runner::Fast(m) => m.reset(),
+            Runner::Q4(m) => m.reset(),
             Runner::Candle { model, .. } => {
                 match model {
                     CandleModel::Qwen35(m, c) => *c = m.new_cache(),
                     CandleModel::Llama(m, c) => *c = m.new_cache(),
+                    CandleModel::Qwen4(m, c) => *c = m.new_cache(),
                 }
                 Ok(())
             }
@@ -132,11 +148,26 @@ impl Runner {
                 }
                 Ok(next)
             }
+            Runner::Q4(m) => {
+                let mut next = 0;
+                for &t in ids {
+                    next = m.step(Some(t))?;
+                }
+                Ok(next)
+            }
             Runner::Candle { model, dev, last } => {
                 let x = Tensor::new(ids, dev)?.unsqueeze(0)?;
                 let l = match model {
                     CandleModel::Qwen35(m, c) => m.forward(&x, c, false)?,
                     CandleModel::Llama(m, c) => m.forward(&x, c)?,
+                    CandleModel::Qwen4(m, c) => {
+                        let mut l = Vec::new();
+                        for &t in ids {
+                            l = m.step(t, c)?;
+                        }
+                        let n = l.len();
+                        Tensor::from_vec(l, (1, 1, n), &Device::Cpu)?
+                    }
                 };
                 let next = l.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?[0];
                 *last = Some(l);
@@ -149,6 +180,7 @@ impl Runner {
     fn next(&mut self, prev: u32) -> Result<u32> {
         match self {
             Runner::Fast(m) => m.step(None),
+            Runner::Q4(m) => m.step(None),
             _ => self.feed(&[prev]),
         }
     }
@@ -156,6 +188,7 @@ impl Runner {
     fn logits(&self) -> Result<Vec<f32>> {
         match self {
             Runner::Fast(m) => m.logits(),
+            Runner::Q4(m) => m.logits(),
             Runner::Candle { last, .. } => Ok(last.as_ref().unwrap().flatten_all()?.to_vec1::<f32>()?),
         }
     }
@@ -163,6 +196,7 @@ impl Runner {
     fn sync(&self) -> Result<()> {
         match self {
             Runner::Fast(m) => m.synchronize(),
+            Runner::Q4(m) => m.synchronize(),
             Runner::Candle { dev, .. } => Ok(dev.synchronize()?),
         }
     }
@@ -196,10 +230,21 @@ fn main() -> Result<()> {
     let model_type = match &arch {
         Arch::Qwen35 { .. } => "qwen3_5".to_string(),
         Arch::Llama(c) => c.model_type.clone(),
+        Arch::Qwen4(_) => "qwen4_moe".to_string(),
     };
 
     let t0 = Instant::now();
     let mut r = match a.engine {
+        Engine::Fast if matches!(arch, Arch::Qwen4(_)) => {
+            let Arch::Qwen4(cfg) = &arch else { unreachable!() };
+            let em = a.expert_vram.map_or(ExpertMem::Auto { reserve: a.reserve << 20 }, |m| ExpertMem::Vram(m << 20));
+            let m = Q4Fast::new(cfg, a.hz, a.ctx.unwrap_or(4096), loader::load_raw(&weights, prefix)?, em, a.kv_host)?;
+            let (d, h) = m.mem_bytes();
+            let mib = |b: usize| b as f64 / (1 << 20) as f64;
+            println!("qwen4 megakernel: {:.0} MiB VRAM, {:.0} MiB host RAM; experts {:.0} MiB VRAM + {:.0} MiB RAM; context {}",
+                     mib(d), mib(h), mib(m.experts_dev), mib(m.experts_host), m.context());
+            Runner::Q4(Box::new(m))
+        }
         Engine::Fast => {
             let mut m = FastModel::new(&arch, a.hz, a.ctx, &loader::load_raw(&weights, prefix)?)?;
             println!("GEMV weights in VRAM: {:.1} MiB", m.weight_bytes() as f64 / (1 << 20) as f64);
@@ -217,9 +262,14 @@ fn main() -> Result<()> {
             Runner::Fast(Box::new(m))
         }
         Engine::Candle => {
-            let dev = if a.cpu { Device::Cpu } else { Device::new_cuda(0)? };
+            let dev = if a.cpu || matches!(arch, Arch::Qwen4(_)) { Device::Cpu } else { Device::new_cuda(0)? };
+            let model = if let Arch::Qwen4(cfg) = arch {
+                let m = qwen4::Model::new(cfg, loader::load_raw(&weights, prefix)?)?;
+                let c = m.new_cache();
+                CandleModel::Qwen4(Box::new(m), c)
+            } else {
             let vb = loader::load(&weights, prefix, &dev)?;
-            let model = match arch {
+            match arch {
                 Arch::Qwen35 { cfg, tied } => {
                     let m = qwen35::Model::new(cfg, tied, vb)?;
                     let c = m.new_cache();
@@ -230,6 +280,8 @@ fn main() -> Result<()> {
                     let c = m.new_cache();
                     CandleModel::Llama(m, c)
                 }
+                Arch::Qwen4(_) => unreachable!(),
+            }
             };
             Runner::Candle { model, dev, last: None }
         }
@@ -245,7 +297,13 @@ fn main() -> Result<()> {
     let text = if !a.chat {
         a.prompt.clone()
     } else if tok.token_to_id("<|im_start|>").is_some() {
-        let think = if model_type.starts_with("qwen3") { "<think>\n\n</think>\n\n" } else { "" };
+        let think = if model_type.starts_with("qwen3") {
+            "<think>\n\n</think>\n\n"
+        } else if model_type.starts_with("qwen4") {
+            "<think></think>"
+        } else {
+            ""
+        };
         format!("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n{think}", a.prompt)
     } else if tok.token_to_id("<|start_header_id|>").is_some() {
         format!("<|start_header_id|>user<|end_header_id|>\n\n{}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n", a.prompt)
@@ -328,6 +386,11 @@ fn main() -> Result<()> {
         decode_s * 1e3 / n_dec.max(1) as f64
     );
     println!("VRAM   : {}", vram_mib());
+    if let Runner::Q4(m) = &r {
+        for (l, ms) in m.profile() {
+            println!("profile {l:16} {ms:8.3} ms/token");
+        }
+    }
     Ok(())
 }
 

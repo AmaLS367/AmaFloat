@@ -25,6 +25,10 @@
 enum { OP_GEMV = 0, OP_DELTA = 1, OP_ATTN = 2, OP_ATTN_STD = 3, OP_CONV = 4, OP_NOP = 5, OP_ATTN_G = 6, OP_PLE = 7 };
 enum { IN_PLAIN = 0, IN_RMS = 1, IN_SWIGLU = 2, IN_GATED = 3, IN_EMBED = 4, IN_SANDWICH = 5, IN_GEGLU = 6 };
 enum { OUT_BF16 = 0, OUT_RES = 1, OUT_LOGITS = 2 };
+#ifdef Q4  // Qwen4 MoE (q4.cuh)
+enum { OP_HCNORM = 8, OP_MOE_UP = 9, OP_MOE_DOWN = 10, OP_QSA = 11, OP_QSA_SEL = 12, OP_QSA_ATTN = 13, OP_PLE4 = 14 };
+enum { IN_HCMIX = 7, IN_HCUP = 8 };
+#endif
 
 struct Op {
     int type, in_mode, out_mode, N, K, i0, i1, i2;
@@ -324,6 +328,29 @@ __device__ void stage_x(const Op& op, float* xs, float* red) {
     const int K = op.K, kc = K >> 3, t = threadIdx.x;
     const float eps = op.f0;
     const uint4* x = (const uint4*)op.x;
+#ifdef Q4
+    if (IN == IN_HCMIX) {
+        // Hyper-connection input mix: x = raw mix logits u [i0 streams][K], s0 = normed streams;
+        // xs = bf16(sum_s bf16(bf16(sigmoid(u_s)) * xn_s) * f1); block 0 also stores it to s1.
+        const bf16* u = (const bf16*)op.x;
+        const bf16* xn = (const bf16*)op.s[0];
+        bf16* mo = (bf16*)op.s[1];
+        for (int i = t; i < K; i += NT) {
+            float a = 0.0f;
+            for (int j = 0; j < op.i0; j++) a += bfr(bfr(sigm(ldf(u + (size_t)j * K + i))) * ldf(xn + (size_t)j * K + i));
+            const float m = bfr(a * op.f1);
+            xs[i] = m;
+            if (mo && blockIdx.x == 0) mo[i] = f2bf(m);
+        }
+        __syncthreads();
+        return;
+    }
+    if (IN == IN_HCUP) {  // xs = bf16(silu(bf16(x * f1)))
+        for (int i = t; i < K; i += NT) xs[i] = bfr(silu(bfr(ldf((const bf16*)op.x + i) * op.f1)));
+        __syncthreads();
+        return;
+    }
+#endif
     if (IN == IN_PLAIN || IN == IN_SWIGLU || IN == IN_GEGLU) {
         // No reduction: any K, NT * XCH chunks at a time, each chunk's loads issued together.
         for (int c0 = 0; c0 < kc; c0 += NT * XCH) {
@@ -523,7 +550,11 @@ __device__ void stage_x(const Op& op, float* xs, float* red) {
 #pragma unroll
                 for (int e = 0; e < 8; e++) {
                     int i = c * 8 + e;
+#ifdef Q4  // transformers: bf16(bf16(w * bf16(norm)) * sigmoid(z))
+                    xs[i] = bfr(bfr(bfr(f[e] * inv) * w[i & 127]) * sigm(z[e]));
+#else
                     xs[i] = bfr(bfr(f[e] * inv) * w[i & 127] * silu(z[e]));
+#endif
                 }
         }
     }
@@ -1385,6 +1416,10 @@ __device__ void argmax_op(const Op& op) {
 }
 
 
+#ifdef Q4
+#include "q4.cuh"
+#endif
+
 // times (optional): block 0 stores the global timer at start and after each op's barrier.
 extern "C" __global__ void __launch_bounds__(NT, 2) mega_step(const Op* ops, int nops, unsigned long long* bar,
                                                           unsigned long long bar_base, unsigned long long* times,
@@ -1415,6 +1450,16 @@ extern "C" __global__ void __launch_bounds__(NT, 2) mega_step(const Op* ops, int
         case IN_GEGLU * 4 + OUT_BF16: F<IN_GEGLU, OUT_BF16>(op, sm, red, cnts + i); break;               \
         default: __trap();                                                                                \
     }
+#elif defined(Q4)
+#define GEMV_CASES(F)                                                                                         \
+    switch (op.in_mode * 4 + op.out_mode) {                                                               \
+        case IN_PLAIN * 4 + OUT_BF16: F<IN_PLAIN, OUT_BF16>(op, sm, red, cnts + i); break;               \
+        case IN_HCUP * 4 + OUT_BF16: F<IN_HCUP, OUT_BF16>(op, sm, red, cnts + i); break;                 \
+        case IN_HCMIX * 4 + OUT_BF16: F<IN_HCMIX, OUT_BF16>(op, sm, red, cnts + i); break;               \
+        case IN_GATED * 4 + OUT_BF16: F<IN_GATED, OUT_BF16>(op, sm, red, cnts + i); break;               \
+        case IN_HCMIX * 4 + OUT_LOGITS: F<IN_HCMIX, OUT_LOGITS>(op, sm, red, cnts + i); break;           \
+        default: __trap();                                                                                \
+    }
 #else
 #define GEMV_CASES(F)                                                                                         \
     switch (op.in_mode * 4 + op.out_mode) {                                                               \
@@ -1442,6 +1487,15 @@ extern "C" __global__ void __launch_bounds__(NT, 2) mega_step(const Op* ops, int
 #else
             case OP_DELTA: delta_op(op, sm, red); break;
             case OP_ATTN: attn_op(op, sm, red); break;
+#endif
+#ifdef Q4
+            case OP_HCNORM: hcnorm_op(op, sm, red); break;
+            case OP_PLE4: ple4_op(op, sm, red); break;
+            case OP_MOE_UP: moe_up_op(op, sm, red); break;
+            case OP_MOE_DOWN: moe_down_op(op, sm, red); break;
+            case OP_QSA: qsa_op(op, sm, red); break;
+            case OP_QSA_SEL: qsa_sel_op(op, sm, red); break;
+            case OP_QSA_ATTN: qsa_attn_op(op, sm, red); break;
 #endif
             case OP_ATTN_STD: attn_std_op(op, sm, red); break;
             case OP_NOP: break;

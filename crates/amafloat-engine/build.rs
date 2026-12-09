@@ -8,7 +8,7 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    for f in ["kernels/common.cuh", "kernels/decode.cu", "kernels/mega.cu", "kernels/hgemv.cu"] {
+    for f in ["kernels/common.cuh", "kernels/decode.cu", "kernels/mega.cu", "kernels/hgemv.cu", "kernels/q4.cuh"] {
         println!("cargo:rerun-if-changed={f}");
     }
     println!("cargo:rerun-if-env-changed=AMAF_PTX_ARCH");
@@ -40,6 +40,9 @@ fn main() {
         // _sp: BF16 with split-K GEMVs (wide GPUs; the Huffman builds have it built in).
         ("mega_sp", "mega", "-DSPLIT"),
         ("mega_sw_sp", "mega", "-DSW -DSPLIT"),
+        // _q4: Qwen4 MoE (hyper-connections, routed experts, QSA attention).
+        ("mega_q4", "mega", "-DQ4 -DSPLIT"),
+        ("mega_hz_q4", "mega", "-DHZ -DQ4"),
         ("hgemv", "hgemv", ""),
     ];
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());

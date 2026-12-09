@@ -59,10 +59,12 @@ version = "0.1.0"
 dependencies = [
  "amafloat-core",
  "anyhow",
+ "bytemuck",
  "candle-core",
  "candle-nn",
  "clap",
  "cudarc",
+ "rayon",
  "serde",
  "serde_json",
  "tokenizers 0.22.2",
