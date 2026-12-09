@@ -15,6 +15,7 @@
 // results). The IN_EMBED row is decoded from the compressed embedding (op.x).
 
 #include "common.cuh"
+#include "op.cuh"
 
 #define NT 256      // threads per block
 #define WPB (NT / 32)
@@ -33,20 +34,6 @@ enum { OP_HCNORM = 8, OP_MOE_UP = 9, OP_MOE_DOWN = 10, OP_QSA = 11, OP_QSA_SEL =
 enum { IN_HCMIX = 7, IN_HCUP = 8 };
 #endif
 
-struct Op {
-    int type, in_mode, out_mode, N, K, i0, i1, i2;
-    float f0, f1;
-    const bf16* W;
-    const void* x;
-    void* y;
-    const void* p[7];
-    int i3, i4;
-    const void* s[3];  // IN_SANDWICH: residual in, residual out, post-norm weight
-    // GEMV split-K: sp slices over the column blocks v = g * nu + u (K % 256 == 0, row groups
-    // of HR rows, nu = K / 256); 0 = off. part: SPLIT_GMAX counters, then partial sums.
-    int sp, sp_pad;
-    float* part;
-};
 #define SPLIT_GMAX 4096
 #define SPLIT_CMAX 64
 
@@ -77,7 +64,6 @@ __device__ __forceinline__ unsigned long long gtime() {
 __shared__ unsigned long long* s_trace;
 #endif
 
-__device__ __forceinline__ float ldf(const bf16* p) { return bf2f(__ldcg(p)); }
 
 // The MLP input is staged as packed bf16 (bf16-exact, half the smem) for IN_GEGLU, and for
 // IN_SWIGLU in the _pk builds (intermediate size > 12288: f32 would not fit in 64 KB).

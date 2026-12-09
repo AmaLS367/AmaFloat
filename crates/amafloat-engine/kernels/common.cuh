@@ -14,6 +14,8 @@ __device__ __forceinline__ bf16 f2bf(float f) {
 }
 
 __device__ __forceinline__ float bfr(float f) { return bf2f(f2bf(f)); }
+// bf16 written by an earlier kernel or op: L2 load (never a stale L1 line).
+__device__ __forceinline__ float ldf(const bf16* p) { return bf2f(__ldcg(p)); }
 __device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
 // GELU, tanh approximation (gelu_pytorch_tanh).

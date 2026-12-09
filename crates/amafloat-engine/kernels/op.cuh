@@ -1,0 +1,19 @@
+// The op table entry shared by the megakernel (mega.cu) and the prefill attention (fattn.cu);
+// mirrors fast.rs Op.
+#pragma once
+#include "common.cuh"
+
+struct Op {
+    int type, in_mode, out_mode, N, K, i0, i1, i2;
+    float f0, f1;
+    const bf16* W;
+    const void* x;
+    void* y;
+    const void* p[7];
+    int i3, i4;
+    const void* s[3];  // IN_SANDWICH: residual in, residual out, post-norm weight
+    // GEMV split-K: sp slices over the column blocks v = g * nu + u (K % 256 == 0, row groups
+    // of HR rows, nu = K / 256); 0 = off. part: SPLIT_GMAX counters, then partial sums.
+    int sp, sp_pad;
+    float* part;
+};

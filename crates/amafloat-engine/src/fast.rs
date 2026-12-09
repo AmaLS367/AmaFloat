@@ -67,6 +67,8 @@ pub(crate) const MEGA_Q4_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/meg
 pub(crate) const MEGA_HZ_Q4_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_hz_q4.ptx"));
 const MEGA_SP_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_sp.ptx"));
 const MEGA_SW_SP_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_sw_sp.ptx"));
+/// Prefill attention on tensor cores (sm_80+).
+const FATTN_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/fattn.ptx"));
 const PK_IP: usize = 12288;
 /// Huffman-coded matrices: rows per group (HR in mega.cu) and code length limit.
 pub(crate) const HZ_ROWS: usize = 4;
@@ -472,6 +474,8 @@ struct Prefill {
     attn: CudaFunction,
     attn_q: CudaFunction,
     conv: Option<CudaFunction>,
+    /// Tensor-core attention kernels (fattn.cu) and their dynamic shared memory, by `PfStep::Attn::fa`.
+    fa: Vec<(CudaFunction, u32)>,
     /// Scaled q of every token and head (pf_attn_kq).
     q: CudaSlice<f32>,
     /// The tables, grouped (see `steps`).
@@ -497,7 +501,8 @@ enum PfStep {
     /// pf_delta_ring over `conv` channels.
     Delta { at: usize, items: u32, conv: u32 },
     /// One attention op per token from `at`: pf_attn writes k / v of every token, then attends.
-    Attn { at: usize, nh: u32, nkv: u32, hd: u32, qw: u32 },
+    /// `fa`: index into `Prefill::fa` (tensor cores), else pf_attn_q with `qw` queries per warp.
+    Attn { at: usize, nh: u32, nkv: u32, hd: u32, qw: u32, fa: Option<usize> },
     /// One LFM3 conv op per token from `at`: pf_conv, a thread per channel.
     Conv { at: usize, ch: u32 },
 }
@@ -552,6 +557,11 @@ fn split_slices(n: usize, k: usize, warps: usize, factor: usize) -> usize {
         return 0;
     }
     (warps * factor).min(g * nu / minv).max(g)
+}
+
+/// fa_* (fattn.cu): dynamic shared memory of 64 query rows + K and V tiles of `kt` keys.
+fn fa_smem(hd: u32, kt: u32) -> u32 {
+    (64 + 2 * kt) * (hd + 8) * 2
 }
 
 /// pf_attn_q (mega.cu): dynamic shared memory of a block of 8 warps x `qw` queries.
@@ -1885,6 +1895,12 @@ impl FastModel {
             qws.iter().copied().find(|&q| pf_attn_smem(hd, q) + smem_static <= smem_max)
         };
         let mut attn_smem = 0;
+        // Tensor-core attention: bf16 mma needs sm_80; AMAF_PF_FA=0 keeps pf_attn_q (A/B).
+        let cc = self._ctx.attribute(cu::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
+        let fmod = if cc >= 8 && std::env::var("AMAF_PF_FA").map_or(true, |v| v != "0") { Some(load_ptx(&self._ctx, FATTN_PTX)?) } else { None };
+        let kt: u32 = std::env::var("AMAF_FA_KT").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+        let mut fa: Vec<(CudaFunction, u32)> = Vec::new();
+        let mut fa_names: Vec<&str> = Vec::new();
         attn.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, m.smem as i32)?;
         for st in steps.iter_mut() {
             if let PfStep::Seq { at, m: 1 } = *st {
@@ -1895,8 +1911,33 @@ impl FastModel {
                     .then(|| if o.ty == OP_ATTN { 256 } else { o.i2 as u32 })
                     .and_then(|hd| attn_qw(hd).map(|q| (hd, q)))
                 {
-                    attn_smem = attn_smem.max(pf_attn_smem(hd, qw));
-                    *st = PfStep::Attn { at, nh: o.i0 as u32, nkv: o.i1 as u32, hd, qw };
+                    let var = match (o.ty, hd) {
+                        (OP_ATTN, 256) => Some(("fa_gated_256", 32)),
+                        (OP_ATTN_STD, 64) => Some(if kt == 32 { ("fa_std_64s", 32) } else { ("fa_std_64", 64) }),
+                        (OP_ATTN_STD, 128) => Some(if kt == 32 { ("fa_std_128s", 32) } else { ("fa_std_128", 64) }),
+                        (OP_ATTN_STD, 256) => Some(("fa_std_256", 32)),
+                        _ => None,
+                    };
+                    let mut fi = None;
+                    if let (Some(fm), Some((name, kt))) = (&fmod, var) {
+                        let sz = fa_smem(hd, kt);
+                        if sz + 512 <= smem_max {
+                            fi = Some(match fa_names.iter().position(|&n| n == name) {
+                                Some(i) => i,
+                                None => {
+                                    let f = fm.load_function(name)?;
+                                    f.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, sz as i32)?;
+                                    fa.push((f, sz));
+                                    fa_names.push(name);
+                                    fa.len() - 1
+                                }
+                            });
+                        }
+                    }
+                    if fi.is_none() {
+                        attn_smem = attn_smem.max(pf_attn_smem(hd, qw));
+                    }
+                    *st = PfStep::Attn { at, nh: o.i0 as u32, nkv: o.i1 as u32, hd, qw, fa: fi };
                 } else if o.ty == OP_CONV && conv.is_some() {
                     *st = PfStep::Conv { at, ch: o.i0 as u32 };
                 }
@@ -1906,7 +1947,8 @@ impl FastModel {
             attn_q.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, attn_smem as i32)?;
         }
         if std::env::var("AMAF_PF_PROF").is_ok() {
-            let a: Vec<String> = steps.iter().filter_map(|s| if let PfStep::Attn { hd, qw, .. } = s { Some(format!("{hd}/{qw}")) } else { None }).collect();
+            let a: Vec<String> = steps.iter().filter_map(|s| if let PfStep::Attn { hd, qw, fa: f, .. } = s {
+                Some(f.map_or(format!("{hd}/{qw}"), |i| fa_names[i].to_string())) } else { None }).collect();
             eprintln!("prefill: chunk {t}, attention (head_dim/queries per warp) {a:?}, shared memory limit {smem_max}");
         }
         stage.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, m.smem as i32)?;
@@ -1922,6 +1964,7 @@ impl FastModel {
             attn,
             attn_q,
             conv,
+            fa,
             q: s.alloc_zeros(t * qmax.max(1))?,
             ops: s.clone_htod(bytes)?,
             steps,
@@ -1951,7 +1994,7 @@ impl FastModel {
         let osz = std::mem::size_of::<Op>() as u64;
         let m = self.mega.as_mut().unwrap();
         let prof = std::env::var("AMAF_PF_PROF").is_ok();
-        let mut acc = [0f64; 6];
+        let mut acc = [0f64; 8];
         let ev = |s: &Arc<CudaStream>| -> Result<Option<CudaEvent>> { Ok(if prof { Some(s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?) } else { None }) };
         let mut last = ev(&s)?;
         macro_rules! tick { ($i:expr) => { if prof { let e = ev(&s)?; acc[$i] += last.as_ref().unwrap().elapsed_ms(e.as_ref().unwrap())? as f64; last = e; } } }
@@ -2014,18 +2057,28 @@ impl FastModel {
                     m.bar_base += (nops as u64 - 1) * m.grid as u64;
                     tick!(4);
                 }
-                PfStep::Attn { at, nh, nkv, hd, qw } => {
+                PfStep::Attn { at, nh, nkv, hd, qw, fa } => {
                     let ops = ops0 + at as u64 * osz;
                     let (q, nt) = (pf.q.device_ptr(&s).0, n as i32);
                     unsafe {
                         let cfg = LaunchConfig { grid_dim: (nkv + nh, n as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: m.smem };
                         s.launch_builder(&pf.attn).arg(&ops).arg(&q).launch(cfg)?;
+                    }
+                    tick!(6);
+                    if let Some(i) = fa {
+                        let (f, sz) = &pf.fa[i];
+                        let cfg = LaunchConfig { grid_dim: (nkv, (n as u32 * (nh / nkv)).div_ceil(64), 1), block_dim: (128, 1, 1), shared_mem_bytes: *sz };
+                        unsafe { s.launch_builder(f).arg(&ops).arg(&q).arg(&nt).launch(cfg)?; }
+                        tick!(7);
+                        continue;
+                    }
+                    unsafe {
                         let tiles = (n as u32 * (nh / nkv)).div_ceil(8 * qw);
                         let cfg = LaunchConfig { grid_dim: (nkv, tiles, 1), block_dim: (256, 1, 1), shared_mem_bytes: pf_attn_smem(hd, qw) };
                         let qw = qw as i32;
                         s.launch_builder(&pf.attn_q).arg(&ops).arg(&q).arg(&nt).arg(&qw).launch(cfg)?;
                     }
-                    tick!(4);
+                    tick!(7);
                 }
                 PfStep::Conv { at, ch } => {
                     let ops = ops0 + at as u64 * osz;
@@ -2050,7 +2103,7 @@ impl FastModel {
                 }
             }
         }
-        if prof { eprintln!("pf chunk {n}: stage {:.2} dequant {:.2} gemm {:.2} finish {:.2} seq {:.2} delta {:.2} ms", acc[0], acc[1], acc[2], acc[3], acc[4], acc[5]); }
+        if prof { eprintln!("pf chunk {n}: stage {:.2} dequant {:.2} gemm {:.2} finish {:.2} seq {:.2} delta {:.2} attn_kq {:.2} attn {:.2} ms", acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7]); }
         s.memcpy_htod(&[(p0 + n) as i32], &mut self.pos)?;
         self.host_pos += n;
         Ok(())

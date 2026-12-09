@@ -8,7 +8,7 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    for f in ["kernels/common.cuh", "kernels/decode.cu", "kernels/mega.cu", "kernels/hgemv.cu", "kernels/q4.cuh"] {
+    for f in ["kernels/common.cuh", "kernels/op.cuh", "kernels/fattn.cu", "kernels/decode.cu", "kernels/mega.cu", "kernels/hgemv.cu", "kernels/q4.cuh"] {
         println!("cargo:rerun-if-changed={f}");
     }
     println!("cargo:rerun-if-env-changed=AMAF_PTX_ARCH");
@@ -44,6 +44,8 @@ fn main() {
         ("mega_q4", "mega", "-DQ4 -DSPLIT"),
         ("mega_hz_q4", "mega", "-DHZ -DQ4"),
         ("hgemv", "hgemv", ""),
+        // Prefill attention on tensor cores (bf16 mma): sm_80+, loaded only on such GPUs.
+        ("fattn", "fattn", ""),
     ];
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     // Independent nvcc runs: in parallel.
@@ -54,6 +56,7 @@ fn main() {
                 let (nvcc, out) = (&nvcc, out_dir.join(format!("{name}.ptx")));
                 s.spawn(move || {
                     let src = format!("kernels/{src}.cu");
+                    let cap = if name == "fattn" { cap.max(80) } else { cap };
                     let status = Command::new(nvcc)
                         .args(["-ptx", "-O3", "-std=c++17", "-lineinfo", &format!("-arch=sm_{cap}")])
                         .args(defs.split_whitespace())
