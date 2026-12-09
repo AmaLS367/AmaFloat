@@ -47,7 +47,7 @@ Also:
 | Requirement | Notes |
 | :--- | :--- |
 | **Rust** (2024 edition, stable) | `rustup update stable` |
-| **CUDA toolkit** | Needed for `amafloat-engine` (the `cuda` feature is on by default). Paths and `sm_86` live in [`.cargo/config.toml`](.cargo/config.toml): adjust `CUDA_ROOT` / `CUDA_COMPUTE_CAP` locally, do not commit machine-specific values. |
+| **CUDA toolkit** | Needed for `amafloat-engine` (the `cuda` feature is on by default). Paths and `sm_86` live in [`.cargo/config.toml`](.cargo/config.toml): adjust `CUDA_ROOT` / `CUDA_COMPUTE_CAP` (candle's kernels) locally, do not commit machine-specific values. The engine's kernels are portable PTX (oldest arch the toolkit supports, override with `AMAF_PTX_ARCH`). |
 | **Vulkan SDK / driver** | Only for `amafloat-gpu` Vulkan tests and `gpu-bench`. |
 | **Test models** | Put Hugging Face BF16 checkpoints in `models/` (git-ignored), e.g. `models/qwen3.5-0.8B`, `models/qwen3-0.6b`. |
 

@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/AmaLS367/AmaFloat"><img src="https://img.shields.io/badge/Rust-2024%20Edition-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust"></a>
-  <a href="#benchmarks"><img src="https://img.shields.io/badge/CUDA-sm__86%2B-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="CUDA sm_86+"></a>
+  <a href="#benchmarks"><img src="https://img.shields.io/badge/CUDA-sm__75%2B-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="CUDA sm_75+"></a>
   <a href="#cpu-benchmarks"><img src="https://img.shields.io/badge/CPU-x86__64%2FARM64-0EA5E9?style=flat-square" alt="CPU"></a>
   <a href="#mistralrs"><img src="https://img.shields.io/badge/mistral.rs---isq%20amaf-38BDF8?style=flat-square" alt="mistral.rs ISQ amaf"></a>
   <a href="#benchmarks"><img src="https://img.shields.io/badge/Precision-Lossless%20BF16-4F46E5?style=flat-square" alt="Lossless BF16"></a>
@@ -53,7 +53,7 @@ Each BF16 weight gets only the bits its exponent actually needs instead of a fla
 
 | Backend | Status | Notes |
 | :--- | :--- | :--- |
-| **CUDA** (`sm_86+`) | ✅ Supported | Standalone megakernel & `mistral.rs --isq amaf` |
+| **CUDA** (`sm_75+`) | ✅ Supported | Standalone megakernel & `mistral.rs --isq amaf`. One build runs on any NVIDIA GPU from Turing up (T4, A10/A10G, A100, L4, H100, B200, RTX 20xx–50xx): the kernels ship as `sm_75` PTX that the driver compiles for the GPU at hand. With a CUDA 12 toolkit the target drops to `sm_70` (V100, untested). |
 | **CPU** | ✅ Supported | `mistral.rs --cpu --dtype bf16 --isq amaf` (memory savings over the shared `HgemvLayout`) |
 | **Vulkan** | ✅ Supported | `amafloat-gpu`: GEMV / dequant / gather kernels, bit-exact on NVIDIA and Intel ([details](#vulkan-metal)) |
 | **Metal** | 🧪 Implemented, not run on hardware | `amafloat-gpu`: same kernel set in MSL (`simdgroup`); verified by CPU emulation of the MSL and an `aarch64-apple-darwin` build |
@@ -250,7 +250,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 
 ### 1. Standalone Codec & Megakernel (`AmaFloat`)
 
-Requires Rust and the CUDA toolkit (see [`.cargo/config.toml`](.cargo/config.toml) for `/opt/cuda` and `sm_86` settings).
+Requires Rust and the CUDA toolkit (see [`.cargo/config.toml`](.cargo/config.toml) for `/opt/cuda` and `sm_86` settings). The engine's own kernels do not depend on `CUDA_COMPUTE_CAP` (it only selects candle's kernels): they are built as PTX for the oldest architecture the toolkit supports, or for `AMAF_PTX_ARCH=<cap>`. The NVIDIA driver must be at least as new as the toolkit (`nvidia-smi` shows the CUDA version it supports).
 
 ```bash
 cargo build --release

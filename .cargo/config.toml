@@ -1,4 +1,5 @@
-# CUDA build settings for the engine (RTX 3050 = sm_86).
+# CUDA build settings (RTX 3050 = sm_86). CUDA_COMPUTE_CAP only affects candle's kernels;
+# the engine's own kernels are portable PTX (see crates/amafloat-engine/build.rs).
 # cudarc 0.19 knows CUDA up to 13.4; the 13.5 toolkit is ABI-compatible for the driver API.
 [env]
 CUDARC_CUDA_VERSION = "13040"

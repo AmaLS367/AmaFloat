@@ -9,7 +9,7 @@ use candle_nn::{Embedding, Linear, VarBuilder, linear_b, linear_no_bias};
 use serde::Deserialize;
 
 /// Model types this module (and the megakernel) accept; `lfm3` runs only in the megakernel.
-pub const MODEL_TYPES: &[&str] = &["llama", "mistral", "qwen2", "qwen3", "lfm3", "gemma4"];
+pub const MODEL_TYPES: &[&str] = &["llama", "mistral", "qwen2", "qwen3", "lfm3", "gemma4", "k2_horizon"];
 
 /// Decoder family: tensor names, norm placement and rounding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +65,8 @@ struct RawConfig {
     hidden_act: Option<String>,
     #[serde(default)]
     mlp_bias: bool,
+    /// K2 Horizon: RMSNorms over this many equal groups of the hidden vector.
+    layernorm_num_groups: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +92,11 @@ pub struct Config {
     /// LFM3 short convolution width.
     pub conv_width: usize,
     pub gemma: Option<Gemma4>,
+    /// Hidden-size RMSNorms normalize this many equal groups separately (K2 Horizon; else 1).
+    pub norm_groups: usize,
+    /// Hidden-size RMSNorms round once: bf16(w * x * inv) (K2 Horizon) instead of
+    /// `transformers` bf16(w * bf16(x * inv)).
+    pub norm_once: bool,
 }
 
 impl Config {
@@ -101,7 +108,20 @@ impl Config {
         if v["model_type"] == "gemma4" {
             return Self::gemma4(&v["text_config"]);
         }
-        let r: RawConfig = serde_json::from_slice(&std::fs::read(path)?).context("parse config.json")?;
+        if v["model_type"] == "k2_horizon" {
+            // Dense K2 Horizon = Llama with grouped RMSNorms (modeling_k2_horizon.py).
+            let z = |k: &str| v[k].as_u64().unwrap_or(0) == 0;
+            ensure!(z("num_experts") && z("mova_num_experts"), "K2 Horizon MoE / MoVA is not supported (dense only)");
+            ensure!(v["attention_gate_func"].is_null(), "K2 Horizon attention gate is not supported");
+            ensure!(!v["query_key_norm"].as_bool().unwrap_or(false), "K2 Horizon q/k norm is not supported");
+            ensure!(v["rope_head_dim"].is_null() || v["rope_head_dim"] == v["head_dim"], "K2 Horizon partial RoPE is not supported");
+            ensure!(v["rope_parameters"]["rope_type"].as_str().unwrap_or("default") == "default", "K2 Horizon: only default RoPE");
+        }
+        let mut r: RawConfig = serde_json::from_slice(&std::fs::read(path)?).context("parse config.json")?;
+        if r.model_type == "k2_horizon" {
+            r.rope_theta = v["rope_parameters"]["rope_theta"].as_f64();
+            r.sliding_window = None;
+        }
         ensure!(MODEL_TYPES.contains(&r.model_type.as_str()), "model_type {:?} is not Llama-like ({MODEL_TYPES:?})", r.model_type);
         ensure!(r.hidden_act.as_deref().unwrap_or("silu") == "silu", "only SwiGLU (silu) MLPs are supported");
         ensure!(!r.mlp_bias, "MLP bias not supported");
@@ -113,6 +133,7 @@ impl Config {
             _ => r.sliding_window,
         };
         let inv_freq = inv_freq(hd, r.rope_theta.unwrap_or(10000.0), r.rope_scaling.as_ref())?;
+        let norm_once = r.model_type == "k2_horizon";
         Ok(Self {
             model_type: r.model_type,
             hidden_size: r.hidden_size,
@@ -131,6 +152,8 @@ impl Config {
             family: Family::Llama,
             conv_width: 0,
             gemma: None,
+            norm_groups: r.layernorm_num_groups.unwrap_or(1),
+            norm_once,
         })
     }
 
@@ -182,6 +205,8 @@ impl Config {
             ropes,
             conv_width: v["conv_L_cache"].as_u64().unwrap_or(3) as usize,
             gemma: None,
+            norm_groups: 1,
+            norm_once: true,
         })
     }
 
@@ -256,6 +281,8 @@ impl Config {
                 ple_dim: v["hidden_size_per_layer_input"].as_u64().unwrap_or(0) as usize,
                 softcap: v["final_logit_softcapping"].as_f64().unwrap_or(0.0) as f32,
             }),
+            norm_groups: 1,
+            norm_once: true,
         })
     }
 }
@@ -294,22 +321,37 @@ fn inv_freq(dim: usize, theta: f64, scaling: Option<&serde_json::Value>) -> Resu
     Ok(out.iter().map(|&x| x as f32).collect())
 }
 
-/// `transformers` RMSNorm: `w * (x * rsqrt(mean(x^2) + eps)).to(bf16)`.
+/// `transformers` RMSNorm: `w * (x * rsqrt(mean(x^2) + eps)).to(bf16)`; K2 Horizon:
+/// `groups` separately normed parts, `(w * x * rsqrt(..)).to(bf16)` (`once`).
 struct RmsNorm {
     w: Tensor,
     eps: f64,
+    groups: usize,
+    once: bool,
 }
 
 impl RmsNorm {
     fn new(n: usize, eps: f64, vb: VarBuilder) -> Result<Self> {
-        Ok(Self { w: vb.get(n, "weight")?, eps })
+        Ok(Self { w: vb.get(n, "weight")?, eps, groups: 1, once: false })
+    }
+    fn hidden(c: &Config, vb: VarBuilder) -> Result<Self> {
+        Ok(Self { groups: c.norm_groups, once: c.norm_once, ..Self::new(c.hidden_size, c.rms_norm_eps, vb)? })
     }
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let dt = x.dtype();
-        let xf = x.to_dtype(DType::F32)?;
+        let dims = x.dims().to_vec();
+        let n = *dims.last().unwrap();
+        let mut gd = dims.clone();
+        *gd.last_mut().unwrap() = self.groups;
+        gd.push(n / self.groups);
+        let xf = x.to_dtype(DType::F32)?.reshape(gd)?;
         let var = xf.sqr()?.mean_keepdim(D::Minus1)?;
-        let n = xf.broadcast_mul(&(var + self.eps)?.sqrt()?.recip()?)?.to_dtype(dt)?;
-        Ok(n.broadcast_mul(&self.w)?)
+        let n = xf.broadcast_mul(&(var + self.eps)?.sqrt()?.recip()?)?.reshape(dims)?;
+        if self.once {
+            Ok(n.broadcast_mul(&self.w.to_dtype(DType::F32)?)?.to_dtype(dt)?)
+        } else {
+            Ok(n.to_dtype(dt)?.broadcast_mul(&self.w)?)
+        }
     }
 }
 
@@ -443,14 +485,14 @@ impl Model {
                     up: linear_no_bias(h, i, mv.pp("up_proj"))?,
                     down: linear_no_bias(i, h, mv.pp("down_proj"))?,
                 },
-                ln1: RmsNorm::new(h, cfg.rms_norm_eps, l.pp("input_layernorm"))?,
-                ln2: RmsNorm::new(h, cfg.rms_norm_eps, l.pp("post_attention_layernorm"))?,
+                ln1: RmsNorm::hidden(&cfg, l.pp("input_layernorm"))?,
+                ln2: RmsNorm::hidden(&cfg, l.pp("post_attention_layernorm"))?,
             });
         }
         Ok(Self {
             embed: Embedding::new(embed_w, h),
             lm_head,
-            norm: RmsNorm::new(h, cfg.rms_norm_eps, m.pp("norm"))?,
+            norm: RmsNorm::hidden(&cfg, m.pp("norm"))?,
             inv_freq: Tensor::new(cfg.inv_freq.as_slice(), dev)?,
             layers,
             cfg,
