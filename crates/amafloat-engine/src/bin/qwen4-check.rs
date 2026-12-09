@@ -53,7 +53,7 @@ fn main() -> Result<()> {
         {
             use amafloat_engine::fast_q4::{ExpertMem, Q4Fast};
             let em = a.expert_vram.map_or(ExpertMem::Auto { reserve: 512 << 20 }, |m| ExpertMem::Vram(m << 20));
-            let mut f = Q4Fast::new(&cfg, a.hz, n.max(16), raw, em, a.kv_host)?;
+            let mut f = Q4Fast::new(&cfg, a.hz, n.max(16), raw, em, a.kv_host, false)?;
             let (d, h) = f.mem_bytes();
             println!("fast: {:.1} MiB VRAM, {:.1} MiB host; experts {:.1} MiB VRAM, {:.1} MiB host", d as f64 / 1048576.0, h as f64 / 1048576.0,
                      f.experts_dev as f64 / 1048576.0, f.experts_host as f64 / 1048576.0);

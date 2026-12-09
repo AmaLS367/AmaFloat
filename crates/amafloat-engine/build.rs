@@ -50,7 +50,7 @@ fn main() {
     // _kvz: the same megakernel builds with KVZ caches (lossless compressed KV, kvz.cuh).
     let kvz: Vec<(String, &str, String)> = builds
         .iter()
-        .filter(|b| b.1 == "mega" && !b.2.contains("-DQ4"))
+        .filter(|b| b.1 == "mega")
         .map(|&(name, src, defs)| (format!("{name}_kvz"), src, format!("{defs} -DKVZ")))
         .collect();
     let builds: Vec<(String, &str, String)> =

@@ -14,7 +14,7 @@ use cudarc::driver::sys as cu;
 use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
 use rayon::prelude::*;
 
-use crate::fast::{self, HZ_EVERY, HZ_LB, HZ_ROWS, IN_GATED, IN_PLAIN, OP_DELTA, OP_FEED, OP_GEMV, OUT_BF16, OUT_LOGITS, Op, Pinned};
+use crate::fast::{self, KvzPool, HZ_EVERY, HZ_LB, HZ_ROWS, IN_GATED, IN_PLAIN, OP_DELTA, OP_FEED, OP_GEMV, OUT_BF16, OUT_LOGITS, Op, Pinned};
 use crate::loader::RawTensor;
 use crate::qwen4::{self, Config};
 
@@ -251,6 +251,8 @@ struct Layer {
 
 pub struct Q4Fast {
     _ctx: Arc<CudaContext>,
+    /// KVZ caches (`kvz`): the overflow pool and the decode-step reservation.
+    kvz: Option<KvzPool>,
     stream: Arc<CudaStream>,
     mem: Mem,
     func: CudaFunction,
@@ -296,8 +298,9 @@ pub enum ExpertMem {
 
 impl Q4Fast {
     /// `w`: the checkpoint's tensors (`model.language_model.*`, `lm_head.weight`).
-    /// `ctx`: KV cache length; `kv_host`: KV cache in mapped host memory.
-    pub fn new(cfg: &Config, hz: bool, ctx: usize, mut w: HashMap<String, RawTensor>, experts: ExpertMem, kv_host: bool) -> Result<Self> {
+    /// `ctx`: KV cache length; `kv_host`: KV cache in mapped host memory; `kvz`: lossless
+    /// compressed K / V caches (kvz.cuh).
+    pub fn new(cfg: &Config, hz: bool, ctx: usize, mut w: HashMap<String, RawTensor>, experts: ExpertMem, kv_host: bool, kvz: bool) -> Result<Self> {
         let cctx = CudaContext::new(0)?;
         fast::check_device(&cctx)?;
         let stream = cctx.default_stream();
@@ -324,7 +327,10 @@ impl Q4Fast {
         let mut mem = Mem { stream: stream.clone(), keep: Vec::new(), dev_bytes: 0, host_bytes: 0 };
         let mut state = Vec::new();
         let p = "model.language_model";
-        let kv_bytes = (0..c.num_hidden_layers).filter(|&l| c.is_attn(l)).count() * (2 * nkv * hd + di) * maxt * 2;
+        // One K or V cache: bf16 [nkv][maxt][hd], or KVZ (1.5 hd + 8 bytes per row).
+        let kvb = if kvz { nkv * maxt * (hd * 3 / 2 + 8) } else { nkv * maxt * hd * 2 };
+        let n_attn_layers = (0..c.num_hidden_layers).filter(|&l| c.is_attn(l)).count();
+        let kv_bytes = n_attn_layers * (2 * kvb + di * maxt * 2);
 
         // Expert VRAM budget.
         let expert_budget = match experts {
@@ -426,7 +432,6 @@ impl Q4Fast {
                     v.extend(bf(tk(&format!("{a}.{n}.weight"))?)?);
                 }
                 ensure!(v.len() == n_attn * h, "{a}: projection sizes");
-                let kvb = nkv * maxt * hd * 2;
                 let (kc, ki) = mem.zeros(kvb, kv_host)?;
                 let (vc, vi) = mem.zeros(kvb, kv_host)?;
                 let (icomp, ii) = mem.zeros(maxt / ratio * di * 2, kv_host)?;
@@ -597,8 +602,19 @@ impl Q4Fast {
         labels.extend(["mixer.down", "mixer.up"]);
 
         // Kernel and grid.
-        let ptx = if hz { fast::MEGA_HZ_Q4_PTX } else { fast::MEGA_Q4_PTX };
+        let name = format!("mega{}_q4{}", if hz { "_hz" } else { "" }, if kvz { "_kvz" } else { "" });
+        let ptx = fast::mega_ptx(&name).with_context(|| format!("no megakernel build {name}"))?;
         let module = fast::load_ptx(&cctx, ptx)?;
+        // KVZ: a step writes one k and one v row per kv head and attention layer (raw rows of
+        // hd / 8 units when they overflow).
+        let kvz = if kvz {
+            let step = n_attn_layers * nkv * 2 * hd / 8;
+            let mut k = KvzPool::new(&stream, step, step * 64)?;
+            k.add_module(&stream, module.clone())?;
+            Some(k)
+        } else {
+            None
+        };
         let func = module.load_function("mega_step")?;
         let kc = |k: usize| k / 8;
         let hz_row = 32 * 4 * (((HZ_EVERY * kc(h) + 31) / 32) * 2 + 5) + 512;
@@ -638,6 +654,7 @@ impl Q4Fast {
         let pre_d = stream.clone_htod(pre_bytes)?;
         let ples = layers.into_iter().filter_map(|l| l.ple).map(|p| (p.host, p.emb)).collect();
         Ok(Self {
+            kvz,
             stream: stream.clone(),
             func,
             nops: ops.len() as i32,
@@ -699,6 +716,9 @@ impl Q4Fast {
     /// prefill table (no lm_head).
     fn launch(&mut self, t: u32, pre: bool) -> Result<()> {
         ensure!(self.host_pos < self.maxt, "context limit {} reached", self.maxt);
+        if let Some(k) = self.kvz.as_mut() {
+            k.reserve(&self.stream, k.step)?;
+        }
         self.stream.memcpy_htod(&[t], &mut self.tok)?;
         for (p, emb) in &mut self.ples {
             let ids = p.ids(self.ple_ctx, t, self.eos, self.hpn);
@@ -725,6 +745,9 @@ impl Q4Fast {
     pub fn step(&mut self, token: Option<u32>) -> Result<u32> {
         ensure!(self.host_pos < self.maxt, "context limit {} reached", self.maxt);
         let t = token.or(self.last).context("first step needs a token")?;
+        if let Some(k) = self.kvz.as_mut() {
+            k.reserve(&self.stream, k.step)?;
+        }
         if token.is_some() {
             self.stream.memcpy_htod(&[t], &mut self.tok)?;
         }
@@ -795,6 +818,9 @@ impl Q4Fast {
             }
         }
         self.stream.memset_zeros(&mut self.pos)?;
+        if let Some(k) = self.kvz.as_mut() {
+            k.reset(&self.stream)?;
+        }
         self.ple_ctx = [self.eos; 2];
         self.host_pos = 0;
         self.last = None;

@@ -58,8 +58,6 @@ const HG_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/hgemv.ptx"));
 // MLP input staged as packed bf16, for intermediate sizes above `PK_IP` (f32 > 48 KB); _sp:
 // BF16 with split-K GEMVs; _kvz: KVZ caches.
 include!(concat!(env!("OUT_DIR"), "/mega_ptx.rs"));
-pub(crate) const MEGA_Q4_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_q4.ptx"));
-pub(crate) const MEGA_HZ_Q4_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_hz_q4.ptx"));
 /// Prefill attention on tensor cores (sm_80+).
 const FATTN_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/fattn.ptx"));
 const PK_IP: usize = 12288;
@@ -600,17 +598,24 @@ fn kv_len(nkv: usize, ctx: usize, hd: usize, kvz: bool) -> usize {
 /// bound of the use (`used`) and grows the pool before a step could exceed it. Prefill chunks
 /// (worst case far too large to reserve) are checked afterwards: if the pool ran out, the
 /// counter holds what the chunk needed; the pool grows and the chunk runs again.
-struct KvzPool {
+pub(crate) struct KvzPool {
     pool: CudaSlice<u8>,
     /// Capacity and upper bound of use, in 16-byte units.
     cap: usize,
     used: usize,
     mods: Vec<Arc<CudaModule>>,
     /// Most units one decode step can allocate (a prefill token: fewer).
-    step: usize,
+    pub(crate) step: usize,
 }
 
 impl KvzPool {
+    /// A pool of `cap` units (AMAF_KVZ_POOL overrides it) for decode steps of up to `step` units.
+    pub(crate) fn new(s: &Arc<CudaStream>, step: usize, cap: usize) -> Result<Self> {
+        // AMAF_KVZ_POOL: initial capacity in 16-byte units (tests of the regrow paths).
+        let cap = std::env::var("AMAF_KVZ_POOL").ok().and_then(|v| v.parse().ok()).unwrap_or(cap);
+        Ok(KvzPool { pool: s.alloc_zeros::<u8>(cap * 16)?, cap, used: 0, mods: Vec::new(), step })
+    }
+
     fn set_globals(&self, s: &Arc<CudaStream>, m: &Arc<CudaModule>) -> Result<()> {
         let ptr = self.pool.device_ptr(s).0;
         s.memcpy_htod(&ptr.to_le_bytes(), &mut m.get_global("g_kvz_pool", s)?)?;
@@ -619,14 +624,14 @@ impl KvzPool {
         Ok(())
     }
 
-    fn add_module(&mut self, s: &Arc<CudaStream>, m: Arc<CudaModule>) -> Result<()> {
+    pub(crate) fn add_module(&mut self, s: &Arc<CudaStream>, m: Arc<CudaModule>) -> Result<()> {
         self.set_globals(s, &m)?;
         self.mods.push(m);
         Ok(())
     }
 
     /// (units allocated, error flag) as the writing module (the first) has them.
-    fn counters(&self, s: &Arc<CudaStream>) -> Result<(usize, u32)> {
+    pub(crate) fn counters(&self, s: &Arc<CudaStream>) -> Result<(usize, u32)> {
         let m = &self.mods[0];
         let (mut c, mut e) = ([0u8; 4], [0u8; 4]);
         s.memcpy_dtoh(&m.get_global("g_kvz_cnt", s)?, &mut c)?;
@@ -635,7 +640,7 @@ impl KvzPool {
     }
 
     /// Capacity at least `units` (the first `keep` units are copied).
-    fn grow(&mut self, s: &Arc<CudaStream>, units: usize, keep: usize) -> Result<()> {
+    pub(crate) fn grow(&mut self, s: &Arc<CudaStream>, units: usize, keep: usize) -> Result<()> {
         if units <= self.cap {
             return Ok(());
         }
@@ -653,7 +658,7 @@ impl KvzPool {
     }
 
     /// Before a launch that may allocate `need` units.
-    fn reserve(&mut self, s: &Arc<CudaStream>, need: usize) -> Result<()> {
+    pub(crate) fn reserve(&mut self, s: &Arc<CudaStream>, need: usize) -> Result<()> {
         if self.used + need <= self.cap {
             self.used += need;
             return Ok(());
@@ -665,14 +670,14 @@ impl KvzPool {
         Ok(())
     }
 
-    fn set_counters(&self, s: &Arc<CudaStream>, cnt: usize) -> Result<()> {
+    pub(crate) fn set_counters(&self, s: &Arc<CudaStream>, cnt: usize) -> Result<()> {
         let m = &self.mods[0];
         s.memcpy_htod(&(cnt as u32).to_le_bytes(), &mut m.get_global("g_kvz_cnt", s)?)?;
         s.memcpy_htod(&[0u8; 4], &mut m.get_global("g_kvz_err", s)?)?;
         Ok(())
     }
 
-    fn reset(&mut self, s: &Arc<CudaStream>) -> Result<()> {
+    pub(crate) fn reset(&mut self, s: &Arc<CudaStream>) -> Result<()> {
         for m in &self.mods {
             s.memcpy_htod(&[0u8; 4], &mut m.get_global("g_kvz_cnt", s)?)?;
             s.memcpy_htod(&[0u8; 4], &mut m.get_global("g_kvz_err", s)?)?;
@@ -1749,9 +1754,7 @@ impl FastModel {
                     _ => {}
                 }
             }
-            // AMAF_KVZ_POOL: initial capacity in 16-byte units (tests of the regrow paths).
-            let cap = std::env::var("AMAF_KVZ_POOL").ok().and_then(|v| v.parse().ok()).unwrap_or(step * 16);
-            let mut kz = KvzPool { pool: s.alloc_zeros::<u8>(cap * 16)?, cap, used: 0, mods: Vec::new(), step };
+            let mut kz = KvzPool::new(s, step, step * 16)?;
             kz.add_module(s, m.clone())?;
             self.kvz = Some(kz);
         }

@@ -109,6 +109,23 @@ __device__ __forceinline__ uint4 kvz_unpack(const KvzRaw& r, int d0) {
     return make_uint4(w[0], w[1], w[2], w[3]);
 }
 
+// One value d of row `row`, as bf16 bits.
+__device__ __forceinline__ unsigned kvz_load1(const Kvz& z, size_t row, int d) {
+    const unsigned long long m = __ldcg(z.meta + row);
+    if (m >> 63) return reinterpret_cast<const unsigned short*>(g_kvz_pool + ((m >> 8) & 0xffffffffull))[d];
+    const unsigned b = __ldcg(z.sm + row * z.hd + d);
+    const unsigned nb = __ldcg(reinterpret_cast<const unsigned*>(z.nib + row * (z.hd / 2)) + (d >> 3));
+    const unsigned c = kvz_code(nb, d & 7);
+    unsigned e = ((unsigned)m - c) & 0xffu;
+    if (c == 15u) {
+        for (int q = 2; q >= 0; q--) {  // as kvz_slow
+            const unsigned sl = (unsigned)(m >> (8 + 16 * q)) & 0xffffu;
+            if ((sl & 0xffu) == (unsigned)d) e = sl >> 8;
+        }
+    }
+    return (b & 1u) << 15 | e << 7 | b >> 1;
+}
+
 // Eight values d0 .. d0 + 7 (d0 % 8 == 0) of row `row` (= kh * maxt + j) as packed bf16.
 __device__ __forceinline__ uint4 kvz_load8(const Kvz& z, size_t row, int d0) { return kvz_unpack(kvz_fetch(z, row, d0), d0); }
 

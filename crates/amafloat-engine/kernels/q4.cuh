@@ -414,7 +414,12 @@ __device__ void qsa_op(const Op& op, float* sm, float* red) {
             // k norm + rope, v: into the caches at pos
             const float kx = t < a.hd ? ldf(kp + b * a.hd + t) : 0.0f;
             const float kr = q4_norm_rope(kx, (const float*)op.p[0], op.f0, a.hd, a.rd, (const float*)op.p[1], pos, buf, red);
-            if (t < a.hd) {
+            if (KVZ_ON) {
+                const size_t row = (size_t)b * a.maxt + pos;
+                const bf16 vx = t < a.hd ? kp[(size_t)a.nkv * a.hd + b * a.hd + t] : (bf16)0;
+                kvz_store(kvz_at(op.p[3], a.nkv, a.maxt, a.hd), row, f2bf(kr));
+                kvz_store(kvz_at(op.p[4], a.nkv, a.maxt, a.hd), row, vx);
+            } else if (t < a.hd) {
                 const size_t o = ((size_t)b * a.maxt + pos) * a.hd + t;
                 ((bf16*)op.p[3])[o] = f2bf(kr);
                 ((bf16*)op.p[4])[o] = kp[(size_t)a.nkv * a.hd + b * a.hd + t];
@@ -564,8 +569,10 @@ __device__ void qsa_attn_op(const Op& op, float* sm, float* red) {
 #pragma unroll
         for (int e = 0; e < 8; e++) qf[e] = qs[lane * 8 + e];
         float mx = -INFINITY;
+        const Kvz kz = kvz_at(op.p[3], a.nkv, a.maxt, a.hd), vz = kvz_at(op.p[4], a.nkv, a.maxt, a.hd);
         for (int j = w; j < T; j += WPB) {
-            const uint4 kk = __ldcg(reinterpret_cast<const uint4*>(K + (size_t)tk[j] * a.hd) + lane);
+            const uint4 kk = KVZ_ON ? kvz_load8(kz, (size_t)kh * a.maxt + tk[j], lane * 8)
+                                    : __ldcg(reinterpret_cast<const uint4*>(K + (size_t)tk[j] * a.hd) + lane);
             const float s = bfr(bfr(warp_sum(dot8(kk, qf))) * op.f1);
             if (lane == 0) sc[j] = s;
             mx = fmaxf(mx, s);
@@ -577,7 +584,11 @@ __device__ void qsa_attn_op(const Op& op, float* sm, float* red) {
         for (int j = t; j < T; j += NT) sc[j] = bfr(expf(sc[j] - mx) / sum);
         __syncthreads();
         float o = 0.0f;
-        for (int j = 0; j < T; j++) o += sc[j] * ldf(V + (size_t)tk[j] * a.hd + t);
+        if (KVZ_ON) {
+            for (int j = 0; j < T; j++) o += sc[j] * __uint_as_float(kvz_load1(vz, (size_t)kh * a.maxt + tk[j], t) << 16);
+        } else {
+            for (int j = 0; j < T; j++) o += sc[j] * ldf(V + (size_t)tk[j] * a.hd + t);
+        }
         ((bf16*)op.y)[(size_t)h * a.hd + t] = f2bf(bfr(bfr(o) * bfr(sigm(gate))));
         __syncthreads();
     }

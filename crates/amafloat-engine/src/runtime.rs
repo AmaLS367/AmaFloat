@@ -38,7 +38,7 @@ pub struct EngineArgs {
     /// Keep the weights Huffman-coded in VRAM, decoded inside the megakernel's GEMVs.
     #[arg(long)]
     pub hz: bool,
-    /// Lossless compressed KV cache (fast engine megakernel: Llama-like models, LFM3, Qwen3.5, Gemma 4).
+    /// Lossless compressed KV cache (fast engine megakernel: Llama-like models, LFM3, Qwen3.5, Gemma 4, Qwen4).
     #[arg(long)]
     pub kvz: bool,
     /// KV cache length of Llama-like and Qwen4 models (fast engine; default 4096).
@@ -98,7 +98,7 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         Engine::Fast if matches!(arch, Arch::Qwen4(_)) => {
             let Arch::Qwen4(cfg) = &arch else { unreachable!() };
             let em = a.expert_vram.map_or(ExpertMem::Auto { reserve: a.reserve << 20 }, |m| ExpertMem::Vram(m << 20));
-            let m = Q4Fast::new(cfg, a.hz, a.ctx.unwrap_or(4096), loader::load_raw(&weights, prefix)?, em, a.kv_host)?;
+            let m = Q4Fast::new(cfg, a.hz, a.ctx.unwrap_or(4096), loader::load_raw(&weights, prefix)?, em, a.kv_host, a.kvz)?;
             let (d, h) = m.mem_bytes();
             let mib = |b: usize| b as f64 / (1 << 20) as f64;
             println!("qwen4 megakernel: {:.0} MiB VRAM, {:.0} MiB host RAM; experts {:.0} MiB VRAM + {:.0} MiB RAM; context {}",
