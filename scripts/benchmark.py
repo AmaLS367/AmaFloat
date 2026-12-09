@@ -1,0 +1,553 @@
+#!/usr/bin/env python3
+"""AmaFloat community benchmark: one command, one JSON file, one issue to paste it into.
+
+    python3 scripts/benchmark.py                      # default model, every suite this machine can run
+    python3 scripts/benchmark.py --model models/qwen3-0.6b
+    python3 scripts/benchmark.py --hf Qwen/Qwen2.5-0.5B --suite codec,cpu
+
+Suites (default: codec + cpu everywhere, + gpu when an NVIDIA GPU is visible):
+  codec  .safetensors -> .amaf: size ratio, compress speed, bit-exact verify (pure Rust, any CPU)
+  cpu    GEMV over every linear weight, plain BF16 vs AmaFloat (`amafloat bench`, any CPU)
+  gpu    decode with the CUDA megakernel (`amafloat-run`): BF16 vs `--hz`, tok/s, VRAM,
+         bit-exact logits; needs an NVIDIA GPU (sm_75+) and the CUDA toolkit to build
+
+Only the Python standard library is used. Results go to bench-results/<name>.json and a
+prefilled GitHub issue link is printed at the end.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import platform
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+REPO_URL = "https://github.com/AmaLS367/AmaFloat"
+DEFAULT_HF = "Qwen/Qwen3-0.6B"
+SCHEMA = 1
+EXE = ".exe" if os.name == "nt" else ""
+MODEL_FILES = re.compile(r"^(config\.json|generation_config\.json|tokenizer\.json|tokenizer_config\.json|"
+                         r"chat_template\.jinja|special_tokens_map\.json|[^/]*\.safetensors(\.index\.json)?)$")
+
+
+# ---------------------------------------------------------------- helpers
+
+def log(msg: str) -> None:
+    print(f"[bench] {msg}", flush=True)
+
+
+def sh(cmd: list[str], timeout: float | None = None, env: dict | None = None) -> tuple[int, str]:
+    """Run, stream nothing, return (exit code, stdout+stderr)."""
+    try:
+        p = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                           errors="replace", timeout=timeout, env=env)
+        return p.returncode, p.stdout
+    except FileNotFoundError:
+        return 127, f"{cmd[0]}: not found"
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        return 124, out + f"\n(timed out after {timeout:.0f}s)"
+
+
+def out_of(cmd: list[str]) -> str:
+    code, out = sh(cmd, timeout=30)
+    return out.strip() if code == 0 else ""
+
+
+def tail(text: str, n: int = 15) -> str:
+    return "\n".join(text.strip().splitlines()[-n:])
+
+
+def dir_bytes(paths) -> int:
+    return sum(p.stat().st_size for p in paths)
+
+
+def stats(xs: list[float]) -> dict:
+    return {"mean": round(statistics.mean(xs), 3), "min": round(min(xs), 3), "max": round(max(xs), 3), "runs": len(xs)}
+
+
+# ---------------------------------------------------------------- system info
+
+def cpu_name() -> str:
+    s = platform.system()
+    if s == "Linux":
+        try:
+            for line in Path("/proc/cpuinfo").read_text().splitlines():
+                if line.split(":")[0].strip() in ("model name", "Model", "Hardware"):
+                    return line.split(":", 1)[1].strip()
+        except OSError:
+            pass
+        m = re.search(r"Model name:\s*(.+)", out_of(["lscpu"]))
+        if m:
+            return m.group(1).strip()
+    if s == "Darwin":
+        return out_of(["sysctl", "-n", "machdep.cpu.brand_string"]) or platform.processor()
+    if s == "Windows":
+        name = out_of(["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_Processor).Name"])
+        if name:
+            return name.splitlines()[0].strip()
+    return platform.processor() or platform.machine()
+
+
+def ram_gib() -> float | None:
+    s = platform.system()
+    try:
+        if s == "Linux":
+            m = re.search(r"MemTotal:\s+(\d+) kB", Path("/proc/meminfo").read_text())
+            return round(int(m.group(1)) / 2**20, 1)
+        if s == "Darwin":
+            return round(int(out_of(["sysctl", "-n", "hw.memsize"])) / 2**30, 1)
+        if s == "Windows":
+            import ctypes
+
+            class MS(ctypes.Structure):
+                _fields_ = [("len", ctypes.c_ulong), ("load", ctypes.c_ulong), ("total", ctypes.c_ulonglong),
+                            ("avail", ctypes.c_ulonglong), ("x", ctypes.c_ulonglong * 5)]
+            st = MS()
+            st.len = ctypes.sizeof(MS)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))
+            return round(st.total / 2**30, 1)
+    except Exception:
+        pass
+    return None
+
+
+def gpu_info() -> dict | None:
+    q = out_of(["nvidia-smi", "--query-gpu=name,memory.total,driver_version,power.limit,compute_cap",
+                "--format=csv,noheader,nounits"])
+    if not q:
+        return None
+    f = [x.strip() for x in q.splitlines()[0].split(",")]
+    head = out_of(["nvidia-smi"])
+    m = re.search(r"CUDA (?:UMD |Driver )?Version:\s*([\d.]+)", head)
+    nv = re.search(r"release ([\d.]+)", out_of(["nvcc", "--version"]))
+    return {
+        "name": f[0],
+        "vram_mib": int(f[1]) if f[1].isdigit() else f[1],
+        "driver": f[2],
+        "power_limit_w": f[3] if len(f) > 3 and f[3] not in ("[N/A]", "N/A") else None,
+        "compute_cap": f[4] if len(f) > 4 else None,
+        "driver_cuda": m.group(1) if m else None,
+        "toolkit_cuda": nv.group(1) if nv else None,
+        "count": len(q.splitlines()),
+    }
+
+
+def other_gpus() -> list[str]:
+    """Display adapters from lspci (Linux) when nvidia-smi sees none."""
+    if shutil.which("nvidia-smi") and out_of(["nvidia-smi", "-L"]):
+        return []
+    lines = out_of(["lspci"]).splitlines()
+    return [l.split(": ", 1)[1] for l in lines if re.search(r"VGA|3D controller|Display", l) and ": " in l]
+
+
+def gpu_temp() -> float | None:
+    t = out_of(["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"])
+    try:
+        return float(t.splitlines()[0])
+    except (ValueError, IndexError):
+        return None
+
+
+def system_info() -> dict:
+    commit = out_of(["git", "-C", str(ROOT), "rev-parse", "--short=12", "HEAD"])
+    dirty = bool(out_of(["git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=no"]))
+    return {
+        "os": platform.platform(terse=True),
+        "arch": platform.machine(),
+        "cpu": cpu_name(),
+        "logical_cpus": os.cpu_count(),
+        "ram_gib": ram_gib(),
+        "gpu": gpu_info(),
+        "other_gpus": other_gpus(),
+        "rustc": out_of(["rustc", "--version"]),
+        "python": platform.python_version(),
+        "amafloat_commit": (commit + ("-dirty" if dirty else "")) or None,
+    }
+
+
+# ---------------------------------------------------------------- model
+
+def hf_get(url: str):
+    req = urllib.request.Request(url, headers={"User-Agent": "amafloat-benchmark"})
+    tok = os.environ.get("HF_TOKEN")
+    if tok:
+        req.add_header("Authorization", f"Bearer {tok}")
+    return urllib.request.urlopen(req, timeout=60)
+
+
+def download(repo: str, dest: Path, revision: str = "main") -> None:
+    ep = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+    with hf_get(f"{ep}/api/models/{repo}/revision/{revision}?blobs=true") as r:
+        info = json.load(r)
+    files = [(s["rfilename"], s.get("size")) for s in info.get("siblings", []) if MODEL_FILES.match(s["rfilename"])]
+    if not any(f.endswith(".safetensors") for f, _ in files):
+        sys.exit(f"{repo}: no .safetensors files")
+    dest.mkdir(parents=True, exist_ok=True)
+    for name, size in files:
+        p = dest / name
+        if p.exists() and (size is None or p.stat().st_size == size):
+            continue
+        log(f"downloading {repo}/{name}" + (f" ({size / 1e9:.2f} GB)" if size else ""))
+        tmp = p.with_suffix(p.suffix + ".part")
+        with hf_get(f"{ep}/{repo}/resolve/{revision}/{urllib.parse.quote(name)}") as r, open(tmp, "wb") as f:
+            done, last = 0, time.time()
+            while chunk := r.read(1 << 22):
+                f.write(chunk)
+                done += len(chunk)
+                if size and time.time() - last > 5:
+                    log(f"  {done / size * 100:5.1f} %")
+                    last = time.time()
+        tmp.replace(p)
+
+
+def resolve_model(a) -> tuple[Path, str]:
+    if a.model:
+        p = Path(a.model).expanduser().resolve()
+        if not p.is_dir():
+            sys.exit(f"--model {p}: not a directory")
+        return p, a.hf or p.name
+    dest = ROOT / "models" / a.hf.split("/")[-1].lower()
+    download(a.hf, dest, a.revision)
+    return dest, a.hf
+
+
+# ---------------------------------------------------------------- build
+
+def cargo_build(args: list[str], what: str) -> str | None:
+    """Build; return None on success, else the error tail."""
+    log(f"building {what} (cargo build --release {' '.join(args)}) ...")
+    code, out = sh(["cargo", "build", "--release", *args])
+    return None if code == 0 else tail(out, 25)
+
+
+def binary(name: str) -> Path:
+    return ROOT / "target" / "release" / (name + EXE)
+
+
+# ---------------------------------------------------------------- suites
+
+def suite_codec(model: Path, amaf_dir: Path) -> dict:
+    st = sorted(model.glob("*.safetensors"))
+    shutil.rmtree(amaf_dir, ignore_errors=True)
+    log(f"codec: compressing {len(st)} file(s), {dir_bytes(st) / 1e9:.2f} GB ...")
+    t = time.perf_counter()
+    code, out = sh([str(binary("amafloat")), "compress", str(model), str(amaf_dir)])
+    comp_s = time.perf_counter() - t
+    if code:
+        raise RuntimeError("amafloat compress failed:\n" + tail(out))
+    amaf = sorted(amaf_dir.glob("*.amaf"))
+    verify_s, decoded = 0.0, 0
+    for src in st:
+        dst = amaf_dir / (src.stem + ".amaf")
+        t = time.perf_counter()
+        code, out = sh([str(binary("amafloat")), "verify", str(src), str(dst)])
+        verify_s += time.perf_counter() - t
+        if code or "OK:" not in out:
+            raise RuntimeError(f"verify {src.name} failed:\n" + tail(out))
+        decoded += src.stat().st_size
+    src_b, out_b = dir_bytes(st), dir_bytes(amaf)
+    r = {
+        "safetensors_bytes": src_b,
+        "amaf_bytes": out_b,
+        "ratio_pct": round(out_b / src_b * 100, 2),
+        "compress_s": round(comp_s, 2),
+        "compress_gbps": round(src_b / comp_s / 1e9, 3),
+        "verify_s": round(verify_s, 2),
+        "verify_gbps": round(decoded / verify_s / 1e9, 3),
+        "bit_identical": True,
+    }
+    log(f"codec: {src_b / 1e6:.1f} MB -> {out_b / 1e6:.1f} MB ({r['ratio_pct']} %), verify OK")
+    return r
+
+
+def suite_cpu(model: Path, iters: int, threads: int | None) -> dict:
+    log("cpu: GEMV pass BF16 vs AmaFloat (amafloat bench) ...")
+    cmd = [str(binary("amafloat")), "bench", str(model), "--iters", str(iters)]
+    if threads:
+        cmd += ["--threads", str(threads)]
+    code, out = sh(cmd)
+    m = re.search(r"^BENCH_JSON (.+)$", out, re.M)
+    if code or not m:
+        raise RuntimeError("amafloat bench failed:\n" + tail(out))
+    j = json.loads(m.group(1))
+    r = {
+        "threads": j["threads"],
+        "matrices": j["matrices"],
+        "params_m": round(j["params"] / 1e6, 1),
+        "skipped_params_m": round(j["skipped_params"] / 1e6, 1),
+        "bf16_weights_mib": round(j["bf16_bytes"] / 2**20, 1),
+        "amaf_weights_mib": round(j["amaf_bytes"] / 2**20, 1),
+        "bf16_pass_ms": round(j["bf16_ms"], 3),
+        "amaf_pass_ms": round(j["amaf_ms"], 3),
+        "bf16_gbps": round(j["bf16_bytes"] / j["bf16_ms"] / 1e6, 2),
+        "amaf_gbps": round(j["amaf_bytes"] / j["amaf_ms"] / 1e6, 2),
+        "speedup_pct": round((j["bf16_ms"] / j["amaf_ms"] - 1) * 100, 1),
+        "lossless": j["lossless"],
+        "max_rel_diff": j["max_rel_diff"],
+        "iters": j["iters"],
+    }
+    log(f"cpu: BF16 {r['bf16_pass_ms']} ms vs AmaFloat {r['amaf_pass_ms']} ms per pass ({r['speedup_pct']:+} %)")
+    return r
+
+
+def cool_down(target: float | None, limit: float = 180) -> None:
+    if not target:
+        return
+    t0 = time.time()
+    while (t := gpu_temp()) is not None and t > target and time.time() - t0 < limit:
+        time.sleep(2)
+
+
+def run_engine(model: Path, variant: dict, tokens: int, extra: list[str]) -> dict:
+    cmd = [str(binary("amafloat-run")), "--model", str(model), *variant["args"], *extra]
+    code, out = sh(cmd + ["--max-tokens", str(tokens), "--ignore-eos"], timeout=1800)
+    if code:
+        oom = re.search(r"out of memory|OUT_OF_MEMORY|CUDA_ERROR_OUT_OF_MEMORY", out, re.I)
+        return {"error": "out of memory (does not fit)" if oom else tail(out, 8)}
+    r = {}
+    if m := re.search(r"^load: ([\d.]+)s, VRAM: (\d+) MiB", out, re.M):
+        r["load_s"], r["vram_load_mib"] = float(m.group(1)), int(m.group(2))
+    if m := re.search(r"GEMV weights in VRAM: ([\d.]+) MiB", out):
+        r["gemv_weights_mib"] = float(m.group(1))
+    if m := re.search(r"^decode : (\d+) tokens in [\d.]+s \(([\d.]+) tok/s", out, re.M):
+        r["tokens"], r["tok_s"] = int(m.group(1)), float(m.group(2))
+    if m := re.search(r"^prefill: (\d+) tokens in [\d.]+s \(([\d.]+) tok/s", out, re.M):
+        r["prefill_tok_s"] = float(m.group(2))
+    if m := re.search(r"^VRAM   : (\d+) MiB", out, re.M):
+        r["vram_mib"] = int(m.group(1))
+    if m := re.search(r"max \|diff\| ([\d.]+), mean \|diff\| ([\d.]+), argmax \d+ vs \d+ \((\w+)\)", out):
+        r["logits_max_diff"], r["argmax"] = float(m.group(1)), m.group(3).lower()
+    if "tok_s" not in r:
+        r["error"] = "could not parse amafloat-run output:\n" + tail(out, 8)
+    return r
+
+
+def suite_gpu(model: Path, amaf_dir: Path | None, a, work: Path) -> dict:
+    hz_args = ["--hz"] + (["--weights", str(amaf_dir)] if amaf_dir else [])
+    variants = [
+        {"key": "bf16", "label": "safetensors -> BF16", "args": []},
+        {"key": "hz", "label": ".amaf -> --hz" if amaf_dir else "safetensors -> --hz", "args": hz_args},
+    ]
+    ctx = ["--ctx", str(a.ctx)] if a.ctx else []
+    ref = work / "logits_bf16.bin"
+    ref.unlink(missing_ok=True)
+    runs: dict[str, list[dict]] = {v["key"]: [] for v in variants}
+    for rnd in range(a.rounds):
+        for v in variants:
+            cool_down(a.cool_to)
+            if v["key"] == "bf16":
+                extra = ctx + (["--dump-logits", str(ref)] if rnd == 0 else [])
+            else:
+                extra = ctx + (["--ref-logits", str(ref)] if rnd == 0 and ref.exists() else [])
+            log(f"gpu: round {rnd + 1}/{a.rounds}, {v['label']} ...")
+            r = run_engine(model, v, a.tokens, extra)
+            runs[v["key"]].append(r)
+            if "error" in r:
+                log(f"gpu: {v['label']}: {r['error'].splitlines()[0]}")
+    res = {"tokens": a.tokens, "rounds": a.rounds, "cool_to_c": a.cool_to, "ctx": a.ctx, "variants": {}}
+    for v in variants:
+        ok = [r for r in runs[v["key"]] if "error" not in r]
+        d = {"label": v["label"]}
+        if not ok:
+            d["error"] = runs[v["key"]][0]["error"]
+        else:
+            d["tok_s"] = stats([r["tok_s"] for r in ok])
+            for k in ("load_s", "vram_mib", "gemv_weights_mib", "prefill_tok_s"):
+                vals = [r[k] for r in ok if k in r]
+                if vals:
+                    d[k] = round(statistics.mean(vals), 2) if k in ("load_s", "prefill_tok_s") else max(vals)
+            first = runs[v["key"]][0]
+            if "logits_max_diff" in first:
+                d["logits_vs_bf16"] = "identical" if first["logits_max_diff"] == 0 else \
+                    f"max |diff| {first['logits_max_diff']}, argmax {first['argmax']}"
+        res["variants"][v["key"]] = d
+    b, h = res["variants"]["bf16"], res["variants"]["hz"]
+    if "tok_s" in b and "tok_s" in h:
+        res["speedup_pct"] = round((h["tok_s"]["mean"] / b["tok_s"]["mean"] - 1) * 100, 1)
+    if "vram_mib" in b and "vram_mib" in h:
+        res["vram_saved_mib"] = b["vram_mib"] - h["vram_mib"]
+    if a.ppl:
+        for v in variants:
+            if "error" in res["variants"][v["key"]]:
+                continue
+            log(f"gpu: perplexity, {v['label']} ...")
+            cmd = [str(binary("amafloat-run")), "--model", str(model), *v["args"], *ctx,
+                   "--ppl", str(Path(a.ppl).resolve()), "--ppl-tokens", str(a.ppl_tokens)]
+            code, out = sh(cmd, timeout=3600)
+            if m := re.search(r"perplexity over (\d+) tokens: ([\d.]+)", out):
+                res["variants"][v["key"]]["ppl"] = float(m.group(2))
+                res["ppl_tokens"] = int(m.group(1))
+    return res
+
+
+# ---------------------------------------------------------------- report
+
+def markdown(res: dict) -> str:
+    sysi, s = res["system"], res["suites"]
+    lines = [f"**Model:** `{res['model']}` · **AmaFloat:** `{sysi['amafloat_commit']}`",
+             f"**CPU:** {sysi['cpu']} ({sysi['logical_cpus']} threads, {sysi['ram_gib']} GiB) · **OS:** {sysi['os']}"]
+    if g := sysi.get("gpu"):
+        lines.append(f"**GPU:** {g['name']}, {g['vram_mib']} MiB, driver {g['driver']}, CUDA {g.get('driver_cuda')}"
+                     + (f", power limit {g['power_limit_w']} W" if g.get("power_limit_w") else ""))
+    elif sysi.get("other_gpus"):
+        lines.append(f"**GPU:** {'; '.join(sysi['other_gpus'])} (no CUDA sm_75+ GPU: gpu suite not run)")
+    lines.append("")
+    if c := s.get("codec"):
+        if "error" in c:
+            lines.append(f"- codec: **failed** — {c['error'].splitlines()[0]}")
+        else:
+            lines.append(f"- codec: {c['safetensors_bytes'] / 1e6:.1f} MB → {c['amaf_bytes'] / 1e6:.1f} MB "
+                         f"(**{c['ratio_pct']} %**), compress {c['compress_gbps']} GB/s, verify {c['verify_gbps']} GB/s, bit-identical")
+    if c := s.get("cpu"):
+        if "error" in c:
+            lines.append(f"- cpu: **failed** — {c['error'].splitlines()[0]}")
+        else:
+            lines.append(f"- cpu GEMV pass ({c['threads']} threads): BF16 {c['bf16_pass_ms']} ms ({c['bf16_gbps']} GB/s), "
+                         f"AmaFloat {c['amaf_pass_ms']} ms ({c['amaf_gbps']} GB/s), **{c['speedup_pct']:+} %**; "
+                         f"weights {c['bf16_weights_mib']} → {c['amaf_weights_mib']} MiB"
+                         + (f" ({c['skipped_params_m']} M params with K % 256 != 0 not covered)" if c.get("skipped_params_m") else ""))
+    if g := s.get("gpu"):
+        if "error" in g:
+            lines.append(f"- gpu: **skipped** — {g['error'].splitlines()[0]}")
+        else:
+            lines += ["", "| Variant | Decode, tok/s | VRAM | GEMV weights | Load | Logits vs BF16 |" + (" PPL |" if res["args"].get("ppl") else ""),
+                      "| :--- | :--- | ---: | ---: | ---: | :--- |" + (" ---: |" if res["args"].get("ppl") else "")]
+            for v in g["variants"].values():
+                if "error" in v:
+                    lines.append(f"| {v['label']} | {v['error'].splitlines()[0]} | | | | |")
+                    continue
+                t = v["tok_s"]
+                lines.append(f"| {v['label']} | {t['mean']:.1f} ({t['min']:.1f}–{t['max']:.1f}) | {v.get('vram_mib', '?')} MiB | "
+                             f"{v.get('gemv_weights_mib', '?')} MiB | {v.get('load_s', '?')} s | {v.get('logits_vs_bf16', '—')} |"
+                             + (f" {v.get('ppl', '—')} |" if res["args"].get("ppl") else ""))
+            if "speedup_pct" in g:
+                lines.append(f"\n`--hz` vs BF16: **{g['speedup_pct']:+} %** decode, "
+                             f"**{g.get('vram_saved_mib', '?')} MiB** less VRAM ({g['tokens']} tokens × {g['rounds']} rounds)")
+    return "\n".join(lines)
+
+
+def issue_url(res: dict, md: str) -> str:
+    sysi = res["system"]
+    gpu = sysi["gpu"]["name"] if sysi.get("gpu") else "CPU only"
+    q = {
+        "template": "benchmark.yml",
+        "title": f"[bench] {res['model']} on {gpu}",
+        "model": res["model"],
+        "hardware": f"CPU: {sysi['cpu']}\nGPU: {gpu}\nOS: {sysi['os']}",
+        "summary": md,
+        "results": json.dumps(res, separators=(",", ":")),
+    }
+    url = f"{REPO_URL}/issues/new?" + urllib.parse.urlencode(q)
+    if len(url) > 7500:  # GitHub refuses very long URLs: leave the JSON for the user to paste
+        q["results"] = "(paste the contents of the JSON file here)"
+        url = f"{REPO_URL}/issues/new?" + urllib.parse.urlencode(q)
+    return url
+
+
+# ---------------------------------------------------------------- main
+
+def public_args(a) -> dict:
+    """Options as run, without local paths (only file names)."""
+    d = {k: v for k, v in vars(a).items() if v not in (None, False)}
+    for k in ("model", "ppl", "out"):
+        if k in d:
+            d[k] = Path(d[k]).name
+    return d
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--model", help="local model directory (config.json, tokenizer.json, *.safetensors)")
+    ap.add_argument("--hf", default=None, help=f"Hugging Face repo to download (default {DEFAULT_HF})")
+    ap.add_argument("--revision", default="main")
+    ap.add_argument("--suite", default="auto", help="comma list of codec,cpu,gpu or 'auto' (default)")
+    ap.add_argument("--tokens", type=int, default=400, help="gpu: decoded tokens per run (default 400)")
+    ap.add_argument("--rounds", type=int, default=3, help="gpu: interleaved rounds per variant (default 3)")
+    ap.add_argument("--ctx", type=int, help="gpu: KV cache length (engine default 4096)")
+    ap.add_argument("--cool-to", type=float, help="gpu: wait until the GPU is at most this hot (°C) before each run")
+    ap.add_argument("--ppl", help="gpu: also measure perplexity on this text file (e.g. WikiText-2 test)")
+    ap.add_argument("--ppl-tokens", type=int, default=1024)
+    ap.add_argument("--cpu-iters", type=int, default=10, help="cpu: timed passes per variant (default 10)")
+    ap.add_argument("--threads", type=int, help="cpu: worker threads (default all)")
+    ap.add_argument("--no-build", action="store_true", help="use the binaries already in target/release")
+    ap.add_argument("--out", help="output JSON path (default bench-results/<model>-<device>-<time>.json)")
+    a = ap.parse_args()
+    if not a.model and not a.hf:
+        a.hf = DEFAULT_HF
+
+    sysi = system_info()
+    suites = {"codec", "cpu"} | ({"gpu"} if sysi["gpu"] else set()) if a.suite == "auto" else set(a.suite.split(","))
+    if bad := suites - {"codec", "cpu", "gpu"}:
+        sys.exit(f"unknown suite(s): {', '.join(bad)}")
+    gname = sysi["gpu"]["name"] if sysi["gpu"] else "no CUDA GPU" + (f" ({'; '.join(sysi['other_gpus'])})" if sysi["other_gpus"] else "")
+    log(f"CPU {sysi['cpu']} · GPU {gname} · suites {', '.join(sorted(suites))}")
+    if not sysi["gpu"] and a.suite == "auto":
+        log("gpu suite skipped: needs an NVIDIA GPU sm_75+ (Turing or newer) with the NVIDIA driver")
+
+    if not a.no_build and not shutil.which("cargo"):
+        sys.exit("cargo not found: install Rust from https://rustup.rs (then open a new shell), or pass --no-build")
+    model, model_name = resolve_model(a)
+    work = ROOT / "bench-results" / "work" / model.name
+    work.mkdir(parents=True, exist_ok=True)
+    res = {"schema": SCHEMA, "date": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+           "model": model_name, "args": public_args(a),
+           "system": sysi, "suites": {}}
+
+    if not a.no_build and suites & {"codec", "cpu"}:
+        if err := cargo_build(["-p", "amafloat-cli"], "amafloat"):
+            sys.exit("build failed:\n" + err)
+    gpu_build_err = None
+    if "gpu" in suites and not a.no_build:
+        gpu_build_err = cargo_build(["-p", "amafloat-engine", "--bin", "amafloat-run"], "amafloat-run (CUDA)")
+
+    amaf_dir = None
+    if "codec" in suites:
+        try:
+            res["suites"]["codec"] = suite_codec(model, work / "amaf")
+            amaf_dir = work / "amaf"
+        except Exception as e:
+            res["suites"]["codec"] = {"error": str(e)}
+    if "cpu" in suites:
+        try:
+            res["suites"]["cpu"] = suite_cpu(model, a.cpu_iters, a.threads)
+        except Exception as e:
+            res["suites"]["cpu"] = {"error": str(e)}
+    if "gpu" in suites:
+        if gpu_build_err:
+            res["suites"]["gpu"] = {"error": "amafloat-run did not build (CUDA toolkit missing?):\n" + gpu_build_err}
+        elif not sysi["gpu"]:
+            res["suites"]["gpu"] = {"error": "no NVIDIA GPU visible (nvidia-smi)"}
+        else:
+            try:
+                res["suites"]["gpu"] = suite_gpu(model, amaf_dir, a, work)
+            except Exception as e:
+                res["suites"]["gpu"] = {"error": str(e)}
+
+    dev = re.sub(r"[^a-z0-9]+", "-", (sysi["gpu"]["name"] if sysi["gpu"] else sysi["cpu"]).lower()).strip("-")
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    out = Path(a.out) if a.out else ROOT / "bench-results" / f"{model.name}-{dev}-{stamp}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+
+    md = markdown(res)
+    print("\n" + "=" * 72 + "\n" + md + "\n" + "=" * 72)
+    print(f"\nResults: {out}")
+    print(f"Share them (prefilled issue form):\n{issue_url(res, md)}\n")
+    if any("error" in v for v in res["suites"].values()):
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

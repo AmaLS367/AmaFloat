@@ -67,6 +67,9 @@ Each BF16 weight gets only the bits its exponent actually needs instead of a fla
 
 All GPU measurements were taken on an **NVIDIA GeForce RTX 3050 Laptop GPU (4 GB, sm_86, ~172 GB/s measured peak, 40 W power cap)**.
 
+> [!TIP]
+> **Measure it on your machine:** `python3 scripts/benchmark.py` (GPU or CPU only, one command) and share the result. Independent results: [docs/community-benchmarks.md](docs/community-benchmarks.md).
+
 ### Lossless Weight Compression (`.safetensors` → `.amaf`)
 
 <p align="center">

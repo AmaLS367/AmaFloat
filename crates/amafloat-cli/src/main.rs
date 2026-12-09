@@ -10,6 +10,8 @@ use amafloat_core::varbit::dtype_bit_width;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 
+mod bench;
+
 #[derive(Parser)]
 #[command(name = "amafloat", version, about = "Lossless compression of LLM weights")]
 struct Cli {
@@ -38,6 +40,17 @@ enum Cmd {
     Decompress { input: PathBuf, output: PathBuf },
     /// Check that an .amaf decodes to exactly the original .safetensors.
     Verify { original: PathBuf, amaf: PathBuf },
+    /// CPU GEMV over every linear weight: plain BF16 vs AmaFloat (lossless check included).
+    Bench {
+        /// A .safetensors file or a model directory.
+        model: PathBuf,
+        /// Timed passes of each variant (median is reported).
+        #[arg(long, default_value_t = 10)]
+        iters: usize,
+        /// Worker threads (default: all logical CPUs).
+        #[arg(long)]
+        threads: Option<usize>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -55,6 +68,7 @@ fn main() -> Result<()> {
             println!("{} -> {}: {} in {:.2}s", input.display(), output.display(), gb(n), t.elapsed().as_secs_f64());
             Ok(())
         }
+        Cmd::Bench { model, iters, threads } => bench::run(&model, iters, threads),
         Cmd::Verify { original, amaf } => {
             let src = SafeTensorsFile::open(&original)?;
             let a = AmafFile::open(&amaf)?;

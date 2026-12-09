@@ -15,7 +15,7 @@
   <a href="#pull-requests">Pull Requests</a>
 </p>
 
-Thanks for your interest in AmaFloat! Bug reports, benchmarks on new hardware, kernel ideas, new model architectures and documentation fixes are all welcome. This guide explains how to get a change merged with as little back-and-forth as possible.
+Thanks for your interest in AmaFloat! Bug reports, benchmarks on new hardware, kernel ideas, new model architectures and documentation fixes are all welcome (for benchmarks, `python3 scripts/benchmark.py` does everything: see [docs/community-benchmarks.md](docs/community-benchmarks.md)). This guide explains how to get a change merged with as little back-and-forth as possible.
 
 By participating you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md). Security issues go through [SECURITY.md](SECURITY.md), **not** public issues.
 

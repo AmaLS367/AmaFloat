@@ -1,0 +1,77 @@
+name: 📊 Benchmark result
+description: Share an AmaFloat measurement from your hardware (made with scripts/benchmark.py)
+title: "[bench] <model> on <GPU or CPU>"
+labels: ["benchmark"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for measuring AmaFloat! Results land in the public table: [docs/community-benchmarks.md](https://github.com/AmaLS367/AmaFloat/blob/master/docs/community-benchmarks.md).
+
+        ```bash
+        python3 scripts/benchmark.py            # default model, every suite your machine supports
+        ```
+
+        The script prints a link that opens this form **already filled in**. If you open the form by hand,
+        copy the summary from the terminal and paste the JSON file from `bench-results/`.
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: Hugging Face repo id or local directory name.
+      placeholder: Qwen/Qwen3-0.6B
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware
+      description: "CPU, GPU and OS. Add anything unusual: laptop or desktop, power limit, undervolt, cooling, WSL, container, cloud instance type."
+      placeholder: |
+        CPU: AMD Ryzen 7 7800X3D
+        GPU: NVIDIA GeForce RTX 4070 (desktop, stock power limit)
+        OS: Ubuntu 24.04
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: The block the script printed between the `=====` lines.
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Results JSON
+      description: Contents of the `bench-results/*.json` file (machine-readable, used to update the table). It holds no paths or host names.
+      render: json
+    validations:
+      required: true
+  - type: dropdown
+    id: suites
+    attributes:
+      label: Suites that ran
+      multiple: true
+      options:
+        - codec (compress + verify)
+        - cpu (GEMV BF16 vs AmaFloat)
+        - gpu (amafloat-run decode, BF16 vs --hz)
+    validations:
+      required: false
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: "Anything that went wrong, warnings, background load, thermal throttling, extra flags (`--ctx`, `--cool-to`, `--ppl`, ...)."
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I ran the script on an unmodified checkout (the commit in the JSON has no `-dirty` suffix), or I explain the changes in Notes.
+          required: false
+        - label: The machine was otherwise idle while the benchmark ran.
+          required: false
