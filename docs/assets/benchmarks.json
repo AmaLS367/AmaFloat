@@ -1,0 +1,30 @@
+{
+  "_comment": "Chart inputs for scripts/render_benchmarks.py. The same numbers are written out in the tables of docs/model-benchmarks.md and docs/varbit-and-8bit.md; update both together (python3 scripts/render_benchmarks.py --check verifies it).",
+  "rtx3050": [
+    {"model": "SmolLM2-360M",   "bf16_vram": 934,  "hz_vram": 774,  "bf16_tps": 193.9, "hz_tps": 193.2},
+    {"model": "Qwen2.5-0.5B",   "bf16_vram": 1062, "hz_vram": 806,  "bf16_tps": 152.9, "hz_tps": 163.2},
+    {"model": "Qwen3-0.6B",     "bf16_vram": 1670, "hz_vram": 1350, "bf16_tps": 124.1, "hz_tps": 140.6},
+    {"model": "Qwen3.5-0.8B",   "bf16_vram": 1638, "hz_vram": 1222, "bf16_tps": 102.0, "hz_tps": 117.7},
+    {"model": "LFM3-1.7B",      "bf16_vram": 3462, "hz_vram": 2438, "bf16_tps": 47.2,  "hz_tps": 56.4},
+    {"model": "Gemma-4-E2B-it", "bf16_vram": null, "hz_vram": 3174, "bf16_tps": null,  "hz_tps": 40.8}
+  ],
+  "t4": [
+    {"model": "Qwen2.5-7B", "hz_vram": 10344, "hz_tps": 16.7},
+    {"model": "Qwen3-8B",   "hz_vram": 11528, "hz_tps": 15.4},
+    {"model": "Qwen3.5-9B", "hz_vram": 12104, "hz_tps": 15.2}
+  ],
+  "qwen4": [
+    {"variant": "BF16, 5090 budget",       "hz": false, "host_ram": 38400, "tps": 15.3},
+    {"variant": "--hz, 5090 budget",       "hz": true,  "host_ram": 21337, "tps": 22.3},
+    {"variant": "--hz, all experts in RAM", "hz": true, "host_ram": 44920, "tps": 12.6},
+    {"variant": "--hz, VRAM full (48 GB)",  "hz": true, "host_ram": 6741,  "tps": 42.6}
+  ],
+  "eightbit": [
+    {"mode": "BF16",           "hz": false, "gemv": 1434.1, "tps": 93.77},
+    {"mode": "BF16 --hz",      "hz": true,  "gemv": 1006.2, "tps": 101.62},
+    {"mode": "FP8 E4M3",       "hz": false, "gemv": 719.6,  "tps": 150.84},
+    {"mode": "FP8 E4M3 --hz",  "hz": true,  "gemv": 627.0,  "tps": 82.55},
+    {"mode": "INT8",           "hz": false, "gemv": 719.6,  "tps": 147.49},
+    {"mode": "INT8 --hz",      "hz": true,  "gemv": 681.6,  "tps": 78.91}
+  ]
+}

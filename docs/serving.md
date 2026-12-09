@@ -1,25 +1,28 @@
-# Serving AmaFloat models over an OpenAI-compatible API
+# 🛰️ Serving AmaFloat models over an OpenAI-compatible API
 
 `amafloat-serve` runs a model on the AmaFloat megakernel and exposes it as an
 OpenAI-compatible HTTP server. Any client that can talk to the OpenAI API can use
 it: Unsloth Studio, Open WebUI, the `openai` Python package, `curl`, and others.
 
-The weights stay losslessly compressed in VRAM (`--hz`). The outputs are the same as
-BF16 bit for bit, in about 2/3 of the memory.
+> [!NOTE]
+> The weights stay losslessly compressed in VRAM (`--hz`). The outputs are the same as
+> BF16 bit for bit, in about 2/3 of the memory.
 
-- [1. Requirements](#1-requirements)
-- [2. Build](#2-build)
-- [3. Get a model](#3-get-a-model)
-- [4. Start the server](#4-start-the-server)
-- [5. Check that it works](#5-check-that-it-works)
-- [6. Connect Unsloth Studio](#6-connect-unsloth-studio)
-- [7. Other clients](#7-other-clients)
-- [8. Access from another machine](#8-access-from-another-machine)
-- [9. API reference](#9-api-reference)
-- [10. Limitations](#10-limitations)
-- [11. Troubleshooting](#11-troubleshooting)
+- 📋 [1. Requirements](#1-requirements)
+- 🔨 [2. Build](#2-build)
+- 📥 [3. Get a model](#3-get-a-model)
+- 🚀 [4. Start the server](#4-start-the-server)
+- ✅ [5. Check that it works](#5-check-that-it-works)
+- 🦥 [6. Connect Unsloth Studio](#6-connect-unsloth-studio)
+- 🔌 [7. Other clients](#7-other-clients)
+- 🌐 [8. Access from another machine](#8-access-from-another-machine)
+- 📖 [9. API reference](#9-api-reference)
+- ⚠️ [10. Limitations](#10-limitations)
+- 🛠️ [11. Troubleshooting](#11-troubleshooting)
 
-## 1. Requirements
+<a id="1-requirements"></a>
+
+## 📋 1. Requirements
 
 - An NVIDIA GPU, Turing or newer (`sm_75+`: T4, RTX 20xx–50xx, A10, A100, L4, H100, ...).
 - The CUDA toolkit (12.x or 13.x) and an NVIDIA driver at least as new as the toolkit.
@@ -27,7 +30,9 @@ BF16 bit for bit, in about 2/3 of the memory.
 - Rust (install with [rustup](https://rustup.rs)).
 - Linux. Other platforms are untested.
 
-## 2. Build
+<a id="2-build"></a>
+
+## 🔨 2. Build
 
 ```bash
 git clone https://github.com/AmaLS367/AmaFloat
@@ -48,7 +53,9 @@ If the CUDA toolkit is not in `/opt/cuda`, edit [`.cargo/config.toml`](../.cargo
 The first build takes a while, mostly to compile candle's CUDA kernels. On a 2-core
 machine it takes about 25 minutes.
 
-## 3. Get a model
+<a id="3-get-a-model"></a>
+
+## 📥 3. Get a model
 
 **Option A: a ready-made model.** The
 [AmaFloat collection](https://hf.co/collections/AmaLS367/amafloat) on Hugging Face has
@@ -94,7 +101,9 @@ the server reads `config.json`, `tokenizer.json` and the chat template from it.
 **Supported architectures:** Qwen3.5, Qwen4 MoE, and Llama-like models (Llama,
 Mistral, Qwen2/2.5, Qwen3, LFM3, Gemma 4). The weights must be BF16.
 
-## 4. Start the server
+<a id="4-start-the-server"></a>
+
+## 🚀 4. Start the server
 
 ```bash
 # Option A (the downloaded directory has both the .amaf files and the config)
@@ -152,7 +161,9 @@ prefill and decode speed.
     --hz --ctx 32768
 ```
 
-## 5. Check that it works
+<a id="5-check-that-it-works"></a>
+
+## ✅ 5. Check that it works
 
 ```bash
 curl http://127.0.0.1:8080/health
@@ -168,7 +179,9 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 
 Add `"stream": true` to receive the answer token by token (Server-Sent Events).
 
-## 6. Connect Unsloth Studio
+<a id="6-connect-unsloth-studio"></a>
+
+## 🦥 6. Connect Unsloth Studio
 
 Tested with Unsloth Studio 2026.12.5 on Linux.
 
@@ -208,7 +221,9 @@ top-p, top-k, min-p, penalties, max tokens) are passed to the server.
 Studio's **Search** and **Tools** buttons need tool calls, which `amafloat-serve` does
 not support yet. With them on, the model answers without tools.
 
-## 7. Other clients
+<a id="7-other-clients"></a>
+
+## 🔌 7. Other clients
 
 Use these settings for any OpenAI-compatible client:
 
@@ -372,7 +387,9 @@ JetBrains extensions read the same `config.yaml`, but we have not tested them. T
 ignores tool definitions (see [section 10](#10-limitations)), so in Continue's agent mode
 the model answers in text and cannot call tools.
 
-## 8. Access from another machine
+<a id="8-access-from-another-machine"></a>
+
+## 🌐 8. Access from another machine
 
 By default the server only accepts connections from the same machine. You have two
 options:
@@ -383,7 +400,9 @@ options:
   `http://<gpu-host>:8080/v1` with that key. The server speaks plain HTTP. Use it only on
   a trusted network, or put a TLS reverse proxy in front of it.
 
-## 9. API reference
+<a id="9-api-reference"></a>
+
+## 📖 9. API reference
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
@@ -435,7 +454,9 @@ fields are ignored.
   speed. A long prompt (thousands of tokens) takes seconds before the first token.
 - **Cancellation.** If the client disconnects, generation stops.
 
-## 10. Limitations
+<a id="10-limitations"></a>
+
+## ⚠️ 10. Limitations
 
 - No tool or function calling. A `tools` field in the request is ignored.
 - Text only: no images or audio.
@@ -444,7 +465,9 @@ fields are ignored.
 - NVIDIA GPUs only. `--engine candle --cpu` runs on the CPU, but it is a slow reference
   implementation.
 
-## 11. Troubleshooting
+<a id="11-troubleshooting"></a>
+
+## 🛠️ 11. Troubleshooting
 
 | Symptom | Cause and fix |
 | :--- | :--- |

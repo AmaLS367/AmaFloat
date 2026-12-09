@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="530" viewBox="0 0 1440 530" role="img" aria-labelledby="title desc">
+<title id="title">Qwen3.5-0.8B on an RTX 3050 · BF16, FP8 and INT8, plain vs --hz</title><desc id="desc">greedy · 64 tokens · gray: plain weights · teal: AmaFloat --hz. All axes start at zero; exact values are printed beside the bars.</desc>
+<g font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Noto Sans, Helvetica, Arial, sans-serif">
+<text x="30.0" y="40.0" font-size="28" fill="#1f2328" font-weight="700" text-anchor="start">Qwen3.5-0.8B on an RTX 3050 · BF16, FP8 and INT8, plain vs --hz</text>
+<text x="30.0" y="70.0" font-size="19" fill="#59636e" font-weight="400" text-anchor="start">greedy · 64 tokens · gray: plain weights · teal: AmaFloat --hz</text>
+<text x="30.0" y="122.0" font-size="22" fill="#1f2328" font-weight="700" text-anchor="start">GEMV weights in VRAM, MiB · lower is better</text>
+<line x1="210.0" y1="148" x2="210.0" y2="486" stroke="#d1d9e0"/>
+<text x="210.0" y="510.0" font-size="17" fill="#59636e" font-weight="400" text-anchor="middle">0</text>
+<line x1="315.0" y1="148" x2="315.0" y2="486" stroke="#d1d9e0"/>
+<text x="315.0" y="510.0" font-size="17" fill="#59636e" font-weight="400" text-anchor="middle">400</text>
+<line x1="420.0" y1="148" x2="420.0" y2="486" stroke="#d1d9e0"/>
+<text x="420.0" y="510.0" font-size="17" fill="#59636e" font-weight="400" text-anchor="middle">800</text>
+<line x1="525.0" y1="148" x2="525.0" y2="486" stroke="#d1d9e0"/>
+<text x="525.0" y="510.0" font-size="17" fill="#59636e" font-weight="400" text-anchor="middle">1 200</text>
+<line x1="630.0" y1="148" x2="630.0" y2="486" stroke="#d1d9e0"/>
+<text x="630.0" y="510.0" font-size="17" fill="#59636e" font-weight="400" text-anchor="middle">1 600</text>
+<text x="196.0" y="178.0" font-size="19" fill="#1f2328" font-weight="400" text-anchor="end">BF16</text>
+<rect x="210" y="160" width="376.45" height="24" rx="3" fill="#8c959f"/>
+<text x="594.5" y="180.0" font-size="18" fill="#1f2328" font-weight="400" text-anchor="start">1 434.1</text>
+<text x="196.0" y="234.0" font-size="19" fill="#1f2328" font-weight="400" text-anchor="end">BF16 --hz</text>
+<rect x="210" y="216" width="264.13" height="24" rx="3" fill="#0f9d8a"/>
+<text x="482.1" y="236.0" font-size="18" fill="#1f2328" font-weight="700" text-anchor="start">1 006.2</text>
+<text x="196.0" y="290.0" font-size="19" fill="#1f2328" font-weight="400" text-anchor="end">FP8 E4M3</text>
+<rect x="210" y="272" width="188.90" height="24" rx="3" fill="#8c959f"/>
+<text x="406.9" y="292.0" font-size="18" fill="#1f2328" font-weight="400" text-anchor="start">719.6</text>
+<text x="196.0" y="346.0" font-size="19" fill="#1f2328" font-weight="400" text-anchor="end">FP8 E4M3 --hz</text>
+<rect x="210" y="328" width="164.59" height="24" rx="3" fill="#0f9d8a"/>
+<text x="382.6" y="348.0" font-size="18" fill="#1f2328" font-weight="700" text-anchor="start">627.0</text>
+<text x="196.0" y="402.0" font-size="19" fill="#1f2328" font-weight="400" text-anchor="end">INT8</text>
+<rect x="210" y="384" width="188.90" height="24" rx="3" fill="#8c959f"/>
+<text x="406.9" y="404.0" font-size="18" fill="#1f2328" font-weight="400" text-anchor="start">719.6</text>
+<text x="196.0" y="458.0" font-size="19" fill="#1f2328" font-weight="400" text-anchor="end">INT8 --hz</text>
+<rect x="210" y="440" width="178.92" height="24" rx="3" fill="#0f9d8a"/>
+<text x="396.9" y="460.0" font-size="18" fill="#1f2328" font-weight="700" text-anchor="start">681.6</text>
+<text x="750.0" y="122.0" font-size="22" fill="#1f2328" font-weight="700" text-anchor="start">Decode, tok/s · higher is better</text>
+<line x1="930.0" y1="148" x2="930.0" y2="486" stroke="#d1d9e0"/>
+<text x="930.0" y="510.0" font-size="17" fill="#59636e" font-weight="400" text-anchor="middle">0</text>
+<line x1="1035.0" y1="148" x2="1035.0" y2="486" stroke="#d1d9e0"/>
+<text x="1035.0" y="510.0" font-size="17" fill="#59636e" font-weight="400" text-anchor="middle">40</text>
+<line x1="1140.0" y1="148" x2="1140.0" y2="486" stroke="#d1d9e0"/>
+<text x="1140.0" y="510.0" font-size="17" fill="#59636e" font-weight="400" text-anchor="middle">80</text>
+<line x1="1245.0" y1="148" x2="1245.0" y2="486" stroke="#d1d9e0"/>
+<text x="1245.0" y="510.0" font-size="17" fill="#59636e" font-weight="400" text-anchor="middle">120</text>
+<line x1="1350.0" y1="148" x2="1350.0" y2="486" stroke="#d1d9e0"/>
+<text x="1350.0" y="510.0" font-size="17" fill="#59636e" font-weight="400" text-anchor="middle">160</text>
+<text x="916.0" y="178.0" font-size="19" fill="#1f2328" font-weight="400" text-anchor="end">BF16</text>
+<rect x="930" y="160" width="246.15" height="24" rx="3" fill="#8c959f"/>
+<text x="1184.1" y="180.0" font-size="18" fill="#1f2328" font-weight="400" text-anchor="start">93.77</text>
+<text x="916.0" y="234.0" font-size="19" fill="#1f2328" font-weight="400" text-anchor="end">BF16 --hz</text>
+<rect x="930" y="216" width="266.75" height="24" rx="3" fill="#0f9d8a"/>
+<text x="1204.8" y="236.0" font-size="18" fill="#1f2328" font-weight="700" text-anchor="start">101.62</text>
+<text x="916.0" y="290.0" font-size="19" fill="#1f2328" font-weight="400" text-anchor="end">FP8 E4M3</text>
+<rect x="930" y="272" width="395.95" height="24" rx="3" fill="#8c959f"/>
+<text x="1334.0" y="292.0" font-size="18" fill="#1f2328" font-weight="400" text-anchor="start">150.84</text>
+<text x="916.0" y="346.0" font-size="19" fill="#1f2328" font-weight="400" text-anchor="end">FP8 E4M3 --hz</text>
+<rect x="930" y="328" width="216.69" height="24" rx="3" fill="#0f9d8a"/>
+<text x="1154.7" y="348.0" font-size="18" fill="#1f2328" font-weight="700" text-anchor="start">82.55</text>
+<text x="916.0" y="402.0" font-size="19" fill="#1f2328" font-weight="400" text-anchor="end">INT8</text>
+<rect x="930" y="384" width="387.16" height="24" rx="3" fill="#8c959f"/>
+<text x="1325.2" y="404.0" font-size="18" fill="#1f2328" font-weight="400" text-anchor="start">147.49</text>
+<text x="916.0" y="458.0" font-size="19" fill="#1f2328" font-weight="400" text-anchor="end">INT8 --hz</text>
+<rect x="930" y="440" width="207.14" height="24" rx="3" fill="#0f9d8a"/>
+<text x="1145.1" y="460.0" font-size="18" fill="#1f2328" font-weight="700" text-anchor="start">78.91</text>
+</g></svg>

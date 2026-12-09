@@ -394,6 +394,21 @@ def suite_gpu(model: Path, amaf_dir: Path | None, a, work: Path) -> dict:
 
 # ---------------------------------------------------------------- report
 
+def _cell(value) -> str:
+    """A value safe inside a Markdown table cell: `|` would start a new column, a newline end the row."""
+    return " ".join(str(value).split()).replace("|", "\\|")
+
+
+def _first_line(text: str) -> str:
+    return _cell(text.splitlines()[0] if text else text)
+
+
+def _vram_delta(g: dict) -> str | None:
+    """`--hz` minus BF16 VRAM, signed (negative = AmaFloat uses less); None when it was not measured."""
+    saved = g.get("vram_saved_mib")
+    return None if saved is None else f"{-saved:+} MiB".replace("-", "\u2212")
+
+
 def markdown(res: dict) -> str:
     sysi, s = res["system"], res["suites"]
     lines = [f"**Model:** `{res['model']}` · **AmaFloat:** `{sysi['amafloat_commit']}`",
@@ -426,16 +441,145 @@ def markdown(res: dict) -> str:
                       "| :--- | :--- | ---: | ---: | ---: | :--- |" + (" ---: |" if res["args"].get("ppl") else "")]
             for v in g["variants"].values():
                 if "error" in v:
-                    lines.append(f"| {v['label']} | {v['error'].splitlines()[0]} | | | | |")
+                    lines.append(f"| {_cell(v['label'])} | {_first_line(v['error'])} | | | | |" + (" |" if res["args"].get("ppl") else ""))
                     continue
                 t = v["tok_s"]
-                lines.append(f"| {v['label']} | {t['mean']:.1f} ({t['min']:.1f}–{t['max']:.1f}) | {v.get('vram_mib', '?')} MiB | "
-                             f"{v.get('gemv_weights_mib', '?')} MiB | {v.get('load_s', '?')} s | {v.get('logits_vs_bf16', '—')} |"
+                lines.append(f"| {_cell(v['label'])} | {t['mean']:.1f} ({t['min']:.1f}–{t['max']:.1f}) | {v.get('vram_mib', '?')} MiB | "
+                             f"{v.get('gemv_weights_mib', '?')} MiB | {v.get('load_s', '?')} s | {_cell(v.get('logits_vs_bf16', '—'))} |"
                              + (f" {v.get('ppl', '—')} |" if res["args"].get("ppl") else ""))
             if "speedup_pct" in g:
+                vram = _vram_delta(g)
                 lines.append(f"\n`--hz` vs BF16: **{g['speedup_pct']:+} %** decode, "
-                             f"**{g.get('vram_saved_mib', '?')} MiB** less VRAM ({g['tokens']} tokens × {g['rounds']} rounds)")
+                             + (f"**{vram}** VRAM" if vram else "VRAM not measured")
+                             + f" ({g['tokens']} tokens × {g['rounds']} rounds)")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- docs/community-benchmarks.md
+
+def _short_cpu(name: str) -> str:
+    name = re.sub(r"\((?:R|TM|tm|r)\)|\s+CPU\b|\s*@.*$|\b\d+(?:st|nd|rd|th) Gen\b", "", name)
+    return re.sub(r"\s+", " ", name).strip()
+
+
+def _short_os(os_name: str) -> str:
+    return " ".join(os_name.split("-")[:2])
+
+
+def _short_gpu(name: str) -> str:
+    """lspci's adapter text, e.g. "Advanced Micro Devices, Inc. [AMD/ATI] Navi 23 [Radeon RX 6600] (rev c7)",
+    as vendor + marketing name: "AMD Radeon RX 6600"."""
+    name = re.sub(r"\s*\((?:rev|prog-if) [^)]*\)", "", name).strip()
+    vendor = next((v for k, v in (("Advanced Micro Devices", "AMD"), ("AMD", "AMD"), ("Intel", "Intel"),
+                                  ("NVIDIA", "NVIDIA"), ("Apple", "Apple")) if k in name), "")
+    if brackets := re.findall(r"\[([^\]]+)\]", name):
+        model = brackets[-1]
+        return model if not vendor or model.startswith(vendor) else f"{vendor} {model}"
+    return name
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+
+
+def _pct(x: float) -> str:
+    return f"{x:+} %".replace("-", "\u2212")
+
+
+def _failed(suite: dict) -> str | None:
+    return f"**failed**: {_first_line(suite['error'])}" if "error" in suite else None
+
+
+def doc_section(res: dict, number: int, issue: int | None = None, by: str | None = None) -> tuple[str, str]:
+    """The overview row and the submission section for docs/community-benchmarks.md."""
+    sysi, s = res["system"], res["suites"]
+    gpu = sysi.get("gpu")
+    cpu = _short_cpu(sysi["cpu"])
+    others = sysi.get("other_gpus") or []
+    if gpu:
+        hardware = f"{gpu['name']} · {cpu}"
+    elif others:  # an AMD / Intel / older NVIDIA adapter: present, but not one the CUDA suite can use
+        hardware = f"{_short_gpu(others[0])} (no CUDA) · {cpu}"
+    else:
+        hardware = f"{cpu}, no GPU"
+    hardware = _cell(hardware)
+    anchor = f"{number}-{_slug(gpu['name'] if gpu else cpu)}"
+    model = res["model"].split("/")[-1]
+    commit = sysi["amafloat_commit"]
+    source = f"[#{issue}]({REPO_URL}/issues/{issue})" if issue else "*ref*"
+    who = (f"{by} in {source}" if by else source) if issue else "maintainer (*ref*, not a development machine)"
+
+    g, c, k = s.get("gpu", {}), s.get("cpu", {}), s.get("codec", {})
+    gpu_d = "failed" if "error" in g else (_pct(g["speedup_pct"]) if "speedup_pct" in g else "—")
+    cpu_d = "failed" if "error" in c else (_pct(c["speedup_pct"]) if c else "—")
+    codec = "failed" if "error" in k else (f"{k['compress_gbps']} / {k['verify_gbps']} GB/s" if k else "—")
+    row = (f"| {number} | [{hardware}](#{anchor}) | {_cell(model)} | {', '.join(x for x in ('gpu', 'cpu', 'codec') if x in s)} | "
+           f"{gpu_d} | {cpu_d} | {codec} | `{commit}` | {source} |")
+
+    out = [f'<a id="{anchor}"></a>', "", f"## {number} · {hardware}", "",
+           f"**Submitted by:** {who} · **Date:** {res['date'][:10]} · **AmaFloat:** `{commit}` · **Model:** {_cell(model)}", "",
+           "| | |", "| :--- | :--- |"]
+    if gpu:
+        out.append(f"| **GPU** | {gpu['name']}, {gpu['vram_mib']} MiB, `sm_{gpu['compute_cap'].replace('.', '')}`, "
+                   f"driver {gpu['driver']}, CUDA {gpu.get('driver_cuda')}"
+                   + (f", power limit {gpu['power_limit_w']} W" if gpu.get("power_limit_w") else "") + " |")
+    out.append(f"| **CPU** | {cpu}, {sysi['logical_cpus']} threads |")
+    out.append(f"| **RAM / OS** | {sysi['ram_gib']} GiB, {_short_os(sysi['os'])} |")
+    if not gpu:
+        out.append(f"| **GPU** | {_cell('; '.join(map(_short_gpu, others)))} (no CUDA `sm_75+` GPU, GPU suite not run) |" if others
+                   else "| **GPU** | none (GPU suite not run) |")
+
+    if g:
+        out += ["", "### 💻 GPU: decode, BF16 vs `--hz`", ""]
+        if f := _failed(g):
+            out.append(f)
+        else:
+            ppl = any("ppl" in v for v in g["variants"].values())
+            out += [f"{g['tokens']} tokens × {g['rounds']} interleaved rounds"
+                    + (f", cooled to {g['cool_to_c']:g} °C before each run" if g.get("cool_to_c") else "") + ".", "",
+                    "| Variant | Decode, tok/s | VRAM | GEMV weights | Load | Logits vs BF16 |" + (" PPL |" if ppl else ""),
+                    "| :--- | :--- | ---: | ---: | ---: | :--- |" + (" ---: |" if ppl else "")]
+            for v in g["variants"].values():
+                label = _cell(v["label"]).replace(".amaf -> --hz", "`.amaf` → `--hz`").replace(" -> ", " → ")
+                if "error" in v:
+                    out.append(f"| {label} | **failed**: {_first_line(v['error'])} | | | | |" + (" |" if ppl else ""))
+                    continue
+                t = v["tok_s"]
+                out.append(f"| {label} | {t['mean']:.1f} ({t['min']:.1f}–{t['max']:.1f}) | {v.get('vram_mib', '?')} MiB | "
+                           f"{v.get('gemv_weights_mib', '?')} MiB | {v.get('load_s', '?')} s | {_cell(v.get('logits_vs_bf16', '—'))} |"
+                           + (f" {v.get('ppl', '—')} |" if ppl else ""))
+            if "speedup_pct" in g:
+                vram = _vram_delta(g)
+                out.append(f"| **Δ** | **{_pct(g['speedup_pct'])}** | {f'**{vram}**' if vram else '—'} | | | |"
+                           + (" |" if ppl else ""))
+    if c:
+        out += ["", "### 🧮 CPU: GEMV pass", ""]
+        if f := _failed(c):
+            out.append(f)
+        else:
+            out += [f"{model}, {c['params_m']:g} M params, weights {c['bf16_weights_mib']:.0f} → {c['amaf_weights_mib']:.0f} MiB, "
+                    f"{c['threads']} threads, median of {c['iters']} passes"
+                    + (f"; {c['skipped_params_m']:g} M params with `K % 256 != 0` not covered" if c.get("skipped_params_m") else "") + ".", "",
+                    "| Variant | Pass, ms | GB/s |", "| :--- | ---: | ---: |",
+                    f"| BF16 | {c['bf16_pass_ms']} | {c['bf16_gbps']} |",
+                    f"| AmaFloat | {c['amaf_pass_ms']} | {c['amaf_gbps']} |",
+                    f"| **Δ** | **{_pct(c['speedup_pct'])}** | |"]
+    if k:
+        out += ["", "### 🗜️ Codec", ""]
+        if f := _failed(k):
+            out.append(f)
+        else:
+            out += ["| `.safetensors` → `.amaf` | Ratio | Compress | Verify (decode) | Bit-identical |",
+                    "| :--- | ---: | ---: | ---: | :--- |",
+                    f"| {k['safetensors_bytes'] / 1e6:.1f} → {k['amaf_bytes'] / 1e6:.1f} MB | {k['ratio_pct']} % | "
+                    f"{k['compress_gbps']} GB/s | {k['verify_gbps']} GB/s | {'yes' if k.get('bit_identical') else '**no**'} |"]
+    return row, "\n".join(out)
+
+
+def print_doc_section(path: str, number: int, issue: int | None, by: str | None) -> None:
+    text = sys.stdin.read() if path == "-" else Path(path).read_text()
+    row, section = doc_section(json.loads(text), number, issue, by)
+    print("<!-- overview row (Part 2 · Results) -->\n" + row + "\n\n<!-- section (append under Submissions) -->\n" + section)
 
 
 def issue_url(res: dict, md: str) -> str:
@@ -483,7 +627,15 @@ def main() -> None:
     ap.add_argument("--threads", type=int, help="cpu: worker threads (default all)")
     ap.add_argument("--no-build", action="store_true", help="use the binaries already in target/release")
     ap.add_argument("--out", help="output JSON path (default bench-results/<model>-<device>-<time>.json)")
+    doc = ap.add_argument_group("maintainers: turn a submitted JSON into a docs/community-benchmarks.md section (runs nothing)")
+    doc.add_argument("--section", metavar="JSON", help="results JSON file, or - to read it from stdin")
+    doc.add_argument("--number", type=int, default=1, help="submission number (default 1)")
+    doc.add_argument("--issue", type=int, help="GitHub issue number with the submission")
+    doc.add_argument("--by", help="who submitted it, e.g. @user")
     a = ap.parse_args()
+    if a.section:
+        print_doc_section(a.section, a.number, a.issue, a.by)
+        return
     if not a.model and not a.hf:
         a.hf = DEFAULT_HF
 
