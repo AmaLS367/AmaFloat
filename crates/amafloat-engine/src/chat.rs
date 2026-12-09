@@ -168,6 +168,42 @@ fn strftime_now(fmt: String) -> String {
         .replace("%b", &name[..3])
 }
 
+/// A message list most chat templates accept, for clients that send what strict
+/// templates reject (SillyTavern sends system messages mid-conversation, Gemma's
+/// template wants alternating roles): the leading system messages become one, later
+/// system messages become user messages, and consecutive messages of the same role are
+/// joined. Without any user message, the system text becomes the user message. Messages
+/// must have plain-text content; ones with tool calls are kept as they are.
+pub fn normalize_roles(msgs: &[Json]) -> Vec<Json> {
+    let role = |m: &Json| m["role"].as_str().unwrap_or("").to_string();
+    let mut out: Vec<Json> = Vec::with_capacity(msgs.len());
+    for m in msgs {
+        let mut m = m.clone();
+        let r = role(&m);
+        if r == "system" && out.iter().any(|x| role(x) != "system") {
+            m["role"] = "user".into();
+        }
+        let joinable = |x: &Json| x.get("tool_calls").is_none() && role(x) != "tool";
+        if let Some(last) = out.last_mut()
+            && role(last) == role(&m)
+            && joinable(last)
+            && joinable(&m)
+        {
+            let a = last["content"].as_str().unwrap_or("").to_string();
+            let b = m["content"].as_str().unwrap_or("");
+            last["content"] = Json::String(if a.is_empty() { b.to_string() } else if b.is_empty() { a } else { format!("{a}\n\n{b}") });
+            continue;
+        }
+        out.push(m);
+    }
+    if !out.iter().any(|m| role(m) == "user")
+        && let Some(first) = out.iter_mut().find(|m| role(m) == "system")
+    {
+        first["role"] = "user".into();
+    }
+    out
+}
+
 /// OpenAI message content to plain text: a string, or the text parts of a list.
 pub fn content_text(c: &Json) -> Result<String> {
     match c {
@@ -222,6 +258,14 @@ mod tests {
             let name = d.file_name().unwrap().to_string_lossy().to_string();
             std::fs::write(format!("{out}/{name}.json"), serde_json::to_string_pretty(&json_obj(&t.source, r)).unwrap()).unwrap();
         }
+    }
+
+    #[test]
+    fn normalize() {
+        let m = |r: &str, c: &str| serde_json::json!({"role": r, "content": c});
+        let got = normalize_roles(&[m("system", "a"), m("system", "b"), m("user", "q"), m("system", "c"), m("assistant", "x"), m("assistant", "y")]);
+        assert_eq!(got, vec![m("system", "a\n\nb"), m("user", "q\n\nc"), m("assistant", "x\n\ny")]);
+        assert_eq!(normalize_roles(&[m("system", "only")]), vec![m("user", "only")]);
     }
 
     fn json_err(e: anyhow::Error) -> Json {

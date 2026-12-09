@@ -31,6 +31,7 @@
 <p align="center">
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#mistralrs">mistral.rs Integration</a> ·
+  <a href="docs/serving.md">Server &amp; Unsloth Studio</a> ·
   <a href="#megakernel">Megakernel</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#quick-start">Quick Start</a> ·
@@ -300,6 +301,8 @@ cargo run --release --bin amafloat-serve -- --model models/qwen3.5-0.8B --weight
 # Qwen4-35B-A3B: experts that do not fit in VRAM stay in host RAM
 cargo run --release --bin amafloat-serve -- --model models/qwen4-35b-a3b --weights qwen4-amaf/ --hz --ctx 32768 --port 8080
 ```
+
+Step-by-step guide (build, models, all options, Unsloth Studio, Open WebUI, Python, remote access, troubleshooting): **[docs/serving.md](docs/serving.md)**.
 
 Point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`, for example Unsloth Studio (Settings → Connections) or Open WebUI. Prompts use the model's own chat template (`chat_template.jinja` or `tokenizer_config.json`, rendered as in `transformers`). Template variables such as `enable_thinking` can be set with `--chat-template-kwargs '{"enable_thinking": true}'` or per request with `chat_template_kwargs`. Reasoning between `<think>` and `</think>` is returned in `reasoning_content`; pass `--reasoning-format none` to keep it in `content`. Sampling defaults come from `generation_config.json`. Requests support `temperature`, `top_p`, `top_k`, `min_p`, the repetition, presence and frequency penalties, `seed`, `stop` and `max_tokens`.
 

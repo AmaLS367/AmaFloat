@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use amafloat_engine::chat::{ChatTemplate, content_text};
+use amafloat_engine::chat::{ChatTemplate, content_text, normalize_roles};
 use amafloat_engine::runtime::{self, EngineArgs, Runner};
 use amafloat_engine::sampling::{Sampler, SamplingParams};
 use anyhow::{Context, Result};
@@ -523,7 +523,12 @@ fn render_chat(s: &AppState, b: &Value) -> Result<String, ApiError> {
         kwargs.extend(k.clone());
     }
     // Tools are not passed on: tool calls in the output are not parsed yet.
-    template.render(&Value::Array(norm), None, &kwargs).map_err(bad)
+    match template.render(&Value::Array(norm.clone()), None, &kwargs) {
+        Ok(t) => Ok(t),
+        // A strict template (system message placement, role alternation): retry with the
+        // roles rearranged the way most templates accept, keep the first error otherwise.
+        Err(e) => template.render(&Value::Array(normalize_roles(&norm)), None, &kwargs).map_err(|_| bad(e)),
+    }
 }
 
 /// llama.cpp's `/apply-template`: the rendered prompt, without generating.

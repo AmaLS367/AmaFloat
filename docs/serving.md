@@ -1,0 +1,454 @@
+# Serving AmaFloat models over an OpenAI-compatible API
+
+`amafloat-serve` runs a model on the AmaFloat megakernel and exposes it as an
+OpenAI-compatible HTTP server. Any client that can talk to the OpenAI API can use
+it: Unsloth Studio, Open WebUI, the `openai` Python package, `curl`, and others.
+
+The weights stay losslessly compressed in VRAM (`--hz`). The outputs are the same as
+BF16 bit for bit, in about 2/3 of the memory.
+
+- [1. Requirements](#1-requirements)
+- [2. Build](#2-build)
+- [3. Get a model](#3-get-a-model)
+- [4. Start the server](#4-start-the-server)
+- [5. Check that it works](#5-check-that-it-works)
+- [6. Connect Unsloth Studio](#6-connect-unsloth-studio)
+- [7. Other clients](#7-other-clients)
+- [8. Access from another machine](#8-access-from-another-machine)
+- [9. API reference](#9-api-reference)
+- [10. Limitations](#10-limitations)
+- [11. Troubleshooting](#11-troubleshooting)
+
+## 1. Requirements
+
+- An NVIDIA GPU, Turing or newer (`sm_75+`: T4, RTX 20xx–50xx, A10, A100, L4, H100, ...).
+- The CUDA toolkit (12.x or 13.x) and an NVIDIA driver at least as new as the toolkit.
+  `nvidia-smi` shows the highest CUDA version the driver supports.
+- Rust (install with [rustup](https://rustup.rs)).
+- Linux. Other platforms are untested.
+
+## 2. Build
+
+```bash
+git clone https://github.com/AmaLS367/AmaFloat
+cd AmaFloat
+cargo build --release -p amafloat-cli -p amafloat-engine
+```
+
+This builds three binaries in `target/release/`:
+
+| Binary | Purpose |
+| :--- | :--- |
+| `amafloat` | Compress `.safetensors` to `.amaf` and verify the result |
+| `amafloat-run` | Run one prompt from the command line (speed, VRAM, perplexity) |
+| `amafloat-serve` | The OpenAI-compatible server |
+
+If the CUDA toolkit is not in `/opt/cuda`, edit [`.cargo/config.toml`](../.cargo/config.toml).
+
+The first build takes a while, mostly to compile candle's CUDA kernels. On a 2-core
+machine it takes about 25 minutes.
+
+## 3. Get a model
+
+**Option A: a ready-made model.** The
+[AmaFloat collection](https://hf.co/collections/AmaLS367/amafloat) on Hugging Face has
+models already compressed to `.amaf`, with their config and tokenizer:
+
+```bash
+pip install -U "huggingface_hub[hf_xet]"
+hf download AmaLS367/Qwen3.5-0.8B-AmaFloat --local-dir models/Qwen3.5-0.8B-AmaFloat
+```
+
+- `AmaLS367/SmolLM2-360M-Instruct-AmaFloat`
+- `AmaLS367/Qwen2.5-0.5B-Instruct-AmaFloat`
+- `AmaLS367/Qwen3-0.6B-AmaFloat`
+- `AmaLS367/Qwen3.5-0.8B-AmaFloat`
+- `AmaLS367/LFM3-1.7B-AmaFloat`
+- `AmaLS367/gemma-4-E2B-it-AmaFloat`
+- `AmaLS367/Qwen2.5-7B-Instruct-AmaFloat`
+- `AmaLS367/Qwen3-8B-AmaFloat`
+- `AmaLS367/Qwen3.5-9B-AmaFloat`
+
+With `--hz` the weights take about 2/3 of their BF16 size, roughly 1.35 GB of VRAM per
+billion parameters. Leave about 1 GB more for the KV cache and buffers.
+
+**Option B: compress a model yourself.** Download the original BF16 model, then
+compress its weights:
+
+```bash
+hf download Qwen/Qwen3.5-0.8B --local-dir models/qwen3.5-0.8B
+./target/release/amafloat compress models/qwen3.5-0.8B models/qwen3.5-0.8B-amaf
+# Optional bit-exact check, one shard at a time:
+./target/release/amafloat verify models/qwen3.5-0.8B/model.safetensors-00001-of-00001.safetensors \
+    models/qwen3.5-0.8B-amaf/model.safetensors-00001-of-00001.amaf
+```
+
+A directory compresses to a directory of `.amaf` shards, one per `.safetensors` file. Keep the original directory:
+the server reads `config.json`, `tokenizer.json` and the chat template from it.
+
+**Supported architectures:** Qwen3.5, Qwen4 MoE, and Llama-like models (Llama,
+Mistral, Qwen2/2.5, Qwen3, LFM3, Gemma 4). The weights must be BF16.
+
+## 4. Start the server
+
+```bash
+# Option A (the downloaded directory has both the .amaf files and the config)
+./target/release/amafloat-serve --model models/Qwen3.5-0.8B-AmaFloat \
+    --weights models/Qwen3.5-0.8B-AmaFloat --hz
+
+# Option B (config from the original directory, weights from the compressed one)
+./target/release/amafloat-serve --model models/qwen3.5-0.8B \
+    --weights models/qwen3.5-0.8B-amaf --hz
+```
+
+When it is ready it prints:
+
+```
+megakernel: 32 blocks, 121 ops, context 8192
+load: 4.73s
+chat template: tokenizer_config.json
+listening on http://127.0.0.1:8080/v1
+```
+
+The server is now at `http://127.0.0.1:8080/v1`. It prints one line per request with the
+prefill and decode speed.
+
+### Options
+
+| Option | Default | Meaning |
+| :--- | :--- | :--- |
+| `--model <dir>` | required | Directory with `config.json`, `tokenizer.json` and the tokenizer config |
+| `--weights <path>...` | the model's `*.safetensors` | `.amaf` files, or a directory of `.amaf` shards |
+| `--hz` | off | Keep the weights compressed in VRAM (recommended). Without it the weights are BF16 in VRAM |
+| `--ctx <n>` | 4096 | Context length (KV cache) for Llama-like and Qwen4 models. Qwen3.5 always has 8192 |
+| `--host <addr>` | `127.0.0.1` | Address to listen on; `0.0.0.0` for every interface |
+| `--port <n>` | `8080` | Port |
+| `--alias <name>` | directory name | Model id reported by `/v1/models` |
+| `--api-key <key>` | none | Require `Authorization: Bearer <key>` |
+| `--chat-template-kwargs <json>` | `{}` | Default chat template variables, e.g. `'{"enable_thinking": true}'` |
+| `--reasoning-format <fmt>` | `deepseek` | `deepseek`: thinking goes to `reasoning_content`; `none`: it stays in `content` |
+| `--expert-vram <MiB>` | free VRAM | Qwen4 only: VRAM for the routed experts; the rest stay in host RAM |
+| `--reserve <MiB>` | 1024 | Qwen4 only: VRAM to leave free when placing the experts |
+| `--kv-host` | off | Qwen4 only: KV cache in host RAM (long contexts) |
+
+### Examples
+
+```bash
+# Qwen3 8B with a 16k context
+./target/release/amafloat-serve --model models/Qwen3-8B-AmaFloat --weights models/Qwen3-8B-AmaFloat \
+    --hz --ctx 16384
+
+# Thinking on by default (Qwen3, Qwen3.5)
+./target/release/amafloat-serve --model models/Qwen3.5-0.8B-AmaFloat --weights models/Qwen3.5-0.8B-AmaFloat \
+    --hz --chat-template-kwargs '{"enable_thinking": true}'
+
+# Qwen4 MoE larger than VRAM: the experts that do not fit stay in host RAM
+./target/release/amafloat-serve --model models/qwen4-35b-a3b --weights models/qwen4-35b-a3b-amaf \
+    --hz --ctx 32768
+```
+
+## 5. Check that it works
+
+```bash
+curl http://127.0.0.1:8080/health
+# {"status":"ok"}
+
+curl http://127.0.0.1:8080/v1/models
+
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": "What is the capital of France?"}],
+  "temperature": 0
+}'
+```
+
+Add `"stream": true` to receive the answer token by token (Server-Sent Events).
+
+## 6. Connect Unsloth Studio
+
+Tested with Unsloth Studio 2026.12.5 on Linux.
+
+**1. Install and start Studio.** See the
+[Unsloth docs](https://unsloth.ai/docs/get-started/install/linux) for details.
+
+```bash
+curl -fsSL https://unsloth.ai/install.sh | sh
+unsloth studio -p 8888
+```
+
+To use Studio only for chat with AmaFloat, you can skip PyTorch, which is several GB:
+`curl -fsSL https://unsloth.ai/install.sh | UNSLOTH_NO_TORCH=1 sh`. Training in Studio
+then is not available.
+
+Open `http://127.0.0.1:8888` and create a password on first launch.
+
+**2. Start `amafloat-serve`** as in [section 4](#4-start-the-server), on port 8080 (or any
+port other than Studio's).
+
+**3. Add the connection.**
+
+1. In Studio, open **Settings** (gear icon, bottom left) → **Connections**.
+2. Under **Add a connection**, pick **Custom**.
+3. Fill in:
+   - **Connection name**: `AmaFloat` (any name).
+   - **API type**: `OpenAI Chat Completions` (the default).
+   - **Base URL**: `http://127.0.0.1:8080/v1`.
+   - **API key**: leave empty, unless you started the server with `--api-key`.
+4. Click **Load available models**. Studio reads `/v1/models` and ticks the model.
+5. Click **Add connection**. The connection shows as **Connected**.
+
+**4. Chat.** Close Settings, click the model picker in the message box (**Select model**),
+open the **AmaFloat** tab and pick the model. Studio's sampling settings (temperature,
+top-p, top-k, min-p, penalties, max tokens) are passed to the server.
+
+Studio's **Search** and **Tools** buttons need tool calls, which `amafloat-serve` does
+not support yet. With them on, the model answers without tools.
+
+## 7. Other clients
+
+Use these settings for any OpenAI-compatible client:
+
+| Setting | Value |
+| :--- | :--- |
+| Base URL | `http://127.0.0.1:8080/v1` |
+| API key | the key from `--api-key`; without `--api-key`, any text (it is ignored) |
+| Model | the id from `/v1/models` (the directory name, or `--alias`) |
+
+**Tested clients.** We checked every client below against `amafloat-serve` on
+2026-12-09, with Qwen3.5-0.8B and the steps given here:
+
+| Client | Version | What was checked |
+| :--- | :--- | :--- |
+| Unsloth Studio | 2026.12.5 | Connection test, model list, chat with history, streaming |
+| Open WebUI | 0.14.0 (Docker) | Connection check with an API key, chat, streaming, chat titles and follow-up questions |
+| SillyTavern | 1.19.1 | Connection, model list, chat, streaming |
+| LibreChat | 0.8.9 (Docker) | Custom endpoint, model list, chat, chat titles |
+| Continue | CLI 1.5.47 | Answer in headless mode (`cn -p`) |
+| `openai` (Python) | 3.66.0 | `models.list`, chat, streaming |
+| LangChain (`langchain-openai`) | 1.8.8 | `invoke`, `stream` |
+
+Other OpenAI-compatible clients should work with the same settings, but we have not
+tested them.
+
+### Python (`openai` package)
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")
+model = client.models.list().data[0].id
+
+stream = client.chat.completions.create(
+    model=model,
+    messages=[{"role": "user", "content": "Write a haiku about rivers."}],
+    stream=True,
+)
+for chunk in stream:
+    print(chunk.choices[0].delta.content or "", end="", flush=True)
+```
+
+### LangChain
+
+```python
+from langchain_openai import ChatOpenAI
+
+llm = ChatOpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none", model="qwen3.5-0.8B")
+print(llm.invoke("What is the capital of Italy?").content)
+for chunk in llm.stream("Count from 1 to 5."):
+    print(chunk.content, end="", flush=True)
+```
+
+### Open WebUI
+
+Open WebUI usually runs in Docker. Inside a container, `127.0.0.1` is the container
+itself, so the container needs a way to reach the server on the host.
+
+**Linux (tested):** run the container on the host's network. Then `127.0.0.1` is the
+host, and the server can keep listening on `127.0.0.1` only. Open WebUI's own port moves
+to 3000, because 8080 is taken by `amafloat-serve`:
+
+```bash
+docker run -d --name open-webui --network host -e PORT=3000 \
+    -v open-webui:/app/backend/data ghcr.io/open-webui/open-webui:main
+```
+
+Open `http://127.0.0.1:3000`, then:
+
+1. Open **Settings** → **Connections** (in the admin section).
+2. Click **+** (**Add Connection**) → **OpenAI-Compatible (Chat Completions)**.
+3. Set **URL** to `http://127.0.0.1:8080/v1`. Leave **Auth** on **Bearer** and enter the
+   API key (any text if the server runs without `--api-key`).
+4. Click **Verify Connection**. Open WebUI shows "Server connection verified".
+5. Click **Save**. The model appears in the model picker of a new chat.
+
+**macOS and Windows (Docker Desktop):** keep Open WebUI's usual
+`-p 3000:8080` and use `http://host.docker.internal:8080/v1` as the URL. On Linux this
+also works with `--add-host=host.docker.internal:host-gateway` and the server on
+`--host 0.0.0.0`, unless a firewall blocks the Docker bridge. `ufw` does that by default.
+In that case the connection check times out, so use `--network host` as above.
+
+### SillyTavern
+
+1. Click the plug icon (**API Connections**).
+2. **API**: **Chat Completion**.
+3. **Chat Completion Source**: **Custom (OpenAI-compatible)**.
+4. **Custom Endpoint (Base URL)**: `http://127.0.0.1:8080/v1`. Add the API key under
+   **Custom API Key** if the server uses one.
+5. Click **Connect**. The status turns to **Valid**, and the model shows under
+   **Available Models**.
+
+SillyTavern sends system messages in the middle of the conversation. Some chat templates,
+Qwen3.5's among them, accept system messages only at the start. When a template rejects
+the messages, the server moves them to positions the template accepts and renders the
+prompt again (see [section 9](#9-api-reference)).
+
+### LibreChat
+
+Add a custom endpoint to `librechat.yaml`:
+
+```yaml
+endpoints:
+  custom:
+    - name: 'AmaFloat'
+      apiKey: 'none'          # or the key from --api-key
+      baseURL: 'http://127.0.0.1:8080/v1'
+      models:
+        default: ['qwen3.5-0.8B']
+        fetch: true           # read the model list from /v1/models
+      titleConvo: true
+      titleModel: 'current_model'
+```
+
+Restart LibreChat, then pick **AmaFloat** → the model in the model menu.
+
+LibreChat's Docker setup runs the API in a container, so `127.0.0.1` has the same issue
+as with Open WebUI. We tested it on Linux with the `api` service on the host network,
+using this `docker-compose.override.yml`:
+
+```yaml
+services:
+  api:
+    network_mode: host
+    ports: !reset []
+    extra_hosts: !reset []
+    environment:
+      - MONGO_URI=mongodb://127.0.0.1:27017/LibreChat
+      - MEILI_HOST=http://127.0.0.1:7700
+    volumes:
+      - type: bind
+        source: ./librechat.yaml
+        target: /app/librechat.yaml
+  mongodb:
+    ports: ["127.0.0.1:27017:27017"]
+  meilisearch:
+    ports: ["127.0.0.1:7700:7700"]
+```
+
+On Docker Desktop, use `baseURL: 'http://host.docker.internal:8080/v1'` instead.
+
+### Continue
+
+Put the model in Continue's `config.yaml` (`~/.continue/config.yaml`):
+
+```yaml
+name: amafloat
+version: 0.0.1
+schema: v1
+models:
+  - name: AmaFloat
+    provider: openai
+    model: qwen3.5-0.8B
+    apiBase: http://127.0.0.1:8080/v1
+    apiKey: none
+    roles: [chat, edit, apply]
+```
+
+Tested with the Continue CLI (`cn -p "..." --config config.yaml`). The VS Code and
+JetBrains extensions read the same `config.yaml`, but we have not tested them. The server
+ignores tool definitions (see [section 10](#10-limitations)), so in Continue's agent mode
+the model answers in text and cannot call tools.
+
+## 8. Access from another machine
+
+By default the server only accepts connections from the same machine. You have two
+options:
+
+- **SSH tunnel** (recommended): on the client machine, run
+  `ssh -N -L 8080:127.0.0.1:8080 user@gpu-host` and use `http://127.0.0.1:8080/v1` there.
+- **Listen on the network:** `--host 0.0.0.0 --api-key <secret>`, then
+  `http://<gpu-host>:8080/v1` with that key. The server speaks plain HTTP. Use it only on
+  a trusted network, or put a TLS reverse proxy in front of it.
+
+## 9. API reference
+
+| Method | Path | Description |
+| :--- | :--- | :--- |
+| `GET` | `/health` | `{"status":"ok"}` once the model is loaded |
+| `GET` | `/v1/models` | One model; `meta.n_ctx` is the context length |
+| `POST` | `/v1/chat/completions` | Chat; `stream` for SSE |
+| `POST` | `/v1/completions` | Raw text completion; `stream` for SSE |
+| `POST` | `/apply-template` | Returns `{"prompt": ...}`: the chat prompt the model would see |
+
+**Supported request fields:** `messages`, `prompt`, `max_tokens` /
+`max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`,
+`repetition_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, `stop` (a string
+or a list), `stream`, `stream_options.include_usage`, `chat_template_kwargs`. Other
+fields are ignored.
+
+- **Sampling defaults** come from the model's `generation_config.json`. `temperature: 0`
+  is greedy decoding.
+- **`max_tokens`** defaults to the rest of the context for chat, and to 16 for
+  `/v1/completions` (as in the OpenAI API).
+- **Chat template:** the model's own Jinja template (`chat_template.jinja`, or
+  `chat_template` in `tokenizer_config.json`), rendered as `transformers` renders it.
+  Models without a template get ChatML or Llama 3, depending on their special tokens.
+- **Thinking models** (Qwen3, Qwen3.5, Qwen4) follow their template's default: thinking is
+  off for Qwen3.5 and on for Qwen3. Turn it on or off per request with
+  `"chat_template_kwargs": {"enable_thinking": true}`. The thinking text is returned in
+  `reasoning_content`, separate from `content`, unless the server runs with
+  `--reasoning-format none`.
+- **Message content** can be a string or a list of `{"type": "text"}` parts. A
+  `developer` role is treated as `system`.
+- **Strict templates:** if the chat template rejects the messages, the server rearranges
+  them and renders the prompt again. The leading system messages become one, later
+  system messages become user messages, and consecutive messages of the same role are
+  joined. If no user message is left, the system message becomes the user message. Only
+  if that also fails does the request get the template's error (400).
+- **`finish_reason`** is `stop` (end of sequence or a stop string) or `length`
+  (`max_tokens` or the context is full).
+- **Errors** use the OpenAI format:
+  `{"error": {"message": ..., "type": "invalid_request_error", "code": 400}}`.
+
+### How requests are processed
+
+- **One at a time.** One model instance serves the requests in order. While one request
+  is generating, the others wait in a queue.
+- **Prefix reuse.** The server keeps the tokens it has already processed. When a new
+  prompt continues them, as the next turn of a chat does, only the new part is processed.
+  Qwen3.5's template rewrites earlier assistant turns, so with Qwen3.5 every turn is
+  processed in full.
+- **Prompt speed.** The prompt is processed one token at a time, at about the decode
+  speed. A long prompt (thousands of tokens) takes seconds before the first token.
+- **Cancellation.** If the client disconnects, generation stops.
+
+## 10. Limitations
+
+- No tool or function calling. A `tools` field in the request is ignored.
+- Text only: no images or audio.
+- One request at a time, with no batching.
+- Prompts are processed token by token (no batched prefill).
+- NVIDIA GPUs only. `--engine candle --cpu` runs on the CPU, but it is a slow reference
+  implementation.
+
+## 11. Troubleshooting
+
+| Symptom | Cause and fix |
+| :--- | :--- |
+| `bind 127.0.0.1:8080` error | The port is in use (another llama-server, Jupyter, ...). Use `--port 8081` |
+| `out of memory` while loading | The weights do not fit in VRAM. Use `--hz`, a smaller `--ctx`, or a smaller model. For Qwen4, lower `--expert-vram` |
+| `prompt has N tokens; the context is M` | The conversation is longer than the context. Raise `--ctx` (Llama-like and Qwen4), or start a new chat |
+| Studio: "No /models endpoint at this URL" | The base URL must end in `/v1`, e.g. `http://127.0.0.1:8080/v1` |
+| A client in Docker cannot connect, or its connection check times out | Inside a container `127.0.0.1` is the container. On Linux, run it with `--network host`; on Docker Desktop, use `host.docker.internal`. See [Open WebUI](#open-webui) |
+| `401 invalid API key` | The server was started with `--api-key`. Put the same key in the client |
+| The answer is all thinking, with an empty `content` | The model ran out of `max_tokens` while thinking. Raise `max_tokens`, or turn thinking off with `chat_template_kwargs` |
+| `no chat template ... /v1/chat/completions disabled` | The model has no chat template and no known special tokens (a base model). Use `/v1/completions` |
+| The first build fails in candle's kernels | Check that `nvcc --version` works and that the toolkit path in `.cargo/config.toml` is correct |
