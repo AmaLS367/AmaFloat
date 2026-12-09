@@ -90,7 +90,13 @@ Gemma 4 (GPU suite); the codec and CPU suites accept any BF16 `.safetensors` che
 
 - One submission = one issue = one section under [Submissions](#submissions), plus one line in the
   [overview](#results). The section links the issue.
-- Maintainers copy the numbers from the attached JSON; they are not edited.
+- Both are generated from the JSON attached to the issue, so the numbers are not edited by hand:
+
+  ```bash
+  python3 scripts/benchmark.py --section results.json --number 2 --issue 42 --by @user   # or --section - to paste the JSON
+  ```
+
+  It prints the overview row and the section; paste them at the end of each list.
 - Runs from a modified checkout (`-dirty` commit) go in only when the change is explained in the issue.
 - A result that disagrees with the others is not dropped: we ask for a rerun and add a note.
 - Submissions marked *ref* were run by the maintainer on a machine that is not used for development.
@@ -105,39 +111,14 @@ All on the default model, Qwen3-0.6B, unless the section says otherwise. Δ is A
 
 | # | Hardware | Suites | GPU decode Δ | CPU GEMV Δ | Codec compress / verify | Commit | Source |
 | ---: | :--- | :--- | ---: | ---: | :--- | :--- | :--- |
-| 1 | [Intel Core i7-3770, no GPU](#1-intel-core-i7-3770) | codec, cpu | — | −82 % | 1.11 / 2.15 GB/s | `878f45b` | *ref* |
+| 1 | [Intel Core i7-3770, no GPU](#1-intel-core-i7-3770) | cpu, codec | — | −82 % | 1.11 / 2.15 GB/s | `878f45b` | *ref* |
 
 <a id="submissions"></a>
 
-<!--
-Template for a new submission (copy, fill in from the issue's JSON, keep the order: newest last):
-
-<a id="N-short-hardware-name"></a>
-
-## N · <GPU or CPU> · <laptop / desktop / cloud>
-
-**Submitted by:** @user in #issue · **Date:** YYYY-MM-DD · **AmaFloat:** `commit` · **Model:** Qwen3-0.6B
-
-| | |
-| :--- | :--- |
-| **GPU** | name, VRAM, driver, CUDA, power limit |
-| **CPU** | name, threads |
-| **RAM / OS** | GiB, OS |
-
-### 💻 GPU: decode, BF16 vs `--hz`
-| Variant | Decode, tok/s | VRAM | GEMV weights | Load | Logits vs BF16 |
-...
-### 🧮 CPU: GEMV pass
-| Variant | Pass, ms | GB/s | Weights |
-...
-### 🗜️ Codec
-| `.safetensors` → `.amaf` | Ratio | Compress | Verify (decode) | Bit-identical |
-...
--->
 
 <a id="1-intel-core-i7-3770"></a>
 
-## 1 · Intel Core i7-3770 · desktop, no GPU · *ref*
+## 1 · Intel Core i7-3770, no GPU
 
 **Submitted by:** maintainer (*ref*, not a development machine) · **AmaFloat:** `878f45b` · **Model:** Qwen3-0.6B
 
