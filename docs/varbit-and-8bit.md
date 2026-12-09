@@ -1,79 +1,117 @@
-# Arbitrary Bit-Width Compression & 8-Bit Inference Benchmarks
+# 🔢 Any bit width, and 8-bit inference
 
-AmaFloat generalizes its lossless variable-length entropy coding beyond 16-bit `BF16` to **any bit width from 1 to 64 bits** (`4`, `8`, `12`, `16`, `24`, `32`, `64`, etc.), with both container-level compression (`.amaf` v2) and on-the-fly CPU/CUDA GEMV inference for 8-bit (`FP8 E4M3`, `FP8 E5M2`, `INT8`, `UINT8`), 16-bit (`BF16`, `F16`), and 32-bit (`F32`) weights.
+AmaFloat's lossless entropy coding is not limited to 16-bit `BF16`: it handles **any bit width from 1 to 64**
+(`4`, `8`, `12`, `16`, `24`, `32`, `64`, ...). The `.amaf` v2 container compresses all of them, and the CPU
+and CUDA GEMVs decode on the fly 8-bit (`FP8 E4M3`, `FP8 E5M2`, `INT8`, `UINT8`), 16-bit (`BF16`, `F16`)
+and 32-bit (`F32`) weights.
 
----
+[How it works](#how-it-works) · [Compression](#compression) · [GPU inference](#gpu-inference) · [Kernel microbenchmark](#kernel-microbenchmark) · [Analysis](#analysis)
 
-## Architecture Overview
+<a id="how-it-works"></a>
 
-### 1. Universal Bit-Width Codec (`amafloat-core::varbit`, `.amaf` v2)
+## ⚙️ How it works
 
-- **MSB-first plane decomposition**: Every `W`-bit value (`1..=64`) is split from MSB to LSB into planes of at most 8 bits (e.g., `8 -> [8]`, `12 -> [8, 4]`, `16 -> [8, 8]`, `32 -> [8, 8, 8, 8]`, `64 -> 8×[8]`).
-- **Automatic per-plane mode selection**: For each plane independently, the encoder measures symbol frequencies and picks the smallest lossless representation:
-  - `Constant` — all values identical (`0` payload bytes; eliminates zero lower bytes in promoted `F32`/`I32`/`I64`).
-  - `Huffman` — canonical length-limited Huffman (`MAX_LEN = 12`), cut into independent `block_size` blocks on `u32` word boundaries for parallel decode.
-  - `Raw` — exact bit-packed raw storage when entropy is too high to benefit from coding.
-- **Container integration**: `amafloat analyze`, `compress`, `decompress`, and `verify` automatically handle all standard `.safetensors` dtypes (`BF16`, `F16`, `F32`, `F64`, `F8_E4M3`, `F8_E5M2`, `I8`, `U8`, `I16`, `U16`, `I32`, `U32`, `I64`, `U64`, `BOOL`) while remaining backward-compatible with `.amaf` v1 files.
+### 1. Universal bit-width codec (`amafloat-core::varbit`, `.amaf` v2)
 
-### 2. Dynamic `LB = 8 / 12` Selection for On-the-Fly GEMV
+- **MSB-first planes.** Every `W`-bit value (`1..=64`) is split from MSB to LSB into planes of at most
+  8 bits: `8 → [8]`, `12 → [8, 4]`, `16 → [8, 8]`, `32 → [8, 8, 8, 8]`, `64 → 8 × [8]`.
+- **A mode per plane.** For each plane the encoder counts symbol frequencies and picks the smallest
+  lossless representation:
 
-In warp-interleaved `HgemvLayout` / `Hgemv8Layout`, the Huffman code length limit `LB` (`8` or `12`) is chosen **dynamically per matrix** via `hgemv::choose_lb(&hist)`:
+  | Mode | When | Payload |
+  | :--- | :--- | :--- |
+  | `Constant` | all values identical | 0 bytes; removes the zero low bytes of promoted `F32` / `I32` / `I64` |
+  | `Huffman` | skewed distribution | canonical length-limited Huffman (`MAX_LEN = 12`), cut into independent `block_size` blocks on `u32` word boundaries for parallel decode |
+  | `Raw` | entropy too high to gain | exact bit-packed values |
 
-- **16-bit `BF16`** uses `LB = 8` (256-entry LUT, 4 symbols per refill check, fastest throughput).
-- **8-bit `FP8` / `INT8`** uses `LB = 12` (4096-entry LUT, 2 symbols per refill check). With a dense 256-symbol 8-bit alphabet, `LB = 8` hits the Kraft inequality ($2^8 = 256$) and collapses to 8 bits/symbol (`100%` size), whereas `LB = 12` unlocks the full lossless VRAM reduction.
-- Both `hgemv8_lb8` and `hgemv8_lb12` are compiled into the same PTX (`kernels/hgemv.cu`) and dispatched at runtime according to each matrix's `lb`, so 16-bit and 8-bit workloads coexist without recompilation.
+- **Container.** `amafloat analyze`, `compress`, `decompress` and `verify` handle every standard
+  `.safetensors` dtype (`BF16`, `F16`, `F32`, `F64`, `F8_E4M3`, `F8_E5M2`, `I8`, `U8`, `I16`, `U16`,
+  `I32`, `U32`, `I64`, `U64`, `BOOL`) and still read `.amaf` v1 files.
 
----
+### 2. `LB = 8 / 12`, chosen per matrix for the GEMV
 
-## Benchmarks
+In the warp-interleaved `HgemvLayout` / `Hgemv8Layout` the Huffman code length limit `LB` is chosen
+**per matrix** by `hgemv::choose_lb(&hist)`:
 
-All measurements were taken on an **NVIDIA GeForce RTX 3050 Laptop GPU (4 GB, `sm_86`, 40 W power cap)**.
-8-bit models were produced from the original BF16 weights using standard per-row symmetric absmax quantization (`I8` and OCP `F8_E4M3`) with `F32` per-row scales (`*_scale`), keeping 1D norm/bias tensors untouched.
+| Weights | `LB` | LUT | Symbols per refill check | Why |
+| :--- | ---: | ---: | ---: | :--- |
+| 16-bit `BF16` | 8 | 256 entries | 4 | fastest |
+| 8-bit `FP8` / `INT8` | 12 | 4096 entries | 2 | a dense 256-symbol alphabet hits the Kraft limit at `LB = 8` ($2^8 = 256$) and stays at 8 bits/symbol (100 % size); `LB = 12` gives the full lossless reduction |
 
-### 1. Lossless `.safetensors` → `.amaf` Compression (8-Bit Models)
+`hgemv8_lb8` and `hgemv8_lb12` are both compiled into the same PTX (`kernels/hgemv.cu`) and picked at
+run time from each matrix's `lb`, so 16-bit and 8-bit weights run side by side without recompiling.
 
-| Model | 8-Bit Format | Source Size | `.amaf` Size | Ratio | 8-Bit Bits/Weight | Roundtrip Verification |
-| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| **Qwen3.5-0.8B** | `INT8 (I8)` | `0.878 GB` | `0.782 GB` | **89.04%** | `7.127` | Bit-identical (734/734 tensors, `2.39 GB/s`) |
-| **Qwen3.5-0.8B** | `FP8 (F8_E4M3)` | `0.878 GB` | `0.725 GB` | **82.56%** | `6.610` | Bit-identical (734/734 tensors, `2.45 GB/s`) |
-| **LFM3-1.7B** | `INT8 (I8)` | `1.732 GB` | `1.530 GB` | **88.33%** | `7.067` | Bit-identical (440/440 tensors, `1.41 GB/s`) |
-| **LFM3-1.7B** | `FP8 (F8_E4M3)` | `1.732 GB` | `1.434 GB` | **82.82%** | `6.628` | Bit-identical (440/440 tensors, `1.59 GB/s`) |
+## 📊 Benchmarks
 
-- **`FP8 (F8_E4M3)`** compresses by an additional **~17.2–17.4%** losslessly on top of 8-bit quantization (~`6.61–6.63` bits/weight) due to its skewed 4-bit exponent distribution.
-- **`INT8 (I8)`** compresses by an additional **~11.0–11.7%** losslessly (~`7.07–7.13` bits/weight).
-- `F32` scale tensors inside the same checkpoints are also automatically compressed to **43–71%**.
+All measurements: **NVIDIA GeForce RTX 3050 Laptop GPU** (4 GB, `sm_86`, 40 W power cap).
+The 8-bit models were made from the original BF16 weights with per-row symmetric absmax quantization
+(`I8` and OCP `F8_E4M3`) and `F32` per-row scales (`*_scale`); 1D norm / bias tensors are left as they are.
 
-### 2. End-to-End GPU Inference (`amafloat-run`, Qwen3.5-0.8B)
+<a id="compression"></a>
 
-Prompt: `"The capital of France is"` (greedy decoding, 64 tokens, CUDA Graphs active).
+### 🗜️ 1. Lossless `.safetensors` → `.amaf` (8-bit models)
 
-| Mode | GEMV Weights VRAM | Process Used VRAM | Free GPU VRAM | Decode Speed | Greedy Output |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| **BF16 (plain)** | `1434.1 MiB` | `1638 MiB` | `2140 / 4096 MiB` | `93.77 tok/s` (`10.67 ms/tok`) | `Paris.` (identical) |
-| **BF16 + AmaFloat (`--hz`, `lb=8`)** | `1006.2 MiB` (**−428 MiB**) | `1222 MiB` (**−416 MiB**) | `2556 / 4096 MiB` (**+416 MiB**) | `101.62 tok/s` (**+8.4%**) | `Paris.` (identical) |
-| **FP8 E4M3 (plain 8-bit)** | `719.6 MiB` | `934 MiB` | `2844 / 4096 MiB` | `150.84 tok/s` (`6.63 ms/tok`) | `Paris.` (identical) |
-| **FP8 E4M3 + AmaFloat (`--hz`, `lb=12`)** | `627.0 MiB` (**−92.6 MiB / −12.9%**) | `838 MiB` (**−96 MiB**) | `2940 / 4096 MiB` (**+96 MiB**) | `82.55 tok/s` (`12.11 ms/tok`) | `Paris.` (identical) |
-| **INT8 (plain 8-bit)** | `719.6 MiB` | `934 MiB` | `2844 / 4096 MiB` | `147.49 tok/s` (`6.78 ms/tok`) | `Paris.` (identical) |
-| **INT8 + AmaFloat (`--hz`, `lb=12`)** | `681.6 MiB` (**−38.0 MiB / −5.3%**) | `902 MiB` (**−32 MiB**) | `2876 / 4096 MiB` (**+32 MiB**) | `78.91 tok/s` (`12.67 ms/tok`) | `Paris.` (identical) |
+| Model | 8-bit format | Source | `.amaf` | Ratio | Bits / weight | Roundtrip |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **Qwen3.5-0.8B** | `INT8 (I8)` | 0.878 GB | 0.782 GB | **89.04 %** | 7.127 | bit-identical (734/734 tensors, 2.39 GB/s) |
+| **Qwen3.5-0.8B** | `FP8 (F8_E4M3)` | 0.878 GB | 0.725 GB | **82.56 %** | 6.610 | bit-identical (734/734 tensors, 2.45 GB/s) |
+| **LFM3-1.7B** | `INT8 (I8)` | 1.732 GB | 1.530 GB | **88.33 %** | 7.067 | bit-identical (440/440 tensors, 1.41 GB/s) |
+| **LFM3-1.7B** | `FP8 (F8_E4M3)` | 1.732 GB | 1.434 GB | **82.82 %** | 6.628 | bit-identical (440/440 tensors, 1.59 GB/s) |
 
-### 3. Per-Matrix CUDA Kernel Microbenchmark (`gemv-bench hg8`, Qwen3.5-0.8B `F8_E4M3`, `lb=12`)
+- **`FP8 (F8_E4M3)`** shrinks by another **17.2–17.4 %** on top of 8-bit quantization (6.61–6.63
+  bits/weight): its 4-bit exponent is strongly skewed.
+- **`INT8 (I8)`** shrinks by another **11.0–11.7 %** (7.07–7.13 bits/weight).
+- The `F32` scale tensors in the same checkpoints compress to **43–71 %**.
 
-| Matrix | Shape | Compressed Ratio | `pgemv8` (Plain) | `hgemv8_lb12` (Huff) | Mismatches |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `embed_tokens.weight` | `248320 × 1024` | `84.4%` | `1891.0 µs` (`134.5 GB/s`) | `3833.6 µs` (`56.0 GB/s eff`) | `0` |
-| `layers.0.linear_attn.in_proj_qkv` | `6144 × 1024` | `88.3%` | `48.4 µs` (`130.1 GB/s`) | `96.6 µs` (`57.5 GB/s eff`) | `0` |
-| `layers.0.linear_attn.in_proj_z` | `2048 × 1024` | `95.4%` | `19.5 µs` (`107.4 GB/s`) | `36.4 µs` (`55.0 GB/s eff`) | `0` |
-| `layers.0.linear_attn.out_proj` | `1024 × 2048` | `95.0%` | `18.6 µs` (`112.7 GB/s`) | `32.6 µs` (`61.1 GB/s eff`) | `0` |
-| `layers.0.mlp.down_proj` | `1024 × 3584` | `88.7%` | `30.7 µs` (`119.6 GB/s`) | `56.4 µs` (`57.8 GB/s eff`) | `0` |
+<a id="gpu-inference"></a>
 
----
+### ⚡ 2. End-to-end GPU inference (`amafloat-run`, Qwen3.5-0.8B)
 
-## Performance Analysis & Next Optimization
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/8bit-benchmarks-dark.svg">
+  <img src="assets/8bit-benchmarks-light.svg" alt="Qwen3.5-0.8B on an RTX 3050: GEMV weight VRAM and decode speed for BF16, FP8 E4M3 and INT8, plain and with AmaFloat --hz" width="900">
+</picture>
 
-- **Exactness**: All 6 end-to-end modes produce identical greedy outputs, and `hgemv8_lb12` matches `pgemv8` with **0 mismatches** across every matrix.
-- **VRAM savings**: On `FP8 E4M3`, AmaFloat saves **96 MiB** of live VRAM on a 0.8B model (scaling to ~0.5–0.9 GiB on 4B–7B FP8 models) with zero quantization loss beyond FP8 itself.
-- **Why `hgemv8_lb12` is slower than plain 8-bit today**:
-  1. Plain 8-bit (`pgemv8`) already halves memory bandwidth vs BF16 (`~151 tok/s`).
-  2. With `LB = 12`, refills happen twice as often (`GS = 32 / 12 = 2` symbols vs `4` for `LB = 8`).
-  3. Each decoded weight currently performs **two dependent shared-memory lookups** (`lut[hi >> 20]` → `val_lut[sym]`), making the kernel ALU/shared-memory-bound (`~56–61 GB/s` effective).
-- **Planned speedup**: Fusing the decoded `bf16` weight value directly into a single `u32` LUT entry `(len | bf16_bits << 16)` eliminates the second dependent shared-memory load (`val_lut`) and cuts per-weight latency.
+Prompt `"The capital of France is"`, greedy, 64 tokens, CUDA Graphs on.
+
+| Mode | GEMV weights | Process VRAM | Free VRAM | Decode | Output |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **BF16** | 1434.1 MiB | 1638 MiB | 2140 / 4096 MiB | 93.77 tok/s (10.67 ms/tok) | `Paris.` (identical) |
+| **BF16 + `--hz`** (`lb=8`) | 1006.2 MiB (**−428 MiB**) | 1222 MiB (**−416 MiB**) | 2556 / 4096 MiB | **101.62 tok/s** (**+8.4 %**) | `Paris.` (identical) |
+| **FP8 E4M3** | 719.6 MiB | 934 MiB | 2844 / 4096 MiB | 150.84 tok/s (6.63 ms/tok) | `Paris.` (identical) |
+| **FP8 E4M3 + `--hz`** (`lb=12`) | 627.0 MiB (**−92.6 MiB / −12.9 %**) | 838 MiB (**−96 MiB**) | 2940 / 4096 MiB | 82.55 tok/s (12.11 ms/tok) | `Paris.` (identical) |
+| **INT8** | 719.6 MiB | 934 MiB | 2844 / 4096 MiB | 147.49 tok/s (6.78 ms/tok) | `Paris.` (identical) |
+| **INT8 + `--hz`** (`lb=12`) | 681.6 MiB (**−38.0 MiB / −5.3 %**) | 902 MiB (**−32 MiB**) | 2876 / 4096 MiB | 78.91 tok/s (12.67 ms/tok) | `Paris.` (identical) |
+
+<a id="kernel-microbenchmark"></a>
+
+### 🔬 3. Per-matrix CUDA kernel microbenchmark
+
+`gemv-bench hg8`, Qwen3.5-0.8B `F8_E4M3`, `lb=12`:
+
+| Matrix | Shape | Compressed | `pgemv8` (plain) | `hgemv8_lb12` (Huffman) | Mismatches |
+| :--- | :---: | ---: | ---: | ---: | ---: |
+| `embed_tokens.weight` | 248320 × 1024 | 84.4 % | 1891.0 µs (134.5 GB/s) | 3833.6 µs (56.0 GB/s eff.) | 0 |
+| `layers.0.linear_attn.in_proj_qkv` | 6144 × 1024 | 88.3 % | 48.4 µs (130.1 GB/s) | 96.6 µs (57.5 GB/s eff.) | 0 |
+| `layers.0.linear_attn.in_proj_z` | 2048 × 1024 | 95.4 % | 19.5 µs (107.4 GB/s) | 36.4 µs (55.0 GB/s eff.) | 0 |
+| `layers.0.linear_attn.out_proj` | 1024 × 2048 | 95.0 % | 18.6 µs (112.7 GB/s) | 32.6 µs (61.1 GB/s eff.) | 0 |
+| `layers.0.mlp.down_proj` | 1024 × 3584 | 88.7 % | 30.7 µs (119.6 GB/s) | 56.4 µs (57.8 GB/s eff.) | 0 |
+
+<a id="analysis"></a>
+
+## 🧠 Analysis and next step
+
+- ✅ **Exact.** All 6 end-to-end modes give the same greedy output, and `hgemv8_lb12` matches `pgemv8`
+  with **0 mismatches** on every matrix.
+- 💾 **VRAM.** On `FP8 E4M3` AmaFloat saves **96 MiB** of live VRAM on a 0.8B model (~0.5–0.9 GiB on
+  4B–7B FP8 models), with no loss beyond FP8 itself.
+- 🐢 **Why `hgemv8_lb12` is slower than plain 8-bit today:**
+  1. Plain 8-bit (`pgemv8`) already halves the memory traffic of BF16 (~151 tok/s).
+  2. With `LB = 12` refills happen twice as often (`GS = 32 / 12 = 2` symbols, vs 4 for `LB = 8`).
+  3. Each decoded weight does **two dependent shared-memory lookups** (`lut[hi >> 20]` → `val_lut[sym]`),
+     so the kernel is ALU / shared-memory bound (~56–61 GB/s effective).
+- 🚀 **Planned speedup.** Putting the decoded `bf16` value directly into one `u32` LUT entry
+  (`len | bf16_bits << 16`) removes the second dependent load (`val_lut`) and cuts the per-weight latency.
+
+The charts are drawn from [`assets/benchmarks.json`](assets/benchmarks.json) by
+`python3 scripts/render_benchmarks.py`.

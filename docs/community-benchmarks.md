@@ -1,14 +1,19 @@
-# Community benchmarks
+# 🌍 Community benchmarks
 
 Independent AmaFloat measurements on hardware we do not own. Every row comes from
 [`scripts/benchmark.py`](../scripts/benchmark.py) and a [benchmark issue](https://github.com/AmaLS367/AmaFloat/issues/new?template=benchmark.yml)
 with the full JSON attached, so anyone can check where a number came from. Rows marked *ref* were
 run by the maintainer on a machine that is not used for development; the curated per-model results are in [model-benchmarks.md](model-benchmarks.md).
 
-**Add your machine:** run one command, open the link it prints, submit. Any NVIDIA GPU from Turing up
-(sm_75+), or no GPU at all: the CPU suites run on any x86-64 or ARM64 machine.
+[Run it](#run-it) · [What is measured](#what-is-measured) · [GPU](#gpu) · [CPU](#cpu) · [Codec](#codec) · [Other models](#other-models) · [Rules](#rules-for-the-table)
 
-## Run it
+> [!TIP]
+> **Add your machine:** run one command, open the link it prints, submit. Any NVIDIA GPU from Turing up
+> (`sm_75+`), or no GPU at all: the CPU suites run on any x86-64 or ARM64 machine.
+
+<a id="run-it"></a>
+
+## 🏃 Run it
 
 Requirements: Python 3.8+ (standard library only), Rust (stable, `rustup update stable`), git.
 For the GPU suite also the CUDA toolkit (driver at least as new as the toolkit; see the
@@ -45,7 +50,9 @@ Comparable rows need the same model, so please run the default model first. Othe
 as extra rows. Supported architectures: Qwen3.5, Llama / Mistral / Qwen2 / Qwen2.5 / Qwen3, LFM3, Gemma 4
 (GPU suite); the codec and CPU suites accept any BF16 `.safetensors` checkpoint.
 
-## What is measured
+<a id="what-is-measured"></a>
+
+## 📏 What is measured
 
 | Suite | Binary | Measurement |
 | :--- | :--- | :--- |
@@ -55,28 +62,34 @@ as extra rows. Supported architectures: Qwen3.5, Llama / Mistral / Qwen2 / Qwen2
 
 How to read them:
 
-- **GPU**: `--hz` reads ~33 % fewer bytes per token. It wins where decode is memory-bound and the GPU has
+- 💻 **GPU**: `--hz` reads ~33 % fewer bytes per token. It wins where decode is memory-bound and the GPU has
   ALU to spare for the Huffman decoder (RTX 3050: +7–20 %); on GPUs with little compute per byte
   of bandwidth (T4) it is slower than BF16, and the gain is the VRAM, i.e. models that do not fit otherwise.
-- **CPU**: the Huffman decoder is ALU-bound on CPUs, so the GEMV pass is slower than plain BF16; what
+- 🧮 **CPU**: the Huffman decoder is ALU-bound on CPUs, so the GEMV pass is slower than plain BF16; what
   AmaFloat buys on CPU is RAM (~31 % less for the weights). The pass time is the floor for one decoded
   token's matrix work, not end-to-end tok/s.
-- **`skipped`**: the CPU suite only covers matrices with `K % 256 == 0` (as `--isq amaf`); models such as
+- ⏭️ **`skipped`**: the CPU suite only covers matrices with `K % 256 == 0` (as `--isq amaf`); models such as
   SmolLM2 or Qwen2.5 have hidden sizes that are not, and the summary says how many parameters were left out.
 
-## GPU: decode, BF16 vs `--hz` (Qwen3-0.6B)
+<a id="gpu"></a>
+
+## 💻 GPU: decode, BF16 vs `--hz` (Qwen3-0.6B)
 
 | GPU | VRAM, power | CPU / OS | BF16, tok/s | `--hz`, tok/s | Δ | VRAM BF16 → `--hz` | Logits | Commit | Source |
 | :--- | :--- | :--- | ---: | ---: | ---: | :--- | :--- | :--- | :--- |
 | | | | | | | | | | |
 
-## CPU: GEMV pass, BF16 vs AmaFloat (Qwen3-0.6B, 596 M params, 1137 → 785 MiB)
+<a id="cpu"></a>
+
+## 🧮 CPU: GEMV pass, BF16 vs AmaFloat (Qwen3-0.6B, 596 M params, 1137 → 785 MiB)
 
 | CPU | Threads | RAM | OS | BF16, ms (GB/s) | AmaFloat, ms (GB/s) | Δ | Commit | Source |
 | :--- | ---: | ---: | :--- | ---: | ---: | ---: | :--- | :--- |
 | Intel Core i7-3770 (no AVX2) | 8 | 16 GB | Linux | 79.2 (15.1) | 448.7 (1.8) | −82 % | `878f45b` | *ref* |
 
-## Codec: compress and verify (Qwen3-0.6B, 1503.3 → 1015.0 MB, 67.52 %)
+<a id="codec"></a>
+
+## 🗜️ Codec: compress and verify (Qwen3-0.6B, 1503.3 → 1015.0 MB, 67.52 %)
 
 The ratio depends only on the model; speed depends on the CPU and disk.
 
@@ -84,13 +97,17 @@ The ratio depends only on the model; speed depends on the CPU and disk.
 | :--- | ---: | ---: | :--- | :--- | :--- |
 | Intel Core i7-3770 | 1.11 | 2.15 | yes | `878f45b` | *ref* |
 
-## Other models
+<a id="other-models"></a>
+
+## 🧩 Other models
 
 | Model | Device | Suite | Result | Source |
 | :--- | :--- | :--- | :--- | :--- |
 | | | | | |
 
-## Rules for the table
+<a id="rules-for-the-table"></a>
+
+## 📜 Rules for the table
 
 - One row per issue; the *Source* column links it. Rows are added by maintainers from the JSON, numbers
   are not edited.
