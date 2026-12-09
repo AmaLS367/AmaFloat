@@ -20,6 +20,36 @@ use crate::llama::{Family, LayerKind};
 use cudarc::driver::sys as cu;
 use crate::loader::RawTensor;
 
+/// Compute capability the embedded PTX targets (build.rs); the driver JITs it for newer GPUs.
+pub(crate) const PTX_ARCH: &str = env!("AMAF_PTX_ARCH");
+
+/// The GPU must be at least the PTX target (sm_75 with CUDA 13, sm_70 with CUDA 12).
+pub(crate) fn check_device(ctx: &CudaContext) -> Result<()> {
+    use cudarc::driver::sys::CUdevice_attribute as A;
+    let cap = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)? * 10
+        + ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
+    let need: i32 = PTX_ARCH.parse()?;
+    let name = ctx.name().unwrap_or_default();
+    ensure!(
+        cap >= need,
+        "{name} is sm_{cap}, this build needs sm_{need}+{}",
+        if need > 70 && cap >= 70 { " (sm_70 works with a CUDA 12 toolkit)" } else { "" }
+    );
+    Ok(())
+}
+
+/// Load PTX; a driver older than the toolkit cannot JIT its PTX version: say so.
+pub(crate) fn load_ptx(ctx: &Arc<CudaContext>, src: &str) -> Result<Arc<cudarc::driver::CudaModule>> {
+    ctx.load_module(Ptx::from_src(src)).map_err(|e| {
+        let e = anyhow::Error::from(e);
+        if format!("{e:?}").contains("UNSUPPORTED_PTX_VERSION") {
+            e.context("the NVIDIA driver is older than the CUDA toolkit that built the kernels: update the driver or build with the toolkit the driver supports (nvidia-smi shows its CUDA version)")
+        } else {
+            e
+        }
+    })
+}
+
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/decode.ptx"));
 const HG_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/hgemv.ptx"));
 const MEGA_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega.ptx"));
@@ -33,12 +63,16 @@ const MEGA_HZ_ANYK_SW_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_h
 /// SwiGLU MLP input staged as packed bf16, for intermediate sizes above `PK_IP` (f32 > 48 KB).
 const MEGA_HZ_PK_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_hz_pk.ptx"));
 const MEGA_HZ_ANYK_PK_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_hz_anyk_pk.ptx"));
+pub(crate) const MEGA_Q4_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_q4.ptx"));
+pub(crate) const MEGA_HZ_Q4_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_hz_q4.ptx"));
+const MEGA_SP_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_sp.ptx"));
+const MEGA_SW_SP_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_sw_sp.ptx"));
 const PK_IP: usize = 12288;
 /// Huffman-coded matrices: rows per group (HR in mega.cu) and code length limit.
-const HZ_ROWS: usize = 4;
-const HZ_LB: u32 = 8;
+pub(crate) const HZ_ROWS: usize = 4;
+pub(crate) const HZ_LB: u32 = 8;
 /// Group offsets of the embedding for random row access: HZ_EVERY in mega.cu.
-const HZ_EVERY: usize = 4;
+pub(crate) const HZ_EVERY: usize = 4;
 const BLOCK: u32 = 256;
 const ROWS_PER_BLOCK: u32 = BLOCK / 32 * 2;
 const ARGMAX_PARTS: u32 = 256;
@@ -78,6 +112,8 @@ struct Dims {
     sandwich: bool,
     /// RMSNorms round once: bf16(x * inv * w) (else `transformers`: bf16(bf16(x * inv) * w)).
     norm_once: bool,
+    /// Hidden-size RMSNorms over this many equal groups (K2 Horizon; else 1).
+    norm_groups: usize,
     /// LFM3 short convolution width.
     conv_width: usize,
 }
@@ -236,12 +272,33 @@ struct GemmaState {
 }
 
 /// Page-locked host buffer, mapped into the device address space.
-struct Pinned {
+pub(crate) struct Pinned {
     host: *mut std::ffi::c_void,
-    dev: u64,
+    pub(crate) dev: u64,
 }
 
 impl Pinned {
+    /// A copy of `b`.
+    pub(crate) fn from_bytes(b: &[u8]) -> Result<Self> {
+        let mut host = std::ptr::null_mut();
+        // SAFETY: plain driver calls; the context is current (bound by the caller).
+        unsafe { cu::cuMemHostAlloc(&mut host, b.len().max(1), cu::CU_MEMHOSTALLOC_DEVICEMAP).result()? };
+        let mut me = Self { host, dev: 0 };
+        // SAFETY: host points to b.len() writable bytes we own.
+        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), host as *mut u8, b.len()) };
+        let mut dev = 0;
+        // SAFETY: host was allocated with DEVICEMAP.
+        unsafe { cu::cuMemHostGetDevicePointer_v2(&mut dev, host, 0).result()? };
+        me.dev = dev;
+        Ok(me)
+    }
+
+    /// The host bytes.
+    pub(crate) fn bytes_mut(&mut self, len: usize) -> &mut [u8] {
+        // SAFETY: the caller passes the allocation's length.
+        unsafe { std::slice::from_raw_parts_mut(self.host as *mut u8, len) }
+    }
+
     /// A tensor's `len` bytes (read straight from its file when lazily loaded).
     fn from_tensor(t: &RawTensor, len: usize) -> Result<Self> {
         let mut host = std::ptr::null_mut();
@@ -355,49 +412,80 @@ pub struct FastModel {
     gemma: Option<GemmaState>,
     host_pos: usize,
     sms: u32,
+    /// Warps the slice counts are sized for, and the split-K factor (0: off).
+    nw: usize,
+    split: usize,
 }
 
 /// Op table entry, layout shared with `struct Op` in mega.cu.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct Op {
-    ty: i32,
-    in_mode: i32,
-    out_mode: i32,
-    n: i32,
-    k: i32,
-    i0: i32,
-    i1: i32,
-    i2: i32,
-    f0: f32,
-    f1: f32,
-    w: u64,
-    x: u64,
-    y: u64,
-    p: [u64; 7],
-    i3: i32,
-    i4: i32,
+pub(crate) struct Op {
+    pub(crate) ty: i32,
+    pub(crate) in_mode: i32,
+    pub(crate) out_mode: i32,
+    pub(crate) n: i32,
+    pub(crate) k: i32,
+    pub(crate) i0: i32,
+    pub(crate) i1: i32,
+    pub(crate) i2: i32,
+    pub(crate) f0: f32,
+    pub(crate) f1: f32,
+    pub(crate) w: u64,
+    pub(crate) x: u64,
+    pub(crate) y: u64,
+    pub(crate) p: [u64; 7],
+    pub(crate) i3: i32,
+    pub(crate) i4: i32,
     /// IN_SANDWICH: residual in, residual out, post-norm weight.
-    s: [u64; 3],
+    pub(crate) s: [u64; 3],
+    /// GEMV split-K slices (0 = off) and the partial-sum buffer (see `split_slices`).
+    pub(crate) sp: i32,
+    pub(crate) sp_pad: i32,
+    pub(crate) part: u64,
 }
 
-const OP_GEMV: i32 = 0;
-const OP_DELTA: i32 = 1;
+/// mega.cu SPLIT_GMAX / SPLIT_CMAX: row groups and slices per group of a split-K GEMV.
+const SPLIT_GMAX: usize = 4096;
+const SPLIT_CMAX: usize = 64;
+
+/// Split-K for a GEMV with fewer row groups than warps (wide GPUs: H100 has 2112 warps,
+/// a 4096-row matrix 1024 groups, half the warps idle): `factor * warps` equal slices of
+/// its 256-wide column blocks, so every warp gets work; 0 = whole row groups per slice.
+/// Used when whole groups would leave more than AMAF_HZ_SPLIT_TOL % (default 10) of the
+/// warps idle. With more groups than warps it does not pay (RTX 3050: Qwen3.5 -5 %): the
+/// SMs stay busy, only some warps get one group more. The same choice in the BF16 and
+/// Huffman runs keeps their sums identical. `factor` 0 disables (AMAF_HZ_SPLIT).
+fn split_slices(n: usize, k: usize, warps: usize, factor: usize) -> usize {
+    if factor == 0 || k % 256 != 0 || n % HZ_ROWS != 0 {
+        return 0;
+    }
+    let (g, nu) = (n / HZ_ROWS, k / 256);
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (tol, minv) = (env("AMAF_HZ_SPLIT_TOL", 10), env("AMAF_HZ_SPLIT_MINV", 2));
+    if g >= warps || warps * 100 <= g * (100 + tol) || g > SPLIT_GMAX || nu + 1 > SPLIT_CMAX {
+        return 0;
+    }
+    (warps * factor).min(g * nu / minv).max(g)
+}
+
+pub(crate) const OP_GEMV: i32 = 0;
+pub(crate) const OP_DELTA: i32 = 1;
 const OP_ATTN: i32 = 2;
 const OP_ATTN_STD: i32 = 3;
 const OP_CONV: i32 = 4;
 const OP_ATTN_G: i32 = 6;
 const OP_PLE: i32 = 7;
-const IN_PLAIN: i32 = 0;
+pub(crate) const IN_PLAIN: i32 = 0;
 const IN_RMS: i32 = 1;
 const IN_SWIGLU: i32 = 2;
-const IN_GATED: i32 = 3;
+pub(crate) const IN_GATED: i32 = 3;
 const IN_EMBED: i32 = 4;
 const IN_SANDWICH: i32 = 5;
 const IN_GEGLU: i32 = 6;
-const OUT_BF16: i32 = 0;
+pub(crate) const OUT_BF16: i32 = 0;
 const OUT_RES: i32 = 1;
-const OUT_LOGITS: i32 = 2;
+pub(crate) const OUT_LOGITS: i32 = 2;
 
 struct Mega {
     func: CudaFunction,
@@ -429,6 +517,7 @@ impl FastModel {
     /// `ctx`: KV cache length of Llama-like models (default `DEFAULT_CONTEXT`).
     pub fn new(arch: &Arch, hz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
         let mut d = match arch {
+            Arch::Qwen4(_) => anyhow::bail!("qwen4 runs in fast_q4::Q4Fast"),
             Arch::Qwen35 { cfg, .. } => {
                 ensure!(cfg.linear_key_head_dim == 128 && cfg.linear_value_head_dim == 128, "delta kernel assumes 128-dim heads");
                 ensure!(cfg.linear_num_value_heads % cfg.linear_num_key_heads == 0, "value heads not a multiple of key heads");
@@ -453,6 +542,7 @@ impl FastModel {
                     kpad: false,
                     sandwich: false,
                     norm_once: true,
+                    norm_groups: 1,
                     conv_width: 0,
                 }
             }
@@ -470,6 +560,11 @@ impl FastModel {
                 ensure!(nh % nkv == 0, "num_attention_heads must be a multiple of num_key_value_heads");
                 ensure!(c.hidden_size % 8 == 0 && c.intermediate_size % 8 == 0, "dims must be multiples of 8");
                 ensure!(c.hidden_size <= 4096, "hidden_size > 4096 not supported yet (RMS staging)");
+                ensure!(
+                    (1..=8).contains(&c.norm_groups) && c.hidden_size % (8 * c.norm_groups) == 0,
+                    "RMSNorm groups: 1..=8 groups of a multiple of 8 (got {})",
+                    c.norm_groups
+                );
                 ensure!(c.vocab_size % HZ_ROWS == 0 || !hz, "vocab_size must be a multiple of {HZ_ROWS} for --hz");
                 Dims {
                     llama: true,
@@ -489,18 +584,20 @@ impl FastModel {
                     ctx: ctx.unwrap_or(DEFAULT_CONTEXT),
                     kpad: false,
                     sandwich: c.family != Family::Llama,
-                    norm_once: c.family != Family::Llama,
+                    norm_once: c.family != Family::Llama || c.norm_once,
+                    norm_groups: c.norm_groups,
                     conv_width: c.conv_width,
                 }
             }
         };
 
         let ctx = CudaContext::new(0)?;
+        check_device(&ctx)?;
         // SAFETY: single stream; no cross-stream synchronisation needed.
         unsafe { ctx.disable_event_tracking() };
         let stream = ctx.new_stream()?;
-        let m = ctx.load_module(Ptx::from_src(PTX))?;
-        let mh = ctx.load_module(Ptx::from_src(HG_PTX))?;
+        let m = load_ptx(&ctx, PTX)?;
+        let mh = load_ptx(&ctx, HG_PTX)?;
         let f = |n: &str| m.load_function(n).with_context(|| format!("kernel {n}"));
         let fh = |n: &str| mh.load_function(n).with_context(|| format!("kernel {n}"));
         let k = Kernels {
@@ -530,6 +627,13 @@ impl FastModel {
         let gps: usize = std::env::var("AMAF_HZ_GPS").ok().map(|v| v.parse()).transpose()?.unwrap_or(16);
         // Warps of the megakernel grid (2 blocks of 8 warps per SM), for the slice count.
         let nw: usize = std::env::var("AMAF_HZ_WARPS").ok().map(|v| v.parse()).transpose()?.unwrap_or(sms as usize * 16);
+        // Split-K needs K % 256 == 0 in every GEMV of the model (no padding, no native
+        // K % 256 != 0 layout: their builds lack it).
+        let split: usize = if [d.hp, d.ip, d.qp].iter().all(|k| k % 256 == 0) {
+            std::env::var("AMAF_HZ_SPLIT").ok().map(|v| v.parse()).transpose()?.unwrap_or(1)
+        } else {
+            0
+        };
         let u8_dtype = |dt: &str| -> Option<amafloat_core::hgemv::WeightDtype> {
             use amafloat_core::hgemv::WeightDtype;
             match dt {
@@ -612,8 +716,14 @@ impl FastModel {
                 return Ok((Mat::Bf(up16(&v)?), n));
             }
             ensure!(kd >= 256, "--hz needs K >= 256 (got {kd})");
-            let slices = slices_for(n, kd);
-            let (l, go) = amafloat_core::hgemv::encode_with_offsets(&v, n, kd, HZ_ROWS, slices, HZ_LB, if rows { HZ_EVERY } else { 0 })?;
+            let sp = split_slices(n, kd, nw, split);
+            ensure!(!rows || sp == 0, "embedding of {n} rows: too few rows for this GPU's split-K (AMAF_HZ_SPLIT=0)");
+            let (l, go) = if sp > 0 {
+                (amafloat_core::hgemv::encode_split(&v, n, kd, HZ_ROWS, sp, HZ_LB)?, Vec::new())
+            } else {
+                amafloat_core::hgemv::encode_with_offsets(&v, n, kd, HZ_ROWS, slices_for(n, kd), HZ_LB, if rows { HZ_EVERY } else { 0 })?
+            };
+            let slices = l.slices;
             let (st, off, lo, lut) = (stream.clone_htod(&l.stream)?, stream.clone_htod(&l.slice_off)?, stream.clone_htod(&l.lo)?, stream.clone_htod(&l.lut)?);
             let goff = if rows { Some(stream.clone_htod(&go)?) } else { None };
             let desc = [st.device_ptr(&stream).0, off.device_ptr(&stream).0, lo.device_ptr(&stream).0, lut.device_ptr(&stream).0,
@@ -639,6 +749,7 @@ impl FastModel {
         let mut ropes = Vec::new();
         let mut gemma = None;
         match arch {
+            Arch::Qwen4(_) => unreachable!(),
             Arch::Qwen35 { cfg, tied } => {
                 let p = "model.language_model";
                 for i in 0..cfg.num_hidden_layers {
@@ -958,6 +1069,8 @@ impl FastModel {
             gemma,
             host_pos: 0,
             sms,
+            nw,
+            split,
             d,
         })
     }
@@ -1170,18 +1283,6 @@ impl FastModel {
         let anyk = [self.d.hp, self.d.ip, self.d.qp].iter().any(|k| k % 256 != 0);
         ensure!(self.gemma.is_none() || self.d.sandwich, "Gemma 4 needs the sandwich builds");
         let pk = self.hz && !self.d.sandwich && self.d.ip > PK_IP;
-        let ptx = match (self.hz, anyk, self.d.sandwich) {
-            (true, false, false) if pk => MEGA_HZ_PK_PTX,
-            (true, true, false) if pk => MEGA_HZ_ANYK_PK_PTX,
-            (false, _, false) => MEGA_PTX,
-            (true, false, false) => MEGA_HZ_PTX,
-            (true, true, false) => MEGA_HZ_ANYK_PTX,
-            (false, _, true) => MEGA_SW_PTX,
-            (true, false, true) => MEGA_HZ_SW_PTX,
-            (true, true, true) => MEGA_HZ_ANYK_SW_PTX,
-        };
-        let m = ctx.load_module(Ptx::from_src(ctx_ptx.unwrap_or(ptx)))?;
-        let func = m.load_function("mega_step")?;
         let c = self.d.clone();
         ensure!(c.llama || c.hd == 256, "megakernel attention assumes head_dim == 256 (= block size)");
         let (hidden, hp) = (c.hidden as i32, c.hp as i32);
@@ -1194,14 +1295,10 @@ impl FastModel {
         // The MLP input is staged as packed bf16 for Gemma (GeGLU) and in the _pk builds.
         let xs_ip = if self.gemma.is_some() || pk { c.ip / 2 } else { c.ip };
         let smem = (xs_ip.max(c.hp).max(c.qp).max(512 + 64 + 2048).max(1088 + 8 * 512) * 4).max(embed_row) as u32;
-        // Above 48 KB (Gemma 4 double-wide MLP: 12288 staged floats) dynamic shared memory needs an opt-in.
-        func.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem as i32)?;
-        let per_sm = func.occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?;
-        ensure!(per_sm > 0, "megakernel does not fit on an SM");
-        let grid = self.sms * per_sm;
         let s = &self.stream;
-        let pv = s.alloc_zeros::<f32>(grid as usize)?;
-        let pi = s.alloc_zeros::<i32>(grid as usize)?;
+        // Argmax partials per block: the grid is known once the build is chosen (below).
+        let pv = s.alloc_zeros::<f32>(self.sms as usize * 8)?;
+        let pi = s.alloc_zeros::<i32>(self.sms as usize * 8)?;
         let ptr = |p: u64| p;
         macro_rules! a {
             ($x:expr) => {
@@ -1213,8 +1310,10 @@ impl FastModel {
         let rd = c.rd as i32;
         let nvh = c.nvh as i32;
         let qkv_dim = ((2 * c.nkh + c.nvh) * 128) as u64;
-        // RMS ops: i0 = true K (padding), i1 = transformers RMSNorm rounding (Llama-like).
-        let (rk, rw) = if c.llama { (hidden, !c.norm_once as i32) } else { (0, 0) };
+        // RMS ops: i0 = true K (padding), i1 bit 0 = transformers RMSNorm rounding
+        // (Llama-like), i1 >> 8 = RMSNorm groups (K2 Horizon; 0 = one group).
+        let ng = if c.norm_groups > 1 { (c.norm_groups as i32) << 8 } else { 0 };
+        let (rk, rw) = if c.llama { (hidden, !c.norm_once as i32 | ng) } else { (0, 0) };
         // Sandwich norms: block outputs go to tmp; the next GEMV's input stage adds their
         // norm to the residual (cur -> other, then swapped) and norms the sum.
         let sw = c.sandwich;
@@ -1369,6 +1468,39 @@ impl FastModel {
             ops.iter_mut().filter(|o| o.ty == OP_GEMV).for_each(|o| o.i2 = 1);
         }
         // SAFETY: Op is repr(C) plain data.
+        // Split-K: the same slice counts as the Huffman layouts (split_slices).
+        let part = if self.split > 0 { Some(s.alloc_zeros::<f32>(SPLIT_GMAX * (1 + SPLIT_CMAX * HZ_ROWS))?) } else { None };
+        for op in ops.iter_mut().filter(|o| o.ty == OP_GEMV) {
+            op.sp = split_slices(op.n as usize, op.k as usize, self.nw, self.split) as i32;
+            if op.sp > 0 {
+                op.part = part.as_ref().unwrap().device_ptr(s).0;
+            }
+        }
+        // Split-K GEMVs (wide GPUs): BF16 has its own builds (with the split loop next to the
+        // usual one the GEMVs spill); the Huffman builds have it.
+        // The _sp builds run every GEMV through the split-order loop (whole row groups of 4,
+        // K % 256 == 0).
+        let gemvs = || ops.iter().filter(|o| o.ty == OP_GEMV);
+        let any_split = gemvs().any(|o| o.sp > 0) && gemvs().all(|o| o.n as usize % HZ_ROWS == 0 && o.k % 256 == 0);
+        let ptx = match (self.hz, anyk, self.d.sandwich) {
+            (false, _, false) if any_split => MEGA_SP_PTX,
+            (false, _, true) if any_split => MEGA_SW_SP_PTX,
+            (true, false, false) if pk => MEGA_HZ_PK_PTX,
+            (true, true, false) if pk => MEGA_HZ_ANYK_PK_PTX,
+            (false, _, false) => MEGA_PTX,
+            (true, false, false) => MEGA_HZ_PTX,
+            (true, true, false) => MEGA_HZ_ANYK_PTX,
+            (false, _, true) => MEGA_SW_PTX,
+            (true, false, true) => MEGA_HZ_SW_PTX,
+            (true, true, true) => MEGA_HZ_ANYK_SW_PTX,
+        };
+        let m = load_ptx(&ctx, ctx_ptx.unwrap_or(ptx))?;
+        let func = m.load_function("mega_step")?;
+        // Above 48 KB (Gemma 4 double-wide MLP: 12288 staged floats) dynamic shared memory needs an opt-in.
+        func.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem as i32)?;
+        let per_sm = func.occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?;
+        ensure!(per_sm > 0 && per_sm <= 8, "megakernel occupancy {per_sm} blocks per SM");
+        let grid = self.sms * per_sm;
         let bytes = unsafe { std::slice::from_raw_parts(ops.as_ptr() as *const u8, std::mem::size_of_val(ops.as_slice())) };
         let mega = Mega {
             func,

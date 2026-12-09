@@ -1,0 +1,283 @@
+//! Chat prompts: the model's Jinja chat template (as Hugging Face renders it), or a
+//! built-in ChatML / Llama 3 template for models that ship none.
+
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use minijinja::{Environment, Error, ErrorKind, Value};
+use serde_json::{Map, Value as Json};
+use tokenizers::Tokenizer;
+
+pub struct ChatTemplate {
+    env: Environment<'static>,
+    bos: String,
+    eos: String,
+    /// Where the template came from (for the startup log).
+    pub source: String,
+}
+
+const CHATML: &str = "{%- for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}\
+{%- if add_generation_prompt %}<|im_start|>assistant\n{{ think_prefix }}{% endif %}";
+
+const LLAMA3: &str = "{{- bos_token }}{%- for m in messages %}<|start_header_id|>{{ m.role }}<|end_header_id|>\n\n{{ m.content | trim }}<|eot_id|>{% endfor %}\
+{%- if add_generation_prompt %}<|start_header_id|>assistant<|end_header_id|>\n\n{% endif %}";
+
+impl ChatTemplate {
+    /// The template of the model in `dir`: `chat_template.jinja`, else tokenizer_config.json's
+    /// `chat_template`, else a built-in one chosen from the tokenizer's special tokens.
+    pub fn from_dir(dir: &Path, tok: &Tokenizer, model_type: &str) -> Result<Self> {
+        let cfg: Json = std::fs::read(dir.join("tokenizer_config.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Json::Null);
+        let special = |k: &str| match &cfg[k] {
+            Json::String(s) => s.clone(),
+            Json::Object(o) => o.get("content").and_then(|c| c.as_str()).unwrap_or("").to_string(),
+            _ => String::new(),
+        };
+        let (bos, eos) = (special("bos_token"), special("eos_token"));
+
+        let (src, source) = if let Ok(s) = std::fs::read_to_string(dir.join("chat_template.jinja")) {
+            (s, "chat_template.jinja".to_string())
+        } else if let Some(s) = cfg["chat_template"].as_str() {
+            (s.to_string(), "tokenizer_config.json".to_string())
+        } else if let Some(list) = cfg["chat_template"].as_array() {
+            // Named templates: [{"name": "default", "template": ...}, ...].
+            let t = list.iter().find(|t| t["name"] == "default").or(list.first()).context("empty chat_template list")?;
+            (t["template"].as_str().context("chat_template without template")?.to_string(), "tokenizer_config.json".to_string())
+        } else if tok.token_to_id("<|im_start|>").is_some() {
+            // Qwen3 / Qwen4 without a template: thinking off unless asked for.
+            let think = if model_type.starts_with("qwen3") {
+                "{% if enable_thinking %}<think>\n{% else %}<think>\n\n</think>\n\n{% endif %}"
+            } else if model_type.starts_with("qwen4") {
+                "{% if not enable_thinking %}<think></think>{% endif %}"
+            } else {
+                ""
+            };
+            (CHATML.replace("{{ think_prefix }}", think), "built-in ChatML".to_string())
+        } else if tok.token_to_id("<|start_header_id|>").is_some() {
+            (LLAMA3.to_string(), "built-in Llama 3".to_string())
+        } else {
+            bail!("no chat template in {} and none built in for this tokenizer", dir.display());
+        };
+
+        let mut env = Environment::new();
+        // As transformers renders them.
+        env.set_trim_blocks(true);
+        env.set_lstrip_blocks(true);
+        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        env.add_function("raise_exception", |msg: String| -> Result<Value, Error> {
+            Err(Error::new(ErrorKind::InvalidOperation, msg))
+        });
+        env.add_function("strftime_now", strftime_now);
+        env.add_filter("tojson", tojson);
+        env.add_template_owned("chat", src).map_err(|e| anyhow::anyhow!("chat template: {e:#}"))?;
+        Ok(ChatTemplate { env, bos, eos, source })
+    }
+
+    /// Render `messages` (OpenAI format, content already plain text) with a generation
+    /// prompt. `kwargs` become template variables (`enable_thinking`, ...).
+    pub fn render(&self, messages: &Json, tools: Option<&Json>, kwargs: &Map<String, Json>) -> Result<String> {
+        let mut ctx = kwargs.clone();
+        ctx.insert("messages".into(), messages.clone());
+        ctx.insert("add_generation_prompt".into(), Json::Bool(true));
+        ctx.insert("bos_token".into(), Json::String(self.bos.clone()));
+        ctx.insert("eos_token".into(), Json::String(self.eos.clone()));
+        if let Some(t) = tools {
+            ctx.insert("tools".into(), t.clone());
+        }
+        let t = self.env.get_template("chat")?;
+        t.render(Value::from_serialize(&ctx)).map_err(|e| {
+            // raise_exception's message is the useful part.
+            let mut msg = e.to_string();
+            if let Some(d) = e.detail() {
+                msg = d.to_string();
+            }
+            anyhow::anyhow!("chat template: {msg}")
+        })
+    }
+}
+
+/// `tojson` as transformers defines it: Python's `json.dumps(x, ensure_ascii=False,
+/// indent=indent)`, so `", "` and `": "` separators and no HTML escaping.
+fn tojson(v: Value, indent: Option<usize>) -> Result<Value, Error> {
+    let j: Json = serde_json::to_value(&v).map_err(|e| Error::new(ErrorKind::InvalidOperation, e.to_string()))?;
+    let mut out = String::new();
+    py_dumps(&j, indent, 0, &mut out);
+    Ok(Value::from_safe_string(out))
+}
+
+fn py_dumps(v: &Json, indent: Option<usize>, level: usize, out: &mut String) {
+    let nl = |out: &mut String, level: usize| {
+        if let Some(n) = indent {
+            out.push('\n');
+            out.extend(std::iter::repeat_n(' ', n * level));
+        }
+    };
+    let (item_sep, key_sep) = if indent.is_some() { (",", ": ") } else { (", ", ": ") };
+    match v {
+        Json::Array(a) if !a.is_empty() => {
+            out.push('[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(item_sep);
+                }
+                nl(out, level + 1);
+                py_dumps(x, indent, level + 1, out);
+            }
+            nl(out, level);
+            out.push(']');
+        }
+        Json::Object(o) if !o.is_empty() => {
+            out.push('{');
+            for (i, (k, x)) in o.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(item_sep);
+                }
+                nl(out, level + 1);
+                out.push_str(&Json::String(k.clone()).to_string());
+                out.push_str(key_sep);
+                py_dumps(x, indent, level + 1, out);
+            }
+            nl(out, level);
+            out.push('}');
+        }
+        x =>out.push_str(&x.to_string()),
+    }
+}
+
+/// `strftime_now(fmt)` (Llama 3.x templates): the current UTC date for %d %m %Y %b %B.
+fn strftime_now(fmt: String) -> String {
+    let days = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 86400).unwrap_or(0) as i64;
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    let name = MONTHS[(m - 1) as usize];
+    fmt.replace("%d", &format!("{d:02}"))
+        .replace("%m", &format!("{m:02}"))
+        .replace("%Y", &y.to_string())
+        .replace("%B", name)
+        .replace("%b", &name[..3])
+}
+
+/// A message list most chat templates accept, for clients that send what strict
+/// templates reject (SillyTavern sends system messages mid-conversation, Gemma's
+/// template wants alternating roles): the leading system messages become one, later
+/// system messages become user messages, and consecutive messages of the same role are
+/// joined. Without any user message, the system text becomes the user message. Messages
+/// must have plain-text content; ones with tool calls are kept as they are.
+pub fn normalize_roles(msgs: &[Json]) -> Vec<Json> {
+    let role = |m: &Json| m["role"].as_str().unwrap_or("").to_string();
+    let mut out: Vec<Json> = Vec::with_capacity(msgs.len());
+    for m in msgs {
+        let mut m = m.clone();
+        let r = role(&m);
+        if r == "system" && out.iter().any(|x| role(x) != "system") {
+            m["role"] = "user".into();
+        }
+        let joinable = |x: &Json| x.get("tool_calls").is_none() && role(x) != "tool";
+        if let Some(last) = out.last_mut()
+            && role(last) == role(&m)
+            && joinable(last)
+            && joinable(&m)
+        {
+            let a = last["content"].as_str().unwrap_or("").to_string();
+            let b = m["content"].as_str().unwrap_or("");
+            last["content"] = Json::String(if a.is_empty() { b.to_string() } else if b.is_empty() { a } else { format!("{a}\n\n{b}") });
+            continue;
+        }
+        out.push(m);
+    }
+    if !out.iter().any(|m| role(m) == "user")
+        && let Some(first) = out.iter_mut().find(|m| role(m) == "system")
+    {
+        first["role"] = "user".into();
+    }
+    out
+}
+
+/// OpenAI message content to plain text: a string, or the text parts of a list.
+pub fn content_text(c: &Json) -> Result<String> {
+    match c {
+        Json::Null => Ok(String::new()),
+        Json::String(s) => Ok(s.clone()),
+        Json::Array(parts) => {
+            let mut s = String::new();
+            for p in parts {
+                match p["type"].as_str() {
+                    Some("text") | None if p["text"].is_string() => s.push_str(p["text"].as_str().unwrap()),
+                    Some(t) => bail!("content part of type {t:?} is not supported (text only)"),
+                    None => bail!("content part without a type"),
+                }
+            }
+            Ok(s)
+        }
+        _ => bail!("message content must be a string or a list of parts"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Renders the conversations of `$AMAF_TEMPLATE_CASES` (JSON: [{messages, kwargs}])
+    /// with every model under ../../models into `$AMAF_TEMPLATE_OUT/<model>.json`, for
+    /// comparison with the Python (jinja2) rendering.
+    #[test]
+    #[ignore]
+    fn render_models() {
+        let (Ok(cases), Ok(out)) = (std::env::var("AMAF_TEMPLATE_CASES"), std::env::var("AMAF_TEMPLATE_OUT")) else { return };
+        let cases: Vec<Json> = serde_json::from_slice(&std::fs::read(cases).unwrap()).unwrap();
+        for d in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../models")).unwrap() {
+            let d = d.unwrap().path();
+            let Ok(tok) = Tokenizer::from_file(d.join("tokenizer.json")) else { continue };
+            let cfg: Json = serde_json::from_slice(&std::fs::read(d.join("config.json")).unwrap()).unwrap();
+            let ty = cfg["model_type"].as_str().unwrap_or("").to_string();
+            let t = match ChatTemplate::from_dir(&d, &tok, &ty) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("{}: {e:#}", d.display());
+                    continue;
+                }
+            };
+            let r: Vec<Json> = cases
+                .iter()
+                .map(|c| match t.render(&c["messages"], None, c["kwargs"].as_object().unwrap_or(&Map::new())) {
+                    Ok(s) => Json::String(s),
+                    Err(e) => json_err(e),
+                })
+                .collect();
+            let name = d.file_name().unwrap().to_string_lossy().to_string();
+            std::fs::write(format!("{out}/{name}.json"), serde_json::to_string_pretty(&json_obj(&t.source, r)).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn normalize() {
+        let m = |r: &str, c: &str| serde_json::json!({"role": r, "content": c});
+        let got = normalize_roles(&[m("system", "a"), m("system", "b"), m("user", "q"), m("system", "c"), m("assistant", "x"), m("assistant", "y")]);
+        assert_eq!(got, vec![m("system", "a\n\nb"), m("user", "q\n\nc"), m("assistant", "x\n\ny")]);
+        assert_eq!(normalize_roles(&[m("system", "only")]), vec![m("user", "only")]);
+    }
+
+    fn json_err(e: anyhow::Error) -> Json {
+        let mut m = Map::new();
+        m.insert("error".into(), Json::String(format!("{e:#}")));
+        Json::Object(m)
+    }
+
+    fn json_obj(source: &str, r: Vec<Json>) -> Json {
+        let mut m = Map::new();
+        m.insert("source".into(), Json::String(source.into()));
+        m.insert("renders".into(), Json::Array(r));
+        Json::Object(m)
+    }
+}

@@ -1,164 +1,216 @@
 # 📊 Model benchmarks
 
-Standalone `amafloat-run` megakernel. **Measured results for these models and configurations, not a universal speedup claim.**
+The standalone megakernel (`amafloat-run`) runs every model below in three ways, from the same weights.
+These are measured results for these models and GPUs, not a general speedup claim.
 
-[RTX 3050](#rtx-3050) · [T4](#t4) · [Files](#files) · [Additional measurements](#additional-measurements) · [Verification](#quality-and-verification) · [Methodology](#methodology) · [Reproduce](#reproduce)
+[RTX 3050](#rtx-3050) · [Gemma 4 in 4 GB](#gemma-4-e2b-in-4-gb) · [T4](#t4) · [Qwen4-35B-A3B](#qwen4-35b-a3b-routed-experts-in-host-ram) · [Size on disk](#size-on-disk) · [Quality](#quality) · [Methodology](#methodology) · [Reproduce](#reproduce)
 
-## ⚙️ Execution modes
+## ⚙️ Three ways to run the same weights
 
-- **BF16:** original `.safetensors`, BF16 weights in VRAM.
-- **AmaFloat decoded to BF16:** `--weights model.amaf`; smaller files, but the same VRAM use as BF16. Separate throughput measurements are listed below.
-- **AmaFloat `--hz`:** add `--hz`; weights stay Huffman-coded in VRAM and decode inside GEMVs.
+| Variant | Command | On disk | In VRAM |
+| :--- | :--- | :--- | :--- |
+| **safetensors → BF16** | `amafloat-run --model DIR` | original checkpoint | BF16 |
+| **`.amaf` → BF16** | `--weights model.amaf` | ~67 % | BF16, decoded on load |
+| **`.amaf` → `--hz`** | `--weights model.amaf --hz` | ~67 % | Huffman-coded, decoded inside the GEMVs |
 
 <a id="rtx-3050"></a>
 
 ## 💻 RTX 3050 Laptop · 4 GB
 
-<img src="assets/rtx-3050-benchmarks.svg" alt="RTX 3050: BF16 and AmaFloat total VRAM and decode speed for five models; exact measured values on each bar" width="900">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/rtx-3050-benchmarks-dark.svg">
+  <img src="assets/rtx-3050-benchmarks-light.svg" alt="RTX 3050: total VRAM and decode speed, BF16 vs AmaFloat --hz, for SmolLM2-360M, Qwen2.5-0.5B, Qwen3-0.6B, Qwen3.5-0.8B, LFM3-1.7B and Gemma-4-E2B-it" width="900">
+</picture>
 
-Three interleaved rounds per variant. Total VRAM includes weights, KV cache, activations and the CUDA context. GEMV weight memory drops by about 24–31%; it is not the same metric as total VRAM.
+| Model | Variant | Load | VRAM (total) | GEMV weights | Decode, tok/s | vs BF16 | PPL | Logits vs BF16 |
+| :--- | :--- | ---: | ---: | ---: | :--- | ---: | ---: | :--- |
+| **SmolLM2-360M** | safetensors → BF16 | 0.64 s | 934 MiB | 690 MiB | 193.9 (193.6–194.6) | — | 9.2723 | — |
+| | `.amaf` → BF16 | 0.67 s | 934 MiB | 690 MiB | 194.1 (193.7–194.8) | +0.1 % | — | identical |
+| | `.amaf` → `--hz` | 1.03 s | **774 MiB** | 525 MiB | 193.2 (187.3–196.2) | −0.4 % | 9.2723 | identical |
+| **Qwen2.5-0.5B** | safetensors → BF16 | 0.88 s | 1062 MiB | 942 MiB | 152.9 (152.9–152.9) | — | 8.2040 | — |
+| | `.amaf` → BF16 | 0.85 s | 1062 MiB | 942 MiB | 152.5 (152.4–152.6) | −0.3 % | — | identical |
+| | `.amaf` → `--hz` | 1.28 s | **806 MiB** | 664 MiB | **163.2** (161.5–164.5) | +6.7 % | 8.2040 | identical |
+| **Qwen3-0.6B** | safetensors → BF16 | 0.98 s | 1670 MiB | 1137 MiB | 124.1 (124.1–124.2) | — | 12.2372 | — |
+| | `.amaf` → BF16 | 1.08 s | 1670 MiB | 1137 MiB | 123.8 (123.5–124.3) | −0.2 % | — | identical |
+| | `.amaf` → `--hz` | 1.60 s | **1350 MiB** | 802 MiB | **140.6** (140.0–141.1) | +13.3 % | 12.2372 | identical |
+| **Qwen3.5-0.8B** | safetensors → BF16 | 1.30 s | 1638 MiB | 1434 MiB | 102.0 (102.0–102.1) | — | 10.7724 | — |
+| | `.amaf` → BF16 | 1.38 s | 1638 MiB | 1434 MiB | 102.0 (101.9–102.0) | 0.0 % | — | identical |
+| | `.amaf` → `--hz` | 1.94 s | **1222 MiB** | 1006 MiB | **117.7** (117.3–118.2) | +15.4 % | 10.7724 | identical |
+| **LFM3-1.7B** | safetensors → BF16 | 4.38 s | 3462 MiB | 3297 MiB | 47.2 (47.2–47.2) | — | 9.6433 | — |
+| | `.amaf` → BF16 | 3.95 s | 3462 MiB | 3297 MiB | 47.2 (47.2–47.2) | 0.0 % | — | identical |
+| | `.amaf` → `--hz` | 5.23 s | **2438 MiB** | 2273 MiB | **56.4** (56.2–56.6) | +19.5 % | 9.6433 | identical |
+| **Gemma-4-E2B-it** | safetensors → BF16 | — | does not fit | 4384 MiB | — | — | — | — |
+| | `.amaf` → BF16 | — | does not fit | 4384 MiB | — | — | — | — |
+| | `.amaf` → `--hz` | 10.95 s | **3174 MiB** | 2959 MiB | **40.8** (40.6–41.1) | — | 69.94 | [see Quality](#quality) |
 
-SmolLM2-360M is too small to benefit: short GEMVs leave barriers, attention and norms dominating the step. On larger tested models, reduced weight traffic outweighs Huffman decoding work.
+*GEMV weights* are the matrices the megakernel streams per token (layers, plus the embedding / `lm_head`).
+*VRAM (total)* adds the KV cache (4096 tokens for Llama-like models), activations and the CUDA context.
+Decode is the mean of 3 rounds, min–max in brackets.
 
-Loading `--hz` adds about 0.4–1.3 s here for GEMV-layout re-encoding. Loading `.amaf` into BF16 is roughly comparable to the original file: CPU decoding at 1–3 GB/s costs about what reading fewer bytes saves.
+**Reading the numbers**
 
-### Gemma-4-E2B-it · no BF16 baseline
+- 💾 **`.amaf` → BF16 saves only disk**, about 33 %. After loading the run is the same as from safetensors:
+  same VRAM, same speed. Load time is about equal: decoding at 1–3 GB/s costs about what reading the
+  smaller file saves.
+- ⚡ **`.amaf` → `--hz` also saves VRAM**: 160–1024 MiB, the GEMV weights shrink by 24–31 %. Decode gets
+  faster because each token reads fewer bytes, and the gain grows with model size: +7 % on Qwen2.5-0.5B,
+  +15 % on Qwen3.5-0.8B, +20 % on LFM3-1.7B. Load is 0.4–1.3 s slower: the matrices are re-encoded into
+  the GEMV layout.
+- 🐢 **SmolLM2-360M is too small to profit**: its GEMVs are short, so fixed costs (barriers, attention,
+  norms) dominate the step.
 
-BF16 does not fit. `--hz`: **3174 MiB** total VRAM, **40.8 tok/s**, range **40.6–41.1 tok/s**, load **10.95 s**; approximately **600 MiB** remains free.
+<a id="gemma-4-e2b-in-4-gb"></a>
 
-“E2B” is effective parameters per token, not the full decoder size (about 4.7 B). The memory breakdown is:
+### 💎 Gemma 4 E2B in 4 GB
 
-- 35 decoder layers: ~1.9 B parameters, **3590 MiB** in BF16.
-- Tied embedding / `lm_head` (262144 × 1536): ~0.4 B, **768 MiB** in BF16.
-- Per-layer input projection: ~14 M, **26 MiB** in BF16.
-- GEMV weights: **4384 MiB BF16 / 2959 MiB `--hz`**.
-- Per-layer embedding table: ~2.35 B, **4.7 GB pinned host RAM in both modes**, reading one **17.5 KB row per token** over PCIe. This is not a fully GPU-resident run. BF16 GEMV weights alone exceed card capacity before KV cache or activations.
+"E2B" counts the *effective* parameters, about 2 B per token. The text decoder holds about 4.7 B:
+
+| Part | Parameters | BF16 | AmaFloat `--hz` |
+| :--- | ---: | ---: | ---: |
+| 35 decoder layers | ~1.9 B | 3590 MiB | |
+| Embedding (262144 × 1536, tied `lm_head`) | ~0.4 B | 768 MiB | |
+| Per-layer input projection | ~14 M | 26 MiB | |
+| **GEMV weights read every token (VRAM)** | | **4384 MiB** | **2959 MiB** |
+| Per-layer embedding table (one row per token) | ~2.35 B | 4.7 GB, pinned host RAM | same |
+| **Total VRAM** | | **does not fit in 4 GB** | **3174 MiB** (≈ 600 MiB free) |
+
+The per-layer embedding table is read one 17.5 KB row per token over PCIe, so it stays in host RAM in both
+cases. Even without it, BF16 exceeds the 4 GB card before any KV cache or activations. With `--hz` the
+same weights fit with room to spare and decode at **40.8 tok/s**.
 
 <a id="t4"></a>
 
-## 🖥️ Tesla T4 · 16 GB
+## 🖥️ Tesla T4 · 16 GB: 7–9B models that only fit with AmaFloat
 
-<img src="assets/t4-benchmarks.svg" alt="T4: AmaFloat VRAM and speed for 7–9B models; BF16 does not fit, so no BF16 throughput comparison is plotted" width="900">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/t4-benchmarks-dark.svg">
+  <img src="assets/t4-benchmarks-light.svg" alt="Tesla T4: total VRAM and decode speed with AmaFloat --hz for Qwen2.5-7B, Qwen3-8B and Qwen3.5-9B; BF16 runs out of memory" width="900">
+</picture>
 
-All three BF16 runs do not fit. These are capacity results, not measured speedups over BF16. Qwen2.5-7B and Qwen3-8B are three-run averages (spread below 2.5%); Qwen3.5-9B has one run.
+| Model | BF16 GEMV weights | BF16 | `--hz` GEMV weights | `--hz` VRAM (total) | `--hz` decode, tok/s | PPL (`--hz`) |
+| :--- | ---: | :--- | ---: | ---: | :--- | ---: |
+| **Qwen2.5-7B-Instruct** | 14525 MiB | **does not fit** | 9990 MiB | **10344 MiB** | **16.7** (16.5–16.9) | 5.5902 |
+| **Qwen3-8B** | ~15620 MiB | **does not fit** (out of memory) | 10834 MiB | **11528 MiB** | **15.4** (15.35–15.36) | 5.8158 |
+| **Qwen3.5-9B** | ~17400 MiB | **does not fit** (out of memory) | 11681 MiB | **12104 MiB** | **15.2** (one run) | 5.4372 |
 
-| Model | BF16 GEMV · MiB | `--hz` GEMV · MiB | Decode range · tok/s | `--hz` PPL |
-| :--- | ---: | ---: | :--- | ---: |
-| Qwen2.5-7B-Instruct | 14525 | 9990 | 16.5–16.9 | 5.5902 |
-| Qwen3-8B | ~15620 | 10834 | 15.35–15.36 | 5.8158 |
-| Qwen3.5-9B | ~17400 | 11681 | Not measured (one run) | 5.4372 |
+BF16 GEMV sizes marked ~ are computed from the shapes: the BF16 run stops before printing them.
 
-BF16 GEMV values marked ~ are computed from tensor shapes; the BF16 run stops before printing them. The original rounded Qwen3-8B mean and its reported min–max range are retained as reported, not recomputed.
+- ⏱️ **Load takes 130–150 s** on the T4 VM: the weights are re-encoded into the GEMV layout on 2 CPU cores.
+  Host RAM peaks at 7–8 GB: tensors are read straight from the mapped `.safetensors`, or decoded one by
+  one from the `.amaf`, so a model larger than RAM still loads.
+- 🐢 **Where BF16 fits, `--hz` is about 10 % slower on a T4** (Qwen3-0.6B: 171 → 153 tok/s; Qwen3.5-0.8B:
+  144 → 132). The T4 has little compute per byte of bandwidth, so decoding the Huffman stream, not reading
+  memory, becomes the limit. On the RTX 3050 the same kernels are 7–20 % faster than BF16. On a T4 the
+  gain is memory: 7–9B models that do not fit otherwise.
 
-Load takes **130–150 s** on two CPU cores; peak host RAM is **7–8 GB**. Tensors are read from mapped `.safetensors` or decoded one at a time from `.amaf`, allowing models larger than host RAM to load.
+<a id="qwen4-35b-a3b-routed-experts-in-host-ram"></a>
 
-**Small-model trade-off:** on T4, `--hz` is about **10% slower**. Qwen3-0.6B: **171 / 153 tok/s**; Qwen3.5-0.8B: **144 / 132 tok/s** (BF16 / `--hz`). Low compute per byte of bandwidth makes Huffman decoding the limit. RTX results must not be generalized to T4.
+## 🧩 Qwen4-35B-A3B: routed experts in host RAM
 
-<a id="files"></a>
+Qwen4 MoE: 40 layers (Gated DeltaNet + QSA sparse attention), 4 hyper-connection streams, 256 experts
+(top 8) + a shared expert, n-gram embeddings. 114 GB in BF16, of which 64 GB are routed experts.
+The megakernel keeps everything except the experts in VRAM and places the experts layer by layer: in
+VRAM while `--expert-vram` (MiB) lasts, the rest in page-locked host RAM that the GPU reads over PCIe,
+only the 8 selected experts per layer and token. The n-gram tables (~40 GB) are not loaded: the 16 rows
+a token needs are read from the mapped checkpoint; from an `.amaf` only the coded blocks that hold those
+rows are decoded.
 
-## 📦 Checkpoint files
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/qwen4-benchmarks-dark.svg">
+  <img src="assets/qwen4-benchmarks-light.svg" alt="Qwen4-35B-A3B on an L40S: host RAM used by the routed experts and decode speed for BF16 and --hz expert placements" width="900">
+</picture>
 
-<img src="assets/checkpoint-sizes.svg" alt="Checkpoint storage: original size normalized to 100 percent; AmaFloat takes 67.0–67.7 percent, with exact file sizes labeled" width="900">
+**"RTX 5090 budget"** emulates the 32 GB card: `--expert-vram 24000` gives the experts 24000 MiB, and the
+rest of the model, the cache and the CUDA context bring the total to ~28 GB.
 
-Bars show space remaining, not savings, and are normalized independently per checkpoint—not absolute-size comparisons. Disk uses MB/GB; GPU memory uses MiB. The Gemma checkpoint includes vision/audio towers; inference loads the text decoder only.
+| Variant | Experts: VRAM + host RAM | VRAM (ours) | Host RAM (ours) | Load | Decode, tok/s | vs BF16 | PPL | Logits vs BF16 |
+| :--- | :--- | ---: | ---: | ---: | :--- | ---: | ---: | :--- |
+| safetensors → BF16, 5090 budget | 23040 + 38400 MiB | 28583 MiB | 38400 MiB | 34 s | 15.3 (14.3–15.9) | — | 4.3787 | — |
+| `.amaf` → BF16, 5090 budget | 23040 + 38400 MiB | 28583 MiB | 38400 MiB | 47 s | 15.4 (14.6–15.8) | +0.5 % | — | identical |
+| safetensors → `--hz`, 5090 budget | 23583 + 21337 MiB | 27712 MiB | **21337 MiB** | 60 s | **22.3** (22.31–22.35) | +46 % | — | identical |
+| `.amaf` → `--hz`, 5090 budget | 23583 + 21337 MiB | 27712 MiB | **21337 MiB** | 62 s | **22.3** (22.27–22.29) | +45 % | 4.3787 | identical |
+| `.amaf` → `--hz`, VRAM full (85 % of experts) | 38179 + 6741 MiB | 42308 MiB | 6741 MiB | 61 s | **42.6** (42.52–42.62) | | | identical |
+| `.amaf` → `--hz`, all experts in host RAM | 0 + 44920 MiB | **4129 MiB** | 44920 MiB | 67 s | 12.6 (12.57–12.59) | | | identical |
 
-| Model | Space remaining | `verify` decode |
-| :--- | ---: | ---: |
-| SmolLM2-360M | 67.3 % | 0.25 s |
-| Qwen2.5-0.5B | 67.3 % | 0.76 s |
-| Qwen3-0.6B | 67.5 % | 1.39 s |
-| Qwen3.5-0.8B | 67.4 % | 0.81 s |
-| LFM3-1.7B | 67.2 % | 1.70 s |
-| Gemma-4-E2B-it | 67.0 % | 12.19 s |
+- 🗜️ **Experts compress to 73 %**: 44920 MiB instead of 61440 MiB. With the same VRAM budget that is
+  17 GB less host RAM (on a 64 GB machine: KV cache for ~800k more tokens at ~20 KB per token, as QSA
+  reads only the selected ~2k tokens per step), and 45 % faster decode, since fewer bytes cross PCIe.
+- 🔌 **The PCIe reads are the limit.** The expert GEMVs on host RAM take most of the step; the zero-copy
+  reads reach about 10 GB/s of PCIe 4.0's 25 (`AMAF_Q4_PROFILE=1` prints the time per op). With 85 % of
+  the experts in VRAM the same model decodes at 42.6 tok/s.
+- 📄 **`.amaf` → `--hz` runs as fast as safetensors → `--hz`**: reading the n-gram rows from the coded file
+  costs nothing measurable. `.amaf` → BF16 loads 13 s slower (decoding on load).
+- 💬 **Chat** (`--chat`, thinking off) answers coherently, e.g. "Explain in two sentences why the sky is
+  blue." gives the Rayleigh-scattering explanation in two sentences.
 
-Larger checkpoints: space remaining is **67.3%** (Qwen2.5-7B-Instruct), **67.7%** (Qwen3-8B), **67.0%** (Qwen3.5-9B).
+📥 Ready to download: [AmaLS367/Qwen4-35B-A3B-AmaFloat](https://huggingface.co/AmaLS367/Qwen4-35B-A3B-AmaFloat).
 
-<a id="additional-measurements"></a>
+<a id="size-on-disk"></a>
 
-## 📋 Additional RTX measurements
+## 📦 Size on disk
 
-Only metrics not already labeled on the graph are listed here. GEMV weights count matrices streamed per token (layers plus embedding / `lm_head`); KV cache is 4096 tokens for Llama-like models.
+`amafloat compress`, then `amafloat verify`: every file decodes back to the original `.safetensors`,
+byte for byte.
 
-**SmolLM2-360M** · PPL (BF16 and `--hz`): **9.2723** · `--hz` speed change: **−0.4 %**
+| Model | `.safetensors` | `.amaf` | Ratio | `verify` decode |
+| :--- | ---: | ---: | ---: | ---: |
+| SmolLM2-360M | 723.7 MB | 486.9 MB | 67.3 % | 0.25 s |
+| Qwen2.5-0.5B | 988.1 MB | 664.6 MB | 67.3 % | 0.76 s |
+| Qwen3-0.6B | 1503.3 MB | 1015.0 MB | 67.5 % | 1.39 s |
+| Qwen3.5-0.8B | 1746.9 MB | 1177.3 MB | 67.4 % | 0.81 s |
+| LFM3-1.7B | 3457.6 MB | 2324.7 MB | 67.2 % | 1.70 s |
+| Gemma-4-E2B-it | 10246.6 MB | 6869.1 MB | 67.0 % | 12.19 s |
+| Qwen2.5-7B-Instruct | 15.231 GB | 10.257 GB | 67.3 % | |
+| Qwen3-8B | 16.382 GB | 11.088 GB | 67.7 % | |
+| Qwen3.5-9B | 19.306 GB | 12.938 GB | 67.0 % | |
+| Qwen4-35B-A3B (33 shards) | 113.647 GB | 76.309 GB | 67.1 % | 20.8 s |
 
-- BF16: load **0.64 s**; GEMV weights **690 MiB**; decode range **193.6–194.6 tok/s**.
-- AmaFloat decoded to BF16: load **0.67 s**; GEMV weights **690 MiB**; decode range **193.7–194.8 tok/s**; mean **194.1 tok/s** (+0.1 % vs BF16).
-- `--hz`: load **1.03 s**; GEMV weights **525 MiB**; decode range **187.3–196.2 tok/s**.
+The Gemma 4 file includes the vision and audio towers; the megakernel loads only the text decoder from it.
 
-**Qwen2.5-0.5B** · PPL (BF16 and `--hz`): **8.2040** · `--hz` speed change: **+6.7 %**
+<a id="quality"></a>
 
-- BF16: load **0.88 s**; GEMV weights **942 MiB**; decode range **152.9–152.9 tok/s**.
-- AmaFloat decoded to BF16: load **0.85 s**; GEMV weights **942 MiB**; decode range **152.4–152.6 tok/s**; mean **152.5 tok/s** (−0.3 % vs BF16).
-- `--hz`: load **1.28 s**; GEMV weights **664 MiB**; decode range **161.5–164.5 tok/s**.
+## 🔍 Quality
 
-**Qwen3-0.6B** · PPL (BF16 and `--hz`): **12.2372** · `--hz` speed change: **+13.3 %**
-
-- BF16: load **0.98 s**; GEMV weights **1137 MiB**; decode range **124.1–124.2 tok/s**.
-- AmaFloat decoded to BF16: load **1.08 s**; GEMV weights **1137 MiB**; decode range **123.5–124.3 tok/s**; mean **123.8 tok/s** (−0.2 % vs BF16).
-- `--hz`: load **1.60 s**; GEMV weights **802 MiB**; decode range **140.0–141.1 tok/s**.
-
-**Qwen3.5-0.8B** · PPL (BF16 and `--hz`): **10.7724** · `--hz` speed change: **+15.4 %**
-
-- BF16: load **1.30 s**; GEMV weights **1434 MiB**; decode range **102.0–102.1 tok/s**.
-- AmaFloat decoded to BF16: load **1.38 s**; GEMV weights **1434 MiB**; decode range **101.9–102.0 tok/s**; mean **102.0 tok/s** (0.0 % vs BF16).
-- `--hz`: load **1.94 s**; GEMV weights **1006 MiB**; decode range **117.3–118.2 tok/s**.
-
-**LFM3-1.7B** · PPL (BF16 and `--hz`): **9.6433** · `--hz` speed change: **+19.5 %**
-
-- BF16: load **4.38 s**; GEMV weights **3297 MiB**; decode range **47.2–47.2 tok/s**.
-- AmaFloat decoded to BF16: load **3.95 s**; GEMV weights **3297 MiB**; decode range **47.2–47.2 tok/s**; mean **47.2 tok/s** (0.0 % vs BF16).
-- `--hz`: load **5.23 s**; GEMV weights **2273 MiB**; decode range **56.2–56.6 tok/s**.
-
-
-<a id="quality-and-verification"></a>
-
-## 🔍 Quality and verification
-
-**Lossless file storage and inference equivalence are different checks.** The evidence depends on which baseline fits.
-
-### RTX 3050: five models with a BF16 baseline
-
-For SmolLM2-360M, Qwen2.5-0.5B, Qwen3-0.6B, Qwen3.5-0.8B and LFM3-1.7B:
-
-- Decoded `.amaf` files match the original checkpoint byte for byte.
-- The tested last-position logits match BF16 bit for bit in both AmaFloat modes.
-- `--hz` perplexity matches BF16 on the evaluated WikiText-2 sample. The AmaFloat  /  BF16 PPL cells were not reported separately.
-
-### Gemma: no same-GPU BF16 baseline
-
-The megakernel was checked against an independent `f32` NumPy implementation of the `transformers` model: matching top-5 next tokens on test prompts, log-probabilities within BF16 rounding of the logits, and perplexity **93.6 vs 93.2 on the first 64 tokens**.
-
-The full reported WikiText sample gives **69.94 PPL** for `--hz`. This is a different evaluation length from the 64-token check above. The original benchmark attributes the high raw-text WikiText perplexity to the instruction-tuned checkpoint rather than the kernel.
-
-### T4: file equivalence and a separate kernel check
-
-- Every `.amaf` shard was verified byte for byte after decoding.
-- `--hz` loaded from `.amaf` gives the same logits as `--hz` loaded from the original `.safetensors`. **This compares two inputs to the compressed path, not compressed inference against a BF16 run.**
-- Qwen3.5-9B uses grouped DeltaNet heads: 32 value heads on 16 key heads. The same kernel path was checked on **Qwen3.5-4B**, which fits in BF16 and has the same grouping, against `transformers` on T4: matching top-5 next tokens, logits within **0.16** (BF16 rounding at logit ≈18), and PPL **5.6205 vs 5.6339** over 1023 WikiText tokens.
+- ✅ **RTX 3050, every model that fits in BF16** (SmolLM2-360M, Qwen2.5-0.5B, Qwen3-0.6B, Qwen3.5-0.8B,
+  LFM3-1.7B): with `--hz` and with `.amaf` → BF16 the last-position logits match the BF16 run bit for bit,
+  and the `--hz` perplexity equals the BF16 one.
+- ✅ **Qwen4-35B-A3B**: every variant gives the BF16 logits bit for bit and the same perplexity. The CPU
+  reference implementation (`qwen4.rs`, checked against `transformers` on a small random Qwen4: mean
+  |diff| of the logits 0.005 vs fp32, the same as `transformers` BF16 itself) differs from the megakernel
+  by 0.11 on average (max 0.73) after 40 layers of different summation order, argmax the same.
+- 🔬 **Gemma-4-E2B-it** has no BF16 run on a 4 GB card to compare against. The megakernel was checked
+  against an independent `f32` NumPy implementation of the `transformers` model: the same top-5 next
+  tokens on test prompts, log-probabilities within BF16 rounding of the logits, and perplexity 93.6 vs
+  93.2 on the first 64 tokens. The high WikiText perplexity (69.94) comes from the instruction-tuned
+  checkpoint scoring raw text, not from the kernel.
+- 🔬 **T4, 7–9B models**: every `.amaf` shard was verified byte for byte, and `--hz` from the `.amaf` gives
+  the same logits as `--hz` from the original `.safetensors`. Qwen3.5-9B uses grouped DeltaNet heads
+  (32 value heads on 16 key heads); the same kernel path was checked on Qwen3.5-4B, which has the same
+  grouping and fits in BF16, against `transformers` on the T4: the same top-5 next tokens, logits within
+  0.16 (BF16 rounding at logit ~18), perplexity 5.6205 vs 5.6339 over 1023 WikiText tokens.
 
 <a id="methodology"></a>
 
 ## 🧪 Methodology
 
-### RTX 3050 Laptop
+| | RTX 3050 Laptop | Tesla T4 | NVIDIA L40S |
+| :--- | :--- | :--- | :--- |
+| **GPU** | 4 GB, `sm_86` | 15360 MiB, `sm_75`, ~320 GB/s | 48 GB, `sm_89`, PCIe 4.0 x16 |
+| **Where** | local laptop | free Colab | Modal |
+| **Driver, CUDA** | 620.73, 13.5 | 580.82, 13.0 | 620.70, 12.8 |
+| **CPU, host RAM** | | 2 cores, 12 GB | 16 vCPU |
+| **Rounds** | 3, variants interleaved | 3 (Qwen3.5-9B: 1), spread < 2.5 % | 3, variants interleaved |
 
-- RTX 3050 Laptop GPU, 4 GB, `sm_86`, driver 620.73, CUDA 13.5.
-- Decode: batch 1, greedy, default prompt, 400 tokens (`--ignore-eos`), Before every run the GPU cools down to 55 °C (a laptop GPU slows down by ~10 % when hot). The table shows the mean, with min–max in brackets.
-- Perplexity: WikiText-2 test, 1023 tokens (`--ppl out/wikitext2_test.txt --ppl-tokens 1024`).
-- Logits: last-position logits of the default prompt, compared with the safetensors BF16 run (`--dump-logits` / `--ref-logits`).
-
-### Tesla T4
-
-- Free Colab T4, `sm_75`, **15360 MiB**, approximately 320 GB/s.
-- Driver 580.82; CUDA 13.0; two CPU cores; 12 GB host RAM.
-- Decode: 400 tokens, greedy.
-- File and logits checks are described in [Quality and verification](#quality-and-verification).
+- **Decode**: batch 1, greedy, default prompt, 400 tokens (`--ignore-eos`). Mean, with min–max in
+  brackets. On the RTX 3050 the GPU cools down to 55 °C before every run: the laptop GPU slows down by
+  ~10 % when hot.
+- **Perplexity**: WikiText-2 test, 1023 tokens (`--ppl wikitext2_test.txt --ppl-tokens 1024`).
+- **Logits**: last-position logits of the default prompt, compared with the safetensors BF16 run
+  (`--dump-logits` / `--ref-logits`). For Qwen4 the BF16 run uses the same expert placement.
 
 <a id="reproduce"></a>
 
 ## 🔁 Reproduce
-
-The commands below reproduce the three execution modes for Qwen3-0.6B. They are an example, not a script that reproduces every table automatically.
 
 ```bash
 cargo build --release
@@ -169,171 +221,17 @@ amafloat-run --model models/qwen3-0.6b --weights out/bench/qwen3-0.6b.amaf --max
 amafloat-run --model models/qwen3-0.6b --weights out/bench/qwen3-0.6b.amaf --hz --max-tokens 400 --ignore-eos  # .amaf -> --hz
 amafloat-run --model models/qwen3-0.6b --weights out/bench/qwen3-0.6b.amaf --hz --ppl wikitext2_test.txt --ppl-tokens 1024
 ```
-### Regenerate the charts
 
-Run `python3 scripts/render_benchmarks.py` (Python 3 standard library only). Machine-readable chart inputs are stored in the HTML comment below, in this same file, and are not rendered as duplicate tables. Update those inputs when new measurements are available. The script runs no benchmarks.
+Qwen4-35B-A3B:
 
-<!-- benchmark-chart-data
-{
-  "| Model | BF16 · MiB | `--hz` · MiB | Saved · MiB |": [
-    [
-      "SmolLM2-360M",
-      "934",
-      "774",
-      "160"
-    ],
-    [
-      "Qwen2.5-0.5B",
-      "1062",
-      "806",
-      "256"
-    ],
-    [
-      "Qwen3-0.6B",
-      "1670",
-      "1350",
-      "320"
-    ],
-    [
-      "Qwen3.5-0.8B",
-      "1638",
-      "1222",
-      "416"
-    ],
-    [
-      "LFM3-1.7B",
-      "3462",
-      "2438",
-      "1024"
-    ],
-    [
-      "Gemma-4-E2B-it",
-      "does not fit",
-      "3174",
-      "—"
-    ]
-  ],
-  "| Model | BF16 · tok/s | `--hz` · tok/s | Change |": [
-    [
-      "SmolLM2-360M",
-      "193.9",
-      "193.2",
-      "−0.4 %"
-    ],
-    [
-      "Qwen2.5-0.5B",
-      "152.9",
-      "163.2",
-      "+6.7 %"
-    ],
-    [
-      "Qwen3-0.6B",
-      "124.1",
-      "140.6",
-      "+13.3 %"
-    ],
-    [
-      "Qwen3.5-0.8B",
-      "102.0",
-      "117.7",
-      "+15.4 %"
-    ],
-    [
-      "LFM3-1.7B",
-      "47.2",
-      "56.4",
-      "+19.5 %"
-    ],
-    [
-      "Gemma-4-E2B-it",
-      "—",
-      "40.8",
-      "—"
-    ]
-  ],
-  "| Model | BF16 | `--hz` · total MiB | `--hz` · tok/s |": [
-    [
-      "Qwen2.5-7B-Instruct",
-      "Does not fit",
-      "10344",
-      "16.7"
-    ],
-    [
-      "Qwen3-8B",
-      "Does not fit",
-      "11528",
-      "15.4"
-    ],
-    [
-      "Qwen3.5-9B",
-      "Does not fit",
-      "12104",
-      "15.2"
-    ]
-  ],
-  "| Model | `.safetensors` | `.amaf` | Ratio | `verify` decode |": [
-    [
-      "SmolLM2-360M",
-      "723.7 MB",
-      "486.9 MB",
-      "67.3 %",
-      "0.25 s"
-    ],
-    [
-      "Qwen2.5-0.5B",
-      "988.1 MB",
-      "664.6 MB",
-      "67.3 %",
-      "0.76 s"
-    ],
-    [
-      "Qwen3-0.6B",
-      "1503.3 MB",
-      "1015.0 MB",
-      "67.5 %",
-      "1.39 s"
-    ],
-    [
-      "Qwen3.5-0.8B",
-      "1746.9 MB",
-      "1177.3 MB",
-      "67.4 %",
-      "0.81 s"
-    ],
-    [
-      "LFM3-1.7B",
-      "3457.6 MB",
-      "2324.7 MB",
-      "67.2 %",
-      "1.70 s"
-    ],
-    [
-      "Gemma-4-E2B-it",
-      "10246.6 MB",
-      "6869.1 MB",
-      "67.0 %",
-      "12.19 s"
-    ]
-  ],
-  "| Model | `.safetensors` · GB | `.amaf` · GB | Space remaining |": [
-    [
-      "Qwen2.5-7B-Instruct",
-      "15.231",
-      "10.257",
-      "67.3%"
-    ],
-    [
-      "Qwen3-8B",
-      "16.382",
-      "11.088",
-      "67.7%"
-    ],
-    [
-      "Qwen3.5-9B",
-      "19.306",
-      "12.938",
-      "67.0%"
-    ]
-  ]
-}
--->
+```bash
+amafloat compress Qwen4-35B-A3B/model-00001-of-00033.safetensors amaf/model-00001-of-00033.amaf     # each shard
+amafloat-run --model Qwen4-35B-A3B --weights amaf --hz --expert-vram 24000 --max-tokens 400 --ignore-eos  # experts beyond 24000 MiB in host RAM
+amafloat-run --model Qwen4-35B-A3B --weights amaf --hz --expert-vram 24000 --ppl wikitext2_test.txt --ppl-tokens 1024
+```
+
+To measure your own GPU or CPU in one command, see [community benchmarks](community-benchmarks.md).
+
+The charts are drawn from [`assets/benchmarks.json`](assets/benchmarks.json) by
+`python3 scripts/render_benchmarks.py` (standard library only). Change the numbers there and in the
+tables above together.

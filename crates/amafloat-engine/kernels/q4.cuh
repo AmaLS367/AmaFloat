@@ -1,0 +1,584 @@
+// Qwen4 MoE ops of the megakernel (-DQ4 builds), included by mega.cu.
+//
+// The residual is `ns` bf16 streams of H (hyper-connections). Every block's input is mixed
+// from the normed streams (IN_HCMIX staging) and its output is injected back into every
+// stream with a per-stream weight (OP_HCNORM, which also norms the streams for the next
+// mix). MoE: OP_MOE_UP routes (softmax, top-k) and runs the selected experts' gate/up
+// GEMVs, OP_MOE_DOWN their down GEMVs plus the shared expert's; OP_HCNORM sums them.
+// Attention layers are QSA: OP_QSA writes K/V and scores compressed key groups with the
+// indexer, OP_QSA_SEL picks the top groups, OP_QSA_ATTN attends over them (+ the tail).
+// Rounding follows transformers' modeling_qwen4_moe.py (eager attention).
+
+// Zero-centred RMSNorm (weights 1 + w, f32) of a head of n <= NT values (thread t < n holds
+// x, others 0) then rotate-half RoPE on the first rd dims at pos; bf16 rounding as
+// transformers. Returns the value of thread t (0 for t >= n).
+__device__ float q4_norm_rope(float x, const float* w1, float eps, int n, int rd, const float* inv_freq, int pos, float* buf,
+                              float* red) {
+    const int t = threadIdx.x;
+    const float inv = rsqrtf(block_sum(x * x, red) / (float)n + eps);
+    float v = t < n ? bfr(x * inv * w1[t]) : 0.0f;
+    buf[t] = v;
+    __syncthreads();
+    if (t < rd) {
+        const int half = rd / 2, f = t % half;
+        const float ang = (float)pos * inv_freq[f];
+        const float c = bfr(cosf(ang)), s = bfr(sinf(ang));
+        const float other = t < half ? -buf[t + half] : buf[t - half];
+        v = bfr(bfr(v * c) + bfr(other * s));
+    }
+    __syncthreads();
+    return v;
+}
+
+// ---------------------------------------------------------------------------
+// Inject a block output into the streams and norm them (one block per stream).
+// i0 = H, i1 = ns; p1 = streams hs [ns][H] (in/out), p2 = norm weight 1 + w [ns * H];
+// y = normed streams out; f0 = eps; f1 = 1 / ns.
+// i2 = mode: 0 = seed every stream with the embedding row of token *p0 (x = table / HMat);
+// 1 = hs += bf16(x * inj); 2 = the MoE output: x = [k + 1][H] expert outputs (the last the
+// shared expert's), p3 = route (int sel[16], f32 weight[16], ascending experts), i3 = k,
+// p4 = shared-expert gate logit (bf16). inj = bf16(2 sigmoid(bf16(r * f1))), r = p5[s].
+// ---------------------------------------------------------------------------
+__device__ void hcnorm_op(const Op& op, float* sm, float* red) {
+    const int H = op.i0, ns = op.i1, mode = op.i2, t = threadIdx.x;
+    bf16* hs = (bf16*)op.p[1];
+    const float* w1 = (const float*)op.p[2];
+    for (int s = blockIdx.x; s < ns; s += gridDim.x) {
+        float inj = 0.0f;
+        if (mode != 0) inj = bfr(2.0f * bfr(sigm(bfr(ldf((const bf16*)op.p[5] + s) * op.f1))));
+        float* hb = sm;  // H
+        const bf16* erow = nullptr;
+        if (mode == 0) {
+            const unsigned tok = __ldcg((const unsigned*)op.p[0]);
+#ifdef HZ
+            bf16* ebuf = (bf16*)(sm + H);
+            hz_row((const HMat*)op.x, H, tok, ebuf);
+            __syncthreads();
+            erow = ebuf;
+#else
+            erow = (const bf16*)op.x + (size_t)tok * H;
+#endif
+        }
+        float ss = 0.0f;
+        for (int i = t; i < H; i += NT) {
+            float h;
+            if (mode == 0) {
+                h = bf2f(erow[i]);
+            } else {
+                float y;
+                if (mode == 1) {
+                    y = ldf((const bf16*)op.x + i);
+                } else {
+                    const bf16* yb = (const bf16*)op.x;
+                    const float* rw = (const float*)op.p[3] + 16;
+                    float acc = 0.0f;
+                    for (int j = 0; j < op.i3; j++) acc = bfr(acc + bfr(ldf(yb + (size_t)j * H + i) * __ldcg(rw + j)));
+                    const float sg = bfr(sigm(ldf((const bf16*)op.p[4])));
+                    y = bfr(acc + bfr(sg * ldf(yb + (size_t)op.i3 * H + i)));
+                }
+                h = bfr(ldf(hs + (size_t)s * H + i) + bfr(y * inj));
+            }
+            hb[i] = h;
+            ss += h * h;
+            hs[(size_t)s * H + i] = f2bf(h);
+        }
+        const float inv = rsqrtf(block_sum(ss, red) / (float)H + op.f0);
+        for (int i = t; i < H; i += NT) ((bf16*)op.y)[(size_t)s * H + i] = f2bf(hb[i] * inv * w1[s * H + i]);
+        __syncthreads();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PLE (one block per stream): x = [key (ns x H) | value (H)] projections of the token's
+// n-gram embedding; p0 = query-normed streams; p1 = hs (in/out); p2 / p3 = norm_key /
+// norm_conv weights 1 + w; p4 = conv weight f32 [ns H][4]; p5 = conv ring f32 [ns H][9]
+// (the normed gated values of the last 9 tokens, slot = pos % 9); p6 = pos; s0 = the next
+// hyper-connection's norm weight, y = its normed streams; i0 = H, i1 = ns; f0 = eps.
+// gate_s = signed sqrt(bf16(sum(norm(key_s) * q_s)) / sqrt(H)); g = sigmoid(gate_s) * value;
+// hs_s += g + silu(conv(norm(g), dilation 3)); then y = norm(hs).
+// ---------------------------------------------------------------------------
+__device__ void ple4_op(const Op& op, float* sm, float* red) {
+    const int H = op.i0, ns = op.i1, t = threadIdx.x;
+    const bf16* kv = (const bf16*)op.x;
+    const bf16* xq = (const bf16*)op.p[0];
+    bf16* hs = (bf16*)op.p[1];
+    const float *nk = (const float*)op.p[2], *nc = (const float*)op.p[3], *cw = (const float*)op.p[4];
+    float* ring = (float*)op.p[5];
+    const int pos = __ldcg((const int*)op.p[6]);
+    float* gv = sm;      // H
+    float* hb = sm + H;  // H
+    for (int s = blockIdx.x; s < ns; s += gridDim.x) {
+        const size_t o = (size_t)s * H;
+        float ss = 0.0f;
+        for (int i = t; i < H; i += NT) { const float k = ldf(kv + o + i); ss += k * k; }
+        float inv = rsqrtf(block_sum(ss, red) / (float)H + op.f0);
+        float dot = 0.0f;
+        for (int i = t; i < H; i += NT) dot += bfr(bfr(ldf(kv + o + i) * inv * nk[o + i]) * ldf(xq + o + i));
+        float g = bfr(bfr(block_sum(dot, red)) / sqrtf((float)H));
+        const float r = bfr(sqrtf(bfr(fmaxf(fabsf(g), bfr(1e-6f)))));
+        g = g > 0.0f ? r : g < 0.0f ? -r : 0.0f;
+        const float sg = bfr(sigm(g));
+        ss = 0.0f;
+        for (int i = t; i < H; i += NT) {
+            const float v = bfr(sg * ldf(kv + (size_t)ns * H + i));
+            gv[i] = v;
+            ss += v * v;
+        }
+        inv = rsqrtf(block_sum(ss, red) / (float)H + op.f0);
+        ss = 0.0f;
+        for (int i = t; i < H; i += NT) {
+            const size_t ch = o + i;
+            const float n = bfr(gv[i] * inv * nc[ch]);
+            float* rg = ring + ch * 9;
+            // taps t-9, t-6, t-3, t (slot pos % 9 holds t-9 until overwritten)
+            float acc = cw[ch * 4] * __ldcg(rg + pos % 9);
+            acc += cw[ch * 4 + 1] * __ldcg(rg + (pos + 3) % 9);
+            acc += cw[ch * 4 + 2] * __ldcg(rg + (pos + 6) % 9);
+            acc += cw[ch * 4 + 3] * n;
+            rg[pos % 9] = n;
+            const float out = bfr(gv[i] + bfr(silu(bfr(acc))));
+            const float h = bfr(ldf(hs + ch) + out);
+            hs[ch] = f2bf(h);
+            hb[i] = h;
+            ss += h * h;
+        }
+        inv = rsqrtf(block_sum(ss, red) / (float)H + op.f0);
+        const float* w1 = (const float*)op.s[0];
+        for (int i = t; i < H; i += NT) ((bf16*)op.y)[o + i] = f2bf(hb[i] * inv * w1[o + i]);
+        __syncthreads();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MoE GEMVs over runtime-selected matrices. A matrix is BF16 rows (base + e * stride) or,
+// in the HZ builds, an HMat of an array. Work items = (matrix, row group | slice).
+// ---------------------------------------------------------------------------
+// Rows g * HR .. + HR of a BF16 matrix: chunk c of a row on lane c % 32, summed in the
+// order of gemv_hz (K % 256 == 0).
+template <class F>
+__device__ __forceinline__ void bf_group(const bf16* W, int K, int g, const float* xs, F store) {
+    const int lane = threadIdx.x & 31, kc = K >> 3;
+    const uint4* wp = reinterpret_cast<const uint4*>(W + (size_t)g * HR * K);
+    float acc[HR];
+#pragma unroll
+    for (int r = 0; r < HR; r++) acc[r] = 0.0f;
+    for (int c = lane; c < kc; c += 32) {
+        uint4 w[HR];
+#pragma unroll
+        for (int r = 0; r < HR; r++) w[r] = __ldg(wp + (size_t)r * kc + c);
+        float4 xv[2];
+        load_x8<false>(xs, c, xv[0], xv[1]);
+        const float* xp = reinterpret_cast<const float*>(xv);
+#pragma unroll
+        for (int r = 0; r < HR; r++) acc[r] += dot8(w[r], xp);
+    }
+#pragma unroll
+    for (int r = 0; r < HR; r++) store(g * HR + r, warp_sum(acc[r]));
+}
+
+#ifdef HZ
+// Rows of slice s of a Huffman-coded matrix (K % 256 == 0, whole row groups); lut = this
+// warp's shared copy of the matrix's LUT.
+template <class F>
+__device__ __forceinline__ void hz_slice(const HMat* mp, int K, int s, const float* xs, const unsigned short* lut, F store) {
+    const int lane = threadIdx.x & 31, nu = K >> 8;
+    const unsigned* stream = (const unsigned*)__ldg((const unsigned long long*)&mp->stream);
+    const unsigned* off = (const unsigned*)__ldg((const unsigned long long*)&mp->off);
+    const unsigned char* lo = (const unsigned char*)__ldg((const unsigned long long*)&mp->lo);
+    const int G = __ldg(&mp->N) / HR, S = __ldg(&mp->S);
+    const int g0 = hz_g0(s, G, S), total = (hz_g0(s + 1, G, S) - g0) * nu;
+    const unsigned* sb = stream + __ldg(off + s) + lane;
+    HzStream st[HR];
+#pragma unroll
+    for (int r = 0; r < HR; r++) hz_init(st[r], sb + r * 32);
+    int u = 0, pu = 0;
+    const unsigned char* pb = lo + (size_t)g0 * HR * K + lane * 8;
+    uint2 lb[HR];
+#pragma unroll
+    for (int r = 0; r < HR; r++) lb[r] = __ldg(reinterpret_cast<const uint2*>(pb + (unsigned)r * K));
+    if (++pu == nu) { pu = 0; pb += (size_t)HR * K; }
+    float acc[HR];
+#pragma unroll
+    for (int r = 0; r < HR; r++) acc[r] = 0.0f;
+    int row = g0 * HR;
+    for (int it = 0; it < total; it++) {
+        uint2 cl[HR];
+#pragma unroll
+        for (int r = 0; r < HR; r++) {
+            cl[r] = lb[r];
+            if (it + 1 < total) lb[r] = __ldg(reinterpret_cast<const uint2*>(pb + ((unsigned)r * K + (unsigned)pu * 256u)));
+        }
+        if (++pu == nu) { pu = 0; pb += (size_t)HR * K; }
+        float4 xa, xb;
+        load_x8<false>(xs, lane + 32 * u, xa, xb);
+        unsigned lw[HR];
+        float f[HR];
+#pragma unroll
+        for (int r = 0; r < HR; r++) lw[r] = cl[r].x;
+        hz_half<true>(st, sb, lut, lw, xa, f);
+#pragma unroll
+        for (int r = 0; r < HR; r++) lw[r] = cl[r].y;
+        hz_half<false>(st, sb, lut, lw, xb, f);
+#pragma unroll
+        for (int r = 0; r < HR; r++) acc[r] += f[r];
+        if (++u == nu) {
+            u = 0;
+#pragma unroll
+            for (int r = 0; r < HR; r++) {
+                store(row + r, warp_sum(acc[r]));
+                acc[r] = 0.0f;
+            }
+            row += HR;
+        }
+    }
+}
+#endif
+
+// All rows of nm matrices: matrix j = mat(j) (bf16* or HMat*), its input xs + j * xstride,
+// its N rows into y + j * N (bf16). units = row groups (BF16) or slices (HZ, the same for
+// every matrix of the op: i4). lutw: per-warp LUT copies (HZ).
+template <class M>
+__device__ void multi_gemv(const Op& op, int nm, int N, int K, const float* xs, int xstride, M mat, unsigned short* lutw) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = gridDim.x * WPB;
+    bf16* y = (bf16*)op.y;
+#ifdef HZ
+    const int U = op.i4;
+    unsigned short* lut = lutw + w * 256;
+    const void* cur = nullptr;
+#else
+    const int U = N / HR;
+#endif
+    for (int item = blockIdx.x * WPB + w; item < nm * U; item += nw) {
+        const int j = item / U, unit = item % U;
+        bf16* yj = y + (size_t)j * N;
+        auto store = [&](int row, float a) { if (lane == 0) yj[row] = f2bf(a); };
+#ifdef HZ
+        const HMat* mp = (const HMat*)mat(j);
+        if (mp != cur) {
+            __syncwarp();
+            const unsigned* src = (const unsigned*)__ldg((const unsigned long long*)&mp->lut);
+#pragma unroll
+            for (int q = 0; q < 4; q++) ((unsigned*)lut)[lane + 32 * q] = __ldg(src + lane + 32 * q);
+            __syncwarp();
+            cur = mp;
+        }
+        hz_slice(mp, K, unit, xs + (size_t)j * xstride, lut, store);
+#else
+        bf_group((const bf16*)mat(j), K, unit, xs + (size_t)j * xstride, store);
+#endif
+    }
+}
+
+// Softmax over E router logits (bf16), top k (ties: lower index), weights renormalised
+// (i3) and rounded to bf16; sel / wt in ascending expert order. Warp 0 computes, the
+// block gets it after __syncthreads.
+__device__ void q4_route(const bf16* lg, int E, int k, bool norm, int* sel, float* wt, float* pr) {
+    if (threadIdx.x < 32) {
+        const int lane = threadIdx.x;
+        float m = -INFINITY;
+        for (int e = lane; e < E; e += 32) { pr[e] = ldf(lg + e); m = fmaxf(m, pr[e]); }
+        m = warp_max(m);
+        float sum = 0.0f;
+        for (int e = lane; e < E; e += 32) { pr[e] = expf(pr[e] - m); sum += pr[e]; }
+        sum = warp_sum(sum);
+        for (int e = lane; e < E; e += 32) pr[e] /= sum;
+        __syncwarp();
+        __shared__ float tv[16];
+        __shared__ int ti[16];
+        for (int q = 0; q < k; q++) {
+            float bv = -1.0f;
+            int bi = 0x7fffffff;
+            for (int e = lane; e < E; e += 32)
+                if (pr[e] > bv) { bv = pr[e]; bi = e; }  // lanes scan ascending: first max kept
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == 0) { tv[q] = bv; ti[q] = bi; pr[bi] = -2.0f; }
+            __syncwarp();
+        }
+        if (lane == 0) {
+            float ts = 0.0f;
+            for (int q = 0; q < k; q++) ts += tv[q];
+            for (int q = 0; q < k; q++) tv[q] = bfr(norm ? tv[q] / ts : tv[q]);
+            for (int a = 1; a < k; a++)  // insertion sort by expert id
+                for (int b = a; b > 0 && ti[b - 1] > ti[b]; b--) {
+                    const int i = ti[b]; ti[b] = ti[b - 1]; ti[b - 1] = i;
+                    const float v = tv[b]; tv[b] = tv[b - 1]; tv[b - 1] = v;
+                }
+            for (int q = 0; q < k; q++) { sel[q] = ti[q]; wt[q] = tv[q]; }
+        }
+    }
+    __syncthreads();
+}
+
+// MoE up: route from p0 (router logits, i0 = E), i1 = k experts, i3 = renormalise; block 0
+// stores the route to p1 (int sel[16], f32 weight[16]). The k experts' gate_up GEMVs (N =
+// 2 I rows, K = H) on x (bf16 H) into y [k][2I]. W = bf16 [E][N][K] or HMat [E].
+__device__ void moe_up_op(const Op& op, float* sm, float* red) {
+    __shared__ int sel[16];
+    __shared__ float wt[16];
+    __shared__ float pr[1024];
+    const int E = op.i0, k = op.i1, N = op.N, K = op.K, t = threadIdx.x;
+    q4_route((const bf16*)op.p[0], E, k, op.i3, sel, wt, pr);
+    if (blockIdx.x == 0 && t < k) { ((int*)op.p[1])[t] = sel[t]; ((float*)op.p[1])[16 + t] = wt[t]; }
+    float* xs = sm;
+    for (int i = t; i < K; i += NT) xs[i] = ldf((const bf16*)op.x + i);
+    __syncthreads();
+#ifdef HZ
+    multi_gemv(op, k, N, K, xs, 0, [&](int j) { return (const void*)((const HMat*)op.W + sel[j]); }, (unsigned short*)(sm + K));
+#else
+    multi_gemv(op, k, N, K, xs, 0, [&](int j) { return (const void*)(op.W + (size_t)sel[j] * N * K); }, nullptr);
+#endif
+}
+
+// MoE down: x = [k][2I] gate/up outputs, p0 = shared expert's gate/up [2I] (bf16), p1 =
+// route; inputs act = bf16(bf16(silu(g)) * u); the k experts' down GEMVs (N = H rows, K = I)
+// then the shared expert's (s0: bf16 matrix or HMat*) into y [k + 1][H].
+__device__ void moe_down_op(const Op& op, float* sm, float* red) {
+    __shared__ int sel[16];
+    const int k = op.i1, N = op.N, K = op.K, t = threadIdx.x;
+    if (t < k) sel[t] = __ldcg((const int*)op.p[1] + t);
+    float* xs = sm;
+    for (int i = t; i < (k + 1) * K; i += NT) {
+        const int j = i / K, c = i % K;
+        const bf16* gu = j < k ? (const bf16*)op.x + (size_t)j * 2 * K : (const bf16*)op.p[0];
+        xs[i] = bfr(bfr(silu(ldf(gu + c))) * ldf(gu + K + c));
+    }
+    __syncthreads();
+#ifdef HZ
+    multi_gemv(op, k + 1, N, K, xs, K, [&](int j) { return j < k ? (const void*)((const HMat*)op.W + sel[j]) : (const void*)op.s[0]; },
+               (unsigned short*)(sm + (k + 1) * K));
+#else
+    multi_gemv(op, k + 1, N, K, xs, K, [&](int j) { return j < k ? (const void*)(op.W + (size_t)sel[j] * N * K) : (const void*)op.s[0]; },
+               nullptr);
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// QSA. proj = [q | gate per head (nh x 2 hd) | k (nkv x hd) | v (nkv x hd) | iq (ni x di) | ik (di)].
+// Caches: kc / vc bf16 [nkv][maxt][hd]; icomp bf16 [maxt / R][di] compressed indexer keys;
+// itail bf16 [R][di] raw indexer keys of the open group; iscore f32 [maxt / R]; isel int
+// [B] selected groups (ascending). R = compress ratio, B = budget / R groups; only
+// complete groups are candidates; with at most B of them all are taken.
+// ---------------------------------------------------------------------------
+struct QsaArgs {
+    int nh, nkv, hd, ni, di, R, B, maxt, rd;
+};
+__device__ __forceinline__ QsaArgs qsa_args(const Op& op) {
+    // i0 = nh, i1 = nkv, i2 = hd, i3 = ni, i4 = di, N = maxt, K = R, sp_pad = B, sp = rd
+    return QsaArgs{op.i0, op.i1, op.i2, op.i3, op.i4, op.K, op.sp_pad, op.N, op.sp};
+}
+
+// The indexer queries (normed, roped) of the current token into iqs [ni][di].
+__device__ void qsa_iq(const Op& op, const QsaArgs& a, int pos, float* iqs, float* buf, float* red) {
+    const bf16* iq = (const bf16*)op.x + (size_t)a.nh * 2 * a.hd + 2 * a.nkv * a.hd;
+    for (int h = 0; h < a.ni; h++) {
+        const float x = threadIdx.x < a.di ? ldf(iq + h * a.di + threadIdx.x) : 0.0f;
+        const float v = q4_norm_rope(x, (const float*)op.s[0], op.f0, a.di, a.rd, (const float*)op.p[1], pos, buf, red);
+        if (threadIdx.x < a.di) iqs[h * a.di + threadIdx.x] = v;
+    }
+    __syncthreads();
+}
+
+// Score of group g: sum over heads of relu(iq_h . key_g) / sqrt(di); one warp.
+__device__ __forceinline__ float qsa_score(const QsaArgs& a, const bf16* key, const float* iqs) {
+    const int lane = threadIdx.x & 31;
+    float tot = 0.0f;
+    for (int h = 0; h < a.ni; h++) {
+        float d = 0.0f;
+        for (int c = lane; c < a.di; c += 32) d += iqs[h * a.di + c] * ldf(key + c);
+        tot += fmaxf(warp_sum(d), 0.0f);
+    }
+    return tot / sqrtf((float)a.di);
+}
+
+// p0 = k_norm 1 + w, p1 = inv_freq (rd / 2), p2 = pos, p3 = kc, p4 = vc, p5 = icomp,
+// p6 = itail, s0 / s1 = indexer q / k norm 1 + w, s2 = iscore; f0 = eps.
+__device__ void qsa_op(const Op& op, float* sm, float* red) {
+    const QsaArgs a = qsa_args(op);
+    const int t = threadIdx.x, pos = __ldcg((const int*)op.p[2]);
+    const bf16* proj = (const bf16*)op.x;
+    const bf16* kp = proj + (size_t)a.nh * 2 * a.hd;
+    float* buf = sm;
+    float* iqs = sm + NT;
+    const int nc = (pos + 1) / a.R;
+    const bool done_group = (pos + 1) % a.R == 0;
+    const bool score = nc > a.B;
+    bf16* icomp = (bf16*)op.p[5];
+    float* iscore = (float*)op.s[2];
+    for (int b = blockIdx.x; b <= a.nkv; b += gridDim.x) {
+        if (b < a.nkv) {
+            // k norm + rope, v: into the caches at pos
+            const float kx = t < a.hd ? ldf(kp + b * a.hd + t) : 0.0f;
+            const float kr = q4_norm_rope(kx, (const float*)op.p[0], op.f0, a.hd, a.rd, (const float*)op.p[1], pos, buf, red);
+            if (t < a.hd) {
+                const size_t o = ((size_t)b * a.maxt + pos) * a.hd + t;
+                ((bf16*)op.p[3])[o] = f2bf(kr);
+                ((bf16*)op.p[4])[o] = kp[(size_t)a.nkv * a.hd + b * a.hd + t];
+            }
+            continue;
+        }
+        // indexer: push the raw key; on a complete group compress it (mean, norm, rope at
+        // the group's first position) and score it.
+        const bf16* ik = kp + 2 * (size_t)a.nkv * a.hd + (size_t)a.ni * a.di;
+        bf16* tail = (bf16*)op.p[6];
+        if (t < a.di) tail[(pos % a.R) * a.di + t] = ik[t];
+        __syncthreads();
+        if (!done_group) continue;
+        float m = 0.0f;
+        if (t < a.di)
+            for (int j = 0; j < a.R; j++) m += ldf(tail + j * a.di + t);
+        m = t < a.di ? bfr(m / (float)a.R) : 0.0f;
+        const int g = nc - 1;
+        const float kv = q4_norm_rope(m, (const float*)op.s[1], op.f0, a.di, a.rd, (const float*)op.p[1], g * a.R, buf, red);
+        if (t < a.di) icomp[(size_t)g * a.di + t] = f2bf(kv);
+        __syncthreads();
+        if (score) {
+            qsa_iq(op, a, pos, iqs, buf, red);
+            if (t < 32) {
+                const float sc = qsa_score(a, icomp + (size_t)g * a.di, iqs);
+                if (t == 0) iscore[g] = sc;
+            }
+        }
+    }
+    if (!score) return;
+    // Scores of the groups complete before this token: every block, one warp per group.
+    const int nold = done_group ? nc - 1 : nc;
+    __syncthreads();
+    qsa_iq(op, a, pos, iqs, buf, red);
+    const int w = t >> 5, nw = gridDim.x * WPB;
+    for (int g = blockIdx.x * WPB + w; g < nold; g += nw) {
+        const float sc = qsa_score(a, icomp + (size_t)g * a.di, iqs);
+        if ((t & 31) == 0) iscore[g] = sc;
+    }
+}
+
+// Top B of the nc group scores (ties: lower index), as an ascending list into p5; block 0.
+// Radix select on order-preserving keys, then an ordered compaction.
+__device__ __forceinline__ unsigned qsa_key(float f) {
+    const unsigned u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : u | 0x80000000u;
+}
+
+__device__ void qsa_sel_op(const Op& op, float* sm, float* red) {
+    const QsaArgs a = qsa_args(op);
+    const int t = threadIdx.x, pos = __ldcg((const int*)op.p[2]), nc = (pos + 1) / a.R;
+    if (blockIdx.x != 0 || nc <= a.B) return;
+    const float* sc = (const float*)op.s[2];
+    int* sel = (int*)op.p[5];
+    unsigned* hist = (unsigned*)sm;  // 256
+    __shared__ unsigned s_prefix, s_need;
+    unsigned prefix = 0, need = a.B;  // keys > prefix-range already counted: need more from the range
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[t] = 0;
+        __syncthreads();
+        const unsigned mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+        for (int g = t; g < nc; g += NT) {
+            const unsigned k = qsa_key(__ldcg(sc + g));
+            if ((k & mask) == (prefix & mask)) atomicAdd(hist + ((k >> shift) & 255), 1u);
+        }
+        __syncthreads();
+        if (t == 0) {
+            unsigned cum = 0;
+            int d = 255;
+            for (; d > 0; d--) {
+                if (cum + hist[d] >= need) break;
+                cum += hist[d];
+            }
+            s_prefix = prefix | ((unsigned)d << shift);
+            s_need = need - cum;
+        }
+        __syncthreads();
+        prefix = s_prefix;
+        need = s_need;
+        __syncthreads();
+    }
+    // prefix = threshold key T; take keys > T and the first `need` keys == T, in index order.
+    const unsigned T = prefix;
+    unsigned* wsum = (unsigned*)sm + 256;  // per-warp counts
+    __shared__ unsigned s_base, s_eq;
+    if (t == 0) { s_base = 0; s_eq = 0; }
+    __syncthreads();
+    const int lane = t & 31, w = t >> 5;
+    for (int g0 = 0; g0 < nc; g0 += NT) {
+        const int g = g0 + t;
+        const unsigned k = g < nc ? qsa_key(__ldcg(sc + g)) : 0u;
+        const bool gt = g < nc && k > T, eq = g < nc && k == T;
+        // rank of this eq among the eqs of the chunk, in index order
+        const unsigned eb = __ballot_sync(0xffffffffu, eq);
+        if (lane == 0) wsum[w] = __popc(eb);
+        __syncthreads();
+        unsigned eq_before = s_eq;
+        for (int q = 0; q < w; q++) eq_before += wsum[q];
+        eq_before += __popc(eb & ((1u << lane) - 1));
+        const bool take = gt || (eq && eq_before < need);
+        __syncthreads();
+        const unsigned tb = __ballot_sync(0xffffffffu, take);
+        if (lane == 0) wsum[8 + w] = __popc(tb);
+        if (lane == 0) wsum[16 + w] = __popc(eb);
+        __syncthreads();
+        unsigned base = s_base;
+        for (int q = 0; q < w; q++) base += wsum[8 + q];
+        if (take) sel[base + __popc(tb & ((1u << lane) - 1))] = g;
+        __syncthreads();
+        if (t == 0) {
+            for (int q = 0; q < WPB; q++) { s_base += wsum[8 + q]; s_eq += wsum[16 + q]; }
+        }
+        __syncthreads();
+    }
+}
+
+// Attention of q head h over the selected tokens (one block per head): x = proj, y = out
+// [nh][hd]; p0 = q_norm 1 + w, p1 = inv_freq, p2 = pos, p3 = kc, p4 = vc, p5 = isel;
+// f0 = eps, f1 = scale. Scores bf16(bf16(q.k) * scale), f32 softmax rounded to bf16,
+// output bf16(bf16(sum p v) * bf16(sigmoid(gate))).
+__device__ void qsa_attn_op(const Op& op, float* sm, float* red) {
+    const QsaArgs a = qsa_args(op);
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5, pos = __ldcg((const int*)op.p[2]);
+    const int nc = (pos + 1) / a.R;
+    const bool all = nc <= a.B;
+    const int T = all ? pos + 1 : a.B * a.R + (pos + 1 - nc * a.R);
+    const bf16* proj = (const bf16*)op.x;
+    float* qs = sm;
+    float* buf = sm + 256;
+    float* sc = sm + 512;
+    int* tk = (int*)(sc + T);
+    const int* isel = (const int*)op.p[5];
+    for (int j = t; j < T; j += NT) {
+        int tok = j;
+        if (!all) tok = j < a.B * a.R ? __ldcg(isel + j / a.R) * a.R + j % a.R : nc * a.R + (j - a.B * a.R);
+        tk[j] = tok;
+    }
+    for (int h = blockIdx.x; h < a.nh; h += gridDim.x) {
+        const int kh = h / (a.nh / a.nkv);
+        const float qx = ldf(proj + (size_t)h * 2 * a.hd + t);
+        const float gate = ldf(proj + (size_t)h * 2 * a.hd + a.hd + t);
+        qs[t] = q4_norm_rope(qx, (const float*)op.p[0], op.f0, a.hd, a.rd, (const float*)op.p[1], pos, buf, red);
+        __syncthreads();
+        const bf16* K = (const bf16*)op.p[3] + (size_t)kh * a.maxt * a.hd;
+        const bf16* V = (const bf16*)op.p[4] + (size_t)kh * a.maxt * a.hd;
+        float qf[8];
+#pragma unroll
+        for (int e = 0; e < 8; e++) qf[e] = qs[lane * 8 + e];
+        float mx = -INFINITY;
+        for (int j = w; j < T; j += WPB) {
+            const uint4 kk = __ldcg(reinterpret_cast<const uint4*>(K + (size_t)tk[j] * a.hd) + lane);
+            const float s = bfr(bfr(warp_sum(dot8(kk, qf))) * op.f1);
+            if (lane == 0) sc[j] = s;
+            mx = fmaxf(mx, s);
+        }
+        mx = block_max(mx, red);
+        float sum = 0.0f;
+        for (int j = t; j < T; j += NT) sum += expf(sc[j] - mx);
+        sum = block_sum(sum, red);
+        for (int j = t; j < T; j += NT) sc[j] = bfr(expf(sc[j] - mx) / sum);
+        __syncthreads();
+        float o = 0.0f;
+        for (int j = 0; j < T; j++) o += sc[j] * ldf(V + (size_t)tk[j] * a.hd + t);
+        ((bf16*)op.y)[(size_t)h * a.hd + t] = f2bf(bfr(bfr(o) * bfr(sigm(gate))));
+        __syncthreads();
+    }
+}

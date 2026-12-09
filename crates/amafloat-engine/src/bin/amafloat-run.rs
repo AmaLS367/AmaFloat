@@ -4,41 +4,16 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use amafloat_engine::{Arch, fast::FastModel, llama, loader, qwen35};
-use anyhow::{Context, Result, ensure};
-use candle_core::{D, Device, Tensor};
-use clap::{Parser, ValueEnum};
+use amafloat_engine::runtime::{self, EngineArgs, Runner, encode};
+use anyhow::{Result, ensure};
+use clap::Parser;
 use tokenizers::Tokenizer;
-
-#[derive(Clone, Copy, ValueEnum, PartialEq)]
-enum Engine {
-    /// Hand-written CUDA decode runtime (CUDA graph).
-    Fast,
-    /// candle reference implementation.
-    Candle,
-}
 
 #[derive(Parser)]
 #[command(about = "Qwen3.5 / Llama-like inference")]
 struct Args {
-    /// Model directory (config.json, tokenizer.json, *.safetensors).
-    #[arg(long)]
-    model: PathBuf,
-    /// Weight files to use instead of the directory's *.safetensors: .amaf or .safetensors
-    /// files, or a directory of .amaf shards.
-    #[arg(long, num_args = 1..)]
-    weights: Vec<PathBuf>,
-    #[arg(long, value_enum, default_value_t = Engine::Fast)]
-    engine: Engine,
-    /// Fast engine: use the per-op CUDA graph instead of the persistent megakernel.
-    #[arg(long)]
-    no_mega: bool,
-    /// Keep the weights Huffman-coded in VRAM, decoded inside the megakernel's GEMVs.
-    #[arg(long)]
-    hz: bool,
-    /// KV cache length of Llama-like models (fast engine; default 4096).
-    #[arg(long)]
-    ctx: Option<usize>,
+    #[command(flatten)]
+    engine: EngineArgs,
     #[arg(long, default_value = "The capital of France is")]
     prompt: String,
     /// Wrap the prompt in the chat template (ChatML or Llama 3; Qwen3 thinking disabled).
@@ -60,9 +35,6 @@ struct Args {
     /// Compare the prompt's last-position logits with a file written by --dump-logits.
     #[arg(long)]
     ref_logits: Option<PathBuf>,
-    /// candle engine only.
-    #[arg(long)]
-    cpu: bool,
     /// Fast engine: time every kernel of a decode step (after the prompt) and exit.
     #[arg(long)]
     profile: bool,
@@ -97,143 +69,10 @@ fn vram_mib() -> String {
     format!("{used} ({free})")
 }
 
-/// One interface over both engines.
-enum Runner {
-    Fast(Box<FastModel>),
-    Candle { model: CandleModel, dev: Device, last: Option<Tensor> },
-}
-
-enum CandleModel {
-    Qwen35(qwen35::Model, qwen35::Cache),
-    Llama(llama::Model, llama::Cache),
-}
-
-impl Runner {
-    fn reset(&mut self) -> Result<()> {
-        match self {
-            Runner::Fast(m) => m.reset(),
-            Runner::Candle { model, .. } => {
-                match model {
-                    CandleModel::Qwen35(m, c) => *c = m.new_cache(),
-                    CandleModel::Llama(m, c) => *c = m.new_cache(),
-                }
-                Ok(())
-            }
-        }
-    }
-
-    /// Feed tokens; return the greedy next token.
-    fn feed(&mut self, ids: &[u32]) -> Result<u32> {
-        match self {
-            Runner::Fast(m) => {
-                let mut next = 0;
-                for &t in ids {
-                    next = m.step(Some(t))?;
-                }
-                Ok(next)
-            }
-            Runner::Candle { model, dev, last } => {
-                let x = Tensor::new(ids, dev)?.unsqueeze(0)?;
-                let l = match model {
-                    CandleModel::Qwen35(m, c) => m.forward(&x, c, false)?,
-                    CandleModel::Llama(m, c) => m.forward(&x, c)?,
-                };
-                let next = l.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?[0];
-                *last = Some(l);
-                Ok(next)
-            }
-        }
-    }
-
-    /// Continue from the token returned by the previous call.
-    fn next(&mut self, prev: u32) -> Result<u32> {
-        match self {
-            Runner::Fast(m) => m.step(None),
-            _ => self.feed(&[prev]),
-        }
-    }
-
-    fn logits(&self) -> Result<Vec<f32>> {
-        match self {
-            Runner::Fast(m) => m.logits(),
-            Runner::Candle { last, .. } => Ok(last.as_ref().unwrap().flatten_all()?.to_vec1::<f32>()?),
-        }
-    }
-
-    fn sync(&self) -> Result<()> {
-        match self {
-            Runner::Fast(m) => m.synchronize(),
-            Runner::Candle { dev, .. } => Ok(dev.synchronize()?),
-        }
-    }
-}
-
-/// Weight paths, a directory standing for its sorted *.amaf files.
-fn expand_weights(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    let mut out = Vec::new();
-    for p in paths {
-        if !p.is_dir() {
-            out.push(p.clone());
-            continue;
-        }
-        let mut v: Vec<_> = std::fs::read_dir(p)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|f| f.extension().is_some_and(|e| e == "amaf"))
-            .collect();
-        v.sort();
-        anyhow::ensure!(!v.is_empty(), "no .amaf files in {}", p.display());
-        out.extend(v);
-    }
-    Ok(out)
-}
-
 fn main() -> Result<()> {
     let a = Args::parse();
-    let arch = Arch::from_dir(&a.model)?;
-    let tok = Tokenizer::from_file(a.model.join("tokenizer.json")).map_err(anyhow::Error::msg)?;
-    let weights = if a.weights.is_empty() { amafloat_core::safetensors::find_files(&a.model)? } else { expand_weights(&a.weights)? };
-    let prefix = arch.prefix();
-    let model_type = match &arch {
-        Arch::Qwen35 { .. } => "qwen3_5".to_string(),
-        Arch::Llama(c) => c.model_type.clone(),
-    };
-
     let t0 = Instant::now();
-    let mut r = match a.engine {
-        Engine::Fast => {
-            let mut m = FastModel::new(&arch, a.hz, a.ctx, &loader::load_raw(&weights, prefix)?)?;
-            println!("GEMV weights in VRAM: {:.1} MiB", m.weight_bytes() as f64 / (1 << 20) as f64);
-            if !a.no_mega && !m.is_u8() {
-                // AMAF_MEGA_PTX: load an alternative megakernel build (A/B benchmarks).
-                let alt = std::env::var("AMAF_MEGA_PTX").ok().map(std::fs::read_to_string).transpose()?;
-                m.enable_mega(alt.as_deref())?;
-                let (g, n) = m.mega_info().unwrap();
-                println!("megakernel: {g} blocks, {n} ops, context {}", m.context());
-            } else if a.hz && !m.is_u8() {
-                anyhow::bail!("--hz on BF16 needs the megakernel");
-            } else if matches!(arch, Arch::Llama(_)) {
-                anyhow::bail!("Llama-like models run only in the megakernel (BF16 weights)");
-            }
-            Runner::Fast(Box::new(m))
-        }
-        Engine::Candle => {
-            let dev = if a.cpu { Device::Cpu } else { Device::new_cuda(0)? };
-            let vb = loader::load(&weights, prefix, &dev)?;
-            let model = match arch {
-                Arch::Qwen35 { cfg, tied } => {
-                    let m = qwen35::Model::new(cfg, tied, vb)?;
-                    let c = m.new_cache();
-                    CandleModel::Qwen35(m, c)
-                }
-                Arch::Llama(cfg) => {
-                    let m = llama::Model::new(cfg, vb, &dev)?;
-                    let c = m.new_cache();
-                    CandleModel::Llama(m, c)
-                }
-            };
-            Runner::Candle { model, dev, last: None }
-        }
-    };
+    let runtime::Loaded { runner: mut r, tok, model_type, weights, .. } = runtime::load(&a.engine)?;
     r.sync()?;
     println!("weights: {}", weights.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
     println!("load: {:.2}s, VRAM: {}", t0.elapsed().as_secs_f64(), vram_mib());
@@ -245,7 +84,13 @@ fn main() -> Result<()> {
     let text = if !a.chat {
         a.prompt.clone()
     } else if tok.token_to_id("<|im_start|>").is_some() {
-        let think = if model_type.starts_with("qwen3") { "<think>\n\n</think>\n\n" } else { "" };
+        let think = if model_type.starts_with("qwen3") {
+            "<think>\n\n</think>\n\n"
+        } else if model_type.starts_with("qwen4") {
+            "<think></think>"
+        } else {
+            ""
+        };
         format!("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n{think}", a.prompt)
     } else if tok.token_to_id("<|start_header_id|>").is_some() {
         format!("<|start_header_id|>user<|end_header_id|>\n\n{}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n", a.prompt)
@@ -254,10 +99,7 @@ fn main() -> Result<()> {
     };
     let ids = encode(&tok, &text, &model_type)?;
     ensure!(!ids.is_empty(), "empty prompt");
-    let eos: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>", "</s>", "<eos>"]
-        .iter()
-        .filter_map(|s| tok.token_to_id(s))
-        .collect();
+    let eos = runtime::eos_ids(&tok, &a.engine.model);
 
     // Warm-up (graph capture, cuBLAS init), then reset.
     r.feed(&ids[..1])?;
@@ -328,6 +170,11 @@ fn main() -> Result<()> {
         decode_s * 1e3 / n_dec.max(1) as f64
     );
     println!("VRAM   : {}", vram_mib());
+    if let Runner::Q4(m) = &r {
+        for (l, ms) in m.profile() {
+            println!("profile {l:16} {ms:8.3} ms/token");
+        }
+    }
     Ok(())
 }
 
@@ -343,19 +190,6 @@ fn compare_logits(v: &[f32], path: &Path) -> Result<()> {
     let (ia, ib) = (argmax(v), argmax(&r));
     println!("logits vs {}: max |diff| {max:.4}, mean |diff| {mean:.5}, argmax {ia} vs {ib} ({})", path.display(), if ia == ib { "same" } else { "DIFFERENT" });
     Ok(())
-}
-
-/// With special tokens: Llama-style tokenizers prepend BOS. Gemma's tokenizer.json does
-/// not (its chat template writes `<bos>`), and the model degenerates without it.
-fn encode(tok: &Tokenizer, text: &str, model_type: &str) -> Result<Vec<u32>> {
-    let mut ids = tok.encode(text, true).map_err(anyhow::Error::msg)?.get_ids().to_vec();
-    if model_type.starts_with("gemma") {
-        let bos = tok.token_to_id("<bos>").context("gemma tokenizer without <bos>")?;
-        if ids.first() != Some(&bos) {
-            ids.insert(0, bos);
-        }
-    }
-    Ok(ids)
 }
 
 fn perplexity(r: &mut Runner, tok: &Tokenizer, text: &str, max: usize, model_type: &str) -> Result<()> {

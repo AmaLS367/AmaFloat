@@ -23,6 +23,12 @@
 //!   needs at most that many bits, and `cnt` stays < 64.
 //!
 //! LUT entries (`1 << lb`, by the next `lb` bits) are `len | sym << 8`.
+//!
+//! Split layout ([`encode_split`], K % 256 == 0): number the 256-wide column blocks of
+//! every row group `v = g * K / 256 + u`; slice `s` covers `v` in [`split_range`] (equal
+//! shares), so a row group may be spread over several slices (split-K, for matrices with
+//! fewer row groups than warps). Lane `l` owns chunks `l + 32 u`; its streams list the
+//! chunks of the slice in increasing `v`.
 
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
@@ -186,6 +192,8 @@ pub struct HgemvLayout {
     pub k: usize,
     pub rows: usize,
     pub slices: usize,
+    /// Split layout (see the module docs): slices are equal ranges of column blocks.
+    pub split: bool,
     /// Code length limit = LUT index bits.
     pub lb: u32,
     pub lengths: [u8; 256],
@@ -202,6 +210,25 @@ impl HgemvLayout {
     /// Bytes a GEMV reads: stream, low bytes, offsets and LUT.
     pub fn bytes(&self) -> usize {
         *self.slice_off.last().unwrap() as usize * 4 + self.lo.len() + self.slice_off.len() * 4 + self.lut.len() * 2
+    }
+}
+
+/// Column-block range `[v0, v1)` of slice `s` of a split layout (`v = g * K / 256 + u`).
+pub fn split_range(n: usize, k: usize, rows: usize, slices: usize, s: usize) -> (usize, usize) {
+    let v = n / rows * (k / 256);
+    (s * v / slices, (s + 1) * v / slices)
+}
+
+/// First element of every chunk of stream `r * 32 + lane` (`c`) of slice `s`, in order
+/// (`None`: dummy chunk), for a plain or a split layout.
+fn slice_chunks(n: usize, k: usize, rows: usize, slices: usize, split: bool, s: usize, c: usize) -> Vec<Option<usize>> {
+    if split {
+        let (r, lane, nu) = (c / 32, c % 32, k / 256);
+        let (v0, v1) = split_range(n, k, rows, slices, s);
+        (v0..v1).map(|v| Some(((v / nu) * rows + r) * k + (lane + 32 * (v % nu)) * 8)).collect()
+    } else {
+        let (g0, g1) = slice_groups(n, rows, slices, s);
+        stream_chunks(k, rows, g0, g1, c).collect()
     }
 }
 
@@ -271,6 +298,18 @@ pub fn encode(w: &[u16], n: usize, k: usize, rows: usize, slices: usize, lb: u32
     Ok(encode_with_offsets(w, n, k, rows, slices, lb, 0)?.0)
 }
 
+/// [`encode`] into the split layout (module docs): K % 256 == 0, `slices` <= the number
+/// of 256-wide column blocks.
+pub fn encode_split(w: &[u16], n: usize, k: usize, rows: usize, slices: usize, lb: u32) -> Result<HgemvLayout> {
+    ensure!(k % 256 == 0, "split layout needs K % 256 == 0");
+    ensure!(slices <= n / rows * (k / 256), "more slices than column blocks");
+    ensure!(w.len() == n * k, "size mismatch");
+    let hist = hi_histogram(bytemuck::cast_slice(w));
+    let enc = encode_streams(&hist, n, k, rows, slices, true, lb, 0, |e| (w[e] >> 8) as u8)?;
+    let lo = w.par_iter().map(|&v| v as u8).collect();
+    Ok(HgemvLayout { n, k, rows, slices, split: true, lb: enc.lb, lengths: enc.lengths, lut: enc.lut, slice_off: enc.slice_off, stream: enc.stream, lo })
+}
+
 /// [`encode`] that also returns the random-access group offsets of
 /// [`group_offsets`] (`every` groups apart), recorded while encoding.
 /// `every = 0`: no offsets (empty vector).
@@ -287,7 +326,7 @@ pub fn encode_with_offsets(
         }
     });
     let l = HgemvLayout {
-        n, k, rows, slices, lb: enc.lb, lengths: enc.lengths, lut: enc.lut, slice_off: enc.slice_off, stream: enc.stream, lo,
+        n, k, rows, slices, split: false, lb: enc.lb, lengths: enc.lengths, lut: enc.lut, slice_off: enc.slice_off, stream: enc.stream, lo,
     };
     Ok((l, enc.goff))
 }
@@ -297,7 +336,6 @@ pub fn decode(h: &HgemvLayout) -> Vec<u16> {
     let mut out = vec![0u16; h.n * h.k];
     let mut put: Vec<(usize, u16)> = Vec::new();
     for s in 0..h.slices {
-        let (g0, g1) = slice_groups(h.n, h.rows, h.slices, s);
         let st = &h.stream[h.slice_off[s] as usize..];
         let nc = 32 * h.rows;
         let gs = group(h.lb);
@@ -305,7 +343,10 @@ pub fn decode(h: &HgemvLayout) -> Vec<u16> {
             let mut buf = (st[c] as u64) << 32 | st[nc + c] as u64;
             let mut cnt = 64u32;
             let mut next = 2usize;
-            let elems: Vec<Option<usize>> = stream_elems(h.k, h.rows, g0, g1, c).collect();
+            let elems: Vec<Option<usize>> = slice_chunks(h.n, h.k, h.rows, h.slices, h.split, s, c)
+                .into_iter()
+                .flat_map(|b| (0..8).map(move |e| b.map(|b| b + e)))
+                .collect();
             for grp in elems.chunks(gs) {
                 if cnt < (gs as u32) * h.lb {
                     buf |= (st[nc * next + c] as u64) << (32 - cnt);
@@ -437,6 +478,22 @@ fn encode_sym_streams(
     every: usize,
     sym_at: impl Fn(usize) -> u8 + Sync,
 ) -> Result<SymStreams> {
+    encode_streams(hist, n, k, rows, slices, false, lb, every, sym_at)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_streams(
+    hist: &[u64; 256],
+    n: usize,
+    k: usize,
+    rows: usize,
+    slices: usize,
+    split: bool,
+    lb: u32,
+    every: usize,
+    sym_at: impl Fn(usize) -> u8 + Sync,
+) -> Result<SymStreams> {
+    ensure!(!split || every == 0, "split layout: no group offsets");
     ensure!(lb == 0 || lb == 8 || lb == 12, "code length limit must be 0 (auto), 8, or 12");
     ensure!(k % 8 == 0 && k >= 256, "K must be a multiple of 8 and at least 256");
     ensure!(rows > 0 && n % rows == 0, "N must be a multiple of the row group");
@@ -456,39 +513,42 @@ fn encode_sym_streams(
     let total: u64 = hist.iter().sum::<u64>().max(1);
     let avg_bits = hist.iter().zip(&lengths).map(|(&f, &l)| f * l as u64).sum::<u64>() as f64 / total as f64;
 
-    let (g_all, nc, kc) = (n / rows, 32 * rows, k / 8);
+    let (g_all, nc) = (n / rows, 32 * rows);
     // Per slice: interleaved words, and (anchor, bit offsets of its nc streams).
     type Part = (Vec<u32>, Vec<(usize, Vec<u16>)>);
     let parts: Vec<Result<Part>> = (0..slices)
         .into_par_iter()
         .map(|s| {
-            let (g0, g1) = slice_groups(n, rows, slices, s);
-            let elems = (g1 - g0) * k / 32 + 8;
+            let (g0, g1) = if split { (0, 0) } else { slice_groups(n, rows, slices, s) };
+            let elems = if split {
+                let (v0, v1) = split_range(n, k, rows, slices, s);
+                (v1 - v0) * 64 + 8
+            } else {
+                (g1 - g0) * k / 32 + 8
+            };
             let cap = (elems as f64 * avg_bits * 1.05 / 32.0) as usize + 4;
             let anchors: Vec<usize> = if every > 0 { (g0..g1).filter(|g| g % every == 0).collect() } else { Vec::new() };
             let mut offs: Vec<Vec<u16>> = vec![vec![0u16; nc]; anchors.len()];
             let mut words: Vec<Vec<u32>> = Vec::with_capacity(nc);
             for c in 0..nc {
-                let (r, lane) = (c / 32, c % 32);
                 let mut bw = BitWriter::with_capacity(cap);
                 let mut ai = 0;
                 // Every lane owns >= 1 chunk of each row (K / 8 >= 32): anchors land on a group's first.
                 let ds = dummy_sym(&lengths) as usize;
-                for j in (slice_window0(k, g0) + lane..g1 * kc).step_by(32) {
-                    if j < g0 * kc {
+                for b in slice_chunks(n, k, rows, slices, split, s, c) {
+                    let Some(base) = b else {
                         for _ in 0..8 {
                             bw.put(cb.codes[ds] as u32, cb.lengths[ds] as u32);
                         }
                         continue;
-                    }
-                    let g = j / kc;
+                    };
+                    let g = base / k / rows;
                     if ai < anchors.len() && anchors[ai] == g {
                         let b = bw.bits();
                         ensure!(b <= u16::MAX as usize, "slice longer than 65535 bits per stream");
                         offs[ai][c] = b as u16;
                         ai += 1;
                     }
-                    let base = (g * rows + r) * k + (j % kc) * 8;
                     for e in base..base + 8 {
                         let sym = sym_at(e) as usize;
                         bw.put(cb.codes[sym] as u32, cb.lengths[sym] as u32);
@@ -873,6 +933,20 @@ mod tests {
                 assert_eq!(decode(&h), w, "{n}x{k} rows {rows} slices {slices} lb {lb}");
             }
         }
+    }
+
+    #[test]
+    fn roundtrip_split() {
+        // Slices that start and end inside row groups, one column block each, uneven shares.
+        for (n, k, slices) in [(16, 256, 4), (16, 768, 5), (32, 1024, 32), (8, 512, 3), (64, 3072, 37)] {
+            let w = weights(n * k, (n * 3 + k) as u64);
+            for lb in [8, 12] {
+                let h = encode_split(&w, n, k, 4, slices, lb).unwrap();
+                assert!(h.split);
+                assert_eq!(decode(&h), w, "{n}x{k} split slices {slices} lb {lb}");
+            }
+        }
+        assert!(encode_split(&weights(8 * 264, 1), 8, 264, 4, 2, 8).is_err());
     }
 
     #[test]

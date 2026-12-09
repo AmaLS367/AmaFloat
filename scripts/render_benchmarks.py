@@ -1,88 +1,132 @@
 #!/usr/bin/env python3
-"""Generate compact benchmark SVGs from docs/model-benchmarks.md.
+"""Render the benchmark charts in docs/assets/ from docs/assets/benchmarks.json.
 
 Python 3 standard library only. Run: python3 scripts/render_benchmarks.py
-Tables are the source of truth. This script does not run benchmarks.
+Every chart is written twice, *-light.svg and *-dark.svg, for GitHub's two themes.
+The numbers are also written out as tables in the docs; update both together.
+This script runs no benchmarks.
 """
-from pathlib import Path
-from html import escape
-import re
 import json
 import xml.etree.ElementTree as ET
+from html import escape
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / 'docs/model-benchmarks.md'
-ASSETS = ROOT / 'docs/assets'
-BF, HZ = '#7d8794', '#19b6a2'
+ASSETS = ROOT / "docs/assets"
+DATA = ASSETS / "benchmarks.json"
 
-def table(text, header):
-    return json.loads(text)[header]
+THEMES = {
+    "light": dict(text="#1f2328", muted="#59636e", grid="#d1d9e0", base="#8c959f", hz="#0f9d8a"),
+    "dark": dict(text="#e6edf3", muted="#9198a1", grid="#30363d", base="#768390", hz="#19b6a2"),
+}
+WIDTH = 1440
 
-
-def number(value):
-    return float(re.search(r'\d+(?:\.\d+)?',value).group())
 
 class Chart:
-    def __init__(self,title,subtitle,height):
-        self.parts=[f'<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="{height}" viewBox="0 0 1440 {height}" role="img" aria-labelledby="title desc">',
-                    f'<title id="title">{escape(title)}</title><desc id="desc">{escape(subtitle)}. All axes start at zero. Exact values appear beside bars.</desc>',
-                    f'<rect width="1440" height="{height}" fill="#0d1117"/>',
-                    '<g font-family="DejaVu Sans, Arial, sans-serif">']
-        self.text(30,40,title,28,bold=True)
-        self.text(30,69,subtitle,19,color='#a3adba')
-    def text(self,x,y,value,size=19,color='#e6edf3',bold=False,anchor='start'):
-        self.parts.append(f'<text x="{x}" y="{y}" font-size="{size}" fill="{color}" font-weight="{700 if bold else 400}" text-anchor="{anchor}">{escape(str(value))}</text>')
-    def rect(self,x,y,w,h,color,**attrs):
-        extra=' '.join(f'{k.replace("_","-")}="{escape(str(v))}"' for k,v in attrs.items())
-        self.parts.append(f'<rect x="{x}" y="{y}" width="{w:.6f}" height="{h}" rx="2" fill="{color}" {extra}/>')
-    def panel(self,x,title,rows,limit,ticks,step=64,y=155):
-        self.text(x,y-35,title,22,bold=True)
-        left=x+202; width=390; bottom=y+len(rows)*step
+    def __init__(self, theme, title, subtitle, height):
+        self.c = THEMES[theme]
+        self.height = height
+        self.parts = [
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{height}" '
+            f'viewBox="0 0 {WIDTH} {height}" role="img" aria-labelledby="title desc">',
+            f'<title id="title">{escape(title)}</title>'
+            f'<desc id="desc">{escape(subtitle)}. All axes start at zero; exact values are printed beside the bars.</desc>',
+            '<g font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Noto Sans, Helvetica, Arial, sans-serif">',
+        ]
+        self.text(30, 40, title, 28, bold=True)
+        self.text(30, 70, subtitle, 19, color=self.c["muted"])
+
+    def text(self, x, y, value, size=19, color=None, bold=False, anchor="start"):
+        self.parts.append(
+            f'<text x="{x:.1f}" y="{y:.1f}" font-size="{size}" fill="{color or self.c["text"]}" '
+            f'font-weight="{700 if bold else 400}" text-anchor="{anchor}">{escape(str(value))}</text>'
+        )
+
+    def panel(self, x, title, rows, limit, ticks, label_w=200, width=400, step=64, y=160):
+        """rows: [(name, [(value or None, label, is_hz), ...]), ...]"""
+        self.text(x, y - 38, title, 22, bold=True)
+        left = x + label_w
+        bottom = y + len(rows) * step - 10
         for tick in ticks:
-            tx=left+tick/limit*width
-            self.parts.append(f'<line x1="{tx}" y1="{y-11}" x2="{tx}" y2="{bottom-7}" stroke="#27303b"/>')
-            self.text(tx,bottom+22,tick,17,color='#a3adba',anchor='middle')
-        for i,(name,series) in enumerate(rows):
-            yy=y+i*step
-            self.text(left-14,yy+25,name,19,anchor='end')
-            for j,(value,label,color) in enumerate(series):
-                assert 0<=value<=limit
-                w=value/limit*width
-                self.rect(left,yy+j*27,w,20,color,data_value=value,data_limit=limit,data_plot_width=width)
-                self.text(left+w+7,yy+j*27+16,label,18)
-    def save(self,name):
-        self.parts+=['</g></svg>']
-        content='\n'.join(self.parts)+'\n'
-        ET.fromstring(content)
-        ASSETS.mkdir(parents=True,exist_ok=True)
-        (ASSETS/name).write_text(content)
+            tx = left + tick / limit * width
+            self.parts.append(f'<line x1="{tx:.1f}" y1="{y - 12}" x2="{tx:.1f}" y2="{bottom}" stroke="{self.c["grid"]}"/>')
+            self.text(tx, bottom + 24, f"{tick:,}".replace(",", " "), 17, color=self.c["muted"], anchor="middle")
+        for i, (name, series) in enumerate(rows):
+            yy = y + i * step
+            bar_h = 20 if len(series) > 1 else 24
+            self.text(left - 14, yy + (25 if len(series) > 1 else 18), name, 19, anchor="end")
+            for j, (value, label, is_hz) in enumerate(series):
+                by = yy + j * 27
+                if value is None:
+                    self.text(left + 8, by + 16, label, 18, color=self.c["muted"])
+                    continue
+                assert 0 <= value <= limit, (name, value, limit)
+                w = value / limit * width
+                color = self.c["hz"] if is_hz else self.c["base"]
+                self.parts.append(f'<rect x="{left}" y="{by}" width="{w:.2f}" height="{bar_h}" rx="3" fill="{color}"/>')
+                self.text(left + w + 8, by + bar_h - 4, label, 18, bold=is_hz)
 
-def render():
-    text=re.search(r"<!-- benchmark-chart-data\n(.*?)\n-->", SOURCE.read_text(), re.S).group(1)
-    memory=table(text,'| Model | BF16 · MiB | `--hz` · MiB | Saved · MiB |')
-    speed=table(text,'| Model | BF16 · tok/s | `--hz` · tok/s | Change |')
-    def paired(rows,decimals):
-        return [(r[0],[(number(r[1]),f'{number(r[1]):.{decimals}f}',BF),(number(r[2]),f'{number(r[2]):.{decimals}f}',HZ)]) for r in rows if re.match(r'^\d',r[1])]
-    c=Chart('RTX 3050 Laptop · BF16 vs AmaFloat','4 GB · batch 1 · greedy · 400 tokens · gray: BF16 · teal: AmaFloat --hz',550)
-    c.panel(28,'Total GPU memory · MiB · lower is better',paired(memory,0),4000,[0,1000,2000,3000,4000])
-    c.panel(740,'Decode · tokens/s · higher is better',paired(speed,1),220,[0,50,100,150,200])
-    c.save('rtx-3050-benchmarks.svg')
-    t4=table(text,'| Model | BF16 | `--hz` · total MiB | `--hz` · tok/s |')
-    def single(col):
-        return [(r[0].replace('-Instruct',''),[(number(r[col]),str(number(r[col])).removesuffix('.0'),HZ)]) for r in t4]
-    c=Chart('Tesla T4 · AmaFloat capacity results','15360 MiB available · BF16 runs do not fit · no BF16 speedup implied',400)
-    c.panel(28,'Total GPU memory · MiB',single(2),15000,[0,5000,10000,15000],step=56)
-    c.panel(740,'Decode · tokens/s',single(3),20,[0,5,10,15,20],step=56)
-    c.save('t4-benchmarks.svg')
-    disk=table(text,'| Model | `.safetensors` | `.amaf` | Ratio | `verify` decode |')
-    large=table(text,'| Model | `.safetensors` · GB | `.amaf` · GB | Space remaining |')
-    def diskrows(rows,large=False):
-        return [(r[0].replace('-Instruct',''),[(100,r[1]+(' GB' if large else ''),BF),(number(r[3]),r[2]+(' GB' if large else ''),HZ)]) for r in rows]
-    c=Chart('Checkpoint storage · about 33% smaller','Each original file = 100% · gray: original · teal: AmaFloat · labels show exact file sizes',610)
-    c.panel(28,'Smaller checkpoints · % of original',diskrows(disk),140,[0,25,50,75,100],step=64)
-    c.panel(740,'Larger checkpoints · % of original',diskrows(large,True),140,[0,25,50,75,100],step=64)
-    c.save('checkpoint-sizes.svg')
-    print('Rendered 3 compact SVG charts from model-benchmarks.md.')
+    def save(self, name):
+        self.parts.append("</g></svg>")
+        content = "\n".join(self.parts) + "\n"
+        ET.fromstring(content)  # well-formed
+        (ASSETS / name).write_text(content)
 
-if __name__=='__main__':
-    render()
+
+def fmt(v, d):
+    return f"{v:,.{d}f}".replace(",", " ")
+
+
+def render(theme):
+    data = json.loads(DATA.read_text())
+    sfx = f"-{theme}.svg"
+
+    rtx = data["rtx3050"]
+    def pair(a, b, d, missing):
+        return [(r["model"], [(r[a], fmt(r[a], d) if r[a] is not None else missing, False),
+                              (r[b], fmt(r[b], d), True)]) for r in rtx]
+    c = Chart(theme, "RTX 3050 Laptop 4 GB · BF16 vs AmaFloat --hz",
+              "batch 1 · greedy · 400 tokens · mean of 3 interleaved rounds · gray: BF16 · teal: --hz", 585)
+    c.panel(30, "Total VRAM, MiB · lower is better", pair("bf16_vram", "hz_vram", 0, "BF16 does not fit"),
+            4000, [0, 1000, 2000, 3000, 4000])
+    c.panel(750, "Decode, tok/s · higher is better", pair("bf16_tps", "hz_tps", 1, "BF16 does not fit"),
+            220, [0, 50, 100, 150, 200])
+    c.save("rtx-3050-benchmarks" + sfx)
+
+    t4 = data["t4"]
+    c = Chart(theme, "Tesla T4 16 GB · 7–9B models with AmaFloat --hz",
+              "15360 MiB on the card · the BF16 runs of all three models run out of memory", 380)
+    c.panel(30, "Total VRAM, MiB", [(r["model"], [(r["hz_vram"], fmt(r["hz_vram"], 0), True)]) for r in t4],
+            16000, [0, 4000, 8000, 12000, 16000], step=56)
+    c.panel(750, "Decode, tok/s", [(r["model"], [(r["hz_tps"], fmt(r["hz_tps"], 1), True)]) for r in t4],
+            20, [0, 5, 10, 15, 20], step=56)
+    c.save("t4-benchmarks" + sfx)
+
+    q4 = data["qwen4"]
+    c = Chart(theme, "Qwen4-35B-A3B on an L40S · routed experts split between VRAM and host RAM",
+              "batch 1 · greedy · 400 tokens · gray: BF16 · teal: --hz · “5090 budget” = 24000 MiB for experts", 430)
+    c.panel(30, "Experts in host RAM, MiB · lower is better",
+            [(r["variant"], [(r["host_ram"], fmt(r["host_ram"], 0), r["hz"])]) for r in q4],
+            50000, [0, 25000, 50000], label_w=270, width=330, step=56)
+    c.panel(750, "Decode, tok/s · higher is better",
+            [(r["variant"], [(r["tps"], fmt(r["tps"], 1), r["hz"])]) for r in q4],
+            50, [0, 10, 20, 30, 40, 50], label_w=270, width=330, step=56)
+    c.save("qwen4-benchmarks" + sfx)
+
+    eb = data["eightbit"]
+    c = Chart(theme, "Qwen3.5-0.8B on an RTX 3050 · BF16, FP8 and INT8, plain vs --hz",
+              "greedy · 64 tokens · gray: plain weights · teal: AmaFloat --hz", 530)
+    c.panel(30, "GEMV weights in VRAM, MiB · lower is better",
+            [(r["mode"], [(r["gemv"], fmt(r["gemv"], 1), r["hz"])]) for r in eb],
+            1600, [0, 400, 800, 1200, 1600], label_w=180, width=420, step=56)
+    c.panel(750, "Decode, tok/s · higher is better",
+            [(r["mode"], [(r["tps"], fmt(r["tps"], 2), r["hz"])]) for r in eb],
+            160, [0, 40, 80, 120, 160], label_w=180, width=420, step=56)
+    c.save("8bit-benchmarks" + sfx)
+
+
+if __name__ == "__main__":
+    ASSETS.mkdir(parents=True, exist_ok=True)
+    for theme in THEMES:
+        render(theme)
+    print("Rendered 4 charts x 2 themes into docs/assets/.")

@@ -25,6 +25,10 @@
 enum { OP_GEMV = 0, OP_DELTA = 1, OP_ATTN = 2, OP_ATTN_STD = 3, OP_CONV = 4, OP_NOP = 5, OP_ATTN_G = 6, OP_PLE = 7 };
 enum { IN_PLAIN = 0, IN_RMS = 1, IN_SWIGLU = 2, IN_GATED = 3, IN_EMBED = 4, IN_SANDWICH = 5, IN_GEGLU = 6 };
 enum { OUT_BF16 = 0, OUT_RES = 1, OUT_LOGITS = 2 };
+#ifdef Q4  // Qwen4 MoE (q4.cuh)
+enum { OP_HCNORM = 8, OP_MOE_UP = 9, OP_MOE_DOWN = 10, OP_QSA = 11, OP_QSA_SEL = 12, OP_QSA_ATTN = 13, OP_PLE4 = 14 };
+enum { IN_HCMIX = 7, IN_HCUP = 8 };
+#endif
 
 struct Op {
     int type, in_mode, out_mode, N, K, i0, i1, i2;
@@ -35,7 +39,13 @@ struct Op {
     const void* p[7];
     int i3, i4;
     const void* s[3];  // IN_SANDWICH: residual in, residual out, post-norm weight
+    // GEMV split-K: sp slices over the column blocks v = g * nu + u (K % 256 == 0, row groups
+    // of HR rows, nu = K / 256); 0 = off. part: SPLIT_GMAX counters, then partial sums.
+    int sp, sp_pad;
+    float* part;
 };
+#define SPLIT_GMAX 4096
+#define SPLIT_CMAX 64
 
 // A Huffman-coded matrix (layout: amafloat-core hgemv.rs).
 struct HMat {
@@ -50,6 +60,9 @@ struct HMat {
 #define HZ_EVERY 4
 
 __device__ __forceinline__ int hz_g0(int s, int G, int S) { return (int)((long long)s * G / S); }
+// Split-K: first column block of slice s of S over V blocks, and the slice holding block x.
+__device__ __forceinline__ int sp_v0(int s, int V, int S) { return (int)((long long)s * V / S); }
+__device__ __forceinline__ int sp_slice(int x, int V, int S) { return (int)(((long long)(x + 1) * S + V - 1) / V) - 1; }
 
 __device__ __forceinline__ unsigned long long gtime() {
     unsigned long long t;
@@ -127,7 +140,7 @@ __device__ __forceinline__ void l2_warm(const Op& op) {
         const HMat* mp = (const HMat*)op.W;
         const int s = blockIdx.x * WPB + (threadIdx.x >> 5), S = __ldg(&mp->S), lane = threadIdx.x & 31;
         if (s >= S) return;
-        const int G = op.N / 4, g0 = hz_g0(s, G, S);
+        const int G = op.N / 4, g0 = op.sp ? sp_v0(s, G * (op.K >> 8), S) / (op.K >> 8) : hz_g0(s, G, S);
         const unsigned char* lo = (const unsigned char*)__ldg((const unsigned long long*)&mp->lo);
         if (lane < 16) asm volatile("prefetch.global.L2 [%0];" ::"l"(lo + ((size_t)g0 * 4 + (lane >> 2)) * op.K + (lane & 3) * 128));
         const unsigned* st = (const unsigned*)__ldg((const unsigned long long*)&mp->stream) + __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->off) + s);
@@ -163,6 +176,7 @@ __device__ __forceinline__ void unpack8(uint4 w, float* f) {
 #ifndef HNEXT
 #define HNEXT 1     // stream words loaded ahead (1 or 2; 2 spills in the HZ build)
 #endif
+
 
 // One bit stream: 64-bit left-aligned buffer hi:lo with cnt valid bits; the next
 // HNEXT words of its column are already loaded. col = its column, stride 32 * HR.
@@ -215,16 +229,19 @@ __device__ __forceinline__ void hz_half(HzStream (&st)[HR], const unsigned* sb, 
             t.wi++;
         }
     }
+    // The 4 codes (<= 32 bits) lie in hi: code h's 8-bit window, times 2 (u16 LUT byte
+    // offset), is hi rotated left by 9 + the lengths before it, & 0x1fe (rotation: the
+    // window may end at bit 32). used = 9 + sum of entries (len | sym << 8: the rotation
+    // and & 0xff see only the lengths). hi:lo shifts once, by the group's length.
     unsigned used[HR], e0[HR];
     const float xv[4] = {x.x, x.y, x.z, x.w};
 #pragma unroll
     for (int h = 0; h < 4; h++)
 #pragma unroll
         for (int r = 0; r < HR; r++) {
-            const unsigned e = lut[st[r].hi >> 24];
-            st[r].hi = __funnelshift_l(st[r].lo, st[r].hi, e);  // shifts by e & 31 = len
-            st[r].lo = __funnelshift_l(0u, st[r].lo, e);
-            used[r] = h ? used[r] + e : e;
+            const unsigned o = h ? __funnelshift_l(st[r].hi, st[r].hi, used[r]) & 0x1feu : (st[r].hi >> 23) & 0x1feu;
+            const unsigned e = *reinterpret_cast<const unsigned short*>(reinterpret_cast<const char*>(lut) + o);
+            used[r] = h ? used[r] + e : e + 9;
             const float v = hz_val(lw[r], e, h);
             if (!FIRST) f[r] = __fmaf_rn(v, xv[h], f[r]);
             else if (h == 0) e0[r] = e;
@@ -232,7 +249,12 @@ __device__ __forceinline__ void hz_half(HzStream (&st)[HR], const unsigned* sb, 
             else f[r] = __fmaf_rn(v, xv[h], f[r]);
         }
 #pragma unroll
-    for (int r = 0; r < HR; r++) st[r].cnt -= used[r] & 0xff;  // sum of lengths <= 32
+    for (int r = 0; r < HR; r++) {
+        const unsigned len = (used[r] & 0xff) - 9;  // <= 32
+        st[r].hi = __funnelshift_lc(st[r].lo, st[r].hi, len);
+        st[r].lo = __funnelshift_lc(0u, st[r].lo, len);
+        st[r].cnt -= len;
+    }
 }
 
 
@@ -306,6 +328,29 @@ __device__ void stage_x(const Op& op, float* xs, float* red) {
     const int K = op.K, kc = K >> 3, t = threadIdx.x;
     const float eps = op.f0;
     const uint4* x = (const uint4*)op.x;
+#ifdef Q4
+    if (IN == IN_HCMIX) {
+        // Hyper-connection input mix: x = raw mix logits u [i0 streams][K], s0 = normed streams;
+        // xs = bf16(sum_s bf16(bf16(sigmoid(u_s)) * xn_s) * f1); block 0 also stores it to s1.
+        const bf16* u = (const bf16*)op.x;
+        const bf16* xn = (const bf16*)op.s[0];
+        bf16* mo = (bf16*)op.s[1];
+        for (int i = t; i < K; i += NT) {
+            float a = 0.0f;
+            for (int j = 0; j < op.i0; j++) a += bfr(bfr(sigm(ldf(u + (size_t)j * K + i))) * ldf(xn + (size_t)j * K + i));
+            const float m = bfr(a * op.f1);
+            xs[i] = m;
+            if (mo && blockIdx.x == 0) mo[i] = f2bf(m);
+        }
+        __syncthreads();
+        return;
+    }
+    if (IN == IN_HCUP) {  // xs = bf16(silu(bf16(x * f1)))
+        for (int i = t; i < K; i += NT) xs[i] = bfr(silu(bfr(ldf((const bf16*)op.x + i) * op.f1)));
+        __syncthreads();
+        return;
+    }
+#endif
     if (IN == IN_PLAIN || IN == IN_SWIGLU || IN == IN_GEGLU) {
         // No reduction: any K, NT * XCH chunks at a time, each chunk's loads issued together.
         for (int c0 = 0; c0 < kc; c0 += NT * XCH) {
@@ -386,7 +431,7 @@ __device__ void stage_x(const Op& op, float* xs, float* red) {
         }
         const float inv = rsqrtf(block_sum(ss, red) / (float)(op.i0 ? op.i0 : K) + eps);
         const float* w2 = (const float*)op.s[2];
-        const bool rw = op.i1;
+        const bool rw = op.i1 & 1;
 #pragma unroll
         for (int j = 0; j < XCH; j++) {
             const int c = t + j * NT;
@@ -441,10 +486,32 @@ __device__ void stage_x(const Op& op, float* xs, float* red) {
                 for (int e = 0; e < 8; e++) ss += f[e] * f[e];
             }
         }
-        // i0: true K when K is zero-padded; i1: transformers RMSNorm (round, then * w).
+        // i0: true K when K is zero-padded; i1 bit 0: transformers RMSNorm (round, then * w);
+        // i1 >> 8: groups normed separately (K2 Horizon), 0 = one.
         float inv = rsqrtf(block_sum(ss, red) / (float)(op.i0 ? op.i0 : K) + eps);
         const float* w1 = (const float*)op.p[2];
-        const bool rw = op.i1;
+        const bool rw = op.i1 & 1;
+        const int ng = op.i1 >> 8;
+        __shared__ float g_inv[8];
+        if (ng > 1) {
+            const int gc = (op.i0 ? op.i0 : K) / 8 / ng;  // chunks per group
+            for (int g = 0; g < ng; g++) {
+                float gs = 0.0f;
+#pragma unroll
+                for (int j = 0; j < XCH; j++) {
+                    const int c = t + j * NT;
+                    if (c < kc && c / gc == g) {
+                        float f[8];
+                        unpack8(a[j], f);
+#pragma unroll
+                        for (int e = 0; e < 8; e++) gs += f[e] * f[e];
+                    }
+                }
+                gs = block_sum(gs, red);
+                if (t == 0) g_inv[g] = rsqrtf(gs / (float)(gc * 8) + eps);
+            }
+            __syncthreads();
+        }
 #pragma unroll
         for (int j = 0; j < XCH; j++) {
             int c = t + j * NT;
@@ -458,8 +525,9 @@ __device__ void stage_x(const Op& op, float* xs, float* red) {
                     continue;
                 }
 #endif
+                const float iv = ng > 1 ? g_inv[min(c / ((op.i0 ? op.i0 : K) / 8 / ng), ng - 1)] : inv;
 #pragma unroll
-                for (int e = 0; e < 8; e++) xs[c * 8 + e] = rw ? bfr(bfr(f[e] * inv) * w1[c * 8 + e]) : bfr(f[e] * inv * w1[c * 8 + e]);
+                for (int e = 0; e < 8; e++) xs[c * 8 + e] = rw ? bfr(bfr(f[e] * iv) * w1[c * 8 + e]) : bfr(f[e] * iv * w1[c * 8 + e]);
             }
         }
     } else if (IN == IN_GATED) {
@@ -482,7 +550,11 @@ __device__ void stage_x(const Op& op, float* xs, float* red) {
 #pragma unroll
                 for (int e = 0; e < 8; e++) {
                     int i = c * 8 + e;
+#ifdef Q4  // transformers: bf16(bf16(w * bf16(norm)) * sigmoid(z))
+                    xs[i] = bfr(bfr(bfr(f[e] * inv) * w[i & 127]) * sigm(z[e]));
+#else
                     xs[i] = bfr(bfr(f[e] * inv) * w[i & 127] * silu(z[e]));
+#endif
                 }
         }
     }
@@ -498,7 +570,7 @@ __device__ __forceinline__ void store_row(const Op& op, int row, float a, float&
         if (op.i4) l = bfr(bfr(tanhf(bfr(l / (float)op.i4))) * (float)op.i4);  // final logit softcap
 #endif
         if ((threadIdx.x & 31) == 0) ((float*)op.y)[row] = l;
-        if (l > best) { best = l; bi = row; }  // rows increase per warp
+        if (l > best || (l == best && row < bi)) { best = l; bi = row; }
     } else if ((threadIdx.x & 31) == 0) {
         bf16* y = (bf16*)op.y;
         if (OUT == OUT_BF16) {
@@ -507,6 +579,43 @@ __device__ __forceinline__ void store_row(const Op& op, int row, float a, float&
         }
         else y[row] = f2bf(ldf(y + row) + bfr(a));
     }
+}
+
+// Split-K: the sums a[r] (warp-uniform) of row group g over the column blocks slice s holds.
+// A group within one slice is stored; else every slice parks its partials and the last to
+// arrive adds them in slice order (deterministic, the same in the BF16 and Huffman builds).
+#ifdef SPLIT_INLINE
+#define SPLIT_ROWS_ATTR __forceinline__
+#else
+#define SPLIT_ROWS_ATTR __noinline__  // inlined, it makes the Huffman builds spill
+#endif
+template <int OUT>
+__device__ SPLIT_ROWS_ATTR void split_rows(const Op& op, int g, int s, int nu, const float (&a)[HR], float& best, int& bi) {
+    const int S = op.sp, V = op.N / HR * nu;
+    const int s0 = sp_slice(g * nu, V, S), s1 = sp_slice(g * nu + nu - 1, V, S);
+    if (s0 == s1) {
+#pragma unroll
+        for (int r = 0; r < HR; r++) store_row<OUT>(op, g * HR + r, a[r], best, bi);
+        return;
+    }
+    unsigned* cnt = (unsigned*)op.part;
+    float* pp = op.part + SPLIT_GMAX + (size_t)g * SPLIT_CMAX * HR;
+    unsigned last = 0;
+    if ((threadIdx.x & 31) == 0) {
+#pragma unroll
+        for (int r = 0; r < HR; r++) pp[(s - s0) * HR + r] = a[r];
+        __threadfence();
+        last = atomicAdd(cnt + g, 1u) == (unsigned)(s1 - s0);
+    }
+    if (!__shfl_sync(0xffffffffu, last, 0)) return;
+    __threadfence();
+#pragma unroll
+    for (int r = 0; r < HR; r++) {
+        float t = __ldcg(pp + r);
+        for (int i = 1; i <= s1 - s0; i++) t += __ldcg(pp + i * HR + r);
+        store_row<OUT>(op, g * HR + r, t, best, bi);
+    }
+    if ((threadIdx.x & 31) == 0) cnt[g] = 0;
 }
 
 // Per-block argmax partial: p3 = values, p4 = indices; the last block reduces.
@@ -541,6 +650,59 @@ __device__ void logits_tail(const Op& op, float best, int bi) {
     }
 }
 
+#ifdef SPLIT
+// BF16 GEMV summing like the Huffman split-K layout (split_rows), without splitting: a warp
+// per row group, a warp sum at every slice boundary, the slice sums added in order.
+template <int IN, int OUT>
+__device__ __forceinline__ void gemv_split(const Op& op, float* xs, float* red, unsigned* cnt) {
+    stage_x<IN>(op, xs, red);
+    const int N = op.N, K = op.K, lane = threadIdx.x & 31, nw = gridDim.x * WPB;
+    float best = -INFINITY;
+    int bi = 0x7fffffff;
+    const int nu = K >> 8, S = op.sp, V = N / HR * nu;
+    for (int g = blockIdx.x * WPB + (threadIdx.x >> 5); g < N / HR; g += nw) {
+        // Without split-K (S == 0) the group is one slice.
+        int nb = S ? sp_v0(sp_slice(g * nu, V, S) + 1, V, S) - g * nu : nu;
+        bool first = true;
+        float acc[HR], tot[HR];
+#pragma unroll
+        for (int r = 0; r < HR; r++) acc[r] = 0.0f, tot[r] = 0.0f;
+        const uint4* wp = reinterpret_cast<const uint4*>(op.W + (size_t)g * HR * K) + lane;
+        uint4 wn[HR];  // the next column block's loads are issued before this one's sums
+#pragma unroll
+        for (int r = 0; r < HR; r++) wn[r] = __ldg(wp + r * (K >> 3));
+        for (int u = 0; u < nu; u++) {
+            const int c = lane + 32 * u;
+            uint4 w[HR];
+#pragma unroll
+            for (int r = 0; r < HR; r++) {
+                w[r] = wn[r];
+                if (u + 1 < nu) wn[r] = __ldg(wp + r * (K >> 3) + 32 * (u + 1));
+            }
+            float4 xv[2];
+            load_x8<PACKED(IN)>(xs, c, xv[0], xv[1]);
+            const float* xp = reinterpret_cast<const float*>(xv);
+#pragma unroll
+            for (int r = 0; r < HR; r++) acc[r] += dot8(w[r], xp);
+            if (u + 1 == nb || u + 1 == nu) {
+#pragma unroll
+                for (int r = 0; r < HR; r++) {
+                    const float t = warp_sum(acc[r]);
+                    tot[r] = first ? t : tot[r] + t;
+                    acc[r] = 0.0f;
+                }
+                first = false;
+                if (u + 1 == nb && S) nb = sp_v0(sp_slice(g * nu + u + 1, V, S) + 1, V, S) - g * nu;
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < HR; r++) store_row<OUT>(op, g * HR + r, tot[r], best, bi);
+    }
+    if (OUT == OUT_LOGITS) logits_tail(op, best, bi);
+}
+
+#endif
+
 template <int IN, int OUT>
 __device__ void gemv_op(const Op& op, float* xs, float* red, unsigned* cnt) {
     stage_x<IN>(op, xs, red);
@@ -548,6 +710,7 @@ __device__ void gemv_op(const Op& op, float* xs, float* red, unsigned* cnt) {
     const int nw = gridDim.x * WPB;
     float best = -INFINITY;
     int bi = 0x7fffffff;
+
     // Row pairs: the first one per warp is static (it may be prefetched); the rest are
     // handed out by an atomic counter so blocks that run ahead take more work.
     for (int base = first_row(); base < N;) {
@@ -693,22 +856,27 @@ __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
             lg = ng;
         }
 #else  // K % 256 == 0: a lane holds chunks lane + 32 u of every row
-        const int g0 = hz_g0(s, G, S), g1 = hz_g0(s + 1, G, S), total = (g1 - g0) * nu;
+        // Column blocks v = g * nu + u in [v0, v1): whole row groups, or with split-K
+        // (op.sp) equal shares that may start and end inside a group.
+        const int V = G * nu;
+        const int v0 = op.sp ? sp_v0(s, V, S) : hz_g0(s, G, S) * nu;
+        const int total = (op.sp ? sp_v0(s + 1, V, S) : hz_g0(s + 1, G, S) * nu) - v0;
+        const int g0 = v0 / nu;
         const unsigned* sb = stream + __ldg(off + s) + lane;
         HzStream st[HR];
 #pragma unroll
         for (int r = 0; r < HR; r++) hz_init(st[r], sb + r * 32);
         // Low bytes one chunk ahead; cursor (pb, pu) = next chunk to load.
+        int u = v0 - g0 * nu, pu = u;
         const unsigned char* pb = lo + (size_t)g0 * HR * K + lane * 8;
-        int pu = 0;
         uint2 lb[HR];
 #pragma unroll
-        for (int r = 0; r < HR; r++) lb[r] = __ldg(reinterpret_cast<const uint2*>(pb + (unsigned)r * K));
+        for (int r = 0; r < HR; r++) lb[r] = __ldg(reinterpret_cast<const uint2*>(pb + ((unsigned)r * K + (unsigned)pu * 256u)));
         if (++pu == nu) { pu = 0; pb += (size_t)HR * K; }
         float acc[HR];
 #pragma unroll
         for (int r = 0; r < HR; r++) acc[r] = 0.0f;
-        int u = 0, row = g0 * HR;
+        int row = g0 * HR;
         for (int it = 0; it < total; it++) {
             uint2 cl[HR];
 #pragma unroll
@@ -729,7 +897,15 @@ __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
             hz_half<false>(st, sb, lut, lw, xb, f);
 #pragma unroll
             for (int r = 0; r < HR; r++) acc[r] += f[r];
-            if (++u == nu) {
+            if (op.sp) {
+                if (++u == nu || it + 1 == total) {
+                    float a[HR];
+#pragma unroll
+                    for (int r = 0; r < HR; r++) a[r] = warp_sum(acc[r]), acc[r] = 0.0f;
+                    split_rows<OUT>(op, row / HR, s, nu, a, best, bi);
+                    if (u == nu) u = 0, row += HR;
+                }
+            } else if (++u == nu) {
                 u = 0;
 #pragma unroll
                 for (int r = 0; r < HR; r++) {
@@ -1240,6 +1416,10 @@ __device__ void argmax_op(const Op& op) {
 }
 
 
+#ifdef Q4
+#include "q4.cuh"
+#endif
+
 // times (optional): block 0 stores the global timer at start and after each op's barrier.
 extern "C" __global__ void __launch_bounds__(NT, 2) mega_step(const Op* ops, int nops, unsigned long long* bar,
                                                           unsigned long long bar_base, unsigned long long* times,
@@ -1270,6 +1450,16 @@ extern "C" __global__ void __launch_bounds__(NT, 2) mega_step(const Op* ops, int
         case IN_GEGLU * 4 + OUT_BF16: F<IN_GEGLU, OUT_BF16>(op, sm, red, cnts + i); break;               \
         default: __trap();                                                                                \
     }
+#elif defined(Q4)
+#define GEMV_CASES(F)                                                                                         \
+    switch (op.in_mode * 4 + op.out_mode) {                                                               \
+        case IN_PLAIN * 4 + OUT_BF16: F<IN_PLAIN, OUT_BF16>(op, sm, red, cnts + i); break;               \
+        case IN_HCUP * 4 + OUT_BF16: F<IN_HCUP, OUT_BF16>(op, sm, red, cnts + i); break;                 \
+        case IN_HCMIX * 4 + OUT_BF16: F<IN_HCMIX, OUT_BF16>(op, sm, red, cnts + i); break;               \
+        case IN_GATED * 4 + OUT_BF16: F<IN_GATED, OUT_BF16>(op, sm, red, cnts + i); break;               \
+        case IN_HCMIX * 4 + OUT_LOGITS: F<IN_HCMIX, OUT_LOGITS>(op, sm, red, cnts + i); break;           \
+        default: __trap();                                                                                \
+    }
 #else
 #define GEMV_CASES(F)                                                                                         \
     switch (op.in_mode * 4 + op.out_mode) {                                                               \
@@ -1284,6 +1474,8 @@ extern "C" __global__ void __launch_bounds__(NT, 2) mega_step(const Op* ops, int
 #endif
 #ifdef HZ  // both paths in one kernel spill: a build has one or the other
                 GEMV_CASES(gemv_hz)
+#elif defined(SPLIT)  // all GEMVs: in one kernel with gemv_op it spills
+                GEMV_CASES(gemv_split)
 #else
                 GEMV_CASES(gemv_op)
 #endif
@@ -1295,6 +1487,15 @@ extern "C" __global__ void __launch_bounds__(NT, 2) mega_step(const Op* ops, int
 #else
             case OP_DELTA: delta_op(op, sm, red); break;
             case OP_ATTN: attn_op(op, sm, red); break;
+#endif
+#ifdef Q4
+            case OP_HCNORM: hcnorm_op(op, sm, red); break;
+            case OP_PLE4: ple4_op(op, sm, red); break;
+            case OP_MOE_UP: moe_up_op(op, sm, red); break;
+            case OP_MOE_DOWN: moe_down_op(op, sm, red); break;
+            case OP_QSA: qsa_op(op, sm, red); break;
+            case OP_QSA_SEL: qsa_sel_op(op, sm, red); break;
+            case OP_QSA_ATTN: qsa_attn_op(op, sm, red); break;
 #endif
             case OP_ATTN_STD: attn_std_op(op, sm, red); break;
             case OP_NOP: break;

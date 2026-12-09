@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/AmaLS367/AmaFloat"><img src="https://img.shields.io/badge/Rust-2024%20Edition-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust"></a>
-  <a href="#benchmarks"><img src="https://img.shields.io/badge/CUDA-sm__86%2B-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="CUDA sm_86+"></a>
+  <a href="#benchmarks"><img src="https://img.shields.io/badge/CUDA-sm__75%2B-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="CUDA sm_75+"></a>
   <a href="#cpu-benchmarks"><img src="https://img.shields.io/badge/CPU-x86__64%2FARM64-0EA5E9?style=flat-square" alt="CPU"></a>
   <a href="#mistralrs"><img src="https://img.shields.io/badge/mistral.rs---isq%20amaf-38BDF8?style=flat-square" alt="mistral.rs ISQ amaf"></a>
   <a href="#benchmarks"><img src="https://img.shields.io/badge/Precision-Lossless%20BF16-4F46E5?style=flat-square" alt="Lossless BF16"></a>
@@ -31,6 +31,7 @@
 <p align="center">
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#mistralrs">mistral.rs Integration</a> ·
+  <a href="docs/serving.md">Server &amp; Unsloth Studio</a> ·
   <a href="#megakernel">Megakernel</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#quick-start">Quick Start</a> ·
@@ -53,7 +54,7 @@ Each BF16 weight gets only the bits its exponent actually needs instead of a fla
 
 | Backend | Status | Notes |
 | :--- | :--- | :--- |
-| **CUDA** (`sm_86+`) | ✅ Supported | Standalone megakernel & `mistral.rs --isq amaf` |
+| **CUDA** (`sm_75+`) | ✅ Supported | Standalone megakernel & `mistral.rs --isq amaf`. One build runs on any NVIDIA GPU from Turing up (T4, A10/A10G, A100, L4, H100, B200, RTX 20xx–50xx): the kernels ship as `sm_75` PTX that the driver compiles for the GPU at hand. With a CUDA 12 toolkit the target drops to `sm_70` (V100, untested). |
 | **CPU** | ✅ Supported | `mistral.rs --cpu --dtype bf16 --isq amaf` (memory savings over the shared `HgemvLayout`) |
 | **Vulkan** | ✅ Supported | `amafloat-gpu`: GEMV / dequant / gather kernels, bit-exact on NVIDIA and Intel ([details](#vulkan-metal)) |
 | **Metal** | 🧪 Implemented, not run on hardware | `amafloat-gpu`: same kernel set in MSL (`simdgroup`); verified by CPU emulation of the MSL and an `aarch64-apple-darwin` build |
@@ -65,6 +66,9 @@ Each BF16 weight gets only the bits its exponent actually needs instead of a fla
 ## 📊 Benchmarks
 
 All GPU measurements were taken on an **NVIDIA GeForce RTX 3050 Laptop GPU (4 GB, sm_86, ~172 GB/s measured peak, 40 W power cap)**.
+
+> [!TIP]
+> **Measure it on your machine:** `python3 scripts/benchmark.py` (GPU or CPU only, one command) and share the result. Independent results: [docs/community-benchmarks.md](docs/community-benchmarks.md).
 
 ### Lossless Weight Compression (`.safetensors` → `.amaf`)
 
@@ -250,7 +254,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 
 ### 1. Standalone Codec & Megakernel (`AmaFloat`)
 
-Requires Rust and the CUDA toolkit (see [`.cargo/config.toml`](.cargo/config.toml) for `/opt/cuda` and `sm_86` settings).
+Requires Rust and the CUDA toolkit (see [`.cargo/config.toml`](.cargo/config.toml) for `/opt/cuda` and `sm_86` settings). The engine's own kernels do not depend on `CUDA_COMPUTE_CAP` (it only selects candle's kernels): they are built as PTX for the oldest architecture the toolkit supports, or for `AMAF_PTX_ARCH=<cap>`. The NVIDIA driver must be at least as new as the toolkit (`nvidia-smi` shows the CUDA version it supports).
 
 ```bash
 cargo build --release
@@ -290,6 +294,24 @@ cargo build --release -p mistralrs-cli --bin mistralrs --features cuda
 ./target/release/mistralrs run --cpu --dtype bf16 --isq amaf -m models/qwen3.5-0.8B
 ```
 
+### 3. OpenAI-Compatible Server (`amafloat-serve`), e.g. for Unsloth Studio
+
+`amafloat-serve` runs the megakernel behind an OpenAI-compatible API: `POST /v1/chat/completions` and `/v1/completions` (with SSE streaming), `GET /v1/models`, `GET /health`, and `POST /apply-template`. It takes the same model flags as `amafloat-run` (`--hz`, `--ctx`, `--weights`, and for Qwen4 `--expert-vram` / `--kv-host`).
+
+```bash
+cargo run --release --bin amafloat-serve -- --model models/qwen3.5-0.8B --weights qwen.amaf --hz --port 8080
+
+# Qwen4-35B-A3B: experts that do not fit in VRAM stay in host RAM
+# hf download AmaLS367/Qwen4-35B-A3B-AmaFloat --local-dir models/Qwen4-35B-A3B-AmaFloat
+cargo run --release --bin amafloat-serve -- --model models/Qwen4-35B-A3B-AmaFloat --weights models/Qwen4-35B-A3B-AmaFloat --hz --ctx 32768 --port 8080
+```
+
+Step-by-step guide (build, models, all options, Unsloth Studio, Open WebUI, Python, remote access, troubleshooting): **[docs/serving.md](docs/serving.md)**.
+
+Point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`, for example Unsloth Studio (Settings → Connections) or Open WebUI. Prompts use the model's own chat template (`chat_template.jinja` or `tokenizer_config.json`, rendered as in `transformers`). Template variables such as `enable_thinking` can be set with `--chat-template-kwargs '{"enable_thinking": true}'` or per request with `chat_template_kwargs`. Reasoning between `<think>` and `</think>` is returned in `reasoning_content`; pass `--reasoning-format none` to keep it in `content`. Sampling defaults come from `generation_config.json`. Requests support `temperature`, `top_p`, `top_k`, `min_p`, the repetition, presence and frequency penalties, `seed`, `stop` and `max_tokens`.
+
+Requests run one at a time. When a prompt continues the tokens the model has already processed, as the next turn of a chat does, only the new part is prefilled. Qwen3.5 templates rewrite earlier assistant turns, so Qwen3.5 chats are prefilled in full on every turn. Tool calls and images are not supported yet. `--api-key` makes the server require `Authorization: Bearer <key>`.
+
 ---
 
 <a id="architecture"></a>
@@ -300,7 +322,7 @@ cargo build --release -p mistralrs-cli --bin mistralrs --features cuda
 | :--- | :--- |
 | [`crates/amafloat-core`](crates/amafloat-core) | Pure-Rust Huffman codec, `.amaf` container, safetensors reader, entropy stats, GPU layout (`hgemv.rs`), and rayon CPU GEMV / dequant / row gather (`cpu.rs`) |
 | [`crates/amafloat-cli`](crates/amafloat-cli) | CLI tools: `amafloat analyze \| compress \| decompress \| verify` |
-| [`crates/amafloat-engine`](crates/amafloat-engine) | candle references for Qwen3.5 (Gated DeltaNet + gated attention, `qwen35.rs`) and Llama-like models (`llama.rs`), cooperative megakernel (`fast.rs` + `mega.cu`), standalone `hgemv.cu`, CUDA-graph `decode.cu`, `amafloat-run`, and `gemv-bench` |
+| [`crates/amafloat-engine`](crates/amafloat-engine) | candle references for Qwen3.5 (Gated DeltaNet + gated attention, `qwen35.rs`) and Llama-like models (`llama.rs`), cooperative megakernel (`fast.rs` + `mega.cu`), standalone `hgemv.cu`, CUDA-graph `decode.cu`, `amafloat-run`, the OpenAI-compatible `amafloat-serve`, and `gemv-bench` |
 | [`crates/amafloat-gpu`](crates/amafloat-gpu) | Vulkan (`shaders/amafloat.comp`, `vulkan.rs`) and Metal (`shaders/amafloat.metal`, `metal.rs`) kernels: Huffman GEMV (BF16 / 8-bit), dequant, row gather; CPU replica (`reference.rs`), `gpu-bench`, MSL CPU emulator (`tools/metal-emu`) |
 | `mistralrs-quant` integration | `AmaFloatLayer` (`QuantMethod`), `IsqType::AmaFloat` (`--isq amaf`), CUDA kernels (`amafloat_hgemv`, `amafloat_dequant_bf16`, `amafloat_gather_rows`), CPU path via `amafloat_core::cpu`, and safe `UnquantLinear` fallback |
 
@@ -322,6 +344,8 @@ cargo build --release -p mistralrs-cli --bin mistralrs --features cuda
 - [x] CPU backend (`mistral.rs --cpu --dtype bf16 --isq amaf`)
 - [x] Vulkan kernels (`amafloat-gpu`): GEMV / dequant / gather, bit-exact, x1.09–1.36 vs BF16 on RTX 3050
 - [x] Metal kernels (`amafloat-gpu`, MSL): verified in CPU emulation
+- [x] OpenAI-compatible server (`amafloat-serve`): chat template, streaming, sampling, prefix reuse
+- [ ] `amafloat-serve`: tool calls, batched prefill, concurrent requests
 - [ ] Metal: run and tune on Apple Silicon
 - [ ] Vulkan / Metal backends in `mistral.rs` and a Vulkan / Metal `amafloat-run`
 - [ ] FP16 (`F16`) weight support: lossless entropy coding for FP16-native models (~15–17% reduction over raw storage)
