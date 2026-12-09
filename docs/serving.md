@@ -450,8 +450,9 @@ fields are ignored.
   prompt continues them, as the next turn of a chat does, only the new part is processed.
   Qwen3.5's template rewrites earlier assistant turns, so with Qwen3.5 every turn is
   processed in full.
-- **Prompt speed.** The prompt is processed one token at a time, at about the decode
-  speed. A long prompt (thousands of tokens) takes seconds before the first token.
+- **Prompt speed.** The prompt is processed in batches of up to 512 tokens (1024 with `--hz`)
+  as GEMMs, many times faster than decode. Qwen4 is the exception: its prompt runs one token
+  at a time.
 - **Cancellation.** If the client disconnects, generation stops.
 
 <a id="10-limitations"></a>
@@ -461,7 +462,6 @@ fields are ignored.
 - No tool or function calling. A `tools` field in the request is ignored.
 - Text only: no images or audio.
 - One request at a time, with no batching.
-- Prompts are processed token by token (no batched prefill).
 - NVIDIA GPUs only. `--engine candle --cpu` runs on the CPU, but it is a slow reference
   implementation.
 

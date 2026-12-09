@@ -14,7 +14,7 @@ use cudarc::driver::sys as cu;
 use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
 use rayon::prelude::*;
 
-use crate::fast::{self, HZ_EVERY, HZ_LB, HZ_ROWS, IN_GATED, IN_PLAIN, OP_DELTA, OP_GEMV, OUT_BF16, OUT_LOGITS, Op, Pinned};
+use crate::fast::{self, HZ_EVERY, HZ_LB, HZ_ROWS, IN_GATED, IN_PLAIN, OP_DELTA, OP_FEED, OP_GEMV, OUT_BF16, OUT_LOGITS, Op, Pinned};
 use crate::loader::RawTensor;
 use crate::qwen4::{self, Config};
 
@@ -256,6 +256,9 @@ pub struct Q4Fast {
     func: CudaFunction,
     ops: CudaSlice<u8>,
     nops: i32,
+    /// Prompt tokens but the last: lm_head replaced by OP_FEED (pos += 1 only).
+    pre_ops: CudaSlice<u8>,
+    pre_nops: i32,
     grid: u32,
     smem: u32,
     bar: CudaSlice<u64>,
@@ -628,6 +631,11 @@ impl Q4Fast {
         // SAFETY: Op is repr(C) plain data.
         let bytes = unsafe { std::slice::from_raw_parts(ops.as_ptr() as *const u8, std::mem::size_of_val(ops.as_slice())) };
         let ops_d = stream.clone_htod(bytes)?;
+        let mut pre = ops[..ops.len() - 1].to_vec();
+        pre.push(Op { ty: OP_FEED, p: [tok_p, pos_p, 0, 0, 0, 0, 0], ..Default::default() });
+        // SAFETY: as above.
+        let pre_bytes = unsafe { std::slice::from_raw_parts(pre.as_ptr() as *const u8, std::mem::size_of_val(pre.as_slice())) };
+        let pre_d = stream.clone_htod(pre_bytes)?;
         let ples = layers.into_iter().filter_map(|l| l.ple).map(|p| (p.host, p.emb)).collect();
         Ok(Self {
             stream: stream.clone(),
@@ -635,6 +643,8 @@ impl Q4Fast {
             nops: ops.len() as i32,
             cnts: stream.alloc_zeros(ops.len())?,
             ops: ops_d,
+            pre_ops: pre_d,
+            pre_nops: pre.len() as i32,
             grid,
             smem,
             bar: stream.alloc_zeros(1)?,
@@ -667,6 +677,48 @@ impl Q4Fast {
 
     pub fn context(&self) -> usize {
         self.maxt
+    }
+
+    /// Feed a prompt chunk; returns the greedy next token after its last id. Every id but
+    /// the last skips lm_head and the host round trip.
+    pub fn feed(&mut self, ids: &[u32]) -> Result<u32> {
+        ensure!(!ids.is_empty(), "empty chunk");
+        if self.times.is_none() {
+            for &t in &ids[..ids.len() - 1] {
+                self.launch(t, true)?;
+            }
+        } else {
+            for &t in &ids[..ids.len() - 1] {
+                self.step(Some(t))?;
+            }
+        }
+        self.step(Some(ids[ids.len() - 1]))
+    }
+
+    /// Upload `t` (and its n-gram rows) and launch the full table, or with `pre` the
+    /// prefill table (no lm_head).
+    fn launch(&mut self, t: u32, pre: bool) -> Result<()> {
+        ensure!(self.host_pos < self.maxt, "context limit {} reached", self.maxt);
+        self.stream.memcpy_htod(&[t], &mut self.tok)?;
+        for (p, emb) in &mut self.ples {
+            let ids = p.ids(self.ple_ctx, t, self.eos, self.hpn);
+            let rows: Vec<u16> = ids.par_iter().map(|&r| p.row(r).map(|v| v.into_owned())).collect::<Result<Vec<_>>>()?.concat();
+            self.stream.memcpy_htod(&rows, emb)?;
+        }
+        let cfg = LaunchConfig { grid_dim: (self.grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: self.smem };
+        let nops = if pre { self.pre_nops } else { self.nops };
+        // SAFETY: arguments match mega_step's signature; the op table points at live buffers.
+        unsafe {
+            let mut b = self.stream.launch_builder(&self.func);
+            let null = 0u64;
+            b.arg(if pre { &self.pre_ops } else { &self.ops }).arg(&nops).arg(&mut self.bar).arg(&self.bar_base).arg(&null);
+            b.arg(&mut self.cnts);
+            b.launch_cooperative(cfg)?;
+        }
+        self.bar_base += (nops as u64 - 1) * self.grid as u64;
+        self.ple_ctx = [self.ple_ctx[1], t];
+        self.host_pos += 1;
+        Ok(())
     }
 
     /// Feed `token` (default: the last one generated); returns the greedy next token.

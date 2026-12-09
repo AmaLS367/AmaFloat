@@ -16,7 +16,7 @@ serde.workspace = true
 serde_json.workspace = true
 rayon.workspace = true
 bytemuck.workspace = true
-cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "cuda-version-from-build-system", "dynamic-linking"] }
+cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "cublas", "cuda-version-from-build-system", "dynamic-linking"] }
 candle-core = "0.11.1"
 candle-nn = "0.11.1"
 axum = "0.8"

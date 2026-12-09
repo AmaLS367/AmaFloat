@@ -29,6 +29,9 @@ struct Args {
     ppl: Option<PathBuf>,
     #[arg(long, default_value_t = 512)]
     ppl_tokens: usize,
+    /// Perplexity: feed the first N tokens as one prompt (batched prefill), score the rest.
+    #[arg(long, default_value_t = 0)]
+    ppl_prefill: usize,
     /// Write the logits of the prompt's last position to this file (f32 LE).
     #[arg(long)]
     dump_logits: Option<PathBuf>,
@@ -78,7 +81,7 @@ fn main() -> Result<()> {
     println!("load: {:.2}s, VRAM: {}", t0.elapsed().as_secs_f64(), vram_mib());
 
     if let Some(path) = &a.ppl {
-        return perplexity(&mut r, &tok, &std::fs::read_to_string(path)?, a.ppl_tokens, &model_type);
+        return perplexity(&mut r, &tok, &std::fs::read_to_string(path)?, a.ppl_tokens, a.ppl_prefill, &model_type);
     }
 
     let text = if !a.chat {
@@ -101,8 +104,8 @@ fn main() -> Result<()> {
     ensure!(!ids.is_empty(), "empty prompt");
     let eos = runtime::eos_ids(&tok, &a.engine.model);
 
-    // Warm-up (graph capture, cuBLAS init), then reset.
-    r.feed(&ids[..1])?;
+    // Warm-up (graph capture, batched prefill setup, cuBLAS init), then reset.
+    r.feed(&ids[..ids.len().min(16)])?;
     r.reset()?;
 
     let t1 = Instant::now();
@@ -192,15 +195,20 @@ fn compare_logits(v: &[f32], path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn perplexity(r: &mut Runner, tok: &Tokenizer, text: &str, max: usize, model_type: &str) -> Result<()> {
+fn perplexity(r: &mut Runner, tok: &Tokenizer, text: &str, max: usize, prefill: usize, model_type: &str) -> Result<()> {
     let mut ids = encode(tok, text, model_type)?;
     ids.truncate(max);
-    ensure!(ids.len() >= 2, "text too short");
+    ensure!(ids.len() >= prefill + 2, "text too short");
     let t = Instant::now();
     let mut nll = 0.0f64;
-    let n = ids.len() - 1;
-    for i in 0..n {
-        r.feed(&ids[i..i + 1])?;
+    let p = prefill.max(1);
+    let n = ids.len() - p;
+    for i in p - 1..ids.len() - 1 {
+        if i + 1 == p {
+            r.feed(&ids[..p])?;
+        } else {
+            r.feed(&ids[i..i + 1])?;
+        }
         let l = r.logits()?;
         let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
         let lse = m + l.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln();

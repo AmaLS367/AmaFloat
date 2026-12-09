@@ -115,7 +115,8 @@ fn main() -> Result<()> {
         let runtime::Loaded { runner: mut r, tok, model_type, weights, .. } = loaded;
         println!("weights: {}", weights.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
         // Warm-up: CUDA graph capture, megakernel load.
-        let warm = r.feed(&[0]).and_then(|_| r.reset()).and_then(|_| r.sync());
+        // 16 tokens: also sets up batched prefill (buffers, cuBLAS).
+        let warm = r.feed(&[0; 16]).and_then(|_| r.reset()).and_then(|_| r.sync());
         if let Err(e) = warm {
             let _ = ready_tx.send(Err(e));
             return;
@@ -227,7 +228,7 @@ fn generate(r: &mut Runner, tok: &Tokenizer, eos: &[u32], fed: &mut Vec<u32>, jo
     };
     // Prefill in chunks, stopping if the client goes away.
     let mut next = 0;
-    for chunk in job.prompt[reuse..].chunks(64) {
+    for chunk in job.prompt[reuse..].chunks(512) {
         if job.tx.is_closed() {
             return Ok(());
         }

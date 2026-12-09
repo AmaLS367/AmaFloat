@@ -162,20 +162,8 @@ impl Runner {
     /// Feed tokens; return the greedy next token.
     pub fn feed(&mut self, ids: &[u32]) -> Result<u32> {
         match self {
-            Runner::Fast(m) => {
-                let mut next = 0;
-                for &t in ids {
-                    next = m.step(Some(t))?;
-                }
-                Ok(next)
-            }
-            Runner::Q4(m) => {
-                let mut next = 0;
-                for &t in ids {
-                    next = m.step(Some(t))?;
-                }
-                Ok(next)
-            }
+            Runner::Fast(m) => m.feed(ids),
+            Runner::Q4(m) => m.feed(ids),
             Runner::Candle { model, dev, last } => {
                 let x = Tensor::new(ids, dev)?.unsqueeze(0)?;
                 let l = match model {

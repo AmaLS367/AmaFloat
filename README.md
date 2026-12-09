@@ -242,6 +242,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - **Megakernel scheduling**: Slices come from the megakernel's atomic work queue; the first slice per warp is warmed into L2 before the barrier.
 - **Random row access (embeddings)**: Supported via bit offsets of every 4th group (~3.8 MB) in the megakernel, or O(1) direct slice seek + warp-per-row decode in `mistral.rs` (`amafloat_gather_rows`) with zero extra VRAM.
 - **Register / power characteristics**: `128` registers, `2` blocks/SM, `0` spills (`3` blocks/SM at `80` registers measured slower on every op). On the 40 W power-capped RTX 3050 Laptop, the decoder is ALU-bound (`~1360 MHz` vs `~1560 MHz` for BF16, `~15–17` instructions per weight vs `~8` theoretical floor).
+- **Batched prefill**: every prompt token gets its own copy of the op table (own activations, token, position). A GEMV of a chunk becomes `pf_stage` (the same input stage, as bf16 rows) → cuBLAS GEMM (`--hz`: the matrix is first decoded to a BF16 scratch by `pf_dequant`) → `pf_finish`; DeltaNet runs `pf_delta` (state slice in registers across the chunk), attention `pf_attn_kq` + `pf_attn_q` (tiled, keys staged in shared memory; also Gemma 4's head_dim 512 and shared KV), LFM3's conv `pf_conv`, the rest (Gemma 4 per-layer inputs) token by token in `mega_step`. Qwen4 skips only `lm_head` for prompt tokens. Chunks of `AMAF_PREFILL_T` tokens (default 512, `--hz` 1024 so each matrix is decoded half as often; smaller when VRAM is short); `AMAF_PREFILL=0` feeds prompts token by token, `AMAF_PF_PROF=1` times each phase. The prompt's last token goes through the normal decode step, so its logits come from the decode path; the cache it attends to differs from token-by-token prefill only by GEMM summation order (perplexity within 1 %).
 - **Microbenchmarking**: `gemv-bench hg` isolates the Huffman decoder vs plain BF16 per matrix (`x1.17–1.34` on RTX 3050); `--profile` with a `-DHZ_TRACE` build (`AMAF_MEGA_PTX`, `AMAF_TRACE=file`) gives per-block timelines.
 
 </details>
@@ -345,7 +346,8 @@ Requests run one at a time. When a prompt continues the tokens the model has alr
 - [x] Vulkan kernels (`amafloat-gpu`): GEMV / dequant / gather, bit-exact, x1.09–1.36 vs BF16 on RTX 3050
 - [x] Metal kernels (`amafloat-gpu`, MSL): verified in CPU emulation
 - [x] OpenAI-compatible server (`amafloat-serve`): chat template, streaming, sampling, prefix reuse
-- [ ] `amafloat-serve`: tool calls, batched prefill, concurrent requests
+- [x] Batched prefill: per-token op tables, GEMM (cuBLAS) over a chunk, multi-token DeltaNet and flash attention kernels
+- [ ] `amafloat-serve`: tool calls, concurrent requests
 - [ ] Metal: run and tune on Apple Silicon
 - [ ] Vulkan / Metal backends in `mistral.rs` and a Vulkan / Metal `amafloat-run`
 - [ ] FP16 (`F16`) weight support: lossless entropy coding for FP16-native models (~15–17% reduction over raw storage)
