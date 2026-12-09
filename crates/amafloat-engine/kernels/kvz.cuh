@@ -45,6 +45,16 @@ __device__ __forceinline__ Kvz kvz_at(const void* base, int nkv, int maxt, int h
     return z;
 }
 
+// Rows wider than 256 values (Gemma 4 global layers: head_dim 512) are stored as hd / 256
+// sub-rows of 256 (escape positions are 8 bits): row r = kh * maxt + j of such a cache is
+// sub-rows r * (hd / 256) ...; kvz_sub gives the sub-row of dim d, at dim d % z.hd in it.
+__device__ __forceinline__ Kvz kvz_cache(const void* base, int nkv, int maxt, int hd) {
+    const int sub = hd > 256 ? hd / 256 : 1;
+    return kvz_at(base, nkv * sub, maxt, hd / sub);
+}
+
+__device__ __forceinline__ size_t kvz_sub(const Kvz& z, size_t r, int hd, int d) { return r * (size_t)(hd / z.hd) + d / z.hd; }
+
 __device__ __forceinline__ unsigned kvz_code(unsigned nb, int k) { return nb >> (16 * (k & 1) + 4 * (k >> 1)) & 15u; }
 
 // Slow path (a code 15 among the eight): every value from scratch.

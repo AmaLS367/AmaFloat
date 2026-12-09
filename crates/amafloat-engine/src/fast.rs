@@ -589,9 +589,10 @@ const OUT_RES: i32 = 1;
 pub(crate) const OUT_LOGITS: i32 = 2;
 
 /// u16 elements of one K or V cache: bf16 [nkv][ctx][hd], or KVZ planes (kvz.cuh:
-/// 1.5 hd + 8 bytes per row).
+/// 1.5 hd + 8 bytes per row; rows wider than 256 as sub-rows of 256, kvz_cache).
 fn kv_len(nkv: usize, ctx: usize, hd: usize, kvz: bool) -> usize {
-    if kvz { nkv * ctx * (hd * 3 / 2 + 8) / 2 } else { nkv * ctx * hd }
+    let sub = if hd > 256 { hd / 256 } else { 1 };
+    if kvz { nkv * sub * ctx * (hd / sub * 3 / 2 + 8) / 2 } else { nkv * ctx * hd }
 }
 
 /// KVZ overflow pool (rows with more than three escapes, stored raw; kvz.cuh) and the modules
@@ -716,7 +717,7 @@ impl FastModel {
     /// With `hz`, matrices are Huffman-coded at load time (`HgemvLayout`, slices of
     /// about `AMAF_HZ_GPS` row groups, default 16) and only the megakernel runs.
     /// `ctx`: KV cache length of Llama-like models (default `DEFAULT_CONTEXT`).
-    /// `kvz`: lossless compressed KV caches (kvz.cuh; Llama-like models and Qwen3.5, megakernel only).
+    /// `kvz`: lossless compressed KV caches (kvz.cuh; Llama-like models, Gemma 4, Qwen3.5; megakernel only).
     pub fn new(arch: &Arch, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
         ensure!(!kvz || matches!(arch, Arch::Llama(_) | Arch::Qwen35 { .. }), "--kvz: not for this model yet");
         let mut d = match arch {
@@ -1052,7 +1053,7 @@ impl FastModel {
                     }
                     let (w_in, n_in) = load_mat_k(&names, d.hidden, hp, false, None)?;
                     let (w_out, _) = load_mat_k(&[format!("{a}.o_proj.weight")], nh * lhd, nh * lhd, false, None)?;
-                    let kv = if donor.is_none() { nkv * d.ctx * lhd } else { 8 };
+                    let kv = if donor.is_none() { kv_len(nkv, d.ctx, lhd, kvz) } else { 8 };
                     let mixer = Mixer::Std(StdAttnLayer {
                         w_in,
                         w_out,
@@ -1244,7 +1245,6 @@ impl FastModel {
             }
         }
 
-        ensure!(!kvz || gemma.is_none(), "--kvz: not for Gemma 4 yet");
         let max_in = layers.iter().map(|l| l.mixer.mats().2 as usize).chain([2 * d.ip]).max().unwrap();
         Ok(Self {
             embed,
@@ -1566,7 +1566,9 @@ impl FastModel {
                 let flags = 1 | 2 | if at.donor.is_some() { 4 } else { 0 };
                 ops.push(Op { ty: OP_ATTN_G, n: c.ctx as i32, k: at.window as i32, i0: nh, i1: nkv, i2: lhd, i3: flags, f0: eps, f1: 1.0,
                               x: ab.proj, y: ab.act,
-                              p: [opt(&at.q_norm), opt(&at.k_norm), a!(self.ropes[at.rope]), ab.pos, kc, vc, 0], ..Default::default() });
+                              p: [opt(&at.q_norm), opt(&at.k_norm), a!(self.ropes[at.rope]), ab.pos, kc, vc, 0],
+                              // Split keys: KVZ builds only (attn_g_op_z).
+                              sp: ATTN_PARTS as i32, part: self.attn_part.as_ref().map_or(0, |b| a!(b)), ..Default::default() });
                 ops.push(Op { ty: OP_GEMV, in_mode: IN_PLAIN, out_mode: OUT_BF16, n: hidden, k: nh * lhd, w: at.w_out.ptr(s),
                               x: ab.act, y: ab.tmp, ..Default::default() });
                 ops.push(Op { ty: OP_GEMV, in_mode: IN_SANDWICH, out_mode: OUT_BF16, n: 2 * inter, k: hp, i0: hidden, f0: eps, w: l.w_gate_up.ptr(s),
@@ -1685,10 +1687,10 @@ impl FastModel {
         // HZ embedding row: x f32, the row bf16, stream words, LUT (hz_row in mega.cu).
         let embed_row = c.hp * 6 + 32 * 4 * ((4 * c.hp / 8).div_ceil(32) * 2 + 5) + 512;
         // attn_std_op: 512 + 64 + 2048 floats; attn_op / delta_op fit in that too.
-        // attn_g_op (head_dim 512): 1088 + 8 * 512 floats.
+        // attn_g_op (head_dim 512): 1088 + 8 * 512 floats; attn_g_pair (KVZ): 3 * 512 + 64 + 8 * 512.
         // The MLP input is staged as packed bf16 for Gemma (GeGLU) and in the _pk builds.
         let xs_ip = if self.gemma.is_some() || pk { c.ip / 2 } else { c.ip };
-        let smem = (xs_ip.max(c.hp).max(c.qp).max(512 + 64 + 2048).max(1088 + 8 * 512) * 4).max(embed_row) as u32;
+        let smem = (xs_ip.max(c.hp).max(c.qp).max(512 + 64 + 2048).max(1088 + 8 * 512).max(3 * 512 + 64 + 8 * 512) * 4).max(embed_row) as u32;
         let s = &self.stream;
         // Argmax partials per block: the grid is known once the build is chosen (below).
         let pv = s.alloc_zeros::<f32>(self.sms as usize * 8)?;
@@ -1742,7 +1744,7 @@ impl FastModel {
             let mut step = 0;
             for l in &self.layers {
                 match &l.mixer {
-                    Mixer::Std(a) => step += self.d.nh * 2 * a.hd / 8,
+                    Mixer::Std(a) if a.donor.is_none() => step += self.d.nh * 2 * a.hd / 8,
                     Mixer::Attn(_) => step += self.d.nh * 2 * self.d.hd / 8,
                     _ => {}
                 }

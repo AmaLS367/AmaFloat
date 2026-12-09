@@ -38,7 +38,7 @@ pub struct EngineArgs {
     /// Keep the weights Huffman-coded in VRAM, decoded inside the megakernel's GEMVs.
     #[arg(long)]
     pub hz: bool,
-    /// Lossless compressed KV cache (fast engine megakernel: Llama-like models, LFM3, Qwen3.5).
+    /// Lossless compressed KV cache (fast engine megakernel: Llama-like models, LFM3, Qwen3.5, Gemma 4).
     #[arg(long)]
     pub kvz: bool,
     /// KV cache length of Llama-like and Qwen4 models (fast engine; default 4096).

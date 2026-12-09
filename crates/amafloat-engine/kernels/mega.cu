@@ -1578,9 +1578,15 @@ __device__ __noinline__ void attn_g_op(const Op& op, float* sm, float* red) {
             if (vnorm) norm_rope_g<CH>(v, nullptr, false, op.f0, hd, inv_freq, pos, buf, red);
 #pragma unroll
             for (int c = 0; c < CH; c++) {
-                const size_t o = ((size_t)kh * maxt + pos) * hd + t + c * NT;
-                kc[o] = f2bf(k[c]);
-                vc[o] = f2bf(v[c]);
+                if (KVZ_ON) {  // sub-row c of 256 (kvz_cache)
+                    const size_t r = ((size_t)kh * maxt + pos) * CH + c;
+                    kvz_store(kvz_cache(kc, nkv, maxt, hd), r, f2bf(k[c]));
+                    kvz_store(kvz_cache(vc, nkv, maxt, hd), r, f2bf(v[c]));
+                } else {
+                    const size_t o = ((size_t)kh * maxt + pos) * hd + t + c * NT;
+                    kc[o] = f2bf(k[c]);
+                    vc[o] = f2bf(v[c]);
+                }
             }
         }
         __syncthreads();  // cache writes and q visible to the whole block
@@ -1598,8 +1604,15 @@ __device__ __noinline__ void attn_g_op(const Op& op, float* sm, float* red) {
             float sc = 0.0f;
 #pragma unroll
             for (int c = 0; c < CH; c++) {
-                kk[c] = __ldcg(reinterpret_cast<const uint4*>(Kc + (size_t)j * hd) + c);
-                vv[c] = __ldcg(reinterpret_cast<const uint4*>(Vc + (size_t)j * hd) + c);
+                if (KVZ_ON) {
+                    const Kvz kz = kvz_cache(kc, nkv, maxt, hd), vz = kvz_cache(vc, nkv, maxt, hd);
+                    const size_t r = kvz_sub(kz, (size_t)kh * maxt + j, hd, d0 + 8 * c);
+                    kk[c] = kvz_load8(kz, r, (d0 + 8 * c) % 256);
+                    vv[c] = kvz_load8(vz, r, (d0 + 8 * c) % 256);
+                } else {
+                    kk[c] = __ldcg(reinterpret_cast<const uint4*>(Kc + (size_t)j * hd) + c);
+                    vv[c] = __ldcg(reinterpret_cast<const uint4*>(Vc + (size_t)j * hd) + c);
+                }
                 sc += dot8(kk[c], qf + 8 * c);
             }
 #pragma unroll
@@ -1637,6 +1650,189 @@ __device__ __noinline__ void attn_g_op(const Op& op, float* sm, float* red) {
         for (int c = 0; c < CH; c++) ((bf16*)op.y)[h * hd + t + c * NT] = f2bf(ov[c] / S);
         __syncthreads();
     }
+}
+
+// KVZ caches: attn_g_op as attn_std_pair, work items (kv head, pair of its q heads, part):
+// every K / V row is fetched and decoded once per pair, the keys split over idle blocks
+// (counter h0, partials of head h at op.part [h][NS][hd + 2]). A warp scores one key (lane:
+// 8 * CH dims); rows of 512 are two sub-rows (kvz_cache).
+template <int CH>
+__device__ __forceinline__ void attn_g_pair(const Op& op, float* sm, float* red, int kh, int c2, int S, int NS) {
+    constexpr int hd = NT * CH, DL = 8 * CH;
+    const int nh = op.i0, nkv = op.i1, maxt = op.N, t = threadIdx.x;
+    const int G = nh / nkv, h0 = kh * G + 2 * c2, n = min(2, G - 2 * c2);
+    const int lane = t & 31, w = t >> 5, pos = __ldcg((const int*)op.p[3]);
+    const int jw = op.K > 0 ? max(0, pos + 1 - op.K) : 0, share = (pos + 1 - jw + NS - 1) / NS;
+    const int j0 = min(pos + 1, jw + S * share), T = min(pos + 1, j0 + share);  // keys j0 .. T - 1
+    const int d0 = lane * DL;
+    const bool shared = op.i3 & 4, vnorm = op.i3 & 2;
+    const bf16* proj = (const bf16*)op.x;
+    float* qs = sm;               // 2 x hd
+    float* buf = sm + 2 * hd;     // hd
+    float* wm = buf + hd;         // WPB
+    float* ws = wm + 32;          // WPB
+    float* wacc = ws + 32;        // WPB x hd
+    const float* inv_freq = (const float*)op.p[2];
+    const Kvz kz = kvz_cache(op.p[4], nkv, maxt, hd), vz = kvz_cache(op.p[5], nkv, maxt, hd);
+    for (int i = 0; i < n; i++) {
+        float q[CH];
+#pragma unroll
+        for (int c = 0; c < CH; c++) q[c] = ldf(proj + (h0 + i) * hd + t + c * NT);
+        norm_rope_g<CH>(q, (const float*)op.p[0], true, op.f0, hd, inv_freq, pos, buf, red);
+#pragma unroll
+        for (int c = 0; c < CH; c++) qs[i * hd + t + c * NT] = q[c];
+    }
+    if (!shared && pos >= j0 && pos < T) {  // the part with key pos (every pair of kh writes the same row)
+        const bf16* kp = proj + nh * hd;
+        float k[CH], v[CH];
+#pragma unroll
+        for (int c = 0; c < CH; c++) {
+            k[c] = ldf(kp + kh * hd + t + c * NT);
+            v[c] = ldf(kp + nkv * hd + kh * hd + t + c * NT);
+        }
+        norm_rope_g<CH>(k, (const float*)op.p[1], true, op.f0, hd, inv_freq, pos, buf, red);
+        if (vnorm) norm_rope_g<CH>(v, nullptr, false, op.f0, hd, inv_freq, pos, buf, red);
+#pragma unroll
+        for (int c = 0; c < CH; c++) {
+            const size_t r = ((size_t)kh * maxt + pos) * CH + c;
+            kvz_store(kz, r, f2bf(k[c]));
+            kvz_store(vz, r, f2bf(v[c]));
+        }
+    }
+    __syncthreads();  // cache writes and q visible to the whole block
+
+    // Sub-row of this lane's dims (CH == 2: lanes 0..15 the first, 16..31 the second).
+    const int ld = d0 % 256;
+    auto sub = [&](int j) { return kvz_sub(kz, (size_t)kh * maxt + j, hd, d0); };
+    float m[2] = {-INFINITY, -INFINITY}, s[2] = {0.0f, 0.0f}, acc[2][DL];
+#pragma unroll
+    for (int i = 0; i < 2; i++)
+#pragma unroll
+        for (int j = 0; j < DL; j++) acc[i][j] = 0.0f;
+    // The next key's raw words are loaded while this one is decoded.
+    KvzRaw rk[CH], rv[CH];
+    if (j0 + w < T) {
+#pragma unroll
+        for (int c = 0; c < CH; c++) {
+            rk[c] = kvz_fetch(kz, sub(j0 + w), ld + 8 * c);
+            rv[c] = kvz_fetch(vz, sub(j0 + w), ld + 8 * c);
+        }
+    }
+    for (int j = j0 + w; j < T; j += WPB) {
+        uint4 kk[CH], vv[CH];
+#pragma unroll
+        for (int c = 0; c < CH; c++) {
+            const KvzRaw ck = rk[c], cv = rv[c];
+            if (j + WPB < T) {
+                rk[c] = kvz_fetch(kz, sub(j + WPB), ld + 8 * c);
+                rv[c] = kvz_fetch(vz, sub(j + WPB), ld + 8 * c);
+            }
+            kk[c] = kvz_unpack(ck, ld + 8 * c);
+            vv[c] = kvz_unpack(cv, ld + 8 * c);
+        }
+        float sc[2] = {0.0f, 0.0f};
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            if (i >= n) break;  // uniform
+#pragma unroll
+            for (int c = 0; c < CH; c++) sc[i] += dot8(kk[c], qs + i * hd + d0 + 8 * c);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sc[i] += __shfl_xor_sync(0xffffffffu, sc[i], o);
+            const float x = sc[i] * op.f1;
+            const float mn = fmaxf(m[i], x), corr = expf(m[i] - mn), p = expf(x - mn);
+            s[i] = s[i] * corr + p;
+#pragma unroll
+            for (int c = 0; c < CH; c++) {
+                const unsigned* vw = reinterpret_cast<const unsigned*>(&vv[c]);
+#pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    acc[i][8 * c + 2 * k] = acc[i][8 * c + 2 * k] * corr + p * __uint_as_float(vw[k] << 16);
+                    acc[i][8 * c + 2 * k + 1] = acc[i][8 * c + 2 * k + 1] * corr + p * __uint_as_float(vw[k] & 0xffff0000u);
+                }
+            }
+            m[i] = mn;
+        }
+    }
+    float Ms[2], Ss[2], ovs[2][CH];
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+        Ms[i] = -INFINITY;
+        Ss[i] = 0.0f;
+#pragma unroll
+        for (int c = 0; c < CH; c++) ovs[i][c] = 0.0f;
+        if (i >= n) continue;  // uniform
+        if (lane == 0) { wm[w] = m[i]; ws[w] = s[i]; }
+#pragma unroll
+        for (int j = 0; j < DL; j++) wacc[w * hd + d0 + j] = acc[i][j];
+        __syncthreads();
+        float M = -INFINITY;
+        for (int k = 0; k < WPB; k++) M = fmaxf(M, wm[k]);
+        for (int k = 0; k < WPB; k++) {
+            const float e = wm[k] == -INFINITY ? 0.0f : expf(wm[k] - M);
+            Ss[i] += ws[k] * e;
+#pragma unroll
+            for (int c = 0; c < CH; c++) ovs[i][c] += wacc[k * hd + t + c * NT] * e;
+        }
+        Ms[i] = M;
+        __syncthreads();  // wm / ws / wacc are reused
+    }
+    bool fin = NS == 1;
+    if (!fin) {
+        unsigned* cnt = (unsigned*)op.part;
+        for (int i = 0; i < n; i++) {
+            float* pt = op.part + nh + ((size_t)(h0 + i) * NS + S) * (hd + 2);
+#pragma unroll
+            for (int c = 0; c < CH; c++) pt[2 + t + c * NT] = ovs[i][c];
+            if (t == 0) { pt[0] = Ms[i]; pt[1] = Ss[i]; }
+        }
+        __threadfence();
+        __syncthreads();
+        __shared__ int s_last;
+        if (t == 0) s_last = atomicAdd(cnt + h0, 1u) == (unsigned)NS - 1;
+        __syncthreads();
+        fin = s_last;
+        if (fin) {
+            __threadfence();
+            if (t == 0) cnt[h0] = 0;
+#pragma unroll
+            for (int i = 0; i < 2; i++) {
+                if (i >= n) continue;
+                const float* p0 = op.part + nh + (size_t)(h0 + i) * NS * (hd + 2);
+                float M = -INFINITY, Ssum = 0.0f, ov[CH];
+#pragma unroll
+                for (int c = 0; c < CH; c++) ov[c] = 0.0f;
+                for (int k = 0; k < NS; k++) M = fmaxf(M, __ldcg(p0 + k * (hd + 2)));
+                for (int k = 0; k < NS; k++) {
+                    const float mk = __ldcg(p0 + k * (hd + 2));
+                    if (mk == -INFINITY) continue;
+                    const float e = expf(mk - M);
+                    Ssum += __ldcg(p0 + k * (hd + 2) + 1) * e;
+#pragma unroll
+                    for (int c = 0; c < CH; c++) ov[c] += __ldcg(p0 + k * (hd + 2) + 2 + t + c * NT) * e;
+                }
+                Ms[i] = M;
+                Ss[i] = Ssum;
+#pragma unroll
+                for (int c = 0; c < CH; c++) ovs[i][c] = ov[c];
+            }
+        }
+    }
+    if (fin) {
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            if (i >= n) continue;
+#pragma unroll
+            for (int c = 0; c < CH; c++) ((bf16*)op.y)[(h0 + i) * hd + t + c * NT] = f2bf(ovs[i][c] / Ss[i]);
+        }
+    }
+    __syncthreads();
+}
+
+template <int CH>
+__device__ __noinline__ void attn_g_op_z(const Op& op, float* sm, float* red) {
+    const int nkv = op.i1, nc = (op.i0 / nkv + 1) / 2, ng = nkv * nc;
+    const int ns = op.part ? max(1, min(op.sp, (int)gridDim.x / ng)) : 1;
+    for (int it = blockIdx.x; it < ng * ns; it += gridDim.x) attn_g_pair<CH>(op, sm, red, it % ng / nc, it % ng % nc, it / ng, ns);
 }
 
 // ---------------------------------------------------------------------------
@@ -1779,7 +1975,13 @@ extern "C" __global__ void __launch_bounds__(NT, 2) mega_step(const Op* ops, int
                 break;
 #ifdef SW
             case OP_CONV: conv_op(op); break;
-            case OP_ATTN_G: if (op.i2 == 512) attn_g_op<2>(op, sm, red); else attn_g_op<1>(op, sm, red); break;
+            case OP_ATTN_G:
+                if (KVZ_ON) {
+                    if (op.i2 == 512) attn_g_op_z<2>(op, sm, red); else attn_g_op_z<1>(op, sm, red);
+                } else {
+                    if (op.i2 == 512) attn_g_op<2>(op, sm, red); else attn_g_op<1>(op, sm, red);
+                }
+                break;
             case OP_PLE: ple_op(op, red); break;
 #else
             case OP_DELTA: delta_op(op, sm, red); break;
@@ -2098,8 +2300,10 @@ __device__ void pf_flash(const Op* ops, const float* qbuf, int T, float* sm) {
             uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
             if (j < jmax) {
                 if (KVZ_ON) {
-                    kv = kvz_load8(kvz_at(op0.p[4], nkv, maxt, HD), (size_t)kh * maxt + j, 8 * c);
-                    vv = kvz_load8(kvz_at(op0.p[5], nkv, maxt, HD), (size_t)kh * maxt + j, 8 * c);
+                    const Kvz kz = kvz_cache(op0.p[4], nkv, maxt, HD), vz = kvz_cache(op0.p[5], nkv, maxt, HD);
+                    const size_t sr = kvz_sub(kz, (size_t)kh * maxt + j, HD, 8 * c);
+                    kv = kvz_load8(kz, sr, 8 * c % kz.hd);
+                    vv = kvz_load8(vz, sr, 8 * c % kz.hd);
                 } else {
                     kv = __ldcg(reinterpret_cast<const uint4*>(Kc + (size_t)j * HD) + c);
                     vv = __ldcg(reinterpret_cast<const uint4*>(Vc + (size_t)j * HD) + c);
@@ -2230,9 +2434,15 @@ __device__ void pf_kq_g(const Op& op, float* sm, float* red, float* qbuf) {
         if (op.i3 & 2) norm_rope_g<CH>(v, nullptr, false, op.f0, hd, inv_freq, pos, buf, red);
 #pragma unroll
         for (int c = 0; c < CH; c++) {
-            const size_t o = ((size_t)kh * op.N + pos) * hd + t + c * NT;
-            ((bf16*)op.p[4])[o] = f2bf(k[c]);
-            ((bf16*)op.p[5])[o] = f2bf(v[c]);
+            if (KVZ_ON) {  // sub-row c of 256 (kvz_cache)
+                const size_t r = ((size_t)kh * op.N + pos) * CH + c;
+                kvz_store(kvz_cache(op.p[4], nkv, op.N, hd), r, f2bf(k[c]));
+                kvz_store(kvz_cache(op.p[5], nkv, op.N, hd), r, f2bf(v[c]));
+            } else {
+                const size_t o = ((size_t)kh * op.N + pos) * hd + t + c * NT;
+                ((bf16*)op.p[4])[o] = f2bf(k[c]);
+                ((bf16*)op.p[5])[o] = f2bf(v[c]);
+            }
         }
         return;
     }
