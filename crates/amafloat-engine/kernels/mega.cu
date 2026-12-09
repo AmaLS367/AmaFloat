@@ -1025,8 +1025,8 @@ __device__ void delta_op(const Op& op, float* sm, float* red) {
 // p3 = pos; p4 = kc; p5 = vc; i0 = nh, i1 = nkv, i2 = rotary dim; N = max context;
 // f0 = eps, f1 = scale.
 // ---------------------------------------------------------------------------
-// MODE: as attn_std_head.
-template <int MODE>
+// MODE: as attn_std_head. Z: KVZ caches (kvz.cuh).
+template <int MODE, bool Z = false>
 __device__ __forceinline__ void attn_head(const Op& op, float* sm, float* red, int h) {
     const int nh = op.i0, nkv = op.i1, rd = op.i2, hd = NT, maxt = op.N, t = threadIdx.x;
     const int lane = t & 31, w = t >> 5, pos = __ldcg((const int*)op.p[3]), T = pos + 1;
@@ -1052,9 +1052,15 @@ __device__ __forceinline__ void attn_head(const Op& op, float* sm, float* red, i
             float kx = ldf(kp + kh * hd + t);
             bf16 vx = __ldcg(kp + nkv * hd + kh * hd + t);
             float kr = rms_rope(kx, (const float*)op.p[1], op.f0, t, hd, rd, (const float*)op.p[2], pos, buf, red);
-            size_t o = ((size_t)kh * maxt + pos) * hd + t;
-            kc[o] = f2bf(kr);
-            vc[o] = vx;
+            if (Z) {
+                const size_t row = (size_t)kh * maxt + pos;
+                kvz_store(kvz_at(kc, nkv, maxt, hd), row, f2bf(kr));
+                kvz_store(kvz_at(vc, nkv, maxt, hd), row, vx);
+            } else {
+                size_t o = ((size_t)kh * maxt + pos) * hd + t;
+                kc[o] = f2bf(kr);
+                vc[o] = vx;
+            }
         }
         __syncthreads();  // our cache writes (and q) are visible to the whole block
         if (MODE == 1) return;
@@ -1066,9 +1072,27 @@ __device__ __forceinline__ void attn_head(const Op& op, float* sm, float* red, i
         const bf16* K = kc + (size_t)kh * maxt * hd + d0;
         const bf16* V = vc + (size_t)kh * maxt * hd + d0;
         float m = -INFINITY, s = 0.0f, acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        // KVZ: the next key's raw words are loaded while this one is decoded.
+        const Kvz kz = kvz_at(kc, nkv, maxt, hd), vz = kvz_at(vc, nkv, maxt, hd);
+        KvzRaw rk = {}, rv = {};
+        if (Z && w < T) {
+            rk = kvz_fetch(kz, (size_t)kh * maxt + w, d0);
+            rv = kvz_fetch(vz, (size_t)kh * maxt + w, d0);
+        }
         for (int j = w; j < T; j += WPB) {
-            uint4 kk = __ldcg(reinterpret_cast<const uint4*>(K + (size_t)j * hd));
-            uint4 vv = __ldcg(reinterpret_cast<const uint4*>(V + (size_t)j * hd));
+            uint4 kk, vv;
+            if (Z) {
+                const KvzRaw ck = rk, cv = rv;
+                if (j + WPB < T) {
+                    rk = kvz_fetch(kz, (size_t)kh * maxt + j + WPB, d0);
+                    rv = kvz_fetch(vz, (size_t)kh * maxt + j + WPB, d0);
+                }
+                kk = kvz_unpack(ck, d0);
+                vv = kvz_unpack(cv, d0);
+            } else {
+                kk = __ldcg(reinterpret_cast<const uint4*>(K + (size_t)j * hd));
+                vv = __ldcg(reinterpret_cast<const uint4*>(V + (size_t)j * hd));
+            }
             float sc = warp_sum(dot8(kk, qf)) * op.f1;
             float mn = fmaxf(m, sc), corr = expf(m - mn), p = expf(sc - mn);
             s = s * corr + p;
@@ -1292,9 +1316,10 @@ __device__ __forceinline__ void attn_std_head(const Op& op, float* sm, float* re
 // KVZ decode attention of the q heads h0 .. h0 + n - 1 (n <= 2) that share kv head kh (pair
 // c of its G = nh / nkv heads): every K / V row is fetched and decoded once for both. Per
 // head the arithmetic is attn_std_head<0, true>'s. Split keys as there: counter h0, partials
-// of head h at [h][NS][hd + 2].
+// of head h at [h][NS][hd + 2]. GATED: attn_op's (Qwen3.5) op, q / k norms and output gate.
+template <bool GATED>
 __device__ __forceinline__ void attn_std_pair(const Op& op, float* sm, float* red, int kh, int c, int S, int NS) {
-    const int nh = op.i0, nkv = op.i1, hd = op.i2, maxt = op.N, t = threadIdx.x;
+    const int nh = op.i0, nkv = op.i1, hd = GATED ? NT : op.i2, maxt = op.N, t = threadIdx.x;
     const int G = nh / nkv, h0 = kh * G + 2 * c, n = min(2, G - 2 * c);
     const int lane = t & 31, w = t >> 5, pos = __ldcg((const int*)op.p[3]);
     const int jw = op.K > 0 ? max(0, pos + 1 - op.K) : 0, share = (pos + 1 - jw + NS - 1) / NS;
@@ -1308,16 +1333,22 @@ __device__ __forceinline__ void attn_std_pair(const Op& op, float* sm, float* re
     float* wacc = ws + 32;       // 32 slots x hd = 2048
     bf16* kc = (bf16*)op.p[4];
     bf16* vc = (bf16*)op.p[5];
-    const bf16* kp = proj + nh * hd;
+    const bf16* kp = proj + nh * (GATED ? 2 : 1) * hd;
     for (int i = 0; i < n; i++) {
-        const float qx = t < hd ? ldf(proj + (h0 + i) * hd + t) : 0.0f;
-        const float qn = norm_rope(qx, (const float*)op.p[0], op.f0, t, hd, (const float*)op.p[2], pos, buf, red, op.i3);
+        float qn;
+        if (GATED) {
+            qn = bfr(rms_rope(ldf(proj + (h0 + i) * 2 * hd + t), (const float*)op.p[0], op.f0, t, hd, op.i2, (const float*)op.p[2], pos, buf, red));
+        } else {
+            const float qx = t < hd ? ldf(proj + (h0 + i) * hd + t) : 0.0f;
+            qn = norm_rope(qx, (const float*)op.p[0], op.f0, t, hd, (const float*)op.p[2], pos, buf, red, op.i3);
+        }
         if (t < hd) qs[i * hd + t] = qn;
     }
     if (pos >= j0 && pos < T) {  // the part with key pos (every chunk of kh writes the same row)
         const float kx = t < hd ? ldf(kp + kh * hd + t) : 0.0f;
         const bf16 vx = t < hd ? __ldcg(kp + nkv * hd + kh * hd + t) : (bf16)0;
-        const float kr = norm_rope(kx, (const float*)op.p[1], op.f0, t, hd, (const float*)op.p[2], pos, buf, red, op.i3);
+        const float kr = GATED ? rms_rope(kx, (const float*)op.p[1], op.f0, t, hd, op.i2, (const float*)op.p[2], pos, buf, red)
+                               : norm_rope(kx, (const float*)op.p[1], op.f0, t, hd, (const float*)op.p[2], pos, buf, red, op.i3);
         const size_t row = (size_t)kh * maxt + pos;
         kvz_store(kvz_at(kc, nkv, maxt, hd), row, f2bf(kr));
         kvz_store(kvz_at(vc, nkv, maxt, hd), row, vx);
@@ -1441,7 +1472,8 @@ __device__ __forceinline__ void attn_std_pair(const Op& op, float* sm, float* re
             if (i >= n) continue;
             const int h = h0 + i;
             const float o = ovs[i] / Ss[i];
-            ((bf16*)op.y)[h * hd + t] = op.i4 ? f2bf(bfr(o) * bfr(sigm(ldf(proj + (nh + 2 * nkv) * hd + h)))) : f2bf(o);
+            if (GATED) ((bf16*)op.y)[h * hd + t] = f2bf(bfr(o) * bfr(sigm(ldf(proj + h * 2 * hd + hd + t))));
+            else ((bf16*)op.y)[h * hd + t] = op.i4 ? f2bf(bfr(o) * bfr(sigm(ldf(proj + (nh + 2 * nkv) * hd + h)))) : f2bf(o);
         }
     }
     __syncthreads();
@@ -1464,10 +1496,16 @@ void attn_std_op(const Op& op, float* sm, float* red) ATTN_STD_ITEMS(attn_std_he
 // KVZ caches: work items (kv head, pair of its q heads, part), each key decoded once per pair
 // (BF16 caches gain nothing: there the per-key math, not the load, is what costs). Own
 // register budget (inlined into mega_step, the decode loop spills).
+// Also OP_ATTN (Qwen3.5, GATED).
 __device__ __noinline__ void attn_std_op_z(const Op& op, float* sm, float* red) {
     const int nkv = op.i1, nc = (op.i0 / nkv + 1) / 2, ng = nkv * nc;
     const int ns = op.part ? max(1, min(op.sp, (int)gridDim.x / ng)) : 1;
-    for (int it = blockIdx.x; it < ng * ns; it += gridDim.x) attn_std_pair(op, sm, red, it % ng / nc, it % ng % nc, it / ng, ns);
+    for (int it = blockIdx.x; it < ng * ns; it += gridDim.x) {
+#ifndef SW
+        if (op.type == OP_ATTN) { attn_std_pair<true>(op, sm, red, it % ng / nc, it % ng % nc, it / ng, ns); continue; }
+#endif
+        attn_std_pair<false>(op, sm, red, it % ng / nc, it % ng % nc, it / ng, ns);
+    }
 }
 
 #ifdef SW
@@ -1745,7 +1783,7 @@ extern "C" __global__ void __launch_bounds__(NT, 2) mega_step(const Op* ops, int
             case OP_PLE: ple_op(op, red); break;
 #else
             case OP_DELTA: delta_op(op, sm, red); break;
-            case OP_ATTN: attn_op(op, sm, red); break;
+            case OP_ATTN: if (KVZ_ON) attn_std_op_z(op, sm, red); else attn_op(op, sm, red); break;
 #endif
 #ifdef Q4
             case OP_HCNORM: hcnorm_op(op, sm, red); break;
@@ -1756,7 +1794,7 @@ extern "C" __global__ void __launch_bounds__(NT, 2) mega_step(const Op* ops, int
             case OP_QSA_SEL: qsa_sel_op(op, sm, red); break;
             case OP_QSA_ATTN: qsa_attn_op(op, sm, red); break;
 #endif
-            case OP_ATTN_STD: if (g_kvz) attn_std_op_z(op, sm, red); else attn_std_op(op, sm, red); break;
+            case OP_ATTN_STD: if (KVZ_ON) attn_std_op_z(op, sm, red); else attn_std_op(op, sm, red); break;
             case OP_NOP: break;
             case OP_FEED:
                 if (blockIdx.x == 0 && threadIdx.x == 0) {
@@ -2059,7 +2097,7 @@ __device__ void pf_flash(const Op* ops, const float* qbuf, int T, float* sm) {
             const int r = i / (HD / 8), c = i % (HD / 8), j = j0 + r;
             uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
             if (j < jmax) {
-                if (g_kvz) {
+                if (KVZ_ON) {
                     kv = kvz_load8(kvz_at(op0.p[4], nkv, maxt, HD), (size_t)kh * maxt + j, 8 * c);
                     vv = kvz_load8(kvz_at(op0.p[5], nkv, maxt, HD), (size_t)kh * maxt + j, 8 * c);
                 } else {
@@ -2227,9 +2265,12 @@ extern "C" __global__ void __launch_bounds__(NT) pf_attn_kq(const Op* ops, float
     if (blockIdx.x < nkv) {
         const int h = blockIdx.x * (nh / nkv);
 #ifndef SW
-        if (op.type == OP_ATTN) { attn_head<1>(op, sm, red, h); return; }
+        if (op.type == OP_ATTN) {
+            if (KVZ_ON) attn_head<1, true>(op, sm, red, h); else attn_head<1>(op, sm, red, h);
+            return;
+        }
 #endif
-        if (g_kvz) attn_std_head<1, true>(op, sm, red, h); else attn_std_head<1>(op, sm, red, h);
+        if (KVZ_ON) attn_std_head<1, true>(op, sm, red, h); else attn_std_head<1>(op, sm, red, h);
         return;
     }
     const int h = blockIdx.x - nkv;

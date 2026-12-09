@@ -47,12 +47,31 @@ fn main() {
         // Prefill attention on tensor cores (bf16 mma): sm_80+, loaded only on such GPUs.
         ("fattn", "fattn", ""),
     ];
+    // _kvz: the same megakernel builds with KVZ caches (lossless compressed KV, kvz.cuh).
+    let kvz: Vec<(String, &str, String)> = builds
+        .iter()
+        .filter(|b| b.1 == "mega" && !b.2.contains("-DQ4"))
+        .map(|&(name, src, defs)| (format!("{name}_kvz"), src, format!("{defs} -DKVZ")))
+        .collect();
+    let builds: Vec<(String, &str, String)> =
+        builds.iter().map(|&(n, s, d)| (n.to_string(), s, d.to_string())).chain(kvz).collect();
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    // mega_ptx(name): every megakernel build by name.
+    let table: String = builds
+        .iter()
+        .filter(|b| b.1 == "mega")
+        .map(|b| format!("        \"{0}\" => Some(include_str!(concat!(env!(\"OUT_DIR\"), \"/{0}.ptx\"))),\n", b.0))
+        .collect();
+    std::fs::write(
+        out_dir.join("mega_ptx.rs"),
+        format!("/// PTX of the megakernel build `name` (build.rs).\npub(crate) fn mega_ptx(name: &str) -> Option<&'static str> {{\n    match name {{\n{table}        _ => None,\n    }}\n}}\n"),
+    )
+    .unwrap();
     // Independent nvcc runs: in parallel.
     std::thread::scope(|s| {
         let jobs: Vec<_> = builds
             .iter()
-            .map(|&(name, src, defs)| {
+            .map(|(name, src, defs)| {
                 let (nvcc, out) = (&nvcc, out_dir.join(format!("{name}.ptx")));
                 s.spawn(move || {
                     let src = format!("kernels/{src}.cu");

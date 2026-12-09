@@ -38,7 +38,7 @@ pub struct EngineArgs {
     /// Keep the weights Huffman-coded in VRAM, decoded inside the megakernel's GEMVs.
     #[arg(long)]
     pub hz: bool,
-    /// Lossless compressed KV cache (fast engine, Llama-like models).
+    /// Lossless compressed KV cache (fast engine megakernel: Llama-like models, LFM3, Qwen3.5).
     #[arg(long)]
     pub kvz: bool,
     /// KV cache length of Llama-like and Qwen4 models (fast engine; default 4096).
@@ -108,6 +108,7 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         Engine::Fast => {
             let mut m = FastModel::new(&arch, a.hz, a.kvz, a.ctx, &loader::load_raw(&weights, prefix)?)?;
             println!("GEMV weights in VRAM: {:.1} MiB", m.weight_bytes() as f64 / (1 << 20) as f64);
+            anyhow::ensure!(!a.kvz || (!a.no_mega && !m.is_u8()), "--kvz needs the megakernel (BF16 or --hz weights)");
             if !a.no_mega && !m.is_u8() {
                 // AMAF_MEGA_PTX: load an alternative megakernel build (A/B benchmarks).
                 let alt = std::env::var("AMAF_MEGA_PTX").ok().map(std::fs::read_to_string).transpose()?;

@@ -52,21 +52,14 @@ pub(crate) fn load_ptx(ctx: &Arc<CudaContext>, src: &str) -> Result<Arc<cudarc::
 
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/decode.ptx"));
 const HG_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/hgemv.ptx"));
-const MEGA_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega.ptx"));
-const MEGA_HZ_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_hz.ptx"));
-/// Huffman megakernel for GEMVs with K % 256 != 0 (slower general loop, own build).
-const MEGA_HZ_ANYK_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_hz_anyk.ptx"));
-/// Builds for sandwich-norm models (LFM3): their GEMV variants and the conv op.
-const MEGA_SW_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_sw.ptx"));
-const MEGA_HZ_SW_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_hz_sw.ptx"));
-const MEGA_HZ_ANYK_SW_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_hz_anyk_sw.ptx"));
-/// SwiGLU MLP input staged as packed bf16, for intermediate sizes above `PK_IP` (f32 > 48 KB).
-const MEGA_HZ_PK_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_hz_pk.ptx"));
-const MEGA_HZ_ANYK_PK_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_hz_anyk_pk.ptx"));
+// Megakernel builds (build.rs), by name: mega[_hz[_anyk]][_sw|_pk][_sp][_kvz].
+// _hz: Huffman-coded weights (_anyk: also GEMVs with K % 256 != 0, slower general loop);
+// _sw: sandwich-norm models (LFM3, Gemma 4): their GEMV variants and the conv op; _pk: SwiGLU
+// MLP input staged as packed bf16, for intermediate sizes above `PK_IP` (f32 > 48 KB); _sp:
+// BF16 with split-K GEMVs; _kvz: KVZ caches.
+include!(concat!(env!("OUT_DIR"), "/mega_ptx.rs"));
 pub(crate) const MEGA_Q4_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_q4.ptx"));
 pub(crate) const MEGA_HZ_Q4_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_hz_q4.ptx"));
-const MEGA_SP_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_sp.ptx"));
-const MEGA_SW_SP_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mega_sw_sp.ptx"));
 /// Prefill attention on tensor cores (sm_80+).
 const FATTN_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/fattn.ptx"));
 const PK_IP: usize = 12288;
@@ -723,9 +716,9 @@ impl FastModel {
     /// With `hz`, matrices are Huffman-coded at load time (`HgemvLayout`, slices of
     /// about `AMAF_HZ_GPS` row groups, default 16) and only the megakernel runs.
     /// `ctx`: KV cache length of Llama-like models (default `DEFAULT_CONTEXT`).
-    /// `kvz`: lossless compressed KV caches (kvz.cuh; Llama-like models, megakernel only).
+    /// `kvz`: lossless compressed KV caches (kvz.cuh; Llama-like models and Qwen3.5, megakernel only).
     pub fn new(arch: &Arch, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
-        ensure!(!kvz || matches!(arch, Arch::Llama(_)), "--kvz: only Llama-like models so far");
+        ensure!(!kvz || matches!(arch, Arch::Llama(_) | Arch::Qwen35 { .. }), "--kvz: not for this model yet");
         let mut d = match arch {
             Arch::Qwen4(_) => anyhow::bail!("qwen4 runs in fast_q4::Q4Fast"),
             Arch::Qwen35 { cfg, .. } => {
@@ -1010,8 +1003,8 @@ impl FastModel {
                             w_out,
                             q_w1: norm1(&format!("{a}.q_norm.weight"))?,
                             k_w1: norm1(&format!("{a}.k_norm.weight"))?,
-                            kc: stream.alloc_zeros(nkv * MAX_CONTEXT * hd)?,
-                            vc: stream.alloc_zeros(nkv * MAX_CONTEXT * hd)?,
+                            kc: stream.alloc_zeros(kv_len(nkv, MAX_CONTEXT, hd, kvz))?,
+                            vc: stream.alloc_zeros(kv_len(nkv, MAX_CONTEXT, hd, kvz))?,
                             n_in: n_in as i32,
                         })
                     };
@@ -1626,7 +1619,9 @@ impl FastModel {
                     Mixer::Attn(at) => {
                         ops.push(Op { ty: OP_ATTN, n: MAX_CONTEXT as i32, i0: nh, i1: nkv, i2: rd, f0: eps, f1: 1.0 / (hd as f32).sqrt(),
                                       x: ab.proj, y: ab.act,
-                                      p: [a!(at.q_w1), a!(at.k_w1), a!(self.inv_freq), ab.pos, a!(at.kc), a!(at.vc), 0], ..Default::default() });
+                                      p: [a!(at.q_w1), a!(at.k_w1), a!(self.inv_freq), ab.pos, a!(at.kc), a!(at.vc), 0],
+                                      // Split keys: KVZ builds only (attn_std_op_z).
+                                      sp: ATTN_PARTS as i32, part: self.attn_part.as_ref().map_or(0, |b| a!(b)), ..Default::default() });
                         ops.push(Op { ty: OP_GEMV, in_mode: IN_PLAIN, out_mode: OUT_RES, n: hidden, k: nh * hd, w: at.w_out.ptr(s),
                                       x: ab.act, y: ab.h, ..Default::default() });
                         labels.extend(["attn", "attn.o_proj"]);
@@ -1705,7 +1700,11 @@ impl FastModel {
             };
         }
         if self.attn_part.is_none() {
-            let hd = self.layers.iter().filter_map(|l| if let Mixer::Std(a) = &l.mixer { Some(a.hd) } else { None }).max().unwrap_or(0);
+            let hd = self.layers.iter().filter_map(|l| match &l.mixer {
+                Mixer::Std(a) => Some(a.hd),
+                Mixer::Attn(_) => Some(c.hd),
+                _ => None,
+            }).max().unwrap_or(0);
             self.attn_part = Some(s.alloc_zeros::<f32>(c.nh + c.nh * ATTN_PARTS * (hd + 2))?);
         }
         if self.split > 0 && self.split_part.is_none() {
@@ -1722,26 +1721,30 @@ impl FastModel {
         // K % 256 == 0).
         let gemvs = || ops.iter().filter(|o| o.ty == OP_GEMV);
         let any_split = gemvs().any(|o| o.sp > 0) && gemvs().all(|o| o.n as usize % HZ_ROWS == 0 && o.k % 256 == 0);
-        let ptx = match (self.hz, anyk, self.d.sandwich) {
-            (false, _, false) if any_split => MEGA_SP_PTX,
-            (false, _, true) if any_split => MEGA_SW_SP_PTX,
-            (true, false, false) if pk => MEGA_HZ_PK_PTX,
-            (true, true, false) if pk => MEGA_HZ_ANYK_PK_PTX,
-            (false, _, false) => MEGA_PTX,
-            (true, false, false) => MEGA_HZ_PTX,
-            (true, true, false) => MEGA_HZ_ANYK_PTX,
-            (false, _, true) => MEGA_SW_PTX,
-            (true, false, true) => MEGA_HZ_SW_PTX,
-            (true, true, true) => MEGA_HZ_ANYK_SW_PTX,
+        let base = match (self.hz, anyk, self.d.sandwich) {
+            (false, _, false) if any_split => "mega_sp",
+            (false, _, true) if any_split => "mega_sw_sp",
+            (true, false, false) if pk => "mega_hz_pk",
+            (true, true, false) if pk => "mega_hz_anyk_pk",
+            (false, _, false) => "mega",
+            (true, false, false) => "mega_hz",
+            (true, true, false) => "mega_hz_anyk",
+            (false, _, true) => "mega_sw",
+            (true, false, true) => "mega_hz_sw",
+            (true, true, true) => "mega_hz_anyk_sw",
         };
+        let name = if self.kvz_on { format!("{base}_kvz") } else { base.to_string() };
+        let ptx = mega_ptx(&name).ok_or_else(|| anyhow::anyhow!("no megakernel build {name}"))?;
         let m = load_ptx(&ctx, ctx_ptx.unwrap_or(ptx))?;
         if self.kvz_on {
             // Worst case per decode step: every q-head block writes its kv head's k and v
             // (raw rows of hd / 8 units).
             let mut step = 0;
             for l in &self.layers {
-                if let Mixer::Std(a) = &l.mixer {
-                    step += self.d.nh * 2 * a.hd / 8;
+                match &l.mixer {
+                    Mixer::Std(a) => step += self.d.nh * 2 * a.hd / 8,
+                    Mixer::Attn(_) => step += self.d.nh * 2 * self.d.hd / 8,
+                    _ => {}
                 }
             }
             // AMAF_KVZ_POOL: initial capacity in 16-byte units (tests of the regrow paths).
@@ -2123,13 +2126,20 @@ impl FastModel {
     fn prefill_chunk(&mut self, ids: &[u32]) -> Result<()> {
         let Some(k) = self.kvz.as_ref() else { return self.prefill_chunk_run(ids) };
         // KVZ: run, and if the overflow pool ran out, grow it and run the chunk again (it
-        // rewrites the same cache rows; the conv rings it advances are restored first).
+        // rewrites the same cache rows; the recurrent state it advances, conv rings and
+        // delta states, is restored first).
         let s = self.stream.clone();
         let (cnt0, _) = k.counters(&s)?;
-        let mut rings = Vec::new();
+        let mut saved = Vec::new();
         for l in &self.layers {
-            if let Mixer::Conv(c) = &l.mixer {
-                rings.push(s.clone_dtod(&c.ring)?);
+            match &l.mixer {
+                Mixer::Conv(c) => saved.push(s.clone_dtod(&c.ring)?),
+                Mixer::Delta(d) => {
+                    saved.push(s.clone_dtod(&d.ring)?);
+                    saved.push(s.clone_dtod(&d.state)?);
+                    saved.push(s.clone_dtod(&d.conv_state)?);
+                }
+                _ => {}
             }
         }
         self.prefill_chunk_run(ids)?;
@@ -2141,10 +2151,16 @@ impl FastModel {
             }
             k.grow(&s, cnt + k.step * 16, cnt0)?;
             k.set_counters(&s, cnt0)?;
-            let mut it = rings.iter();
+            let mut it = saved.iter();
             for l in &mut self.layers {
-                if let Mixer::Conv(c) = &mut l.mixer {
-                    s.memcpy_dtod(it.next().unwrap(), &mut c.ring)?;
+                match &mut l.mixer {
+                    Mixer::Conv(c) => s.memcpy_dtod(it.next().unwrap(), &mut c.ring)?,
+                    Mixer::Delta(d) => {
+                        s.memcpy_dtod(it.next().unwrap(), &mut d.ring)?;
+                        s.memcpy_dtod(it.next().unwrap(), &mut d.state)?;
+                        s.memcpy_dtod(it.next().unwrap(), &mut d.conv_state)?;
+                    }
+                    _ => {}
                 }
             }
             self.host_pos -= ids.len();

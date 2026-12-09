@@ -20,6 +20,14 @@ __device__ unsigned g_kvz_cnt;
 __device__ unsigned g_kvz_err;
 __device__ int g_kvz;           // nonzero: caches are KVZ
 
+// The megakernel has KVZ builds of its own (-DKVZ: caches always KVZ); the BF16 builds carry
+// no KVZ code (it costs their decode loop registers). Other modules test g_kvz.
+#ifdef KVZ
+#define KVZ_ON true
+#else
+#define KVZ_ON false
+#endif
+
 struct Kvz {
     unsigned char* sm;
     unsigned char* nib;
