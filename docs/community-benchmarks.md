@@ -2,8 +2,8 @@
 
 Independent AmaFloat measurements on hardware we do not own. Every row comes from
 [`scripts/benchmark.py`](../scripts/benchmark.py) and a [benchmark issue](https://github.com/AmaLS367/AmaFloat/issues/new?template=benchmark.yml)
-with the full JSON attached, so anyone can check where a number came from. The maintainer's own
-reference runs are marked *ref*; the curated per-model results are in [model-benchmarks.md](model-benchmarks.md).
+with the full JSON attached, so anyone can check where a number came from. Rows marked *ref* were
+run by the maintainer on a machine that is not used for development; the curated per-model results are in [model-benchmarks.md](model-benchmarks.md).
 
 **Add your machine:** run one command, open the link it prints, submit. Any NVIDIA GPU from Turing up
 (sm_75+), or no GPU at all: the CPU suites run on any x86-64 or ARM64 machine.
@@ -68,13 +68,12 @@ How to read them:
 
 | GPU | VRAM, power | CPU / OS | BF16, tok/s | `--hz`, tok/s | Δ | VRAM BF16 → `--hz` | Logits | Commit | Source |
 | :--- | :--- | :--- | ---: | ---: | ---: | :--- | :--- | :--- | :--- |
-| RTX 3050 Laptop | 4 GB, 40 W | i5-11400H / Linux | 124.5 | **138.7** | +11.4 % | 1670 → 1350 MiB | identical | `878f45b` | *ref* |
+| | | | | | | | | | |
 
 ## CPU: GEMV pass, BF16 vs AmaFloat (Qwen3-0.6B, 596 M params, 1137 → 785 MiB)
 
 | CPU | Threads | RAM | OS | BF16, ms (GB/s) | AmaFloat, ms (GB/s) | Δ | Commit | Source |
 | :--- | ---: | ---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| Intel Core i5-11400H | 12 | 16 GB | Linux | 35.1 (33.9) | 110.7 (7.4) | −68 % | `878f45b` | *ref* |
 | Intel Core i7-3770 (no AVX2) | 8 | 16 GB | Linux | 79.2 (15.1) | 448.7 (1.8) | −82 % | `878f45b` | *ref* |
 
 ## Codec: compress and verify (Qwen3-0.6B, 1503.3 → 1015.0 MB, 67.52 %)
@@ -83,7 +82,6 @@ The ratio depends only on the model; speed depends on the CPU and disk.
 
 | CPU | Compress, GB/s | Verify (decode), GB/s | Bit-identical | Commit | Source |
 | :--- | ---: | ---: | :--- | :--- | :--- |
-| Intel Core i5-11400H | 1.14 | 3.08 | yes | `878f45b` | *ref* |
 | Intel Core i7-3770 | 1.11 | 2.15 | yes | `878f45b` | *ref* |
 
 ## Other models
