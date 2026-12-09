@@ -1,15 +1,22 @@
 # 🌍 Community benchmarks
 
-Independent AmaFloat measurements on hardware we do not own. Every row comes from
-[`scripts/benchmark.py`](../scripts/benchmark.py) and a [benchmark issue](https://github.com/AmaLS367/AmaFloat/issues/new?template=benchmark.yml)
-with the full JSON attached, so anyone can check where a number came from. Rows marked *ref* were
-run by the maintainer on a machine that is not used for development; the curated per-model results are in [model-benchmarks.md](model-benchmarks.md).
+Independent AmaFloat measurements on hardware we do not own. Each result below comes from
+[`scripts/benchmark.py`](../scripts/benchmark.py) and a
+[benchmark issue](https://github.com/AmaLS367/AmaFloat/issues/new?template=benchmark.yml) with the full
+JSON attached, so anyone can check where a number came from. The curated per-model results are in
+[model-benchmarks.md](model-benchmarks.md).
 
-[Run it](#run-it) · [What is measured](#what-is-measured) · [GPU](#gpu) · [CPU](#cpu) · [Codec](#codec) · [Other models](#other-models) · [Rules](#rules-for-the-table)
+**Part 1 · How it works:** [Run it](#run-it) · [Options](#options) · [What is measured](#what-is-measured) · [Reading the results](#reading-the-results) · [How results are added](#how-results-are-added)
+
+**Part 2 · Results:** [Overview](#results) · [Submissions](#submissions)
 
 > [!TIP]
 > **Add your machine:** run one command, open the link it prints, submit. Any NVIDIA GPU from Turing up
 > (`sm_75+`), or no GPU at all: the CPU suites run on any x86-64 or ARM64 machine.
+
+---
+
+# 📖 Part 1 · How it works
 
 <a id="run-it"></a>
 
@@ -32,7 +39,9 @@ the binaries, runs every suite the machine supports (5–10 min on a laptop, mos
 - `bench-results/<model>-<device>-<time>.json`: everything measured, plus CPU / GPU / OS / driver /
   commit. No host names, user names or paths.
 
-Useful options:
+<a id="options"></a>
+
+## 🎛️ Options
 
 | Option | What it does |
 | :--- | :--- |
@@ -46,9 +55,9 @@ Useful options:
 | `--threads N`, `--cpu-iters 10` | CPU: worker threads (default all), timed passes. |
 | `--no-build` | Reuse the binaries already in `target/release`. |
 
-Comparable rows need the same model, so please run the default model first. Other models are welcome
-as extra rows. Supported architectures: Qwen3.5, Llama / Mistral / Qwen2 / Qwen2.5 / Qwen3, LFM3, Gemma 4
-(GPU suite); the codec and CPU suites accept any BF16 `.safetensors` checkpoint.
+Results are comparable only on the same model, so please run the default model first; other models are
+welcome as extra runs. Supported architectures: Qwen3.5, Llama / Mistral / Qwen2 / Qwen2.5 / Qwen3, LFM3,
+Gemma 4 (GPU suite); the codec and CPU suites accept any BF16 `.safetensors` checkpoint.
 
 <a id="what-is-measured"></a>
 
@@ -56,11 +65,13 @@ as extra rows. Supported architectures: Qwen3.5, Llama / Mistral / Qwen2 / Qwen2
 
 | Suite | Binary | Measurement |
 | :--- | :--- | :--- |
-| **codec** | `amafloat compress`, `amafloat verify` | `.safetensors` → `.amaf` size, compression speed, and a byte-for-byte check that the `.amaf` decodes back to the original file. |
-| **cpu** | `amafloat bench` | One GEMV with every linear weight of the model (the weight traffic of one decoded token), plain BF16 vs the AmaFloat layout used by `mistral.rs --cpu --isq amaf`. Median of 10 passes, the two variants interleaved; the AmaFloat layout is first decoded back and checked bit for bit. The BF16 baseline is a straightforward vectorized kernel (AVX2+FMA / NEON), so it runs near memory bandwidth. |
-| **gpu** | `amafloat-run` | Batch-1 greedy decode with the CUDA megakernel: original `.safetensors` in BF16 vs the `.amaf` with `--hz` (weights stay Huffman-coded in VRAM). 400 tokens (`--ignore-eos`), 3 interleaved rounds, mean (min–max). VRAM as reported by `nvidia-smi` for the process. Last-position logits of the `--hz` run are compared with the BF16 run: `identical` means bit for bit. |
+| 🗜️ **codec** | `amafloat compress`, `amafloat verify` | `.safetensors` → `.amaf` size, compression speed, and a byte-for-byte check that the `.amaf` decodes back to the original file. |
+| 🧮 **cpu** | `amafloat bench` | One GEMV with every linear weight of the model (the weight traffic of one decoded token), plain BF16 vs the AmaFloat layout used by `mistral.rs --cpu --isq amaf`. Median of 10 passes, the two variants interleaved; the AmaFloat layout is first decoded back and checked bit for bit. The BF16 baseline is a straightforward vectorized kernel (AVX2+FMA / NEON), so it runs near memory bandwidth. |
+| 💻 **gpu** | `amafloat-run` | Batch-1 greedy decode with the CUDA megakernel: original `.safetensors` in BF16 vs the `.amaf` with `--hz` (weights stay Huffman-coded in VRAM). 400 tokens (`--ignore-eos`), 3 interleaved rounds, mean (min–max). VRAM as reported by `nvidia-smi` for the process. Last-position logits of the `--hz` run are compared with the BF16 run: `identical` means bit for bit. |
 
-How to read them:
+<a id="reading-the-results"></a>
+
+## 🔎 Reading the results
 
 - 💻 **GPU**: `--hz` reads ~33 % fewer bytes per token. It wins where decode is memory-bound and the GPU has
   ALU to spare for the Huffman decoder (RTX 3050: +7–20 %); on GPUs with little compute per byte
@@ -68,48 +79,86 @@ How to read them:
 - 🧮 **CPU**: the Huffman decoder is ALU-bound on CPUs, so the GEMV pass is slower than plain BF16; what
   AmaFloat buys on CPU is RAM (~31 % less for the weights). The pass time is the floor for one decoded
   token's matrix work, not end-to-end tok/s.
+- 🗜️ **Codec**: the ratio depends only on the model (Qwen3-0.6B: 1503.3 → 1015.0 MB, 67.52 %); the speed
+  depends on the CPU and the disk.
 - ⏭️ **`skipped`**: the CPU suite only covers matrices with `K % 256 == 0` (as `--isq amaf`); models such as
   SmolLM2 or Qwen2.5 have hidden sizes that are not, and the summary says how many parameters were left out.
 
-<a id="gpu"></a>
+<a id="how-results-are-added"></a>
 
-## 💻 GPU: decode, BF16 vs `--hz` (Qwen3-0.6B)
+## 📜 How results are added
 
-| GPU | VRAM, power | CPU / OS | BF16, tok/s | `--hz`, tok/s | Δ | VRAM BF16 → `--hz` | Logits | Commit | Source |
-| :--- | :--- | :--- | ---: | ---: | ---: | :--- | :--- | :--- | :--- |
-| | | | | | | | | | |
-
-<a id="cpu"></a>
-
-## 🧮 CPU: GEMV pass, BF16 vs AmaFloat (Qwen3-0.6B, 596 M params, 1137 → 785 MiB)
-
-| CPU | Threads | RAM | OS | BF16, ms (GB/s) | AmaFloat, ms (GB/s) | Δ | Commit | Source |
-| :--- | ---: | ---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| Intel Core i7-3770 (no AVX2) | 8 | 16 GB | Linux | 79.2 (15.1) | 448.7 (1.8) | −82 % | `878f45b` | *ref* |
-
-<a id="codec"></a>
-
-## 🗜️ Codec: compress and verify (Qwen3-0.6B, 1503.3 → 1015.0 MB, 67.52 %)
-
-The ratio depends only on the model; speed depends on the CPU and disk.
-
-| CPU | Compress, GB/s | Verify (decode), GB/s | Bit-identical | Commit | Source |
-| :--- | ---: | ---: | :--- | :--- | :--- |
-| Intel Core i7-3770 | 1.11 | 2.15 | yes | `878f45b` | *ref* |
-
-<a id="other-models"></a>
-
-## 🧩 Other models
-
-| Model | Device | Suite | Result | Source |
-| :--- | :--- | :--- | :--- | :--- |
-| | | | | |
-
-<a id="rules-for-the-table"></a>
-
-## 📜 Rules for the table
-
-- One row per issue; the *Source* column links it. Rows are added by maintainers from the JSON, numbers
-  are not edited.
+- One submission = one issue = one section under [Submissions](#submissions), plus one line in the
+  [overview](#results). The section links the issue.
+- Maintainers copy the numbers from the attached JSON; they are not edited.
 - Runs from a modified checkout (`-dirty` commit) go in only when the change is explained in the issue.
 - A result that disagrees with the others is not dropped: we ask for a rerun and add a note.
+- Submissions marked *ref* were run by the maintainer on a machine that is not used for development.
+
+---
+
+<a id="results"></a>
+
+# 📊 Part 2 · Results
+
+All on the default model, Qwen3-0.6B, unless the section says otherwise. Δ is AmaFloat vs BF16.
+
+| # | Hardware | Suites | GPU decode Δ | CPU GEMV Δ | Codec compress / verify | Commit | Source |
+| ---: | :--- | :--- | ---: | ---: | :--- | :--- | :--- |
+| 1 | [Intel Core i7-3770, no GPU](#1-intel-core-i7-3770) | codec, cpu | — | −82 % | 1.11 / 2.15 GB/s | `878f45b` | *ref* |
+
+<a id="submissions"></a>
+
+<!--
+Template for a new submission (copy, fill in from the issue's JSON, keep the order: newest last):
+
+<a id="N-short-hardware-name"></a>
+
+## N · <GPU or CPU> · <laptop / desktop / cloud>
+
+**Submitted by:** @user in #issue · **Date:** YYYY-MM-DD · **AmaFloat:** `commit` · **Model:** Qwen3-0.6B
+
+| | |
+| :--- | :--- |
+| **GPU** | name, VRAM, driver, CUDA, power limit |
+| **CPU** | name, threads |
+| **RAM / OS** | GiB, OS |
+
+### 💻 GPU: decode, BF16 vs `--hz`
+| Variant | Decode, tok/s | VRAM | GEMV weights | Load | Logits vs BF16 |
+...
+### 🧮 CPU: GEMV pass
+| Variant | Pass, ms | GB/s | Weights |
+...
+### 🗜️ Codec
+| `.safetensors` → `.amaf` | Ratio | Compress | Verify (decode) | Bit-identical |
+...
+-->
+
+<a id="1-intel-core-i7-3770"></a>
+
+## 1 · Intel Core i7-3770 · desktop, no GPU · *ref*
+
+**Submitted by:** maintainer (*ref*, not a development machine) · **AmaFloat:** `878f45b` · **Model:** Qwen3-0.6B
+
+| | |
+| :--- | :--- |
+| **CPU** | Intel Core i7-3770, 8 threads, no AVX2 |
+| **RAM / OS** | 16 GB, Linux |
+| **GPU** | none (GPU suite not run) |
+
+### 🧮 CPU: GEMV pass
+
+Qwen3-0.6B, 596 M params, weights 1137 → 785 MiB.
+
+| Variant | Pass, ms | GB/s |
+| :--- | ---: | ---: |
+| BF16 | 79.2 | 15.1 |
+| AmaFloat | 448.7 | 1.8 |
+| **Δ** | **−82 %** | |
+
+### 🗜️ Codec
+
+| `.safetensors` → `.amaf` | Ratio | Compress | Verify (decode) | Bit-identical |
+| :--- | ---: | ---: | ---: | :--- |
+| 1503.3 → 1015.0 MB | 67.52 % | 1.11 GB/s | 2.15 GB/s | yes |
