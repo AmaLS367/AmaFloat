@@ -234,4 +234,5 @@ To measure your own GPU or CPU in one command, see [community benchmarks](commun
 
 The charts are drawn from [`assets/benchmarks.json`](assets/benchmarks.json) by
 `python3 scripts/render_benchmarks.py` (standard library only). Change the numbers there and in the
-tables above together.
+tables above together: CI runs the script with `--check`, which fails when a chart or a table no
+longer matches the JSON.

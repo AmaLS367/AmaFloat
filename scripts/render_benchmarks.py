@@ -5,8 +5,15 @@ Python 3 standard library only. Run: python3 scripts/render_benchmarks.py
 Every chart is written twice, *-light.svg and *-dark.svg, for GitHub's two themes.
 The numbers are also written out as tables in the docs; update both together.
 This script runs no benchmarks.
+
+    python3 scripts/render_benchmarks.py --check
+
+changes nothing and fails (exit 1) when a committed SVG differs from what the JSON renders to, or
+when a number in the JSON is missing from the doc whose tables it charts. CI runs it on every push.
 """
 import json
+import re
+import sys
 import xml.etree.ElementTree as ET
 from html import escape
 from pathlib import Path
@@ -20,6 +27,10 @@ THEMES = {
     "dark": dict(text="#e6edf3", muted="#9198a1", grid="#30363d", base="#768390", hz="#19b6a2"),
 }
 WIDTH = 1440
+# Which doc's tables hold the numbers of each dataset in benchmarks.json.
+DOCS = {"rtx3050": "model-benchmarks.md", "t4": "model-benchmarks.md",
+        "qwen4": "model-benchmarks.md", "eightbit": "varbit-and-8bit.md"}
+OUTPUT = {}  # file name -> SVG text, filled by Chart.save
 
 
 class Chart:
@@ -70,7 +81,7 @@ class Chart:
         self.parts.append("</g></svg>")
         content = "\n".join(self.parts) + "\n"
         ET.fromstring(content)  # well-formed
-        (ASSETS / name).write_text(content)
+        OUTPUT[name] = content
 
 
 def fmt(v, d):
@@ -125,8 +136,40 @@ def render(theme):
     c.save("8bit-benchmarks" + sfx)
 
 
-if __name__ == "__main__":
-    ASSETS.mkdir(parents=True, exist_ok=True)
+def missing_from_docs(data):
+    """Numbers of benchmarks.json, as written there, that the matching doc does not contain."""
+    problems = []
+    for key, doc in DOCS.items():
+        text = (ROOT / "docs" / doc).read_text()
+        for record in data[key]:
+            for field, value in record.items():
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    continue
+                if not re.search(rf"(?<![\d.]){re.escape(repr(value))}(?![\d.])", text):
+                    problems.append(f"docs/{doc}: {key} {record.get('model') or record.get('variant') or record.get('mode')}"
+                                    f" {field} = {value!r} is not in the tables")
+    return problems
+
+
+def main(check):
+    data = json.loads(DATA.read_text())
     for theme in THEMES:
         render(theme)
-    print("Rendered 4 charts x 2 themes into docs/assets/.")
+    if not check:
+        ASSETS.mkdir(parents=True, exist_ok=True)
+        for name, content in OUTPUT.items():
+            (ASSETS / name).write_text(content)
+        print(f"Rendered {len(OUTPUT)} charts into docs/assets/.")
+        return 0
+    problems = [f"docs/assets/{name} is stale: run python3 scripts/render_benchmarks.py"
+                for name, content in OUTPUT.items()
+                if not (ASSETS / name).exists() or (ASSETS / name).read_text() != content]
+    problems += missing_from_docs(data)
+    for p in problems:
+        print(p, file=sys.stderr)
+    print(f"{len(problems)} problem(s)" if problems else f"{len(OUTPUT)} charts and the doc tables match benchmarks.json")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main("--check" in sys.argv[1:]))

@@ -114,4 +114,5 @@ Prompt `"The capital of France is"`, greedy, 64 tokens, CUDA Graphs on.
   (`len | bf16_bits << 16`) removes the second dependent load (`val_lut`) and cuts the per-weight latency.
 
 The charts are drawn from [`assets/benchmarks.json`](assets/benchmarks.json) by
-`python3 scripts/render_benchmarks.py`.
+`python3 scripts/render_benchmarks.py`; CI runs it with `--check`, which fails when a chart or a
+table above no longer matches the JSON.

@@ -107,11 +107,11 @@ Gemma 4 (GPU suite); the codec and CPU suites accept any BF16 `.safetensors` che
 
 # 📊 Part 2 · Results
 
-All on the default model, Qwen3-0.6B, unless the section says otherwise. Δ is AmaFloat vs BF16.
+Compare rows only within the same model: Δ is AmaFloat vs BF16 on that model and that machine.
 
-| # | Hardware | Suites | GPU decode Δ | CPU GEMV Δ | Codec compress / verify | Commit | Source |
-| ---: | :--- | :--- | ---: | ---: | :--- | :--- | :--- |
-| 1 | [Intel Core i7-3770, no GPU](#1-intel-core-i7-3770) | cpu, codec | — | −82 % | 1.11 / 2.15 GB/s | `878f45b` | *ref* |
+| # | Hardware | Model | Suites | GPU decode Δ | CPU GEMV Δ | Codec compress / verify | Commit | Source |
+| ---: | :--- | :--- | :--- | ---: | ---: | :--- | :--- | :--- |
+| 1 | [Intel Core i7-3770, no GPU](#1-intel-core-i7-3770) | Qwen3-0.6B | cpu, codec | — | −82 % | 1.11 / 2.15 GB/s | `878f45b` | *ref* |
 
 <a id="submissions"></a>
 

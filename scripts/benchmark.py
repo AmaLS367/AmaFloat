@@ -394,6 +394,21 @@ def suite_gpu(model: Path, amaf_dir: Path | None, a, work: Path) -> dict:
 
 # ---------------------------------------------------------------- report
 
+def _cell(value) -> str:
+    """A value safe inside a Markdown table cell: `|` would start a new column, a newline end the row."""
+    return " ".join(str(value).split()).replace("|", "\\|")
+
+
+def _first_line(text: str) -> str:
+    return _cell(text.splitlines()[0] if text else text)
+
+
+def _vram_delta(g: dict) -> str | None:
+    """`--hz` minus BF16 VRAM, signed (negative = AmaFloat uses less); None when it was not measured."""
+    saved = g.get("vram_saved_mib")
+    return None if saved is None else f"{-saved:+} MiB".replace("-", "\u2212")
+
+
 def markdown(res: dict) -> str:
     sysi, s = res["system"], res["suites"]
     lines = [f"**Model:** `{res['model']}` · **AmaFloat:** `{sysi['amafloat_commit']}`",
@@ -426,15 +441,17 @@ def markdown(res: dict) -> str:
                       "| :--- | :--- | ---: | ---: | ---: | :--- |" + (" ---: |" if res["args"].get("ppl") else "")]
             for v in g["variants"].values():
                 if "error" in v:
-                    lines.append(f"| {v['label']} | {v['error'].splitlines()[0]} | | | | |")
+                    lines.append(f"| {_cell(v['label'])} | {_first_line(v['error'])} | | | | |" + (" |" if res["args"].get("ppl") else ""))
                     continue
                 t = v["tok_s"]
-                lines.append(f"| {v['label']} | {t['mean']:.1f} ({t['min']:.1f}–{t['max']:.1f}) | {v.get('vram_mib', '?')} MiB | "
-                             f"{v.get('gemv_weights_mib', '?')} MiB | {v.get('load_s', '?')} s | {v.get('logits_vs_bf16', '—')} |"
+                lines.append(f"| {_cell(v['label'])} | {t['mean']:.1f} ({t['min']:.1f}–{t['max']:.1f}) | {v.get('vram_mib', '?')} MiB | "
+                             f"{v.get('gemv_weights_mib', '?')} MiB | {v.get('load_s', '?')} s | {_cell(v.get('logits_vs_bf16', '—'))} |"
                              + (f" {v.get('ppl', '—')} |" if res["args"].get("ppl") else ""))
             if "speedup_pct" in g:
+                vram = _vram_delta(g)
                 lines.append(f"\n`--hz` vs BF16: **{g['speedup_pct']:+} %** decode, "
-                             f"**{g.get('vram_saved_mib', '?')} MiB** less VRAM ({g['tokens']} tokens × {g['rounds']} rounds)")
+                             + (f"**{vram}** VRAM" if vram else "VRAM not measured")
+                             + f" ({g['tokens']} tokens × {g['rounds']} rounds)")
     return "\n".join(lines)
 
 
@@ -449,6 +466,18 @@ def _short_os(os_name: str) -> str:
     return " ".join(os_name.split("-")[:2])
 
 
+def _short_gpu(name: str) -> str:
+    """lspci's adapter text, e.g. "Advanced Micro Devices, Inc. [AMD/ATI] Navi 23 [Radeon RX 6600] (rev c7)",
+    as vendor + marketing name: "AMD Radeon RX 6600"."""
+    name = re.sub(r"\s*\((?:rev|prog-if) [^)]*\)", "", name).strip()
+    vendor = next((v for k, v in (("Advanced Micro Devices", "AMD"), ("AMD", "AMD"), ("Intel", "Intel"),
+                                  ("NVIDIA", "NVIDIA"), ("Apple", "Apple")) if k in name), "")
+    if brackets := re.findall(r"\[([^\]]+)\]", name):
+        model = brackets[-1]
+        return model if not vendor or model.startswith(vendor) else f"{vendor} {model}"
+    return name
+
+
 def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
 
@@ -458,7 +487,7 @@ def _pct(x: float) -> str:
 
 
 def _failed(suite: dict) -> str | None:
-    return f"**failed**: {suite['error'].splitlines()[0]}" if "error" in suite else None
+    return f"**failed**: {_first_line(suite['error'])}" if "error" in suite else None
 
 
 def doc_section(res: dict, number: int, issue: int | None = None, by: str | None = None) -> tuple[str, str]:
@@ -466,7 +495,14 @@ def doc_section(res: dict, number: int, issue: int | None = None, by: str | None
     sysi, s = res["system"], res["suites"]
     gpu = sysi.get("gpu")
     cpu = _short_cpu(sysi["cpu"])
-    hardware = f"{gpu['name']} · {cpu}" if gpu else f"{cpu}, no GPU"
+    others = sysi.get("other_gpus") or []
+    if gpu:
+        hardware = f"{gpu['name']} · {cpu}"
+    elif others:  # an AMD / Intel / older NVIDIA adapter: present, but not one the CUDA suite can use
+        hardware = f"{_short_gpu(others[0])} (no CUDA) · {cpu}"
+    else:
+        hardware = f"{cpu}, no GPU"
+    hardware = _cell(hardware)
     anchor = f"{number}-{_slug(gpu['name'] if gpu else cpu)}"
     model = res["model"].split("/")[-1]
     commit = sysi["amafloat_commit"]
@@ -477,11 +513,11 @@ def doc_section(res: dict, number: int, issue: int | None = None, by: str | None
     gpu_d = "failed" if "error" in g else (_pct(g["speedup_pct"]) if "speedup_pct" in g else "—")
     cpu_d = "failed" if "error" in c else (_pct(c["speedup_pct"]) if c else "—")
     codec = "failed" if "error" in k else (f"{k['compress_gbps']} / {k['verify_gbps']} GB/s" if k else "—")
-    row = (f"| {number} | [{hardware}](#{anchor}) | {', '.join(x for x in ('gpu', 'cpu', 'codec') if x in s)} | "
+    row = (f"| {number} | [{hardware}](#{anchor}) | {_cell(model)} | {', '.join(x for x in ('gpu', 'cpu', 'codec') if x in s)} | "
            f"{gpu_d} | {cpu_d} | {codec} | `{commit}` | {source} |")
 
     out = [f'<a id="{anchor}"></a>', "", f"## {number} · {hardware}", "",
-           f"**Submitted by:** {who} · **Date:** {res['date'][:10]} · **AmaFloat:** `{commit}` · **Model:** {model}", "",
+           f"**Submitted by:** {who} · **Date:** {res['date'][:10]} · **AmaFloat:** `{commit}` · **Model:** {_cell(model)}", "",
            "| | |", "| :--- | :--- |"]
     if gpu:
         out.append(f"| **GPU** | {gpu['name']}, {gpu['vram_mib']} MiB, `sm_{gpu['compute_cap'].replace('.', '')}`, "
@@ -490,7 +526,8 @@ def doc_section(res: dict, number: int, issue: int | None = None, by: str | None
     out.append(f"| **CPU** | {cpu}, {sysi['logical_cpus']} threads |")
     out.append(f"| **RAM / OS** | {sysi['ram_gib']} GiB, {_short_os(sysi['os'])} |")
     if not gpu:
-        out.append("| **GPU** | none (GPU suite not run) |")
+        out.append(f"| **GPU** | {_cell('; '.join(map(_short_gpu, others)))} (no CUDA `sm_75+` GPU, GPU suite not run) |" if others
+                   else "| **GPU** | none (GPU suite not run) |")
 
     if g:
         out += ["", "### 💻 GPU: decode, BF16 vs `--hz`", ""]
@@ -503,16 +540,17 @@ def doc_section(res: dict, number: int, issue: int | None = None, by: str | None
                     "| Variant | Decode, tok/s | VRAM | GEMV weights | Load | Logits vs BF16 |" + (" PPL |" if ppl else ""),
                     "| :--- | :--- | ---: | ---: | ---: | :--- |" + (" ---: |" if ppl else "")]
             for v in g["variants"].values():
-                label = v["label"].replace(".amaf -> --hz", "`.amaf` → `--hz`").replace(" -> ", " → ")
+                label = _cell(v["label"]).replace(".amaf -> --hz", "`.amaf` → `--hz`").replace(" -> ", " → ")
                 if "error" in v:
-                    out.append(f"| {label} | **failed**: {v['error'].splitlines()[0]} | | | | |" + (" |" if ppl else ""))
+                    out.append(f"| {label} | **failed**: {_first_line(v['error'])} | | | | |" + (" |" if ppl else ""))
                     continue
                 t = v["tok_s"]
                 out.append(f"| {label} | {t['mean']:.1f} ({t['min']:.1f}–{t['max']:.1f}) | {v.get('vram_mib', '?')} MiB | "
-                           f"{v.get('gemv_weights_mib', '?')} MiB | {v.get('load_s', '?')} s | {v.get('logits_vs_bf16', '—')} |"
+                           f"{v.get('gemv_weights_mib', '?')} MiB | {v.get('load_s', '?')} s | {_cell(v.get('logits_vs_bf16', '—'))} |"
                            + (f" {v.get('ppl', '—')} |" if ppl else ""))
             if "speedup_pct" in g:
-                out.append(f"| **Δ** | **{_pct(g['speedup_pct'])}** | **−{g.get('vram_saved_mib', '?')} MiB** | | | |"
+                vram = _vram_delta(g)
+                out.append(f"| **Δ** | **{_pct(g['speedup_pct'])}** | {f'**{vram}**' if vram else '—'} | | | |"
                            + (" |" if ppl else ""))
     if c:
         out += ["", "### 🧮 CPU: GEMV pass", ""]

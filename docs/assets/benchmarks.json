@@ -1,5 +1,5 @@
 {
-  "_comment": "Chart inputs for scripts/render_benchmarks.py. The same numbers are written out in the tables of docs/model-benchmarks.md and docs/varbit-and-8bit.md; update both together.",
+  "_comment": "Chart inputs for scripts/render_benchmarks.py. The same numbers are written out in the tables of docs/model-benchmarks.md and docs/varbit-and-8bit.md; update both together (python3 scripts/render_benchmarks.py --check verifies it).",
   "rtx3050": [
     {"model": "SmolLM2-360M",   "bf16_vram": 934,  "hz_vram": 774,  "bf16_tps": 193.9, "hz_tps": 193.2},
     {"model": "Qwen2.5-0.5B",   "bf16_vram": 1062, "hz_vram": 806,  "bf16_tps": 152.9, "hz_tps": 163.2},
