@@ -122,7 +122,8 @@ logits of the default prompt vs the safetensors BF16 run with the same expert pl
 rest of the model, the cache and the CUDA context bring the total to ~28 GB.
 
 **Size on disk.** 33 shards, 113.647 GB → 76.309 GB `.amaf` (67.1 %); `amafloat verify`: every shard
-bit-identical, 113.6 GB decoded in 20.8 s.
+bit-identical, 113.6 GB decoded in 20.8 s. Ready to download:
+[AmaLS367/Qwen4-35B-A3B-AmaFloat](https://huggingface.co/AmaLS367/Qwen4-35B-A3B-AmaFloat).
 
 | Variant | Experts: VRAM + host RAM | VRAM (ours) | Host RAM (ours) | Load | Decode, tok/s | vs BF16 | PPL | Logits vs BF16 |
 | :--- | :--- | ---: | ---: | ---: | :--- | ---: | ---: | :--- |

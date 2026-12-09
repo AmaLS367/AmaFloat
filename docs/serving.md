@@ -68,9 +68,14 @@ hf download AmaLS367/Qwen3.5-0.8B-AmaFloat --local-dir models/Qwen3.5-0.8B-AmaFl
 - `AmaLS367/Qwen2.5-7B-Instruct-AmaFloat`
 - `AmaLS367/Qwen3-8B-AmaFloat`
 - `AmaLS367/Qwen3.5-9B-AmaFloat`
+- `AmaLS367/Qwen4-35B-A3B-AmaFloat` (MoE, 76 GB: experts that do not fit in VRAM run from host RAM)
 
 With `--hz` the weights take about 2/3 of their BF16 size, roughly 1.35 GB of VRAM per
-billion parameters. Leave about 1 GB more for the KV cache and buffers.
+billion parameters. Leave about 1 GB more for the KV cache and buffers. Qwen4-35B-A3B is
+the exception: with all experts in host RAM it takes 4129 MiB of VRAM plus the CUDA
+context, and host RAM holds the experts
+that do not fit (up to 44920 MiB, see
+[model-benchmarks.md](model-benchmarks.md#qwen4-35b-a3b-routed-experts-in-host-ram)).
 
 **Option B: compress a model yourself.** Download the original BF16 model, then
 compress its weights:
@@ -143,7 +148,7 @@ prefill and decode speed.
     --hz --chat-template-kwargs '{"enable_thinking": true}'
 
 # Qwen4 MoE larger than VRAM: the experts that do not fit stay in host RAM
-./target/release/amafloat-serve --model models/qwen4-35b-a3b --weights models/qwen4-35b-a3b-amaf \
+./target/release/amafloat-serve --model models/Qwen4-35B-A3B-AmaFloat --weights models/Qwen4-35B-A3B-AmaFloat \
     --hz --ctx 32768
 ```
 

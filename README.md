@@ -299,7 +299,8 @@ cargo build --release -p mistralrs-cli --bin mistralrs --features cuda
 cargo run --release --bin amafloat-serve -- --model models/qwen3.5-0.8B --weights qwen.amaf --hz --port 8080
 
 # Qwen4-35B-A3B: experts that do not fit in VRAM stay in host RAM
-cargo run --release --bin amafloat-serve -- --model models/qwen4-35b-a3b --weights qwen4-amaf/ --hz --ctx 32768 --port 8080
+# hf download AmaLS367/Qwen4-35B-A3B-AmaFloat --local-dir models/Qwen4-35B-A3B-AmaFloat
+cargo run --release --bin amafloat-serve -- --model models/Qwen4-35B-A3B-AmaFloat --weights models/Qwen4-35B-A3B-AmaFloat --hz --ctx 32768 --port 8080
 ```
 
 Step-by-step guide (build, models, all options, Unsloth Studio, Open WebUI, Python, remote access, troubleshooting): **[docs/serving.md](docs/serving.md)**.
