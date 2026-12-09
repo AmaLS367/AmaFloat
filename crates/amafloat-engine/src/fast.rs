@@ -602,8 +602,10 @@ fn kv_len(nkv: usize, ctx: usize, hd: usize, kvz: bool) -> usize {
 }
 
 /// KVZ overflow pool (rows with more than three escapes, stored raw; kvz.cuh) and the modules
-/// whose globals point at it. The kernels bump-allocate it; the host keeps an upper bound of
-/// the use (`used`) and grows the pool before a launch could exceed it, so it never fills.
+/// whose globals point at it. The kernels bump-allocate it. Decode: the host keeps an upper
+/// bound of the use (`used`) and grows the pool before a step could exceed it. Prefill chunks
+/// (worst case far too large to reserve) are checked afterwards: if the pool ran out, the
+/// counter holds what the chunk needed; the pool grows and the chunk runs again.
 struct KvzPool {
     pool: CudaSlice<u8>,
     /// Capacity and upper bound of use, in 16-byte units.
@@ -638,6 +640,24 @@ impl KvzPool {
         Ok((u32::from_le_bytes(c) as usize, u32::from_le_bytes(e)))
     }
 
+    /// Capacity at least `units` (the first `keep` units are copied).
+    fn grow(&mut self, s: &Arc<CudaStream>, units: usize, keep: usize) -> Result<()> {
+        if units <= self.cap {
+            return Ok(());
+        }
+        let cap = (self.cap * 2).max(units);
+        let mut pool = s.alloc_zeros::<u8>(cap * 16)?;
+        if keep > 0 {
+            s.memcpy_dtod(&self.pool.slice(..keep * 16), &mut pool.slice_mut(..keep * 16))?;
+        }
+        self.pool = pool;
+        self.cap = cap;
+        for m in &self.mods {
+            self.set_globals(s, m)?;
+        }
+        Ok(())
+    }
+
     /// Before a launch that may allocate `need` units.
     fn reserve(&mut self, s: &Arc<CudaStream>, need: usize) -> Result<()> {
         if self.used + need <= self.cap {
@@ -646,19 +666,15 @@ impl KvzPool {
         }
         let (cnt, err) = self.counters(s)?;
         ensure!(err == 0, "KVZ overflow pool exhausted (a bug: the host reserves ahead)");
-        if cnt + need > self.cap {
-            let cap = (self.cap * 2).max(cnt + need);
-            let mut pool = s.alloc_zeros::<u8>(cap * 16)?;
-            if cnt > 0 {
-                s.memcpy_dtod(&self.pool.slice(..cnt * 16), &mut pool.slice_mut(..cnt * 16))?;
-            }
-            self.pool = pool;
-            self.cap = cap;
-            for m in &self.mods {
-                self.set_globals(s, m)?;
-            }
-        }
+        self.grow(s, cnt + need + self.step * 16, cnt)?;
         self.used = cnt + need;
+        Ok(())
+    }
+
+    fn set_counters(&self, s: &Arc<CudaStream>, cnt: usize) -> Result<()> {
+        let m = &self.mods[0];
+        s.memcpy_htod(&(cnt as u32).to_le_bytes(), &mut m.get_global("g_kvz_cnt", s)?)?;
+        s.memcpy_htod(&[0u8; 4], &mut m.get_global("g_kvz_err", s)?)?;
         Ok(())
     }
 
@@ -1728,7 +1744,8 @@ impl FastModel {
                     step += self.d.nh * 2 * a.hd / 8;
                 }
             }
-            let cap = step * 64;
+            // AMAF_KVZ_POOL: initial capacity in 16-byte units (tests of the regrow paths).
+            let cap = std::env::var("AMAF_KVZ_POOL").ok().and_then(|v| v.parse().ok()).unwrap_or(step * 16);
             let mut kz = KvzPool { pool: s.alloc_zeros::<u8>(cap * 16)?, cap, used: 0, mods: Vec::new(), step };
             kz.add_module(s, m.clone())?;
             self.kvz = Some(kz);
@@ -1886,12 +1903,16 @@ impl FastModel {
             let mut dst = m.feed.slice_mut(p0..p0 + ids.len());
             self.stream.memcpy_htod(ids, &mut dst)?;
         }
-        if let Some(k) = self.kvz.as_mut() {
-            let need = k.step * ids.len();
-            k.reserve(&self.stream, need)?;
-        }
         for _ in 0..ids.len() - 1 {
+            if let Some(k) = self.kvz.as_mut() {
+                let need = k.step;
+                k.reserve(&self.stream, need)?;
+            }
             self.launch_mega_table(true)?;
+        }
+        if let Some(k) = self.kvz.as_mut() {
+            let need = k.step;
+            k.reserve(&self.stream, need)?;
         }
         self.launch_mega()?;
         self.host_pos += ids.len();
@@ -2100,14 +2121,48 @@ impl FastModel {
 
     /// Run up to `prefill.t` prompt tokens batched (no logits): KV caches and states advance.
     fn prefill_chunk(&mut self, ids: &[u32]) -> Result<()> {
+        let Some(k) = self.kvz.as_ref() else { return self.prefill_chunk_run(ids) };
+        // KVZ: run, and if the overflow pool ran out, grow it and run the chunk again (it
+        // rewrites the same cache rows; the conv rings it advances are restored first).
+        let s = self.stream.clone();
+        let (cnt0, _) = k.counters(&s)?;
+        let mut rings = Vec::new();
+        for l in &self.layers {
+            if let Mixer::Conv(c) = &l.mixer {
+                rings.push(s.clone_dtod(&c.ring)?);
+            }
+        }
+        self.prefill_chunk_run(ids)?;
+        let k = self.kvz.as_mut().unwrap();
+        let (cnt, err) = k.counters(&s)?;
+        if err != 0 {
+            if std::env::var("AMAF_KVZ_POOL").is_ok() {
+                eprintln!("KVZ: overflow pool regrown to {} units, chunk rerun", cnt + k.step * 16);
+            }
+            k.grow(&s, cnt + k.step * 16, cnt0)?;
+            k.set_counters(&s, cnt0)?;
+            let mut it = rings.iter();
+            for l in &mut self.layers {
+                if let Mixer::Conv(c) = &mut l.mixer {
+                    s.memcpy_dtod(it.next().unwrap(), &mut c.ring)?;
+                }
+            }
+            self.host_pos -= ids.len();
+            self.prefill_chunk_run(ids)?;
+            let k = self.kvz.as_mut().unwrap();
+            let (cnt, err) = k.counters(&s)?;
+            ensure!(err == 0, "KVZ overflow pool: a chunk needed more on its second run");
+            k.used = cnt;
+        } else {
+            k.used = cnt;
+        }
+        Ok(())
+    }
+
+    fn prefill_chunk_run(&mut self, ids: &[u32]) -> Result<()> {
         use cudarc::cublas::sys::{cublasComputeType_t, cublasGemmAlgo_t, cublasOperation_t, cudaDataType};
         let n = ids.len();
         let p0 = self.host_pos;
-        if let Some(k) = self.kvz.as_mut() {
-            // Ops that stay sequential write like decode steps (k.step >= k.token).
-            let need = k.step * n;
-            k.reserve(&self.stream, need)?;
-        }
         let pf = self.prefill.as_mut().unwrap();
         ensure!(n <= pf.t);
         let s = self.stream.clone();
