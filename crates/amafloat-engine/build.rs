@@ -8,7 +8,7 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    for f in ["kernels/common.cuh", "kernels/op.cuh", "kernels/fattn.cu", "kernels/decode.cu", "kernels/mega.cu", "kernels/hgemv.cu", "kernels/q4.cuh"] {
+    for f in ["kernels/common.cuh", "kernels/op.cuh", "kernels/fattn.cu", "kernels/decode.cu", "kernels/mega.cu", "kernels/hgemv.cu", "kernels/q4.cuh", "kernels/kvz.cuh"] {
         println!("cargo:rerun-if-changed={f}");
     }
     println!("cargo:rerun-if-env-changed=AMAF_PTX_ARCH");

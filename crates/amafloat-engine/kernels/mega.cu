@@ -16,6 +16,7 @@
 
 #include "common.cuh"
 #include "op.cuh"
+#include "kvz.cuh"
 
 #define NT 256      // threads per block
 #define WPB (NT / 32)
@@ -1141,12 +1142,16 @@ __device__ float norm_rope(float x, const float* w, float eps, int t, int hd, co
 }
 
 // MODE (prefill): 0 = write k / v at pos and attend (decode), 1 = only write k / v,
-// 2 = only attend (k / v already in the cache).
-template <int MODE>
-__device__ __forceinline__ void attn_std_head(const Op& op, float* sm, float* red, int h) {
+// 2 = only attend (k / v already in the cache). Z: KVZ caches (kvz.cuh).
+// Split keys (blocks otherwise idle): part S of NS takes a contiguous share of the keys and
+// leaves (max, sum, acc[hd]) in op.part [nh] counters | [nh][NS][hd + 2]; the last part of
+// head h to finish combines them. NS == 1: the output directly, as before.
+template <int MODE, bool Z = false>
+__device__ __forceinline__ void attn_std_head(const Op& op, float* sm, float* red, int h, int S = 0, int NS = 1) {
     const int nh = op.i0, nkv = op.i1, hd = op.i2, maxt = op.N, t = threadIdx.x;
-    const int lane = t & 31, w = t >> 5, pos = __ldcg((const int*)op.p[3]), T = pos + 1;
-    const int j0 = op.K > 0 ? max(0, T - op.K) : 0;
+    const int lane = t & 31, w = t >> 5, pos = __ldcg((const int*)op.p[3]);
+    const int jw = op.K > 0 ? max(0, pos + 1 - op.K) : 0, share = (pos + 1 - jw + NS - 1) / NS;
+    const int j0 = min(pos + 1, jw + S * share), T = min(pos + 1, j0 + share);  // keys j0 .. T - 1
     const int L = hd >> 3, KPW = 32 / L, sub = lane / L, d0 = (lane % L) * 8;
     const bf16* proj = (const bf16*)op.x;
     float* qs = sm;              // 256
@@ -1164,11 +1169,15 @@ __device__ __forceinline__ void attn_std_head(const Op& op, float* sm, float* re
             const float qn = norm_rope(qx, (const float*)op.p[0], op.f0, t, hd, (const float*)op.p[2], pos, buf, red, op.i3);
             if (t < hd) qs[t] = qn;
         }
-        if (MODE != 2) {
+        if (MODE != 2 && pos >= j0 && pos < T) {  // the part with key pos (all with MODE 1)
             const float kx = t < hd ? ldf(kp + kh * hd + t) : 0.0f;
             const bf16 vx = t < hd ? __ldcg(kp + nkv * hd + kh * hd + t) : (bf16)0;
             const float kr = norm_rope(kx, (const float*)op.p[1], op.f0, t, hd, (const float*)op.p[2], pos, buf, red, op.i3);
-            if (t < hd) {
+            if (Z) {
+                const size_t row = (size_t)kh * maxt + pos;
+                kvz_store(kvz_at(kc, nkv, maxt, hd), row, f2bf(kr));
+                kvz_store(kvz_at(vc, nkv, maxt, hd), row, vx);
+            } else if (t < hd) {
                 size_t o = ((size_t)kh * maxt + pos) * hd + t;
                 kc[o] = f2bf(kr);
                 vc[o] = vx;
@@ -1182,15 +1191,35 @@ __device__ __forceinline__ void attn_std_head(const Op& op, float* sm, float* re
         for (int j = 0; j < 8; j++) qf[j] = qs[d0 + j];
         const bf16* Kc = kc + (size_t)kh * maxt * hd + d0;
         const bf16* Vc = vc + (size_t)kh * maxt * hd + d0;
+        const bool z = Z;
+        const Kvz kz = kvz_at(kc, nkv, maxt, hd), vz = kvz_at(vc, nkv, maxt, hd);
         float m = -INFINITY, s = 0.0f, acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        // KVZ: the next key's raw words are loaded while this one is decoded.
+        KvzRaw rk = {}, rv = {};
+        if (z && j0 + w * KPW + sub < T) {
+            rk = kvz_fetch(kz, (size_t)kh * maxt + j0 + w * KPW + sub, d0);
+            rv = kvz_fetch(vz, (size_t)kh * maxt + j0 + w * KPW + sub, d0);
+        }
         for (int jb = j0 + w * KPW; jb < T; jb += WPB * KPW) {
             const int j = jb + sub;
             const bool ok = j < T;
             float sc = 0.0f;
             uint4 vv = make_uint4(0, 0, 0, 0);
             if (ok) {
-                uint4 kk = __ldcg(reinterpret_cast<const uint4*>(Kc + (size_t)j * hd));
-                vv = __ldcg(reinterpret_cast<const uint4*>(Vc + (size_t)j * hd));
+                uint4 kk;
+                if (z) {
+                    const KvzRaw ck = rk, cv = rv;
+                    const int jn = j + WPB * KPW;
+                    if (jn < T) {
+                        rk = kvz_fetch(kz, (size_t)kh * maxt + jn, d0);
+                        rv = kvz_fetch(vz, (size_t)kh * maxt + jn, d0);
+                    }
+                    kk = kvz_unpack(ck, d0);
+                    vv = kvz_unpack(cv, d0);
+                } else {
+                    kk = __ldcg(reinterpret_cast<const uint4*>(Kc + (size_t)j * hd));
+                    vv = __ldcg(reinterpret_cast<const uint4*>(Vc + (size_t)j * hd));
+                }
                 sc = dot8(kk, qf);
             }
             for (int o = L >> 1; o > 0; o >>= 1) sc += __shfl_xor_sync(0xffffffffu, sc, o);
@@ -1212,30 +1241,70 @@ __device__ __forceinline__ void attn_std_head(const Op& op, float* sm, float* re
 #pragma unroll
         for (int j = 0; j < 8; j++) wacc[slot * hd + d0 + j] = acc[j];
         __syncthreads();
+        float M = -INFINITY, Ssum = 0.0f, ov = 0.0f;
         if (t < hd) {
-            float M = -INFINITY;
             for (int k = 0; k < ns; k++) M = fmaxf(M, wm[k]);
-            float S = 0.0f, ov = 0.0f;
-            for (int k = 0; k < ns; k++) {
-                float e = expf(wm[k] - M);
-                S += ws[k] * e;
-                ov += wacc[k * hd + t] * e;
+            if (M != -INFINITY) {  // (a part can have no keys)
+                for (int k = 0; k < ns; k++) {
+                    float e = expf(wm[k] - M);
+                    Ssum += ws[k] * e;
+                    ov += wacc[k * hd + t] * e;
+                }
             }
-            const float o = ov / S;
+        }
+        bool fin = NS == 1;
+        if (!fin) {
+            unsigned* cnt = (unsigned*)op.part;
+            float* pt = op.part + nh + ((size_t)h * NS + S) * (hd + 2);
+            if (t < hd) pt[2 + t] = ov;
+            if (t == 0) { pt[0] = M; pt[1] = Ssum; }
+            __threadfence();
+            __syncthreads();
+            __shared__ int s_last;
+            if (t == 0) s_last = atomicAdd(cnt + h, 1u) == (unsigned)NS - 1;
+            __syncthreads();
+            fin = s_last;
+            if (fin) {
+                __threadfence();
+                if (t == 0) cnt[h] = 0;
+                const float* p0 = op.part + nh + (size_t)h * NS * (hd + 2);
+                M = -INFINITY;
+                for (int k = 0; k < NS; k++) M = fmaxf(M, __ldcg(p0 + k * (hd + 2)));
+                Ssum = 0.0f;
+                ov = 0.0f;
+                for (int k = 0; k < NS; k++) {
+                    const float mk = __ldcg(p0 + k * (hd + 2));
+                    if (mk == -INFINITY) continue;
+                    const float e = expf(mk - M);
+                    Ssum += __ldcg(p0 + k * (hd + 2) + 1) * e;
+                    if (t < hd) ov += __ldcg(p0 + k * (hd + 2) + 2 + t) * e;
+                }
+            }
+        }
+        if (fin && t < hd) {
+            const float o = ov / Ssum;
             ((bf16*)op.y)[h * hd + t] = op.i4 ? f2bf(bfr(o) * bfr(sigm(ldf(proj + (nh + 2 * nkv) * hd + h)))) : f2bf(o);
         }
         __syncthreads();
     }
 }
 
+// Work items of attn_std_op: (head, part), parts = idle blocks per head, at most op.sp.
+#define ATTN_STD_ITEMS(F)                                                                       \
+    {                                                                                           \
+        const int nh_ = op.i0, ns_ = op.part ? max(1, min(op.sp, (int)gridDim.x / nh_)) : 1;  \
+        for (int it = blockIdx.x; it < nh_ * ns_; it += gridDim.x) F(op, sm, red, it % nh_, it / nh_, ns_); \
+    }
+
 #ifdef HZ  // as attn_op: inlined, it makes the HZ build spill
 __device__ __noinline__
 #else
 __device__
 #endif
-void attn_std_op(const Op& op, float* sm, float* red) {
-    for (int h = blockIdx.x; h < op.i0; h += gridDim.x) attn_std_head<0>(op, sm, red, h);
-}
+void attn_std_op(const Op& op, float* sm, float* red) ATTN_STD_ITEMS(attn_std_head<0>)
+
+// KVZ caches: own register budget (inlined into mega_step, the decode loop spills).
+__device__ __noinline__ void attn_std_op_z(const Op& op, float* sm, float* red) ATTN_STD_ITEMS((attn_std_head<0, true>))
 
 #ifdef SW
 // ---------------------------------------------------------------------------
@@ -1523,7 +1592,7 @@ extern "C" __global__ void __launch_bounds__(NT, 2) mega_step(const Op* ops, int
             case OP_QSA_SEL: qsa_sel_op(op, sm, red); break;
             case OP_QSA_ATTN: qsa_attn_op(op, sm, red); break;
 #endif
-            case OP_ATTN_STD: attn_std_op(op, sm, red); break;
+            case OP_ATTN_STD: if (g_kvz) attn_std_op_z(op, sm, red); else attn_std_op(op, sm, red); break;
             case OP_NOP: break;
             case OP_FEED:
                 if (blockIdx.x == 0 && threadIdx.x == 0) {
@@ -1826,8 +1895,13 @@ __device__ void pf_flash(const Op* ops, const float* qbuf, int T, float* sm) {
             const int r = i / (HD / 8), c = i % (HD / 8), j = j0 + r;
             uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
             if (j < jmax) {
-                kv = __ldcg(reinterpret_cast<const uint4*>(Kc + (size_t)j * HD) + c);
-                vv = __ldcg(reinterpret_cast<const uint4*>(Vc + (size_t)j * HD) + c);
+                if (g_kvz) {
+                    kv = kvz_load8(kvz_at(op0.p[4], nkv, maxt, HD), (size_t)kh * maxt + j, 8 * c);
+                    vv = kvz_load8(kvz_at(op0.p[5], nkv, maxt, HD), (size_t)kh * maxt + j, 8 * c);
+                } else {
+                    kv = __ldcg(reinterpret_cast<const uint4*>(Kc + (size_t)j * HD) + c);
+                    vv = __ldcg(reinterpret_cast<const uint4*>(Vc + (size_t)j * HD) + c);
+                }
             }
             reinterpret_cast<uint2*>(ks + r * KW)[2 * c] = make_uint2(kv.x, kv.y);
             reinterpret_cast<uint2*>(ks + r * KW)[2 * c + 1] = make_uint2(kv.z, kv.w);
@@ -1991,7 +2065,7 @@ extern "C" __global__ void __launch_bounds__(NT) pf_attn_kq(const Op* ops, float
 #ifndef SW
         if (op.type == OP_ATTN) { attn_head<1>(op, sm, red, h); return; }
 #endif
-        attn_std_head<1>(op, sm, red, h);
+        if (g_kvz) attn_std_head<1, true>(op, sm, red, h); else attn_std_head<1>(op, sm, red, h);
         return;
     }
     const int h = blockIdx.x - nkv;

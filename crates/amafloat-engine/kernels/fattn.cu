@@ -10,6 +10,7 @@
 // KIND: 0 = attn_std_op (optional output gate), 1 = attn_op (Qwen3.5, gated).
 
 #include "op.cuh"
+#include "kvz.cuh"
 
 #define FA_W 4
 #define FA_NT (32 * FA_W)
@@ -98,18 +99,34 @@ __device__ void fa(const Op* ops, const float* qbuf, int T, bf16* sm) {
     const unsigned va = sptr(vs + ((lane & 7) + ((lane >> 3) & 1) * 8) * ST + (lane >> 4) * 8);
     for (int j0 = jmin; j0 < jmax; j0 += KT) {
         __syncthreads();  // the previous tile is consumed
-        for (int i = t; i < KT * HD / 8; i += FA_NT) {
-            const int r = i / (HD / 8), c = i % (HD / 8), j = j0 + r;
-            const bool ok = j < jmax;
-            cp16(sptr(ks + r * ST + 8 * c), Kc + (size_t)(ok ? j : j0) * HD + 8 * c, ok);
+        if (g_kvz) {  // decode both tiles now (the cp.async groups below are empty)
+            const Kvz kz = kvz_at(op0.p[4], nkv, maxt, HD), vz = kvz_at(op0.p[5], nkv, maxt, HD);
+            for (int i = t; i < KT * HD / 8; i += FA_NT) {
+                const int r = i / (HD / 8), c = i % (HD / 8), j = j0 + r;
+                uint4 kv = make_uint4(0, 0, 0, 0), vv = kv;
+                if (j < jmax) {
+                    kv = kvz_load8(kz, (size_t)kh * maxt + j, 8 * c);
+                    vv = kvz_load8(vz, (size_t)kh * maxt + j, 8 * c);
+                }
+                *reinterpret_cast<uint4*>(ks + r * ST + 8 * c) = kv;
+                *reinterpret_cast<uint4*>(vs + r * ST + 8 * c) = vv;
+            }
+            cp_commit();
+            cp_commit();
+        } else {
+            for (int i = t; i < KT * HD / 8; i += FA_NT) {
+                const int r = i / (HD / 8), c = i % (HD / 8), j = j0 + r;
+                const bool ok = j < jmax;
+                cp16(sptr(ks + r * ST + 8 * c), Kc + (size_t)(ok ? j : j0) * HD + 8 * c, ok);
+            }
+            cp_commit();
+            for (int i = t; i < KT * HD / 8; i += FA_NT) {
+                const int r = i / (HD / 8), c = i % (HD / 8), j = j0 + r;
+                const bool ok = j < jmax;
+                cp16(sptr(vs + r * ST + 8 * c), Vc + (size_t)(ok ? j : j0) * HD + 8 * c, ok);
+            }
+            cp_commit();
         }
-        cp_commit();
-        for (int i = t; i < KT * HD / 8; i += FA_NT) {
-            const int r = i / (HD / 8), c = i % (HD / 8), j = j0 + r;
-            const bool ok = j < jmax;
-            cp16(sptr(vs + r * ST + 8 * c), Vc + (size_t)(ok ? j : j0) * HD + 8 * c, ok);
-        }
-        cp_commit();
         cp_wait<1>();
         __syncthreads();
         const bool act = wany && j0 < whi && j0 + KT > wlo;

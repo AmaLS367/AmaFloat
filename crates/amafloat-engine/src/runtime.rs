@@ -38,6 +38,9 @@ pub struct EngineArgs {
     /// Keep the weights Huffman-coded in VRAM, decoded inside the megakernel's GEMVs.
     #[arg(long)]
     pub hz: bool,
+    /// Lossless compressed KV cache (fast engine, Llama-like models).
+    #[arg(long)]
+    pub kvz: bool,
     /// KV cache length of Llama-like and Qwen4 models (fast engine; default 4096).
     #[arg(long)]
     pub ctx: Option<usize>,
@@ -103,14 +106,15 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
             Runner::Q4(Box::new(m))
         }
         Engine::Fast => {
-            let mut m = FastModel::new(&arch, a.hz, a.ctx, &loader::load_raw(&weights, prefix)?)?;
+            let mut m = FastModel::new(&arch, a.hz, a.kvz, a.ctx, &loader::load_raw(&weights, prefix)?)?;
             println!("GEMV weights in VRAM: {:.1} MiB", m.weight_bytes() as f64 / (1 << 20) as f64);
             if !a.no_mega && !m.is_u8() {
                 // AMAF_MEGA_PTX: load an alternative megakernel build (A/B benchmarks).
                 let alt = std::env::var("AMAF_MEGA_PTX").ok().map(std::fs::read_to_string).transpose()?;
                 m.enable_mega(alt.as_deref())?;
                 let (g, n) = m.mega_info().unwrap();
-                println!("megakernel: {g} blocks, {n} ops, context {}", m.context());
+                println!("megakernel: {g} blocks, {n} ops, context {}, KV cache {:.1} MiB{}", m.context(),
+                         m.kv_bytes() as f64 / (1 << 20) as f64, if a.kvz { " (KVZ)" } else { "" });
             } else if a.hz && !m.is_u8() {
                 anyhow::bail!("--hz on BF16 needs the megakernel");
             } else if matches!(arch, Arch::Llama(_)) {

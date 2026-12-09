@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::sys::{CUevent_flags, CUgraphInstantiate_flags_enum, CUstreamCaptureMode};
-use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, DevicePtr, CudaGraph, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaModule, DevicePtr, CudaGraph, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use cudarc::nvrtc::Ptx;
 
 use crate::Arch;
@@ -418,9 +418,14 @@ pub struct FastModel {
     prefill: Option<Prefill>,
     /// Split-K partial sums of the megakernel's GEMVs (`Op::part`).
     split_part: Option<CudaSlice<f32>>,
+    /// Decode attention split over idle blocks (attn_std_op): counters and partial results.
+    attn_part: Option<CudaSlice<f32>>,
     /// prefill_setup ran (it may have left `prefill` unset).
     pf_tried: bool,
     gemma: Option<GemmaState>,
+    /// KVZ caches requested (`new`); the pool exists once the megakernel is loaded.
+    kvz_on: bool,
+    kvz: Option<KvzPool>,
     host_pos: usize,
     sms: u32,
     /// Warps the slice counts are sized for, and the split-K factor (0: off).
@@ -574,6 +579,8 @@ pub(crate) const OP_GEMV: i32 = 0;
 pub(crate) const OP_DELTA: i32 = 1;
 const OP_ATTN: i32 = 2;
 const OP_ATTN_STD: i32 = 3;
+/// Most blocks one head of attn_std_op's decode attention is split over.
+const ATTN_PARTS: usize = 8;
 const OP_CONV: i32 = 4;
 const OP_ATTN_G: i32 = 6;
 const OP_PLE: i32 = 7;
@@ -587,6 +594,83 @@ const IN_GEGLU: i32 = 6;
 pub(crate) const OUT_BF16: i32 = 0;
 const OUT_RES: i32 = 1;
 pub(crate) const OUT_LOGITS: i32 = 2;
+
+/// u16 elements of one K or V cache: bf16 [nkv][ctx][hd], or KVZ planes (kvz.cuh:
+/// 1.5 hd + 8 bytes per row).
+fn kv_len(nkv: usize, ctx: usize, hd: usize, kvz: bool) -> usize {
+    if kvz { nkv * ctx * (hd * 3 / 2 + 8) / 2 } else { nkv * ctx * hd }
+}
+
+/// KVZ overflow pool (rows with more than three escapes, stored raw; kvz.cuh) and the modules
+/// whose globals point at it. The kernels bump-allocate it; the host keeps an upper bound of
+/// the use (`used`) and grows the pool before a launch could exceed it, so it never fills.
+struct KvzPool {
+    pool: CudaSlice<u8>,
+    /// Capacity and upper bound of use, in 16-byte units.
+    cap: usize,
+    used: usize,
+    mods: Vec<Arc<CudaModule>>,
+    /// Most units one decode step can allocate (a prefill token: fewer).
+    step: usize,
+}
+
+impl KvzPool {
+    fn set_globals(&self, s: &Arc<CudaStream>, m: &Arc<CudaModule>) -> Result<()> {
+        let ptr = self.pool.device_ptr(s).0;
+        s.memcpy_htod(&ptr.to_le_bytes(), &mut m.get_global("g_kvz_pool", s)?)?;
+        s.memcpy_htod(&(self.cap as u32).to_le_bytes(), &mut m.get_global("g_kvz_cap", s)?)?;
+        s.memcpy_htod(&1i32.to_le_bytes(), &mut m.get_global("g_kvz", s)?)?;
+        Ok(())
+    }
+
+    fn add_module(&mut self, s: &Arc<CudaStream>, m: Arc<CudaModule>) -> Result<()> {
+        self.set_globals(s, &m)?;
+        self.mods.push(m);
+        Ok(())
+    }
+
+    /// (units allocated, error flag) as the writing module (the first) has them.
+    fn counters(&self, s: &Arc<CudaStream>) -> Result<(usize, u32)> {
+        let m = &self.mods[0];
+        let (mut c, mut e) = ([0u8; 4], [0u8; 4]);
+        s.memcpy_dtoh(&m.get_global("g_kvz_cnt", s)?, &mut c)?;
+        s.memcpy_dtoh(&m.get_global("g_kvz_err", s)?, &mut e)?;
+        Ok((u32::from_le_bytes(c) as usize, u32::from_le_bytes(e)))
+    }
+
+    /// Before a launch that may allocate `need` units.
+    fn reserve(&mut self, s: &Arc<CudaStream>, need: usize) -> Result<()> {
+        if self.used + need <= self.cap {
+            self.used += need;
+            return Ok(());
+        }
+        let (cnt, err) = self.counters(s)?;
+        ensure!(err == 0, "KVZ overflow pool exhausted (a bug: the host reserves ahead)");
+        if cnt + need > self.cap {
+            let cap = (self.cap * 2).max(cnt + need);
+            let mut pool = s.alloc_zeros::<u8>(cap * 16)?;
+            if cnt > 0 {
+                s.memcpy_dtod(&self.pool.slice(..cnt * 16), &mut pool.slice_mut(..cnt * 16))?;
+            }
+            self.pool = pool;
+            self.cap = cap;
+            for m in &self.mods {
+                self.set_globals(s, m)?;
+            }
+        }
+        self.used = cnt + need;
+        Ok(())
+    }
+
+    fn reset(&mut self, s: &Arc<CudaStream>) -> Result<()> {
+        for m in &self.mods {
+            s.memcpy_htod(&[0u8; 4], &mut m.get_global("g_kvz_cnt", s)?)?;
+            s.memcpy_htod(&[0u8; 4], &mut m.get_global("g_kvz_err", s)?)?;
+        }
+        self.used = 0;
+        Ok(())
+    }
+}
 
 struct Mega {
     func: CudaFunction,
@@ -623,7 +707,9 @@ impl FastModel {
     /// With `hz`, matrices are Huffman-coded at load time (`HgemvLayout`, slices of
     /// about `AMAF_HZ_GPS` row groups, default 16) and only the megakernel runs.
     /// `ctx`: KV cache length of Llama-like models (default `DEFAULT_CONTEXT`).
-    pub fn new(arch: &Arch, hz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
+    /// `kvz`: lossless compressed KV caches (kvz.cuh; Llama-like models, megakernel only).
+    pub fn new(arch: &Arch, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
+        ensure!(!kvz || matches!(arch, Arch::Llama(_)), "--kvz: only Llama-like models so far");
         let mut d = match arch {
             Arch::Qwen4(_) => anyhow::bail!("qwen4 runs in fast_q4::Q4Fast"),
             Arch::Qwen35 { cfg, .. } => {
@@ -1088,8 +1174,8 @@ impl FastModel {
                                 bias,
                                 q_norm: qk("q")?,
                                 k_norm: qk("k")?,
-                                kc: stream.alloc_zeros(nkv * d.ctx * hd)?,
-                                vc: stream.alloc_zeros(nkv * d.ctx * hd)?,
+                                kc: stream.alloc_zeros(kv_len(nkv, d.ctx, hd, kvz))?,
+                                vc: stream.alloc_zeros(kv_len(nkv, d.ctx, hd, kvz))?,
                                 n_in: n_in as i32,
                                 window,
                                 rope,
@@ -1149,6 +1235,7 @@ impl FastModel {
             }
         }
 
+        ensure!(!kvz || gemma.is_none(), "--kvz: not for Gemma 4 yet");
         let max_in = layers.iter().map(|l| l.mixer.mats().2 as usize).chain([2 * d.ip]).max().unwrap();
         Ok(Self {
             embed,
@@ -1176,8 +1263,11 @@ impl FastModel {
             mega: None,
             prefill: None,
             split_part: None,
+            attn_part: None,
             pf_tried: false,
             gemma,
+            kvz_on: kvz,
+            kvz: None,
             host_pos: 0,
             sms,
             nw,
@@ -1529,6 +1619,7 @@ impl FastModel {
                         ops.push(Op { ty: OP_ATTN_STD, n: c.ctx as i32, k: at.window as i32, i0: nh, i1: nkv, i2: hd, f0: eps,
                                       f1: 1.0 / (hd as f32).sqrt(), x: ab.proj, y: ab.act, i3: c.norm_once as i32, i4: at.gate as i32,
                                       p: [opt(&at.q_norm), opt(&at.k_norm), a!(self.ropes[at.rope]), ab.pos, a!(at.kc), a!(at.vc), 0],
+                                      sp: ATTN_PARTS as i32, part: self.attn_part.as_ref().map_or(0, |b| a!(b)),
                                       ..Default::default() });
                         ops.push(Op { ty: OP_GEMV, in_mode: IN_PLAIN, out_mode: out_res, n: hidden, k: c.qp as i32, w: at.w_out.ptr(s),
                                       x: ab.act, y: res_y, ..Default::default() });
@@ -1597,6 +1688,10 @@ impl FastModel {
                 ptr($x.device_ptr(s).0)
             };
         }
+        if self.attn_part.is_none() {
+            let hd = self.layers.iter().filter_map(|l| if let Mixer::Std(a) = &l.mixer { Some(a.hd) } else { None }).max().unwrap_or(0);
+            self.attn_part = Some(s.alloc_zeros::<f32>(c.nh + c.nh * ATTN_PARTS * (hd + 2))?);
+        }
         if self.split > 0 && self.split_part.is_none() {
             self.split_part = Some(s.alloc_zeros::<f32>(SPLIT_GMAX * (1 + SPLIT_CMAX * HZ_ROWS))?);
         }
@@ -1624,6 +1719,20 @@ impl FastModel {
             (true, true, true) => MEGA_HZ_ANYK_SW_PTX,
         };
         let m = load_ptx(&ctx, ctx_ptx.unwrap_or(ptx))?;
+        if self.kvz_on {
+            // Worst case per decode step: every q-head block writes its kv head's k and v
+            // (raw rows of hd / 8 units).
+            let mut step = 0;
+            for l in &self.layers {
+                if let Mixer::Std(a) = &l.mixer {
+                    step += self.d.nh * 2 * a.hd / 8;
+                }
+            }
+            let cap = step * 64;
+            let mut kz = KvzPool { pool: s.alloc_zeros::<u8>(cap * 16)?, cap, used: 0, mods: Vec::new(), step };
+            kz.add_module(s, m.clone())?;
+            self.kvz = Some(kz);
+        }
         let func = m.load_function("mega_step")?;
         // Above 48 KB (Gemma 4 double-wide MLP: 12288 staged floats) dynamic shared memory needs an opt-in.
         func.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem as i32)?;
@@ -1738,6 +1847,9 @@ impl FastModel {
             }
         }
         self.stream.memset_zeros(&mut self.pos)?;
+        if let Some(k) = self.kvz.as_mut() {
+            k.reset(&self.stream)?;
+        }
         self.host_pos = 0;
         Ok(())
     }
@@ -1773,6 +1885,10 @@ impl FastModel {
             let m = self.mega.as_mut().unwrap();
             let mut dst = m.feed.slice_mut(p0..p0 + ids.len());
             self.stream.memcpy_htod(ids, &mut dst)?;
+        }
+        if let Some(k) = self.kvz.as_mut() {
+            let need = k.step * ids.len();
+            k.reserve(&self.stream, need)?;
         }
         for _ in 0..ids.len() - 1 {
             self.launch_mega_table(true)?;
@@ -1898,6 +2014,9 @@ impl FastModel {
         // Tensor-core attention: bf16 mma needs sm_80; AMAF_PF_FA=0 keeps pf_attn_q (A/B).
         let cc = self._ctx.attribute(cu::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
         let fmod = if cc >= 8 && std::env::var("AMAF_PF_FA").map_or(true, |v| v != "0") { Some(load_ptx(&self._ctx, FATTN_PTX)?) } else { None };
+        if let (Some(k), Some(f)) = (self.kvz.as_mut(), fmod.as_ref()) {
+            k.add_module(&s, f.clone())?;
+        }
         let kt: u32 = std::env::var("AMAF_FA_KT").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
         let mut fa: Vec<(CudaFunction, u32)> = Vec::new();
         let mut fa_names: Vec<&str> = Vec::new();
@@ -1984,6 +2103,11 @@ impl FastModel {
         use cudarc::cublas::sys::{cublasComputeType_t, cublasGemmAlgo_t, cublasOperation_t, cudaDataType};
         let n = ids.len();
         let p0 = self.host_pos;
+        if let Some(k) = self.kvz.as_mut() {
+            // Ops that stay sequential write like decode steps (k.step >= k.token).
+            let need = k.step * n;
+            k.reserve(&self.stream, need)?;
+        }
         let pf = self.prefill.as_mut().unwrap();
         ensure!(n <= pf.t);
         let s = self.stream.clone();
@@ -2117,6 +2241,10 @@ impl FastModel {
             self.stream.memcpy_htod(&[t], &mut self.tok)?;
         }
         if self.mega.is_some() {
+            if let Some(k) = self.kvz.as_mut() {
+                let need = k.step;
+                k.reserve(&self.stream, need)?;
+            }
             self.launch_mega()?;
             self.host_pos += 1;
             return Ok(self.stream.clone_dtoh(&self.tok)?[0]);
@@ -2159,6 +2287,27 @@ impl FastModel {
     /// Logits of the last step (f32, bf16-rounded).
     pub fn logits(&self) -> Result<Vec<f32>> {
         Ok(self.stream.clone_dtoh(&self.logits)?)
+    }
+
+    /// Bytes of the KV caches (+ the KVZ overflow pool as allocated now).
+    pub fn kv_bytes(&self) -> usize {
+        let mut b = self.kvz.as_ref().map_or(0, |k| k.cap * 16);
+        for l in &self.layers {
+            match &l.mixer {
+                Mixer::Std(a) => b += (a.kc.len() + a.vc.len()) * 2,
+                Mixer::Attn(a) => b += (a.kc.len() + a.vc.len()) * 2,
+                _ => {}
+            }
+        }
+        b
+    }
+
+    /// KVZ: bytes of rows stored raw in the overflow pool so far (None without --kvz).
+    pub fn kvz_overflow_bytes(&self) -> Result<Option<usize>> {
+        match &self.kvz {
+            Some(k) => Ok(Some(k.counters(&self.stream)?.0 * 16)),
+            None => Ok(None),
+        }
     }
 
     /// KV cache length.

@@ -173,6 +173,11 @@ fn main() -> Result<()> {
         decode_s * 1e3 / n_dec.max(1) as f64
     );
     println!("VRAM   : {}", vram_mib());
+    if let Runner::Fast(m) = &r {
+        if let Some(b) = m.kvz_overflow_bytes()? {
+            println!("KVZ    : {:.2} MiB of raw rows in the overflow pool", b as f64 / (1 << 20) as f64);
+        }
+    }
     if let Runner::Q4(m) = &r {
         for (l, ms) in m.profile() {
             println!("profile {l:16} {ms:8.3} ms/token");
