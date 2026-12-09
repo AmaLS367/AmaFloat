@@ -497,7 +497,7 @@ enum PfStep {
     /// pf_delta_ring over `conv` channels.
     Delta { at: usize, items: u32, conv: u32 },
     /// One attention op per token from `at`: pf_attn writes k / v of every token, then attends.
-    Attn { at: usize, nh: u32, nkv: u32, hd: u32 },
+    Attn { at: usize, nh: u32, nkv: u32, hd: u32, qw: u32 },
     /// One LFM3 conv op per token from `at`: pf_conv, a thread per channel.
     Conv { at: usize, ch: u32 },
 }
@@ -554,12 +554,9 @@ fn split_slices(n: usize, k: usize, warps: usize, factor: usize) -> usize {
     (warps * factor).min(g * nu / minv).max(g)
 }
 
-/// pf_attn_q (mega.cu): queries per block (8 warps x QW) and its dynamic shared memory.
-fn pf_q(hd: u32) -> u32 {
-    if hd == 512 { 16 } else { 32 }
-}
-fn pf_attn_smem(hd: u32) -> u32 {
-    (pf_q(hd) * hd + 32 * (hd / 2 + 2) + 32 * hd / 2) * 4
+/// pf_attn_q (mega.cu): dynamic shared memory of a block of 8 warps x `qw` queries.
+fn pf_attn_smem(hd: u32, qw: u32) -> u32 {
+    (8 * qw * hd + 32 * (hd / 2 + 2) + 32 * hd / 2) * 4
 }
 /// Prefill (mega.cu): pos += 1, tok = feed[pos] in place of lm_head.
 pub(crate) const OP_FEED: i32 = 15;
@@ -1876,25 +1873,41 @@ impl FastModel {
         }
         let m = self.mega.as_ref().context("prefill needs the megakernel")?;
         let (stage, finish, dequant, delta, attn, attn_q, conv) = m.pf.clone();
-        // Attention tiles need up to pf_attn_smem(hd) bytes; larger than the device allows: token by token.
-        let smem_max = self._ctx.attribute(cu::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as u32;
-        let hd_max = [512, 256].into_iter().find(|&h| pf_attn_smem(h) <= smem_max).unwrap_or(0);
-        attn_q.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, pf_attn_smem(hd_max.max(64)).min(smem_max) as i32)?;
+        // Attention tiles: 4 queries per warp, 2 where that exceeds the device's shared memory
+        // (T4: 64 KB, head_dim 256), else token by token. AMAF_PF_SMEM caps it (testing).
+        let mut smem_max = self._ctx.attribute(cu::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as u32;
+        if let Some(v) = std::env::var("AMAF_PF_SMEM").ok().and_then(|v| v.parse().ok()) {
+            smem_max = smem_max.min(v);
+        }
+        let smem_static = attn_q.get_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)? as u32;
+        let attn_qw = |hd: u32| -> Option<u32> {
+            let qws: &[u32] = match hd { 512 => &[2], 256 => &[4, 2], 64 | 128 => &[4], _ => &[] };
+            qws.iter().copied().find(|&q| pf_attn_smem(hd, q) + smem_static <= smem_max)
+        };
+        let mut attn_smem = 0;
         attn.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, m.smem as i32)?;
         for st in steps.iter_mut() {
             if let PfStep::Seq { at, m: 1 } = *st {
                 let o = &flat[at];
                 if o.ty == OP_DELTA && delta.is_some() {
                     *st = PfStep::Delta { at, items: (o.i0 * 4) as u32, conv: ((2 * o.i1 + o.i0) * 128) as u32 };
-                } else if (o.ty == OP_ATTN || o.ty == OP_ATTN_STD || o.ty == OP_ATTN_G)
-                    && (if o.ty == OP_ATTN { 256 } else { o.i2 as u32 }) <= hd_max
+                } else if let Some((hd, qw)) = (o.ty == OP_ATTN || o.ty == OP_ATTN_STD || o.ty == OP_ATTN_G)
+                    .then(|| if o.ty == OP_ATTN { 256 } else { o.i2 as u32 })
+                    .and_then(|hd| attn_qw(hd).map(|q| (hd, q)))
                 {
-                    let hd = if o.ty == OP_ATTN { 256 } else { o.i2 as usize };
-                    *st = PfStep::Attn { at, nh: o.i0 as u32, nkv: o.i1 as u32, hd: hd as u32 };
+                    attn_smem = attn_smem.max(pf_attn_smem(hd, qw));
+                    *st = PfStep::Attn { at, nh: o.i0 as u32, nkv: o.i1 as u32, hd, qw };
                 } else if o.ty == OP_CONV && conv.is_some() {
                     *st = PfStep::Conv { at, ch: o.i0 as u32 };
                 }
             }
+        }
+        if attn_smem > 0 {
+            attn_q.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, attn_smem as i32)?;
+        }
+        if std::env::var("AMAF_PF_PROF").is_ok() {
+            let a: Vec<String> = steps.iter().filter_map(|s| if let PfStep::Attn { hd, qw, .. } = s { Some(format!("{hd}/{qw}")) } else { None }).collect();
+            eprintln!("prefill: chunk {t}, attention (head_dim/queries per warp) {a:?}, shared memory limit {smem_max}");
         }
         stage.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, m.smem as i32)?;
         // SAFETY: Op is repr(C) plain data.
@@ -2001,15 +2014,16 @@ impl FastModel {
                     m.bar_base += (nops as u64 - 1) * m.grid as u64;
                     tick!(4);
                 }
-                PfStep::Attn { at, nh, nkv, hd } => {
+                PfStep::Attn { at, nh, nkv, hd, qw } => {
                     let ops = ops0 + at as u64 * osz;
                     let (q, nt) = (pf.q.device_ptr(&s).0, n as i32);
                     unsafe {
                         let cfg = LaunchConfig { grid_dim: (nkv + nh, n as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: m.smem };
                         s.launch_builder(&pf.attn).arg(&ops).arg(&q).launch(cfg)?;
-                        let tiles = (n as u32 * (nh / nkv)).div_ceil(pf_q(hd));
-                        let cfg = LaunchConfig { grid_dim: (nkv, tiles, 1), block_dim: (256, 1, 1), shared_mem_bytes: pf_attn_smem(hd) };
-                        s.launch_builder(&pf.attn_q).arg(&ops).arg(&q).arg(&nt).launch(cfg)?;
+                        let tiles = (n as u32 * (nh / nkv)).div_ceil(8 * qw);
+                        let cfg = LaunchConfig { grid_dim: (nkv, tiles, 1), block_dim: (256, 1, 1), shared_mem_bytes: pf_attn_smem(hd, qw) };
+                        let qw = qw as i32;
+                        s.launch_builder(&pf.attn_q).arg(&ops).arg(&q).arg(&nt).arg(&qw).launch(cfg)?;
                     }
                     tick!(4);
                 }

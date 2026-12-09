@@ -1789,7 +1789,7 @@ extern "C" __global__ void pf_delta_ring(const Op* ops, int T) {
 // with each lane owning hd / 32 dims. GATED: attn_op (Qwen3.5), else attn_std_op. Same
 // math, summed in another order.
 // KIND: 0 = attn_std_op, 1 = attn_op (GATED), 2 = attn_g_op (Gemma 4, no output gate).
-// QW queries per warp (2 for head_dim 512: shared memory).
+// QW queries per warp (2 for head_dim 512, and for 256 where 64 KB is the limit: shared memory).
 #define FKT 32
 template <int KIND, int HD, int QW>
 __device__ void pf_flash(const Op* ops, const float* qbuf, int T, float* sm) {
@@ -1918,21 +1918,28 @@ __device__ void pf_flash(const Op* ops, const float* qbuf, int T, float* sm) {
     }
 }
 
-extern "C" __global__ void __launch_bounds__(NT) pf_attn_q(const Op* ops, const float* qbuf, int T) {
+// qw: queries per warp, 4 or 2 (head_dim 512 always 2), as the host sized the tiles.
+extern "C" __global__ void __launch_bounds__(NT) pf_attn_q(const Op* ops, const float* qbuf, int T, int qw) {
     extern __shared__ float sm[];
 #ifndef SW
-    if (ops[0].type == OP_ATTN) { pf_flash<1, 256, 4>(ops, qbuf, T, sm); return; }
+    if (ops[0].type == OP_ATTN) {
+        if (qw == 4) pf_flash<1, 256, 4>(ops, qbuf, T, sm); else pf_flash<1, 256, 2>(ops, qbuf, T, sm);
+        return;
+    }
 #else
     if (ops[0].type == OP_ATTN_G) {
         if (ops[0].i2 == 512) pf_flash<2, 512, 2>(ops, qbuf, T, sm);
-        else pf_flash<2, 256, 4>(ops, qbuf, T, sm);
+        else if (qw == 4) pf_flash<2, 256, 4>(ops, qbuf, T, sm);
+        else pf_flash<2, 256, 2>(ops, qbuf, T, sm);
         return;
     }
 #endif
     switch (ops[0].i2) {
         case 64: pf_flash<0, 64, 4>(ops, qbuf, T, sm); break;
         case 128: pf_flash<0, 128, 4>(ops, qbuf, T, sm); break;
-        case 256: pf_flash<0, 256, 4>(ops, qbuf, T, sm); break;
+        case 256:
+            if (qw == 4) pf_flash<0, 256, 4>(ops, qbuf, T, sm); else pf_flash<0, 256, 2>(ops, qbuf, T, sm);
+            break;
         default: __trap();
     }
 }
