@@ -5,10 +5,14 @@
 pub mod fast;
 #[cfg(feature = "cuda")]
 pub mod fast_q4;
+pub mod chat;
 pub mod llama;
 pub mod loader;
 pub mod qwen35;
+pub mod sampling;
 pub mod qwen4;
+#[cfg(feature = "cuda")]
+pub mod runtime;
 
 use anyhow::Result;
 

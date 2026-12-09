@@ -19,4 +19,10 @@ bytemuck.workspace = true
 cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "cuda-version-from-build-system", "dynamic-linking"] }
 candle-core = "0.11.1"
 candle-nn = "0.11.1"
+axum = "0.8"
+futures-util = "0.3"
+minijinja = { version = "2.14", features = ["json", "loop_controls", "preserve_order"] }
+minijinja-contrib = { version = "2.14", features = ["pycompat"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros"] }
+tower-http = { version = "0.6", features = ["cors"] }
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
