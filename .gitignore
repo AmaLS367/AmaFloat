@@ -3,3 +3,4 @@
 *.amaf
 /out
 /bench-results
+__pycache__/
