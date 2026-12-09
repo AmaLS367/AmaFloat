@@ -371,6 +371,7 @@ Requests run one at a time. When a prompt continues the tokens the model has alr
 | **[NWC](https://github.com/parda21/NWC)** | Neural weight compression |
 | **[nf12](https://github.com/dphnAI/nf12)** | Lossless/near-lossless floating-point weight compression |
 | **[ZipServ](https://github.com/HPMLL/ZipServ_ASPLOS26)** | Fast GPU decompression for LLM serving |
+| **[q12h](https://github.com/wcarsond/q12h)** | Fixed-stride lossless bf16 for weights and FlashAttention KV cache (Q12KV); inspired AmaFloat's lossless KV-cache compression |
 | **[mistral.rs](https://github.com/EricLBuehler/mistral.rs)** | High-performance Rust LLM inference engine hosting the `--isq amaf` integration |
 
 Licensed under [Apache-2.0](LICENSE).
