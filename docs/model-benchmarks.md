@@ -103,6 +103,34 @@ BF16 GEMV sizes marked ~ are computed from the shapes: the BF16 run stops before
   memory, becomes the limit. On the RTX 3050 the same kernels are 7–20 % faster than BF16. On a T4 the
   gain is memory: 7–9B models that do not fit otherwise.
 
+<a id="kvz-t4"></a>
+
+### 🗜️ Lossless KV cache (`--kvz`) on the T4
+
+BF16 cache vs `--kvz`, `--ctx 8192`, a 3255-token WikiText-2 prompt (batched prefill), then 256 decode
+tokens. SM clock locked at 1590 MHz (`nvidia-smi -lgc 1590`); without the lock the same run varied by up
+to 35 % between rounds. Binary `95f6fc7`.
+
+| Model | KV cache at `--ctx 8192` | Decode at ~3.3k context, ms/token | PPL BF16 cache → `--kvz` | Overflow pool |
+| :--- | ---: | :--- | :--- | ---: |
+| Qwen3-0.6B | 896 → 704 MiB (0.79×) | 8.33 → 9.63 (+15.6 %) | 15.511 → 15.489 | 0.24 MiB |
+| Llama-3.2-3B-Instruct | 896 → 705 MiB (0.79×) | 30.93 → 31.81 (+2.9 %) | 9.624 → 9.611 | 0 |
+| Qwen2.5-7B-Instruct (`--hz`) | 448 → 356 MiB (0.80×) | 70.91 → 71.17 (+0.4 %) | 4.488 → 4.493 | 0.03 MiB |
+| Qwen3-8B (`--hz`) | 1152 → 909 MiB (0.79×) | 76.79 → 77.51 (+0.9 %) | 7.574 → 7.580 | 0.67 MiB |
+| Qwen3.5-9B (`--hz`) | 256 → 198 MiB (0.77×) | 75.25 → 76.42 (+1.6 %) | 6.780 → 6.781 | 0.01 MiB |
+
+- 📉 **The bigger the model, the less `--kvz` costs**: attention is a smaller share of the step, so
+  decoding the cache rows is lost in the weight reads (+0.4–1.6 % on 7–9B, +15.6 % on Qwen3-0.6B).
+- 📦 **The overflow pool stays nearly empty** on all five models (at most 0.67 MiB, < 0.1 % of the cache):
+  their K/V rows fit the fixed-stride format. Llama 3.2 and Qwen2.5-7B (7 q heads per KV head, so one
+  head of each group runs unpaired) are new families for KVZ.
+- 🎯 **Perplexity within 0.2 %**: the cache itself is bit-exact; the difference is the summation order of
+  the split decode attention (see [README](../README.md)).
+
+Decode: median of 4 rounds, BF16 and `--kvz` interleaved. Perplexity: WikiText-2 test, the first 1024
+tokens prefilled, the next 1024 scored (`--ppl-tokens 2048 --ppl-prefill 1024`), so not comparable with
+the PPL column above.
+
 <a id="qwen4-35b-a3b-routed-experts-in-host-ram"></a>
 
 ## 🧩 Qwen4-35B-A3B: routed experts in host RAM
