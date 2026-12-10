@@ -4,3 +4,5 @@
 /out
 /bench-results
 __pycache__/
+/.venv
+/crates/amafloat-torch/python/amafloat/*.so

@@ -1,0 +1,16 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "amafloat"
+version = "0.1.0"
+description = "Lossless Huffman-coded BF16 weights in VRAM for PyTorch / diffusers (decoded per layer, bit-exact)"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.9"
+dependencies = ["torch>=2.1", "safetensors"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "amafloat._amafloat"
+features = ["python"]

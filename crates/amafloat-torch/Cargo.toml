@@ -1,0 +1,22 @@
+[package]
+name = "amafloat-torch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PyTorch bindings: Huffman-coded BF16 weights in VRAM, decoded whole before use (diffusion models)"
+
+[lib]
+name = "_amafloat"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["python"]
+python = ["dep:pyo3"]
+
+[dependencies]
+amafloat-core.workspace = true
+anyhow.workspace = true
+bytemuck.workspace = true
+rayon.workspace = true
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "cuda-version-from-build-system", "dynamic-loading"] }
+pyo3 = { version = "0.25", features = ["extension-module", "abi3-py39"], optional = true }

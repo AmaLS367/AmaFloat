@@ -1,0 +1,79 @@
+"""Bit-exactness of amafloat.compress / save / load against the BF16 module (needs CUDA)."""
+import copy
+
+import torch
+from torch import nn
+
+import amafloat
+
+
+def model(seed=0):
+    torch.manual_seed(seed)
+    layers = []
+    for i in range(6):
+        layers += [nn.Linear(320 if i else 64, 320, bias=i % 2 == 0), nn.GELU()]
+    m = nn.Sequential(
+        nn.Conv2d(4, 64, 3, padding=1), nn.Flatten(2), Transpose(),
+        *layers, nn.Linear(320, 1000), nn.LayerNorm(1000),
+    )
+    with torch.no_grad():  # trained-weight-like exponents
+        for p in m.parameters():
+            p.normal_(0, 0.02)
+    return m.to(torch.bfloat16)
+
+
+class Transpose(nn.Module):
+    def forward(self, x):
+        return x.transpose(1, 2)
+
+
+def run(m, x, reps=3):
+    with torch.no_grad():
+        return [m(x) for _ in range(reps)]
+
+
+def test_compress_bit_exact(tmp_path):
+    ref = model().cuda()
+    x = torch.randn(2, 4, 16, 16, device="cuda", dtype=torch.bfloat16)
+    want = run(ref, x)
+    for kw in [dict(), dict(prefetch=False), dict(unit_elems=1 << 16), dict(gps=1)]:
+        m = copy.deepcopy(ref).cpu()
+        cm = amafloat.compress(m, min_numel=1024, **kw)
+        m.cuda()
+        got = run(m, x)
+        for a, b in zip(want, got):
+            assert torch.equal(a, b), kw
+        assert "gps" in kw or cm.stats()["ratio"] < 0.75
+        assert cm.stats()["layers"] == 8
+
+    path = tmp_path / "m.amaf.safetensors"
+    amafloat.save(m, path)
+    with torch.device("meta"):
+        m2 = model()
+    amafloat.load(m2, path)
+    m2.cuda()
+    for a, b in zip(want, run(m2, x)):
+        assert torch.equal(a, b)
+
+    m2._amafloat.remove()
+    for (k, a), (k2, b) in zip(sorted(ref.state_dict().items()), sorted(m2.state_dict().items())):
+        assert k == k2 and torch.equal(a, b), k
+
+
+def test_shuffled_order():
+    """Execution order differs from registration order and changes between calls."""
+    ref = model(1).cuda()
+    m = copy.deepcopy(ref).cpu()
+    amafloat.compress(m, min_numel=1024, unit_elems=1 << 17)
+    m.cuda()
+    x = torch.randn(1, 320, device="cuda", dtype=torch.bfloat16)
+    lin = [l for l in ref if isinstance(l, nn.Linear) and l.in_features == 320 and l.out_features == 320]
+    lin2 = [l for l in m if isinstance(l, nn.Linear) and l.in_features == 320 and l.out_features == 320]
+    g = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        for _ in range(20):
+            order = torch.randperm(len(lin), generator=g).tolist()
+            a, b = x, x
+            for i in order:
+                a, b = lin[i](a), lin2[i](b)
+            assert torch.equal(a, b)

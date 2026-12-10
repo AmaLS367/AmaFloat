@@ -32,6 +32,7 @@
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#mistralrs">mistral.rs Integration</a> ·
   <a href="docs/serving.md">Server &amp; Unsloth Studio</a> ·
+  <a href="docs/diffusion.md">Diffusion Models</a> ·
   <a href="#megakernel">Megakernel</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#quick-start">Quick Start</a> ·
@@ -329,6 +330,7 @@ Requests run one at a time. When a prompt continues the tokens the model has alr
 | [`crates/amafloat-cli`](crates/amafloat-cli) | CLI tools: `amafloat analyze \| compress \| decompress \| verify` |
 | [`crates/amafloat-engine`](crates/amafloat-engine) | candle references for Qwen3.5 (Gated DeltaNet + gated attention, `qwen35.rs`) and Llama-like models (`llama.rs`), cooperative megakernel (`fast.rs` + `mega.cu`), standalone `hgemv.cu`, CUDA-graph `decode.cu`, `amafloat-run`, the OpenAI-compatible `amafloat-serve`, and `gemv-bench` |
 | [`crates/amafloat-gpu`](crates/amafloat-gpu) | Vulkan (`shaders/amafloat.comp`, `vulkan.rs`) and Metal (`shaders/amafloat.metal`, `metal.rs`) kernels: Huffman GEMV (BF16 / 8-bit), dequant, row gather; CPU replica (`reference.rs`), `gpu-bench`, MSL CPU emulator (`tools/metal-emu`) |
+| [`crates/amafloat-torch`](crates/amafloat-torch) | Python package `amafloat` (PyTorch / `diffusers`): Huffman-coded BF16 weights of any `Linear` / `Conv` in VRAM, decoded per group of layers into a shared scratch buffer (`kernels/flat.cu`) with side-stream prefetch, bit-identical outputs; `save` / `load`. Benchmarks: [docs/diffusion.md](docs/diffusion.md) |
 | `mistralrs-quant` integration | `AmaFloatLayer` (`QuantMethod`), `IsqType::AmaFloat` (`--isq amaf`), CUDA kernels (`amafloat_hgemv`, `amafloat_dequant_bf16`, `amafloat_gather_rows`), CPU path via `amafloat_core::cpu`, and safe `UnquantLinear` fallback |
 
 ---
@@ -357,7 +359,8 @@ Requests run one at a time. When a prompt continues the tokens the model has alr
 - [ ] Vulkan / Metal backends in `mistral.rs` and a Vulkan / Metal `amafloat-run`
 - [ ] FP16 (`F16`) weight support: lossless entropy coding for FP16-native models (~15–17% reduction over raw storage)
 - [x] Arbitrary bit-width support (1..=64 bits, 8-bit FP8/INT8, 12-bit, 16-bit, 32-bit, 64-bit) with dynamic `LB=8/12` CPU/CUDA GEMV — see [docs/varbit-and-8bit.md](docs/varbit-and-8bit.md)
-- [ ] Diffusion model support (DiT / UNet): shape-agnostic GPU block decompression into a reusable scratch buffer with PyTorch / `diffusers` / ComfyUI bindings
+- [x] Diffusion models in PyTorch / `diffusers` (`amafloat-torch`): bit-identical images, −31 % transformer VRAM on SANA 600M ([docs/diffusion.md](docs/diffusion.md))
+- [ ] Diffusion: ComfyUI nodes; FLUX / Wan / SD3.5 benchmarks; decode overhead (+0.7–12 % per step on RTX 3050, depending on resolution)
 - [ ] Compressed N-gram tables: lossless BF16 compression with fast O(1) entry lookup to reduce SSD/RAM footprint of large N-gram tables
 - [ ] UQFF serialization (`serialize_uqff` / `deserialize_uqff`) for instant load without startup encoding
 - [ ] Fused QKV / Gate+Up group kernels (`group_member`) in `mistral.rs`
