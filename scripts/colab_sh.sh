@@ -4,7 +4,7 @@
 #
 #   colab_sh.sh SESSION 'COMMAND LINE'
 #
-# Runs in /content. Only for command lines you wrote: the line goes to bash as is.
+# Runs in /content; waits up to COLAB_SH_TIMEOUT seconds (default 1800) for the output. Only for command lines you wrote: the line goes to bash as is.
 set -eu
 [ $# -eq 2 ] || { sed -n '2,7p' "$0"; exit 2; }
 tmp=$(mktemp -d)
@@ -16,4 +16,4 @@ r = subprocess.run(["bash", "/content/.colab_sh_cmd.sh"], capture_output=True, t
 print(r.stdout + r.stderr, end="", flush=True)
 PY
 colab upload -s "$1" "$tmp/cmd.sh" /content/.colab_sh_cmd.sh < /dev/null > /dev/null 2>&1
-colab exec -s "$1" -f "$tmp/run.py" < /dev/null 2>&1 | grep -v '^\[colab\]'
+colab exec --timeout "${COLAB_SH_TIMEOUT:-1800}" -s "$1" -f "$tmp/run.py" < /dev/null 2>&1 | grep -v '^\[colab\]'
