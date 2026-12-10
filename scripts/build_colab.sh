@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Build the CUDA binaries for Colab (T4, CUDA 13.0) in Docker and upload them to Google Drive.
 #
-#   scripts/build_colab.sh [--no-upload]
+#   scripts/build_colab.sh [--drive]
 #
-# Output: target/colab/release/{amafloat,amafloat-run,amafloat-serve}, packed to
-# gdrive:AmaFloat/bin/amafloat-<commit>.tar.gz and gdrive:AmaFloat/bin/latest.tar.gz.
-# On Colab: scripts/colab_setup.sh takes them from the mounted Drive.
+# Output: target/colab/amafloat-<commit>.tar.gz (amafloat, amafloat-run, amafloat-serve).
+# Send it to a session: colab upload -s SESSION target/colab/amafloat-<commit>.tar.gz /content/amafloat.tar.gz
+# (~35 s for 52 MB), then scripts/colab_setup.sh bin /content/amafloat.tar.gz.
+# --drive also copies it to gdrive:AmaFloat/bin/ (rclone); mounting Drive on Colab needs a
+# browser consent for every new VM, so the direct upload is the default.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 img=amafloat-colab-build
@@ -22,7 +24,7 @@ git -C "$root" diff --quiet HEAD || rev="$rev-dirty"
 pkg="$root/target/colab/amafloat-$rev.tar.gz"
 tar -C "$root/target/colab/release" -czf "$pkg" amafloat amafloat-run amafloat-serve
 echo "built $pkg ($(du -h "$pkg" | cut -f1))"
-[ "${1:-}" = --no-upload ] && exit 0
+[ "${1:-}" = --drive ] || exit 0
 rclone copyto -q "$pkg" "gdrive:AmaFloat/bin/amafloat-$rev.tar.gz"
 rclone copyto -q "gdrive:AmaFloat/bin/amafloat-$rev.tar.gz" "gdrive:AmaFloat/bin/latest.tar.gz"  # server-side copy
 echo "uploaded gdrive:AmaFloat/bin/amafloat-$rev.tar.gz (+ latest.tar.gz)"
