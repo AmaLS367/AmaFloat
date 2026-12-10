@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::sys as cu;
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
 use rayon::prelude::*;
 
 use crate::fast::{self, KvzPool, HZ_EVERY, HZ_LB, HZ_ROWS, IN_GATED, IN_PLAIN, OP_DELTA, OP_FEED, OP_GEMV, OUT_BF16, OUT_LOGITS, Op, Pinned};
@@ -249,6 +249,230 @@ struct Layer {
     moe: Moe,
 }
 
+/// One MoE layer's routed experts packed one after the other (256-byte aligned).
+struct ExpertPack {
+    buf: Vec<u8>,
+    /// Per expert: offset in `buf`, size, offsets of its arrays from its start (hz: gate_up
+    /// stream, gate_up low bytes, down stream, down low bytes; BF16: gate_up, down).
+    off: Vec<usize>,
+    size: Vec<usize>,
+    parts: Vec<[u64; 4]>,
+}
+
+impl ExpertPack {
+    fn new<'a>(experts: impl Iterator<Item = Vec<&'a [u8]>>) -> Self {
+        let mut p = Self { buf: Vec::new(), off: Vec::new(), size: Vec::new(), parts: Vec::new() };
+        for arrays in experts {
+            p.buf.resize(p.buf.len().next_multiple_of(256), 0);
+            let start = p.buf.len();
+            let mut parts = [0u64; 4];
+            for (j, a) in arrays.iter().enumerate() {
+                p.buf.resize(p.buf.len().next_multiple_of(256), 0);
+                parts[j] = (p.buf.len() - start) as u64;
+                p.buf.extend_from_slice(a);
+            }
+            p.off.push(start);
+            p.size.push(p.buf.len() - start);
+            p.parts.push(parts);
+        }
+        p
+    }
+
+    /// Point expert `e`'s records (HMat, or the matrix pointer in element 0) at its copy at `at`.
+    fn point(&self, hz: bool, e: usize, at: u64, gu: &mut [u64; 6], dn: &mut [u64; 6]) {
+        let p = &self.parts[e];
+        if hz {
+            (gu[0], gu[2], dn[0], dn[2]) = (at + p[0], at + p[1], at + p[2], at + p[3]);
+        } else {
+            (gu[0], dn[0]) = (at + p[0], at + p[1]);
+        }
+    }
+}
+
+/// A MoE layer of the expert cache: every expert in mapped host memory.
+struct CacheLayer {
+    /// Host address (copy source) and device address of the packed experts.
+    src: usize,
+    host: u64,
+    pack: ExpertPack,
+    /// The records the kernel reads (VRAM) and their host copies.
+    gu_tab: u64,
+    dn_tab: u64,
+    gu_rec: Vec<[u64; 6]>,
+    dn_rec: Vec<[u64; 6]>,
+}
+
+/// Expert cache (`--expert-cache`): VRAM slots holding copies of the experts used most of
+/// late (score = usage counts decayed per step). After each step the host reads the routing
+/// counters, repoints evicted experts at host memory and copies the new ones on a side
+/// stream; they are used from the step after next. Results do not depend on the placement.
+struct ExpertCache {
+    hz: bool,
+    ne: usize,
+    layers: Vec<CacheLayer>,
+    slot_bytes: usize,
+    _slots: CudaSlice<u8>,
+    slot_base: u64,
+    /// Slot of each (layer, expert) whose copy is ready, and the copies in flight.
+    slot: Vec<Option<u32>>,
+    pending: Vec<(usize, u32)>,
+    side: Arc<CudaStream>,
+    copied: Option<CudaEvent>,
+    score: Vec<f32>,
+    decay: f32,
+    margin: f32,
+    max_swaps: usize,
+    swaps: u64,
+}
+
+fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+impl ExpertCache {
+    fn new(stream: &Arc<CudaStream>, hz: bool, ne: usize, layers: Vec<CacheLayer>, budget: usize) -> Result<Self> {
+        let slot_bytes = layers.iter().flat_map(|l| l.pack.size.iter().copied()).max().unwrap_or(0).next_multiple_of(256).max(256);
+        let n = (budget / slot_bytes).min(layers.len() * ne);
+        let slots = stream.alloc_zeros::<u8>((n * slot_bytes).max(1))?;
+        let slot_base = slots.device_ptr(stream).0;
+        let mut c = Self {
+            hz,
+            ne,
+            slot: vec![None; layers.len() * ne],
+            layers,
+            slot_bytes,
+            _slots: slots,
+            slot_base,
+            pending: Vec::new(),
+            side: stream.fork()?,
+            copied: None,
+            score: Vec::new(),
+            decay: env_or("AMAF_EC_DECAY", 0.95),
+            margin: env_or("AMAF_EC_MARGIN", 0.5),
+            max_swaps: env_or("AMAF_EC_SWAPS", 32),
+            swaps: 0,
+        };
+        c.score = vec![0.0; c.slot.len()];
+        // Start with the same number of experts in every layer.
+        let nl = c.layers.len();
+        for s in 0..n {
+            let i = (s % nl) * ne + s / nl;
+            c.copy_in(i, s as u32)?;
+            c.pending.push((i, s as u32));
+        }
+        c.side.synchronize()?;
+        c.finish(stream)?;
+        c.swaps = 0;
+        Ok(c)
+    }
+
+    fn slots(&self) -> usize {
+        self.slot.iter().filter(|s| s.is_some()).count() + self.pending.len()
+    }
+
+    /// Copy expert `i` (layer * E + expert) into slot `s` on the side stream.
+    fn copy_in(&mut self, i: usize, s: u32) -> Result<()> {
+        let l = &self.layers[i / self.ne];
+        let e = i % self.ne;
+        let dst = self.slot_base + s as u64 * self.slot_bytes as u64;
+        // SAFETY: the source is page-locked and lives as long as the model; the slot holds
+        // slot_bytes >= the expert's size; no step reads the slot (see `update`).
+        unsafe {
+            cu::cuMemcpyHtoDAsync_v2(dst, (l.src + l.pack.off[e]) as *const std::ffi::c_void, l.pack.size[e], self.side.cu_stream()).result()?;
+        }
+        self.swaps += 1;
+        Ok(())
+    }
+
+    /// Point expert `i`'s records at slot `s` (or at host memory), ordered on `stream`.
+    fn point(&mut self, stream: &CudaStream, i: usize, s: Option<u32>) -> Result<()> {
+        let (hz, e) = (self.hz, i % self.ne);
+        let at = match s {
+            Some(s) => self.slot_base + s as u64 * self.slot_bytes as u64,
+            None => self.layers[i / self.ne].host + self.layers[i / self.ne].pack.off[e] as u64,
+        };
+        let l = &mut self.layers[i / self.ne];
+        let (mut gu, mut dn) = (l.gu_rec[e], l.dn_rec[e]);
+        l.pack.point(hz, e, at, &mut gu, &mut dn);
+        (l.gu_rec[e], l.dn_rec[e]) = (gu, dn);
+        let rl = if hz { 6 } else { 1 };
+        for (tab, rec) in [(l.gu_tab, gu), (l.dn_tab, dn)] {
+            // SAFETY: the table holds E records of rl u64; a pageable source is staged before
+            // the call returns.
+            unsafe {
+                cu::cuMemcpyHtoDAsync_v2(tab + (e * rl * 8) as u64, rec.as_ptr() as *const std::ffi::c_void, rl * 8, stream.cu_stream()).result()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The copies issued after the previous step: wait for them on `stream`, point at them.
+    fn finish(&mut self, stream: &CudaStream) -> Result<()> {
+        if let Some(ev) = self.copied.take() {
+            stream.wait(&ev)?;
+        }
+        for (i, s) in std::mem::take(&mut self.pending) {
+            self.point(stream, i, Some(s))?;
+            self.slot[i] = Some(s);
+        }
+        Ok(())
+    }
+
+    /// After a step (the GPU idle): `used` = selections per (layer, expert) since the last
+    /// call. Swap the most used experts outside VRAM for the least used inside.
+    fn update(&mut self, stream: &CudaStream, used: &[u32]) -> Result<()> {
+        self.finish(stream)?;
+        for (sc, &u) in self.score.iter_mut().zip(used) {
+            *sc = *sc * self.decay + u as f32;
+        }
+        let sc = &self.score;
+        let mut cand: Vec<usize> = (0..sc.len()).filter(|&i| self.slot[i].is_none() && sc[i] > 0.0).collect();
+        if cand.is_empty() {
+            return Ok(());
+        }
+        let k = self.max_swaps.min(cand.len());
+        cand.select_nth_unstable_by(k - 1, |a, b| sc[*b].total_cmp(&sc[*a]));
+        cand.truncate(k);
+        cand.sort_by(|a, b| sc[*b].total_cmp(&sc[*a]));
+        let mut vict: Vec<usize> = (0..sc.len()).filter(|&i| self.slot[i].is_some()).collect();
+        if vict.is_empty() {
+            return Ok(());
+        }
+        let k = k.min(vict.len());
+        vict.select_nth_unstable_by(k - 1, |a, b| sc[*a].total_cmp(&sc[*b]));
+        vict.truncate(k);
+        vict.sort_by(|a, b| sc[*a].total_cmp(&sc[*b]));
+        for (&c, &v) in cand.iter().zip(&vict) {
+            if self.score[c] <= self.score[v] + self.margin {
+                break;
+            }
+            // v's copy is unused from the next step on (the record write is ordered before
+            // it on `stream`, and this step is done), so its slot can be overwritten now.
+            let s = self.slot[v].take().unwrap();
+            self.point(stream, v, None)?;
+            self.copy_in(c, s)?;
+            self.pending.push((c, s));
+        }
+        if !self.pending.is_empty() {
+            self.copied = Some(self.side.record_event(None)?);
+        }
+        Ok(())
+    }
+}
+
+/// Routing counters (expert cache, or `AMAF_Q4_ROUTES=file`: one line per step listing the
+/// selected `layer * E + expert`, `*n` when selected n times since the last step).
+struct Routes {
+    counts: CudaSlice<u32>,
+    prev: Vec<u32>,
+    ne: usize,
+    /// Static placement: layer in VRAM.
+    on_dev: Vec<bool>,
+    hits: u64,
+    reads: u64,
+    trace: Option<std::io::BufWriter<std::fs::File>>,
+}
+
 pub struct Q4Fast {
     _ctx: Arc<CudaContext>,
     /// KVZ caches (`kvz`): the overflow pool and the decode-step reservation.
@@ -285,6 +509,8 @@ pub struct Q4Fast {
     /// Expert bytes in VRAM and in mapped host memory.
     pub experts_dev: usize,
     pub experts_host: usize,
+    routes: Option<Routes>,
+    cache: Option<ExpertCache>,
 }
 
 /// Placement of the routed experts.
@@ -299,8 +525,10 @@ pub enum ExpertMem {
 impl Q4Fast {
     /// `w`: the checkpoint's tensors (`model.language_model.*`, `lm_head.weight`).
     /// `ctx`: KV cache length; `kv_host`: KV cache in mapped host memory; `kvz`: lossless
-    /// compressed K / V caches (kvz.cuh).
-    pub fn new(cfg: &Config, hz: bool, ctx: usize, mut w: HashMap<String, RawTensor>, experts: ExpertMem, kv_host: bool, kvz: bool) -> Result<Self> {
+    /// compressed K / V caches (kvz.cuh); `cache`: all experts in host memory, the expert
+    /// VRAM budget used as a cache of the most used ones (`ExpertCache`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(cfg: &Config, hz: bool, ctx: usize, mut w: HashMap<String, RawTensor>, experts: ExpertMem, cache: bool, kv_host: bool, kvz: bool) -> Result<Self> {
         let cctx = CudaContext::new(0)?;
         fast::check_device(&cctx)?;
         let stream = cctx.default_stream();
@@ -393,6 +621,10 @@ impl Q4Fast {
 
         let mut expert_used = 0usize;
         let (mut experts_dev, mut experts_host) = (0usize, 0usize);
+        let (mut cache_layers, mut on_dev) = (Vec::new(), Vec::new());
+        let trace = std::env::var_os("AMAF_Q4_ROUTES").map(std::fs::File::create).transpose()?.map(std::io::BufWriter::new);
+        let counts = if cache || trace.is_some() { Some(stream.alloc_zeros::<u32>(c.num_hidden_layers * ne)?) } else { None };
+        let counts_p = counts.as_ref().map_or(0, |s| s.device_ptr(&stream).0);
         let mut layers = Vec::with_capacity(c.num_hidden_layers);
         for i in 0..c.num_hidden_layers {
             let l = format!("{p}.layers.{i}");
@@ -487,43 +719,68 @@ impl Q4Fast {
             let sh_dn = bf(tk(&format!("{m}.shared_expert.down_proj.weight"))?)?;
             let u_up = (2 * nw).div_ceil(topk).clamp(1, 2 * im / HZ_ROWS);
             let u_down = (2 * nw).div_ceil(topk + 1).clamp(1, h / HZ_ROWS);
-            let (gate_up, down, sh_down, bytes, host) = if hz {
+            // The experts packed one after the other (each one copy for the expert cache), and
+            // their records: HMat (hz) or one pointer per matrix (BF16).
+            let (pack, mut gu_rec, mut dn_rec, sh_down) = if hz {
                 let enc_all = |t: &[u16], n: usize, k: usize, s: usize| -> Result<Vec<amafloat_core::hgemv::HgemvLayout>> {
                     t.par_chunks(n * k).map(|e| Ok(Enc::encode(e, n, k, s, 0)?.0)).collect()
                 };
                 let lg = enc_all(&gu_t, 2 * im, h, u_up)?;
                 let ld = enc_all(&dn_t, h, im, u_down)?;
-                let bytes: usize = lg.iter().chain(&ld).map(|l| l.stream.len() * 4 + l.lo.len()).sum();
-                let host = expert_used + bytes > expert_budget;
-                // One allocation for the big arrays (streams, low bytes), one for the small.
+                let pack = ExpertPack::new((0..ne).map(|e| {
+                    vec![bytemuck::cast_slice(&lg[e].stream), &lg[e].lo[..], bytemuck::cast_slice(&ld[e].stream), &ld[e].lo[..]]
+                }));
                 let all: Vec<_> = lg.iter().map(|l| (l, 2 * im)).chain(ld.iter().map(|l| (l, h))).collect();
-                let big: Vec<&[u8]> = all.iter().flat_map(|(l, _)| [bytemuck::cast_slice(&l.stream), &l.lo[..]]).collect();
                 let small: Vec<&[u8]> = all.iter().flat_map(|(l, _)| [bytemuck::cast_slice(&l.slice_off), bytemuck::cast_slice(&l.lut)]).collect();
-                let bp = mem.pack(&big, host)?;
                 let sp = mem.pack(&small, false)?;
-                let descs: Vec<u64> = all
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(j, (l, n))| [bp[2 * j], sp[2 * j], bp[2 * j + 1], sp[2 * j + 1], l.slices as u64 | (*n as u64) << 32, 0])
-                    .collect();
-                let (dg, dd) = descs.split_at(lg.len() * 6);
+                let recs: Vec<[u64; 6]> = all.iter().enumerate().map(|(j, (l, n))| [0, sp[2 * j], 0, sp[2 * j + 1], l.slices as u64 | (*n as u64) << 32, 0]).collect();
                 let (ls, _) = Enc::encode(&sh_dn, h, im, u_down, 0)?;
                 let sd = Enc::desc(&mut mem, &ls, &[], h, false)?;
-                (mem.put(bytemuck::cast_slice(dg), false)?, mem.put(bytemuck::cast_slice(dd), false)?, mem.put(bytemuck::cast_slice(&sd), false)?, bytes, host)
+                (pack, recs[..ne].to_vec(), recs[ne..].to_vec(), mem.put(bytemuck::cast_slice(&sd), false)?)
             } else {
-                let bytes = (gu_t.len() + dn_t.len()) * 2;
-                let host = expert_used + bytes > expert_budget;
-                (mem.u16s(&gu_t, host)?, mem.u16s(&dn_t, host)?, mem.u16s(&sh_dn, false)?, bytes, host)
+                let (gb, db): (&[u8], &[u8]) = (bytemuck::cast_slice(&gu_t), bytemuck::cast_slice(&dn_t));
+                let (sg, sd) = (gb.len() / ne, db.len() / ne);
+                let pack = ExpertPack::new((0..ne).map(|e| vec![&gb[e * sg..(e + 1) * sg], &db[e * sd..(e + 1) * sd]]));
+                (pack, vec![[0u64; 6]; ne], vec![[0u64; 6]; ne], mem.u16s(&sh_dn, false)?)
             };
+            let bytes = pack.buf.len();
+            // Static placement: the whole layer in VRAM or in host memory. Expert cache: all in
+            // host memory, copies of the hot experts in the cache's VRAM slots.
+            let host = cache || expert_used + bytes > expert_budget;
+            let base = mem.put(&pack.buf, host)?;
+            let src = match (cache, mem.keep.last()) {
+                (true, Some(Buf::Host(pin, _))) => pin.host_ptr() as usize,
+                _ => 0,
+            };
+            for e in 0..ne {
+                pack.point(hz, e, base + pack.off[e] as u64, &mut gu_rec[e], &mut dn_rec[e]);
+            }
+            let rl = if hz { 6 } else { 1 };
+            let flat = |r: &[[u64; 6]]| r.iter().flat_map(|x| x[..rl].to_vec()).collect::<Vec<u64>>();
+            let gate_up = mem.put(bytemuck::cast_slice(&flat(&gu_rec)), false)?;
+            let down = mem.put(bytemuck::cast_slice(&flat(&dn_rec)), false)?;
             if host {
                 experts_host += bytes;
             } else {
                 expert_used += bytes;
                 experts_dev += bytes;
             }
+            if cache {
+                cache_layers.push(CacheLayer { src, host: base, pack: ExpertPack { buf: Vec::new(), ..pack }, gu_tab: gate_up, dn_tab: down, gu_rec, dn_rec });
+            }
+            on_dev.push(!host);
             let moe = Moe { w1, n1: n1 as i32, gate_up, down, sh_down, u_up: u_up as i32, u_down: u_down as i32 };
             layers.push(Layer { ple, attn_hc, mixer, mlp_hc, moe });
         }
+        let ecache = if cache {
+            let ec = ExpertCache::new(&stream, hz, ne, cache_layers, expert_budget)?;
+            experts_dev = ec.slots() * ec.slot_bytes;
+            mem.dev_bytes += experts_dev;
+            Some(ec)
+        } else {
+            None
+        };
+        let routes = counts.map(|counts| Routes { counts, prev: vec![0; c.num_hidden_layers * ne], ne, on_dev, hits: 0, reads: 0, trace });
         let embed = enc.mat(&mut mem, bf(rm(&mut w, &format!("{p}.embed_tokens.weight"))?)?, h, true)?;
         let lm_head = enc.mat(&mut mem, bf(rm(&mut w, "lm_head.weight")?)?, h, false)?;
         let mix = hc(&mut mem, &mut w, &format!("{p}.hyper_connection_mixer"), false)?;
@@ -588,7 +845,8 @@ impl Q4Fast {
             let m = &l.moe;
             ops.push(hcmix(m.n1, m.w1, proj, mixed));
             ops.push(Op { ty: OP_MOE_UP, n: 2 * im as i32, k: hi, i0: ne as i32, i1: topk as i32, i3: c.norm_topk_prob as i32, i4: m.u_up,
-                          w: m.gate_up, x: mixed, y: gu, p: [proj, route, 0, 0, 0, 0, 0], ..Default::default() });
+                          w: m.gate_up, x: mixed, y: gu, p: [proj, route, if counts_p != 0 { counts_p + (i * ne * 4) as u64 } else { 0 }, 0, 0, 0, 0],
+                          ..Default::default() });
             ops.push(Op { ty: OP_MOE_DOWN, n: hi, k: im as i32, i1: topk as i32, i4: m.u_down, w: m.down, x: gu, y: ybuf,
                           p: [proj + 2 * ne as u64, route, 0, 0, 0, 0, 0], s: [m.sh_down, 0, 0], ..Default::default() });
             let next = layers.get(i + 1).map_or(mix.norm, first_norm);
@@ -682,6 +940,8 @@ impl Q4Fast {
             labels,
             experts_dev,
             experts_host,
+            routes,
+            cache: ecache,
             mem,
             _ctx: cctx,
         })
@@ -782,7 +1042,43 @@ impl Q4Fast {
             }
         }
         self.last = Some(next);
+        self.after_step()?;
         Ok(next)
+    }
+
+    /// Read the routing counters (the GPU is idle): hit statistics, trace, expert cache.
+    fn after_step(&mut self) -> Result<()> {
+        use std::io::Write;
+        let Some(r) = self.routes.as_mut() else { return Ok(()) };
+        let now = self.stream.clone_dtoh(&r.counts)?;
+        let used: Vec<u32> = now.iter().zip(&r.prev).map(|(a, b)| a.wrapping_sub(*b)).collect();
+        r.prev = now;
+        let mut line = String::new();
+        for (i, &u) in used.iter().enumerate().filter(|x| *x.1 > 0) {
+            r.reads += u as u64;
+            let resident = match &self.cache {
+                Some(c) => c.slot[i].is_some(),
+                None => r.on_dev[i / r.ne],
+            };
+            if resident {
+                r.hits += u as u64;
+            }
+            if r.trace.is_some() {
+                line += &if u > 1 { format!("{i}*{u} ") } else { format!("{i} ") };
+            }
+        }
+        if let Some(t) = r.trace.as_mut() {
+            writeln!(t, "{}", line.trim_end())?;
+        }
+        if let Some(c) = self.cache.as_mut() {
+            c.update(&self.stream, &used)?;
+        }
+        Ok(())
+    }
+
+    /// Expert selections served from VRAM, all selections, experts copied into the cache.
+    pub fn expert_stats(&self) -> Option<(u64, u64, u64)> {
+        self.routes.as_ref().map(|r| (r.hits, r.reads, self.cache.as_ref().map_or(0, |c| c.swaps)))
     }
 
     pub fn synchronize(&self) -> Result<()> {

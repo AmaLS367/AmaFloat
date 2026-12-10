@@ -302,7 +302,7 @@ cargo build --release -p mistralrs-cli --bin mistralrs --features cuda
 
 ### 3. OpenAI-Compatible Server (`amafloat-serve`), e.g. for Unsloth Studio
 
-`amafloat-serve` runs the megakernel behind an OpenAI-compatible API: `POST /v1/chat/completions` and `/v1/completions` (with SSE streaming), `GET /v1/models`, `GET /health`, and `POST /apply-template`. It takes the same model flags as `amafloat-run` (`--hz`, `--ctx`, `--weights`, and for Qwen4 `--expert-vram` / `--kv-host`).
+`amafloat-serve` runs the megakernel behind an OpenAI-compatible API: `POST /v1/chat/completions` and `/v1/completions` (with SSE streaming), `GET /v1/models`, `GET /health`, and `POST /apply-template`. It takes the same model flags as `amafloat-run` (`--hz`, `--ctx`, `--weights`, and for Qwen4 `--expert-vram` / `--expert-cache` / `--kv-host`).
 
 ```bash
 cargo run --release --bin amafloat-serve -- --model models/qwen3.5-0.8B --weights qwen.amaf --hz --port 8080

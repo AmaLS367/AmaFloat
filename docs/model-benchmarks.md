@@ -171,6 +171,35 @@ rest of the model, the cache and the CUDA context bring the total to ~28 GB.
 - 💬 **Chat** (`--chat`, thinking off) answers coherently, e.g. "Explain in two sentences why the sky is
   blue." gives the Rayleigh-scattering explanation in two sentences.
 
+### ⚡ Expert cache: `--expert-cache`
+
+With `--expert-cache` every routed expert stays in host RAM and the expert VRAM becomes a cache of the
+experts used most recently. After each token the host reads how often each expert was picked (decayed
+counts), then copies up to 32 hot experts into VRAM over DMA (~2.5x faster than the zero-copy reads) on a
+side stream, in place of the coldest ones. The copies run during the next token and are used from the
+token after that. A conversation keeps choosing the same few experts, so the cache quickly holds most
+of them.
+
+L40S, 5090 budget (`--expert-vram 24000`), `.amaf` → `--hz`, `--chat` with *"Write a detailed technical
+explanation of how a CPU cache hierarchy works, with code examples in C."*, 400 tokens, 2 rounds,
+variants interleaved:
+
+| Placement | Experts: VRAM + host RAM | Host RAM (ours) | Selections from VRAM | Decode, tok/s | vs static | Text |
+| :--- | :--- | ---: | ---: | :--- | ---: | :--- |
+| Static: whole layers in VRAM | 23583 + 21337 MiB | 21337 MiB | 52.5 % | 21.8 (21.0–22.7) | — | — |
+| `--expert-cache` | 23998 (cache) + 44920 MiB | 44920 MiB | **89.8 %** | **57.1** (57.11–57.13) | **×2.6** | identical |
+
+- 🎯 **The cache warms up within ~100 tokens.** Replaying the routing trace: ~80 % hits in the first 100
+  tokens, ~95 % after that. 5701 experts copied over the 400 tokens (~14 per token, ~60 MiB).
+- 💾 **The price is host RAM**: all 44920 MiB of experts stay in host RAM, 23.6 GB more than with the
+  static placement. That still fits a 64 GB machine.
+- ✅ **Same output**: placement only changes where the bytes are read from. The 400-token text is
+  identical to the static run.
+- 🎛️ Tuning (env): `AMAF_EC_SWAPS` copies per token (32), `AMAF_EC_DECAY` per-token decay of the
+  counts (0.95), `AMAF_EC_MARGIN` how much hotter a new expert must be than the evicted one (0.5).
+  `AMAF_Q4_ROUTES=file` writes the routing of every step.
+
+
 📥 Ready to download: [AmaLS367/Qwen4-35B-A3B-AmaFloat](https://huggingface.co/AmaLS367/Qwen4-35B-A3B-AmaFloat).
 
 <a id="size-on-disk"></a>
@@ -256,6 +285,7 @@ Qwen4-35B-A3B:
 amafloat compress Qwen4-35B-A3B/model-00001-of-00033.safetensors amaf/model-00001-of-00033.amaf     # each shard
 amafloat-run --model Qwen4-35B-A3B --weights amaf --hz --expert-vram 24000 --max-tokens 400 --ignore-eos  # experts beyond 24000 MiB in host RAM
 amafloat-run --model Qwen4-35B-A3B --weights amaf --hz --expert-vram 24000 --ppl wikitext2_test.txt --ppl-tokens 1024
+amafloat-run --model Qwen4-35B-A3B --weights amaf --hz --expert-vram 24000 --expert-cache --chat --prompt "..." --max-tokens 400 --ignore-eos  # expert cache
 ```
 
 To measure your own GPU or CPU in one command, see [community benchmarks](community-benchmarks.md).

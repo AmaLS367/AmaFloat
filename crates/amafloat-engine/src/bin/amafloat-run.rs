@@ -179,6 +179,9 @@ fn main() -> Result<()> {
         }
     }
     if let Runner::Q4(m) = &r {
+        if let Some((hit, all, swaps)) = m.expert_stats() {
+            println!("experts: {:.1} % of {all} selections from VRAM, {swaps} copied into the cache", 100.0 * hit as f64 / all.max(1) as f64);
+        }
         for (l, ms) in m.profile() {
             println!("profile {l:16} {ms:8.3} ms/token");
         }

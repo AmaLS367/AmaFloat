@@ -290,6 +290,11 @@ impl Pinned {
         Ok(me)
     }
 
+    /// The host address (source of async copies: page-locked).
+    pub(crate) fn host_ptr(&self) -> *mut std::ffi::c_void {
+        self.host
+    }
+
     /// The host bytes.
     pub(crate) fn bytes_mut(&mut self, len: usize) -> &mut [u8] {
         // SAFETY: the caller passes the allocation's length.

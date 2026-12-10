@@ -51,6 +51,10 @@ pub struct EngineArgs {
     /// --reserve); the rest stay in host RAM, read over PCIe.
     #[arg(long)]
     pub expert_vram: Option<usize>,
+    /// Qwen4 fast engine: keep every routed expert in host RAM and use the expert VRAM as a
+    /// cache of the most used ones (more host RAM, more of the reads from VRAM).
+    #[arg(long)]
+    pub expert_cache: bool,
     /// Qwen4 fast engine: VRAM to leave free when placing the experts, MiB.
     #[arg(long, default_value_t = 1024)]
     pub reserve: usize,
@@ -98,7 +102,7 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         Engine::Fast if matches!(arch, Arch::Qwen4(_)) => {
             let Arch::Qwen4(cfg) = &arch else { unreachable!() };
             let em = a.expert_vram.map_or(ExpertMem::Auto { reserve: a.reserve << 20 }, |m| ExpertMem::Vram(m << 20));
-            let m = Q4Fast::new(cfg, a.hz, a.ctx.unwrap_or(4096), loader::load_raw(&weights, prefix)?, em, a.kv_host, a.kvz)?;
+            let m = Q4Fast::new(cfg, a.hz, a.ctx.unwrap_or(4096), loader::load_raw(&weights, prefix)?, em, a.expert_cache, a.kv_host, a.kvz)?;
             let (d, h) = m.mem_bytes();
             let mib = |b: usize| b as f64 / (1 << 20) as f64;
             println!("qwen4 megakernel: {:.0} MiB VRAM, {:.0} MiB host RAM; experts {:.0} MiB VRAM + {:.0} MiB RAM; context {}",

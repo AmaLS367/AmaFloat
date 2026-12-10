@@ -142,6 +142,7 @@ prefill and decode speed.
 | `--chat-template-kwargs <json>` | `{}` | Default chat template variables, e.g. `'{"enable_thinking": true}'` |
 | `--reasoning-format <fmt>` | `deepseek` | `deepseek`: thinking goes to `reasoning_content`; `none`: it stays in `content` |
 | `--expert-vram <MiB>` | free VRAM | Qwen4 only: VRAM for the routed experts; the rest stay in host RAM |
+| `--expert-cache` | off | Qwen4 only: every expert in host RAM, the expert VRAM caches the most used ones (×2.6 decode at a 24 GB budget, more host RAM) |
 | `--reserve <MiB>` | 1024 | Qwen4 only: VRAM to leave free when placing the experts |
 | `--kv-host` | off | Qwen4 only: KV cache in host RAM (long contexts) |
 

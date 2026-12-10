@@ -315,28 +315,34 @@ __device__ void q4_route(const bf16* lg, int E, int k, bool norm, int* sel, floa
 }
 
 // MoE up: route from p0 (router logits, i0 = E), i1 = k experts, i3 = renormalise; block 0
-// stores the route to p1 (int sel[16], f32 weight[16]). The k experts' gate_up GEMVs (N =
-// 2 I rows, K = H) on x (bf16 H) into y [k][2I]. W = bf16 [E][N][K] or HMat [E].
+// stores the route to p1 (int sel[16], f32 weight[16]) and, if p2, counts each selected
+// expert in p2 (u32 [E], read by the host's expert cache). The k experts' gate_up GEMVs
+// (N = 2 I rows, K = H) on x (bf16 H) into y [k][2I]. W = bf16* [E] (one matrix per
+// expert) or HMat [E].
 __device__ void moe_up_op(const Op& op, float* sm, float* red) {
     __shared__ int sel[16];
     __shared__ float wt[16];
     __shared__ float pr[1024];
     const int E = op.i0, k = op.i1, N = op.N, K = op.K, t = threadIdx.x;
     q4_route((const bf16*)op.p[0], E, k, op.i3, sel, wt, pr);
-    if (blockIdx.x == 0 && t < k) { ((int*)op.p[1])[t] = sel[t]; ((float*)op.p[1])[16 + t] = wt[t]; }
+    if (blockIdx.x == 0 && t < k) {
+        ((int*)op.p[1])[t] = sel[t];
+        ((float*)op.p[1])[16 + t] = wt[t];
+        if (op.p[2]) ((unsigned*)op.p[2])[sel[t]] += 1u;
+    }
     float* xs = sm;
     for (int i = t; i < K; i += NT) xs[i] = ldf((const bf16*)op.x + i);
     __syncthreads();
 #ifdef HZ
     multi_gemv(op, k, N, K, xs, 0, [&](int j) { return (const void*)((const HMat*)op.W + sel[j]); }, (unsigned short*)(sm + K));
 #else
-    multi_gemv(op, k, N, K, xs, 0, [&](int j) { return (const void*)(op.W + (size_t)sel[j] * N * K); }, nullptr);
+    multi_gemv(op, k, N, K, xs, 0, [&](int j) { return (const void*)__ldg((const unsigned long long*)op.W + sel[j]); }, nullptr);
 #endif
 }
 
 // MoE down: x = [k][2I] gate/up outputs, p0 = shared expert's gate/up [2I] (bf16), p1 =
 // route; inputs act = bf16(bf16(silu(g)) * u); the k experts' down GEMVs (N = H rows, K = I)
-// then the shared expert's (s0: bf16 matrix or HMat*) into y [k + 1][H].
+// then the shared expert's (s0: bf16 matrix or HMat*) into y [k + 1][H]. W as in moe_up_op.
 __device__ void moe_down_op(const Op& op, float* sm, float* red) {
     __shared__ int sel[16];
     const int k = op.i1, N = op.N, K = op.K, t = threadIdx.x;
@@ -352,7 +358,7 @@ __device__ void moe_down_op(const Op& op, float* sm, float* red) {
     multi_gemv(op, k + 1, N, K, xs, K, [&](int j) { return j < k ? (const void*)((const HMat*)op.W + sel[j]) : (const void*)op.s[0]; },
                (unsigned short*)(sm + (k + 1) * K));
 #else
-    multi_gemv(op, k + 1, N, K, xs, K, [&](int j) { return j < k ? (const void*)(op.W + (size_t)sel[j] * N * K) : (const void*)op.s[0]; },
+    multi_gemv(op, k + 1, N, K, xs, K, [&](int j) { return j < k ? (const void*)__ldg((const unsigned long long*)op.W + sel[j]) : (const void*)op.s[0]; },
                nullptr);
 #endif
 }
