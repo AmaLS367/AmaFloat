@@ -418,19 +418,21 @@ impl ExpertCache {
         Ok(())
     }
 
-    /// After a step (the GPU idle): `used` = selections per (layer, expert) since the last
-    /// call. Swap the most used experts outside VRAM for the least used inside.
-    fn update(&mut self, stream: &CudaStream, used: &[u32]) -> Result<()> {
+    /// After `steps` steps (the GPU idle): `used` = selections per (layer, expert) since the
+    /// last call. Swap the most used experts outside VRAM for the least used inside: up to
+    /// max_swaps copies per step, at most 4 steps' worth at once (prompt chunks).
+    fn update(&mut self, stream: &CudaStream, used: &[u32], steps: usize) -> Result<()> {
         self.finish(stream)?;
+        let d = self.decay.powi(steps as i32);
         for (sc, &u) in self.score.iter_mut().zip(used) {
-            *sc = *sc * self.decay + u as f32;
+            *sc = *sc * d + u as f32;
         }
         let sc = &self.score;
         let mut cand: Vec<usize> = (0..sc.len()).filter(|&i| self.slot[i].is_none() && sc[i] > 0.0).collect();
         if cand.is_empty() {
             return Ok(());
         }
-        let k = self.max_swaps.min(cand.len());
+        let k = (self.max_swaps * steps.min(4)).min(cand.len());
         cand.select_nth_unstable_by(k - 1, |a, b| sc[*b].total_cmp(&sc[*a]));
         cand.truncate(k);
         cand.sort_by(|a, b| sc[*b].total_cmp(&sc[*a]));
@@ -511,6 +513,8 @@ pub struct Q4Fast {
     pub experts_host: usize,
     routes: Option<Routes>,
     cache: Option<ExpertCache>,
+    /// Steps since the routing counters were last read.
+    since: usize,
 }
 
 /// Placement of the routed experts.
@@ -942,6 +946,7 @@ impl Q4Fast {
             experts_host,
             routes,
             cache: ecache,
+            since: 0,
             mem,
             _ctx: cctx,
         })
@@ -961,8 +966,13 @@ impl Q4Fast {
     pub fn feed(&mut self, ids: &[u32]) -> Result<u32> {
         ensure!(!ids.is_empty(), "empty chunk");
         if self.times.is_none() {
-            for &t in &ids[..ids.len() - 1] {
+            // Expert cache: learn from the prompt too, every AMAF_EC_PREFILL tokens.
+            let every = if self.cache.is_some() { env_or("AMAF_EC_PREFILL", 16usize).max(1) } else { usize::MAX };
+            for (j, &t) in ids[..ids.len() - 1].iter().enumerate() {
                 self.launch(t, true)?;
+                if (j + 1) % every == 0 {
+                    self.after_step()?;
+                }
             }
         } else {
             for &t in &ids[..ids.len() - 1] {
@@ -998,6 +1008,7 @@ impl Q4Fast {
         self.bar_base += (nops as u64 - 1) * self.grid as u64;
         self.ple_ctx = [self.ple_ctx[1], t];
         self.host_pos += 1;
+        self.since += 1;
         Ok(())
     }
 
@@ -1033,6 +1044,7 @@ impl Q4Fast {
         self.bar_base += (self.nops as u64 - 1) * self.grid as u64;
         self.ple_ctx = [self.ple_ctx[1], t];
         self.host_pos += 1;
+        self.since += 1;
         let next = self.stream.clone_dtoh(&self.tok)?[0];
         if let Some(t) = &self.times {
             let t = self.stream.clone_dtoh(t)?;
@@ -1046,9 +1058,10 @@ impl Q4Fast {
         Ok(next)
     }
 
-    /// Read the routing counters (the GPU is idle): hit statistics, trace, expert cache.
+    /// Read the routing counters (waits for the GPU): hit statistics, trace, expert cache.
     fn after_step(&mut self) -> Result<()> {
         use std::io::Write;
+        let steps = std::mem::take(&mut self.since);
         let Some(r) = self.routes.as_mut() else { return Ok(()) };
         let now = self.stream.clone_dtoh(&r.counts)?;
         let used: Vec<u32> = now.iter().zip(&r.prev).map(|(a, b)| a.wrapping_sub(*b)).collect();
@@ -1071,7 +1084,7 @@ impl Q4Fast {
             writeln!(t, "{}", line.trim_end())?;
         }
         if let Some(c) = self.cache.as_mut() {
-            c.update(&self.stream, &used)?;
+            c.update(&self.stream, &used, steps.max(1))?;
         }
         Ok(())
     }

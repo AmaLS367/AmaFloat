@@ -189,6 +189,18 @@ variants interleaved:
 | Static: whole layers in VRAM | 23583 + 21337 MiB | 21337 MiB | 52.5 % | 21.8 (21.0–22.7) | — | — |
 | `--expert-cache` | 23998 (cache) + 44920 MiB | 44920 MiB | **89.8 %** | **57.1** (57.11–57.13) | **×2.6** | identical |
 
+The cache also learns from the prompt: every 16 prompt tokens (`AMAF_EC_PREFILL`) it reads the counts
+and copies experts, so the answer starts with a warm cache and the prompt itself runs faster (Qwen4
+feeds the prompt token by token). Same setup, a 2146-token prompt (the first 6000 characters of this
+project's README, then *"Summarize the document above in detail, section by section."*), 400 tokens,
+2 rounds:
+
+| Placement | Prompt, s | Prompt, tok/s | Decode, tok/s | Selections from VRAM | Text |
+| :--- | ---: | ---: | :--- | ---: | :--- |
+| Static: whole layers in VRAM | 94.2 | 22.8 | 20.9 (20.4–21.4) | 52.5 % | — |
+| `--expert-cache`, not learning from the prompt | 99.6 | 21.6 | 45.9 (45.7–46.1) | 57.5 % | identical |
+| `--expert-cache` | **42.2** | **50.9** | **51.6** (51.4–51.7) | **90.6 %** | identical |
+
 - 🎯 **The cache warms up within ~100 tokens.** Replaying the routing trace: ~80 % hits in the first 100
   tokens, ~95 % after that. 5701 experts copied over the 400 tokens (~14 per token, ~60 MiB).
 - 💾 **The price is host RAM**: all 44920 MiB of experts stay in host RAM, 23.6 GB more than with the
