@@ -197,7 +197,7 @@ mod py {
     #[pyo3(signature = (ptr, n, gps=0))]
     fn encode(py: Python<'_>, ptr: usize, n: usize, gps: usize) -> PyResult<(Py<PyBytes>, usize, usize, (usize, usize, usize, usize))> {
         let w: &[u16] = unsafe { std::slice::from_raw_parts(ptr as *const u16, n) };
-        let e = py.allow_threads(|| super::encode(w, gps)).map_err(err)?;
+        let e = py.detach(|| super::encode(w, gps)).map_err(err)?;
         let blob = PyBytes::new(py, &e.blob).unbind();
         Ok((blob, e.rows, e.slices, (e.off_lut, e.off_off, e.off_stream, e.off_lo)))
     }
