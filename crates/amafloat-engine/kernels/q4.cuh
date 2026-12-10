@@ -599,3 +599,105 @@ __device__ void qsa_attn_op(const Op& op, float* sm, float* red) {
         __syncthreads();
     }
 }
+
+// ---------------------------------------------------------------------------
+// Batched prefill (fast_q4.rs): ops[t] = token t's copy of an op. pf_q4_par runs an op of
+// every token at once (OP_HCNORM, grid = streams x tokens). MoE of a prompt chunk:
+// pf_q4_route routes every token (as moe_up_op); pf_q4_group makes the slots, the (token,
+// rank) pairs grouped by expert with tokens ascending (slot = token * 16 + rank), cnt[e] =
+// slots of expert e; then pf_q4_gather (expert inputs X[slot][H]), cuBLAS gate_up GEMMs per
+// expert, pf_q4_act (the down inputs, routed slots then the shared expert's T tokens), down
+// GEMMs, pf_q4_scatter into the tokens' ybuf.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(NT) pf_q4_par(const Op* ops) {
+    extern __shared__ float sm[];
+    __shared__ float red[32];
+    hcnorm_op(ops[blockIdx.y], sm, red);
+}
+
+// ops = the tokens' MOE_UP ops; block t = token t.
+extern "C" __global__ void __launch_bounds__(NT) pf_q4_route(const Op* ops) {
+    __shared__ int sel[16];
+    __shared__ float wt[16];
+    __shared__ float pr[1024];
+    const Op& op = ops[blockIdx.x];
+    const int t = threadIdx.x;
+    q4_route((const bf16*)op.p[0], op.i0, op.i1, op.i3, sel, wt, pr);
+    if (t < op.i1) {
+        ((int*)op.p[1])[t] = sel[t];
+        ((float*)op.p[1])[16 + t] = wt[t];
+        if (op.p[2]) atomicAdd((unsigned*)op.p[2] + sel[t], 1u);
+    }
+}
+
+// One block of 1024 threads; T tokens (ops = their MOE_UP ops, routed).
+extern "C" __global__ void __launch_bounds__(1024) pf_q4_group(const Op* ops, int T, unsigned* cnt, int* slot) {
+    __shared__ unsigned c[1024];
+    const int E = ops[0].i0, k = ops[0].i1, t = threadIdx.x;
+    for (int e = t; e < E; e += blockDim.x) c[e] = 0;
+    __syncthreads();
+    for (int i = t; i < T * k; i += blockDim.x) atomicAdd(c + __ldcg((const int*)ops[i / k].p[1] + i % k), 1u);
+    __syncthreads();
+    for (int e = t; e < E; e += blockDim.x) cnt[e] = c[e];
+    __syncthreads();
+    if (t == 0) {
+        unsigned s = 0;
+        for (int e = 0; e < E; e++) {
+            const unsigned v = c[e];
+            c[e] = s;
+            s += v;
+        }
+    }
+    __syncthreads();
+    if (t < 32) {
+        // A token's experts are distinct: its lanes bump different counters.
+        for (int tt = 0; tt < T; tt++) {
+            if (t < k) {
+                const int e = __ldcg((const int*)ops[tt].p[1] + t);
+                slot[c[e]++] = tt * 16 + t;
+            }
+            __syncwarp();
+        }
+    }
+}
+
+// X[s] = the MoE input (x, bf16 K) of slot s's token; ops = MOE_UP ops, block = slot.
+extern "C" __global__ void pf_q4_gather(const Op* ops, const int* slot, bf16* X) {
+    const int s = blockIdx.x;
+    const Op& op = ops[slot[s] >> 4];
+    const int kc = op.K >> 3;
+    const uint4* src = (const uint4*)op.x;
+    uint4* dst = (uint4*)(X + (size_t)s * op.K);
+    for (int c = threadIdx.x; c < kc; c += blockDim.x) dst[c] = __ldcg(src + c);
+}
+
+// Down inputs A[s][I] = bf16(bf16(silu(g)) * u), as moe_down_op stages them: routed slots
+// s < Tk from the gate_up GEMM (Y f32 [Tk][2I], outputs rounded to bf16 as the GEMV stores
+// them), shared slots Tk + t from token t's p0. ops = MOE_DOWN ops (K = I).
+extern "C" __global__ void pf_q4_act(const Op* ops, int Tk, const float* Y, bf16* A) {
+    const int s = blockIdx.x, I = ops[0].K;
+    bf16* a = A + (size_t)s * I;
+    if (s < Tk) {
+        const float* y = Y + (size_t)s * 2 * I;
+        for (int i = threadIdx.x; i < I; i += blockDim.x) a[i] = f2bf(bfr(bfr(silu(bfr(y[i]))) * bfr(y[I + i])));
+    } else {
+        const bf16* gu = (const bf16*)ops[s - Tk].p[0];
+        for (int i = threadIdx.x; i < I; i += blockDim.x) a[i] = f2bf(bfr(bfr(silu(ldf(gu + i))) * ldf(gu + I + i)));
+    }
+}
+
+// Down outputs (Y f32 [slots][H]) into row `rank` of their token's ybuf (shared: row k).
+extern "C" __global__ void pf_q4_scatter(const Op* ops, const int* slot, int Tk, const float* Y) {
+    const int s = blockIdx.x, H = ops[0].N;
+    int t, j;
+    if (s < Tk) {
+        t = slot[s] >> 4;
+        j = slot[s] & 15;
+    } else {
+        t = s - Tk;
+        j = ops[0].i1;
+    }
+    bf16* y = (bf16*)ops[t].y + (size_t)j * H;
+    const float* src = Y + (size_t)s * H;
+    for (int i = threadIdx.x; i < H; i += blockDim.x) y[i] = f2bf(src[i]);
+}

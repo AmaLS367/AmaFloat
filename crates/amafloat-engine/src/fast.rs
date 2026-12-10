@@ -607,7 +607,7 @@ pub(crate) struct KvzPool {
     pool: CudaSlice<u8>,
     /// Capacity and upper bound of use, in 16-byte units.
     cap: usize,
-    used: usize,
+    pub(crate) used: usize,
     mods: Vec<Arc<CudaModule>>,
     /// Most units one decode step can allocate (a prefill token: fewer).
     pub(crate) step: usize,

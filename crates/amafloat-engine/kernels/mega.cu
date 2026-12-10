@@ -2081,9 +2081,8 @@ extern "C" __global__ void pf_finish(const Op* ops, const float* Y, int ldy) {
 
 // Huffman matrix (HMat, K columns, split = split-K layout) -> BF16 row-major W[N][K].
 // One thread per stream (slice s, row r of the group, lane), as hgemv.rs decode().
-extern "C" __global__ void pf_dequant(const HMat* mp, int K, int split, bf16* W) {
+__device__ __forceinline__ void dequant_hmat(const HMat* mp, int K, int split, bf16* W, int gid) {
     const int nc = 32 * HR;
-    const int gid = blockIdx.x * blockDim.x + threadIdx.x;
     const int s = gid / nc, c = gid % nc;
     const int S = mp->S, N = mp->N;
     if (s >= S) return;
@@ -2131,6 +2130,15 @@ extern "C" __global__ void pf_dequant(const HMat* mp, int K, int split, bf16* W)
         for (long long j = ((g0 * kc) & ~31LL) + lane; j < g1 * kc; j += 32)
             chunk(j < g0 * kc ? -1 : ((j / kc) * HR + r) * (long long)K + (j % kc) * 8);
     }
+}
+
+extern "C" __global__ void pf_dequant(const HMat* mp, int K, int split, bf16* W) {
+    dequant_hmat(mp, K, split, W, blockIdx.x * blockDim.x + threadIdx.x);
+}
+
+// Matrices mp[list[j]] (blockIdx.y = j, same shape and slices, no split) into W + j * stride.
+extern "C" __global__ void pf_dequant_n(const HMat* mp, const int* list, int K, bf16* W, long long stride) {
+    dequant_hmat(mp + list[blockIdx.y], K, 0, W + blockIdx.y * stride, blockIdx.x * blockDim.x + threadIdx.x);
 }
 
 #ifndef SW

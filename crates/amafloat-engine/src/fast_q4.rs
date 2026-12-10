@@ -6,12 +6,13 @@
 //! fit in VRAM and those in host memory cost less PCIe traffic. The n-gram (PLE) tables
 //! stay in the mapped checkpoint: the host gathers the token's rows every step.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::sys as cu;
-use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
 use rayon::prelude::*;
 
 use crate::fast::{self, KvzPool, HZ_EVERY, HZ_LB, HZ_ROWS, IN_GATED, IN_PLAIN, OP_DELTA, OP_FEED, OP_GEMV, OUT_BF16, OUT_LOGITS, Op, Pinned};
@@ -99,7 +100,12 @@ struct Enc {
     hz: bool,
     /// Warps of the megakernel grid (slice counts).
     nw: usize,
+    /// Huffman matrices by descriptor: (slices, rows, K, split-K layout), for prefill.
+    info: RefCell<HashMap<u64, HzInfo>>,
 }
+
+/// A Huffman matrix as pf_dequant takes it: slices, rows, K, split-K layout.
+type HzInfo = (usize, usize, usize, bool);
 
 impl Enc {
     fn slices(&self, n: usize) -> usize {
@@ -142,7 +148,9 @@ impl Enc {
         }
         let l = amafloat_core::hgemv::encode_split(&v, n, k, HZ_ROWS, sp, HZ_LB)?;
         let d = Self::desc(mem, &l, &[], n, false)?;
-        mem.put(bytemuck::cast_slice(&d), false)
+        let p = mem.put(bytemuck::cast_slice(&d), false)?;
+        self.info.borrow_mut().insert(p, (l.slices, n, k, true));
+        Ok(p)
     }
 
     /// One matrix: the BF16 data or its HMat descriptor.
@@ -154,7 +162,9 @@ impl Enc {
         }
         let (l, go) = Self::encode(&v, n, k, self.slices(n), if embed { HZ_EVERY } else { 0 })?;
         let d = Self::desc(mem, &l, &go, n, false)?;
-        mem.put(bytemuck::cast_slice(&d), false)
+        let p = mem.put(bytemuck::cast_slice(&d), false)?;
+        self.info.borrow_mut().insert(p, (l.slices, n, k, false));
+        Ok(p)
     }
 }
 
@@ -236,9 +246,6 @@ struct PleL {
     norm_conv: u64,
     conv_w: u64,
     ring: u64,
-    /// Host side: the tables and hashing (rows gathered every step).
-    host: qwen4::Ple,
-    emb: CudaSlice<u16>,
 }
 
 struct Layer {
@@ -247,6 +254,171 @@ struct Layer {
     mixer: Mixer,
     mlp_hc: Hc,
     moe: Moe,
+}
+
+/// Model dimensions the op tables need.
+#[derive(Clone, Copy)]
+struct Dims {
+    h: usize,
+    ns: usize,
+    lr: usize,
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+    nk: usize,
+    nv: usize,
+    dk: usize,
+    dv: usize,
+    ne: usize,
+    topk: usize,
+    im: usize,
+    si: usize,
+    ni: usize,
+    di: usize,
+    ratio: usize,
+    budget_g: usize,
+    rd: usize,
+    maxt: usize,
+    eps: f32,
+    norm_topk: bool,
+    proj_n: usize,
+}
+
+impl Dims {
+    /// Bytes of the activation buffers, in `Bufs::of` order: hs, xn, hcd, hcu, mixed, proj,
+    /// act, yb, gu, ybuf, route.
+    fn buf_bytes(&self) -> [usize; 11] {
+        let nsh = self.ns * self.h;
+        [nsh * 2, nsh * 2, (self.lr + self.ns).next_multiple_of(HZ_ROWS) * 2, nsh * 2, self.h * 2, self.proj_n * 2,
+         (self.nv * self.dv).max(self.nh * self.hd) * 2, self.h * 2, self.topk * 2 * self.im * 2, (self.topk + 1) * self.h * 2, 32 * 4]
+    }
+}
+
+/// Device addresses of the activation buffers an op table runs on (decode: one set;
+/// prefill: one per prompt token), its token id, position and n-gram rows (per PLE layer).
+#[derive(Clone, Default)]
+struct Bufs {
+    hs: u64,
+    xn: u64,
+    hcd: u64,
+    hcu: u64,
+    mixed: u64,
+    proj: u64,
+    act: u64,
+    yb: u64,
+    gu: u64,
+    ybuf: u64,
+    route: u64,
+    tok: u64,
+    pos: u64,
+    emb: Vec<u64>,
+}
+
+impl Bufs {
+    fn of(a: [u64; 11], tok: u64, pos: u64, emb: Vec<u64>) -> Self {
+        let [hs, xn, hcd, hcu, mixed, proj, act, yb, gu, ybuf, route] = a;
+        Bufs { hs, xn, hcd, hcu, mixed, proj, act, yb, gu, ybuf, route, tok, pos, emb }
+    }
+}
+
+/// The weights and shared state the op tables point at.
+struct Net {
+    d: Dims,
+    layers: Vec<Layer>,
+    mix: Hc,
+    embed: u64,
+    inv_freq: u64,
+    /// QSA indexer scores and selection (shared: a token's QSA ops run one after the other).
+    iscore: u64,
+    isel: u64,
+    /// Split-K partial sums.
+    part: u64,
+    /// Routing counters `[layer][E]` (0 = none).
+    counts: u64,
+}
+
+impl Net {
+    /// The op table of one token on buffers `b`, up to and including the final mixer (no
+    /// lm_head), its labels, and where the final mixer starts.
+    fn ops(&self, b: &Bufs) -> (Vec<Op>, Vec<&'static str>, usize) {
+        let d = &self.d;
+        let nsh = d.ns * d.h;
+        let (hi, nsi, inv_n, eps) = (d.h as i32, d.ns as i32, 1.0 / d.ns as f32, d.eps);
+        let (ne, si, topk) = (d.ne, d.si, d.topk);
+        let part = self.part;
+        let mut ops: Vec<Op> = Vec::new();
+        // Norm weight of the first consumer of the streams of layer i (its PLE or attention HC).
+        let first_norm = |l: &Layer| l.ple.as_ref().map_or(l.attn_hc.norm, |p| p.norm_query);
+        // Hyper-connection block input: down + inject GEMV, then up.
+        let hc_ops = |ops: &mut Vec<Op>, hc: &Hc| {
+            ops.push(Op { ty: OP_GEMV, in_mode: IN_PLAIN, out_mode: OUT_BF16, n: hc.n_down, k: nsh as i32, w: hc.down, x: b.xn, y: b.hcd,
+                          sp: hc.sp, part: if hc.sp > 0 { part } else { 0 }, ..Default::default() });
+            ops.push(Op { ty: OP_GEMV, in_mode: IN_HCUP, out_mode: OUT_BF16, n: nsh as i32, k: d.lr as i32, f1: inv_n, w: hc.up, x: b.hcd, y: b.hcu, ..Default::default() });
+        };
+        let hcmix = |n: i32, w: u64, y: u64, store: u64| Op {
+            ty: OP_GEMV, in_mode: IN_HCMIX, out_mode: OUT_BF16, n, k: hi, i0: nsi, f1: inv_n, w, x: b.hcu, y, s: [b.xn, store, 0], ..Default::default()
+        };
+        let inj = b.hcd + 2 * d.lr as u64;
+        ops.push(Op { ty: OP_HCNORM, i0: hi, i1: nsi, i2: 0, f0: eps, f1: inv_n, x: self.embed, y: b.xn, p: [b.tok, b.hs, first_norm(&self.layers[0]), 0, 0, 0, 0], ..Default::default() });
+        let qsa = |ty: i32, x: u64, y: u64, p: [u64; 7], s: [u64; 3], f1: f32| Op {
+            ty, i0: d.nh as i32, i1: d.nkv as i32, i2: d.hd as i32, i3: d.ni as i32, i4: d.di as i32, n: d.maxt as i32, k: d.ratio as i32,
+            sp_pad: d.budget_g as i32, sp: d.rd as i32, f0: eps, f1, x, y, p, s, ..Default::default()
+        };
+        let mut labels: Vec<&'static str> = vec!["embed"];
+        let mut pi = 0;
+        for (i, l) in self.layers.iter().enumerate() {
+            if let Some(pl) = &l.ple {
+                let emb = b.emb[pi];
+                pi += 1;
+                ops.push(Op { ty: OP_GEMV, in_mode: IN_PLAIN, out_mode: OUT_BF16, n: (pl.n_kv as usize).next_multiple_of(HZ_ROWS) as i32, k: pl.k_emb, w: pl.kv, x: emb, y: b.proj, ..Default::default() });
+                ops.push(Op { ty: OP_PLE4, i0: hi, i1: nsi, f0: eps, x: b.proj, y: b.xn,
+                              p: [b.xn, b.hs, pl.norm_key, pl.norm_conv, pl.conv_w, pl.ring, b.pos], s: [l.attn_hc.norm, 0, 0], ..Default::default() });
+                labels.extend(["ple.proj", "ple.mix"]);
+            }
+            hc_ops(&mut ops, &l.attn_hc);
+            labels.extend(["hc.down", "hc.up"]);
+            match &l.mixer {
+                Mixer::Delta(dl) => {
+                    ops.push(hcmix(dl.n_in, dl.w_in, b.proj, 0));
+                    ops.push(Op { ty: OP_DELTA, i0: d.nv as i32, i1: d.nk as i32, x: b.proj, y: b.act, w: dl.state,
+                                  p: [dl.ring, dl.conv_w, dl.neg_a, dl.dt_bias, b.pos, 0, 0], ..Default::default() });
+                    let z = b.proj + 2 * (2 * d.nk * d.dk + d.nv * d.dv) as u64;
+                    ops.push(Op { ty: OP_GEMV, in_mode: IN_GATED, out_mode: OUT_BF16, n: hi, k: (d.nv * d.dv) as i32, f0: eps, w: dl.w_out, x: b.act, y: b.yb,
+                                  p: [z, dl.norm_w, 0, 0, 0, 0, 0], ..Default::default() });
+                    labels.extend(["delta.in_proj", "delta", "delta.out_proj"]);
+                }
+                Mixer::Attn(at) => {
+                    ops.push(hcmix(at.n_in, at.w_in, b.proj, 0));
+                    ops.push(qsa(OP_QSA, b.proj, 0, [at.k_norm, self.inv_freq, b.pos, at.kc, at.vc, at.icomp, at.itail], [at.iq_norm, at.ik_norm, self.iscore], 0.0));
+                    ops.push(qsa(OP_QSA_SEL, b.proj, 0, [0, 0, b.pos, 0, 0, self.isel, 0], [0, 0, self.iscore], 0.0));
+                    ops.push(qsa(OP_QSA_ATTN, b.proj, b.act, [at.q_norm, self.inv_freq, b.pos, at.kc, at.vc, self.isel, 0], [0; 3], 1.0 / (d.hd as f32).sqrt()));
+                    ops.push(Op { ty: OP_GEMV, in_mode: IN_PLAIN, out_mode: OUT_BF16, n: hi, k: (d.nh * d.hd) as i32, w: at.w_o, x: b.act, y: b.yb, ..Default::default() });
+                    labels.extend(["attn.in_proj", "qsa.index", "qsa.select", "qsa.attn", "attn.o_proj"]);
+                }
+            }
+            ops.push(Op { ty: OP_HCNORM, i0: hi, i1: nsi, i2: 1, f0: eps, f1: inv_n, x: b.yb, y: b.xn, p: [0, b.hs, l.mlp_hc.norm, 0, 0, inj, 0], ..Default::default() });
+            hc_ops(&mut ops, &l.mlp_hc);
+            labels.extend(["hc.inject", "hc.down", "hc.up"]);
+            let m = &l.moe;
+            ops.push(hcmix(m.n1, m.w1, b.proj, b.mixed));
+            ops.push(Op { ty: OP_MOE_UP, n: 2 * d.im as i32, k: hi, i0: ne as i32, i1: topk as i32, i3: d.norm_topk as i32, i4: m.u_up,
+                          w: m.gate_up, x: b.mixed, y: b.gu, p: [b.proj, b.route, if self.counts != 0 { self.counts + (i * ne * 4) as u64 } else { 0 }, 0, 0, 0, 0],
+                          ..Default::default() });
+            ops.push(Op { ty: OP_MOE_DOWN, n: hi, k: d.im as i32, i1: topk as i32, i4: m.u_down, w: m.down, x: b.gu, y: b.ybuf,
+                          p: [b.proj + 2 * ne as u64, b.route, 0, 0, 0, 0, 0], s: [m.sh_down, 0, 0], ..Default::default() });
+            let next = self.layers.get(i + 1).map_or(self.mix.norm, first_norm);
+            ops.push(Op { ty: OP_HCNORM, i0: hi, i1: nsi, i2: 2, i3: topk as i32, f0: eps, f1: inv_n, x: b.ybuf, y: b.xn,
+                          p: [0, b.hs, next, b.route, b.proj + 2 * (ne + 2 * si) as u64, inj, 0], ..Default::default() });
+            labels.extend(["moe.router", "moe.up", "moe.down", "moe.inject"]);
+        }
+        let body = ops.len();
+        let mix = &self.mix;
+        ops.push(Op { ty: OP_GEMV, in_mode: IN_PLAIN, out_mode: OUT_BF16, n: mix.n_down, k: nsh as i32, w: mix.down, x: b.xn, y: b.hcd,
+                      sp: mix.sp, part: if mix.sp > 0 { part } else { 0 }, ..Default::default() });
+        ops.push(Op { ty: OP_GEMV, in_mode: IN_HCUP, out_mode: OUT_BF16, n: nsh as i32, k: d.lr as i32, f1: inv_n, w: mix.up, x: b.hcd, y: b.hcu, ..Default::default() });
+        labels.extend(["mixer.down", "mixer.up"]);
+        (ops, labels, body)
+    }
 }
 
 /// One MoE layer's routed experts packed one after the other (256-byte aligned).
@@ -289,11 +461,12 @@ impl ExpertPack {
     }
 }
 
-/// A MoE layer of the expert cache: every expert in mapped host memory.
-struct CacheLayer {
-    /// Host address (copy source) and device address of the packed experts.
+/// A MoE layer's routed experts: where they live and the records the kernels read.
+struct XLayer {
+    /// Host address (copy source; 0 = in VRAM) and device address of the packed experts.
     src: usize,
-    host: u64,
+    base: u64,
+    /// Layout only (the bytes were uploaded).
     pack: ExpertPack,
     /// The records the kernel reads (VRAM) and their host copies.
     gu_tab: u64,
@@ -309,7 +482,7 @@ struct CacheLayer {
 struct ExpertCache {
     hz: bool,
     ne: usize,
-    layers: Vec<CacheLayer>,
+    layers: Vec<XLayer>,
     slot_bytes: usize,
     _slots: CudaSlice<u8>,
     slot_base: u64,
@@ -330,7 +503,7 @@ fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
 }
 
 impl ExpertCache {
-    fn new(stream: &Arc<CudaStream>, hz: bool, ne: usize, layers: Vec<CacheLayer>, budget: usize) -> Result<Self> {
+    fn new(stream: &Arc<CudaStream>, hz: bool, ne: usize, layers: Vec<XLayer>, budget: usize) -> Result<Self> {
         let slot_bytes = layers.iter().flat_map(|l| l.pack.size.iter().copied()).max().unwrap_or(0).next_multiple_of(256).max(256);
         let n = (budget / slot_bytes).min(layers.len() * ne);
         let slots = stream.alloc_zeros::<u8>((n * slot_bytes).max(1))?;
@@ -389,7 +562,7 @@ impl ExpertCache {
         let (hz, e) = (self.hz, i % self.ne);
         let at = match s {
             Some(s) => self.slot_base + s as u64 * self.slot_bytes as u64,
-            None => self.layers[i / self.ne].host + self.layers[i / self.ne].pack.off[e] as u64,
+            None => self.layers[i / self.ne].base + self.layers[i / self.ne].pack.off[e] as u64,
         };
         let l = &mut self.layers[i / self.ne];
         let (mut gu, mut dn) = (l.gu_rec[e], l.dn_rec[e]);
@@ -420,7 +593,8 @@ impl ExpertCache {
 
     /// After `steps` steps (the GPU idle): `used` = selections per (layer, expert) since the
     /// last call. Swap the most used experts outside VRAM for the least used inside: up to
-    /// max_swaps copies per step, at most 4 steps' worth at once (prompt chunks).
+    /// max_swaps copies per step, at most 4 steps' worth at once, but after a batched prompt
+    /// as many as updates every 16 of its tokens would have made.
     fn update(&mut self, stream: &CudaStream, used: &[u32], steps: usize) -> Result<()> {
         self.finish(stream)?;
         let d = self.decay.powi(steps as i32);
@@ -432,7 +606,7 @@ impl ExpertCache {
         if cand.is_empty() {
             return Ok(());
         }
-        let k = (self.max_swaps * steps.min(4)).min(cand.len());
+        let k = (self.max_swaps * steps.min(4).max(steps / 4)).min(cand.len());
         cand.select_nth_unstable_by(k - 1, |a, b| sc[*b].total_cmp(&sc[*a]));
         cand.truncate(k);
         cand.sort_by(|a, b| sc[*b].total_cmp(&sc[*a]));
@@ -475,8 +649,103 @@ struct Routes {
     trace: Option<std::io::BufWriter<std::fs::File>>,
 }
 
+/// Batched prefill (`Q4Fast::feed`): per prompt token a copy of the op table on its own
+/// activation buffers. A chunk's GEMVs run as pf_stage -> cuBLAS GEMM -> pf_finish (hz:
+/// pf_dequant to BF16 first), OP_HCNORM for all tokens at once, DeltaNet in pf_delta, the
+/// MoE grouped by expert (every selected expert read once per chunk; experts outside VRAM
+/// copied by DMA into a staging region ahead of their layer), the rest (PLE, QSA) token by
+/// token in mega_step.
+struct Q4Pf {
+    t: usize,
+    blas: cudarc::cublas::CudaBlas,
+    f: PfFuncs,
+    ops: CudaSlice<u8>,
+    steps: Vec<PfStep>,
+    cnts: CudaSlice<u32>,
+    tok: CudaSlice<u32>,
+    pos: CudaSlice<i32>,
+    _acts: Vec<CudaSlice<u8>>,
+    /// n-gram rows per PLE layer, `emb_st` u16 per token.
+    emb: Vec<CudaSlice<u16>>,
+    emb_st: usize,
+    /// GEMM inputs (bf16; MoE: the experts' inputs), GEMM outputs (f32), experts' down inputs.
+    x: CudaSlice<u16>,
+    y: CudaSlice<f32>,
+    a: CudaSlice<u16>,
+    /// hz: a decoded dense matrix or a batch of `wb` experts.
+    w: CudaSlice<u16>,
+    wb: usize,
+    /// MoE: slots (pf_q4_group), tokens per expert, the used experts (hz).
+    slot: CudaSlice<i32>,
+    cnt: CudaSlice<u32>,
+    list: CudaSlice<i32>,
+    /// hz: the experts' records for this chunk, `[layer][gate_up | down][E]` HMat.
+    prec: CudaSlice<u64>,
+    /// Staging regions for experts outside VRAM (copies on `dma`); per region the event after
+    /// its last use.
+    regions: Vec<CudaSlice<u8>>,
+    free: Vec<Option<CudaEvent>>,
+    dma: Arc<CudaStream>,
+}
+
+struct PfFuncs {
+    stage: CudaFunction,
+    finish: CudaFunction,
+    dequant: CudaFunction,
+    dequant_n: CudaFunction,
+    delta: CudaFunction,
+    delta_ring: CudaFunction,
+    par: CudaFunction,
+    route: CudaFunction,
+    group: CudaFunction,
+    gather: CudaFunction,
+    act: CudaFunction,
+    scatter: CudaFunction,
+}
+
+enum PfStep {
+    /// Ops `[at, at + t)`: one GEMV per token.
+    Gemm { at: usize, n: i32, k: i32, w: u64, hz: Option<HzInfo> },
+    /// `m` ops per token, token-major from `at`: mega_step.
+    Seq { at: usize, m: usize },
+    /// One OP_HCNORM per token: pf_q4_par.
+    Par { at: usize },
+    /// One DeltaNet op per token: pf_delta over `items`, pf_delta_ring over `conv` channels.
+    Delta { at: usize, items: u32, conv: u32 },
+    /// MOE_UP ops from `at`, MOE_DOWN ops from `at + t`; MoE layer `layer`.
+    Moe { at: usize, layer: usize },
+}
+
+/// Host ranges (address, offset in the staging region, bytes) to copy for a layer.
+type Ranges = Vec<(usize, u64, usize)>;
+
+/// Copy `ranges` into the staging region at `region` on `dma` (after `after`); the event when done.
+fn stage_copy(dma: &CudaStream, region: u64, ranges: &Ranges, after: Option<&CudaEvent>) -> Result<CudaEvent> {
+    if let Some(ev) = after {
+        dma.wait(ev)?;
+    }
+    for &(src, dst, len) in ranges {
+        // SAFETY: the source is page-locked expert memory that lives as long as the model; the
+        // region holds the layer's whole pack; its previous readers are done (`after`).
+        unsafe {
+            cu::cuMemcpyHtoDAsync_v2(region + dst, src as *const std::ffi::c_void, len, dma.cu_stream()).result()?;
+        }
+    }
+    Ok(dma.record_event(None)?)
+}
+
 pub struct Q4Fast {
     _ctx: Arc<CudaContext>,
+    net: Net,
+    /// Ops of a token's table before the final mixer (prefill tables stop there).
+    body: usize,
+    module: Arc<CudaModule>,
+    hzinfo: HashMap<u64, HzInfo>,
+    /// Routed experts by layer (static placement; the expert cache keeps its own).
+    xl: Vec<XLayer>,
+    /// Batched prefill (set up on the first long prompt).
+    pf: Option<Q4Pf>,
+    pf_tried: bool,
     /// KVZ caches (`kvz`): the overflow pool and the decode-step reservation.
     kvz: Option<KvzPool>,
     stream: Arc<CudaStream>,
@@ -555,7 +824,7 @@ impl Q4Fast {
         let maxt = ctx.next_multiple_of(ratio);
         let (budget_g, eps) = (c.indexer_budget / ratio, c.rms_norm_eps as f32);
         let nw = sms as usize * 16;
-        let enc = Enc { hz, nw };
+        let enc = Enc { hz, nw, info: RefCell::new(HashMap::new()) };
         let mut mem = Mem { stream: stream.clone(), keep: Vec::new(), dev_bytes: 0, host_bytes: 0 };
         let mut state = Vec::new();
         let p = "model.language_model";
@@ -585,22 +854,17 @@ impl Q4Fast {
         let n1 = (ne + 2 * si + 1).next_multiple_of(HZ_ROWS);
         let ple_rows = nsh + h;
         let proj_n = n_delta.max(n_attn).max(n1).max(ple_rows).next_multiple_of(HZ_ROWS);
-        let z2 = |mem: &mut Mem, n: usize| -> Result<u64> { Ok(mem.zeros(n * 2, false)?.0) };
-        let hs = z2(&mut mem, nsh)?;
-        let xn = z2(&mut mem, nsh)?;
-        let hcd = z2(&mut mem, (lr + ns).next_multiple_of(HZ_ROWS))?;
-        let hcu = z2(&mut mem, nsh)?;
-        let mixed = z2(&mut mem, h)?;
-        let proj = z2(&mut mem, proj_n)?;
-        let act = z2(&mut mem, (nv * dv).max(nh * hd))?;
-        let yb = z2(&mut mem, h)?;
-        let gu = z2(&mut mem, topk * 2 * im)?;
-        let ybuf = z2(&mut mem, (topk + 1) * h)?;
-        let route = mem.zeros(32 * 4, false)?.0;
+        let rd = 2 * c.inv_freq().len();
+        let dims = Dims {
+            h, ns, lr, nh, nkv, hd, nk, nv, dk, dv, ne, topk, im, si, ni, di, ratio, budget_g, rd, maxt, eps, norm_topk: c.norm_topk_prob, proj_n,
+        };
+        let mut acts = [0u64; 11];
+        for (a, n) in acts.iter_mut().zip(dims.buf_bytes()) {
+            *a = mem.zeros(n, false)?.0;
+        }
         let iscore = mem.zeros(maxt / ratio * 4, false)?.0;
         let isel = mem.zeros(budget_g.max(1) * 4, false)?.0;
         let inv_freq = mem.f32s(&c.inv_freq())?;
-        let rd = 2 * c.inv_freq().len();
         let mut tok = stream.alloc_zeros::<u32>(1)?;
         let pos = stream.alloc_zeros::<i32>(1)?;
         let logits = stream.alloc_zeros::<f32>(c.vocab_size)?;
@@ -625,7 +889,7 @@ impl Q4Fast {
 
         let mut expert_used = 0usize;
         let (mut experts_dev, mut experts_host) = (0usize, 0usize);
-        let (mut cache_layers, mut on_dev) = (Vec::new(), Vec::new());
+        let (mut xls, mut on_dev, mut ples) = (Vec::new(), Vec::new(), Vec::new());
         let trace = std::env::var_os("AMAF_Q4_ROUTES").map(std::fs::File::create).transpose()?.map(std::io::BufWriter::new);
         let counts = if cache || trace.is_some() { Some(stream.alloc_zeros::<u32>(c.num_hidden_layers * ne)?) } else { None };
         let counts_p = counts.as_ref().map_or(0, |s| s.device_ptr(&stream).0);
@@ -638,21 +902,22 @@ impl Q4Fast {
                 let mut kv = host.key_proj.data().to_vec();
                 kv.extend_from_slice(host.value_proj.data());
                 let n_kv = kv.len() / k_emb;
+                let (norm_key, norm_query, norm_conv, conv_w) =
+                    (w1p(&host.norm_key, nsh), w1p(&host.norm_query, nsh), w1p(&host.norm_conv, nsh), host.conv_w.clone());
+                ples.push((host, stream.alloc_zeros::<u16>(k_emb)?));
                 Some(PleL {
                     kv: enc.mat(&mut mem, kv, k_emb, false)?,
                     n_kv: n_kv as i32,
                     k_emb: k_emb as i32,
-                    norm_key: mem.f32s(&w1p(&host.norm_key, nsh))?,
-                    norm_query: mem.f32s(&w1p(&host.norm_query, nsh))?,
-                    norm_conv: mem.f32s(&w1p(&host.norm_conv, nsh))?,
-                    conv_w: mem.f32s(&host.conv_w)?,
+                    norm_key: mem.f32s(&norm_key)?,
+                    norm_query: mem.f32s(&norm_query)?,
+                    norm_conv: mem.f32s(&norm_conv)?,
+                    conv_w: mem.f32s(&conv_w)?,
                     ring: {
                         let (p, i) = mem.zeros(nsh * 9 * 4, false)?;
                         state.push(i);
                         p
                     },
-                    emb: stream.alloc_zeros::<u16>(k_emb)?,
-                    host,
                 })
             } else {
                 None
@@ -740,7 +1005,9 @@ impl Q4Fast {
                 let recs: Vec<[u64; 6]> = all.iter().enumerate().map(|(j, (l, n))| [0, sp[2 * j], 0, sp[2 * j + 1], l.slices as u64 | (*n as u64) << 32, 0]).collect();
                 let (ls, _) = Enc::encode(&sh_dn, h, im, u_down, 0)?;
                 let sd = Enc::desc(&mut mem, &ls, &[], h, false)?;
-                (pack, recs[..ne].to_vec(), recs[ne..].to_vec(), mem.put(bytemuck::cast_slice(&sd), false)?)
+                let shp = mem.put(bytemuck::cast_slice(&sd), false)?;
+                enc.info.borrow_mut().insert(shp, (ls.slices, h, im, false));
+                (pack, recs[..ne].to_vec(), recs[ne..].to_vec(), shp)
             } else {
                 let (gb, db): (&[u8], &[u8]) = (bytemuck::cast_slice(&gu_t), bytemuck::cast_slice(&dn_t));
                 let (sg, sd) = (gb.len() / ne, db.len() / ne);
@@ -752,7 +1019,7 @@ impl Q4Fast {
             // host memory, copies of the hot experts in the cache's VRAM slots.
             let host = cache || expert_used + bytes > expert_budget;
             let base = mem.put(&pack.buf, host)?;
-            let src = match (cache, mem.keep.last()) {
+            let src = match (host, mem.keep.last()) {
                 (true, Some(Buf::Host(pin, _))) => pin.host_ptr() as usize,
                 _ => 0,
             };
@@ -769,15 +1036,13 @@ impl Q4Fast {
                 expert_used += bytes;
                 experts_dev += bytes;
             }
-            if cache {
-                cache_layers.push(CacheLayer { src, host: base, pack: ExpertPack { buf: Vec::new(), ..pack }, gu_tab: gate_up, dn_tab: down, gu_rec, dn_rec });
-            }
+            xls.push(XLayer { src, base, pack: ExpertPack { buf: Vec::new(), ..pack }, gu_tab: gate_up, dn_tab: down, gu_rec, dn_rec });
             on_dev.push(!host);
             let moe = Moe { w1, n1: n1 as i32, gate_up, down, sh_down, u_up: u_up as i32, u_down: u_down as i32 };
             layers.push(Layer { ple, attn_hc, mixer, mlp_hc, moe });
         }
         let ecache = if cache {
-            let ec = ExpertCache::new(&stream, hz, ne, cache_layers, expert_budget)?;
+            let ec = ExpertCache::new(&stream, hz, ne, std::mem::take(&mut xls), expert_budget)?;
             experts_dev = ec.slots() * ec.slot_bytes;
             mem.dev_bytes += experts_dev;
             Some(ec)
@@ -790,78 +1055,14 @@ impl Q4Fast {
         let mix = hc(&mut mem, &mut w, &format!("{p}.hyper_connection_mixer"), false)?;
 
         // ---- op table ----
-        let a = |s: &CudaSlice<u32>| s.device_ptr(&stream).0;
-        let (tok_p, pos_p) = (a(&tok), pos.device_ptr(&stream).0);
+        let (tok_p, pos_p) = (tok.device_ptr(&stream).0, pos.device_ptr(&stream).0);
         let logits_p = logits.device_ptr(&stream).0;
         let (hi, nsi, inv_n) = (h as i32, ns as i32, 1.0 / ns as f32);
-        let mut ops: Vec<Op> = Vec::new();
-        // Norm weight of the first consumer of the streams of layer i (its PLE or attention HC).
-        let first_norm = |l: &Layer| l.ple.as_ref().map_or(l.attn_hc.norm, |p| p.norm_query);
-        // Hyper-connection block input: down + inject GEMV, then up.
         let part = mem.zeros(4096 * (1 + 64 * HZ_ROWS) * 4, false)?.0;
-        let hc_ops = |ops: &mut Vec<Op>, hc: &Hc| {
-            ops.push(Op { ty: OP_GEMV, in_mode: IN_PLAIN, out_mode: OUT_BF16, n: hc.n_down, k: nsh as i32, w: hc.down, x: xn, y: hcd,
-                          sp: hc.sp, part: if hc.sp > 0 { part } else { 0 }, ..Default::default() });
-            ops.push(Op { ty: OP_GEMV, in_mode: IN_HCUP, out_mode: OUT_BF16, n: nsh as i32, k: lr as i32, f1: inv_n, w: hc.up, x: hcd, y: hcu, ..Default::default() });
-        };
-        let hcmix = |n: i32, w: u64, y: u64, store: u64| Op {
-            ty: OP_GEMV, in_mode: IN_HCMIX, out_mode: OUT_BF16, n, k: hi, i0: nsi, f1: inv_n, w, x: hcu, y, s: [xn, store, 0], ..Default::default()
-        };
-        let inj = hcd + 2 * lr as u64;
-        ops.push(Op { ty: OP_HCNORM, i0: hi, i1: nsi, i2: 0, f0: eps, f1: inv_n, x: embed, y: xn, p: [tok_p, hs, first_norm(&layers[0]), 0, 0, 0, 0], ..Default::default() });
-        let qsa = |ty: i32, x: u64, y: u64, p: [u64; 7], s: [u64; 3], f1: f32| Op {
-            ty, i0: nh as i32, i1: nkv as i32, i2: hd as i32, i3: ni as i32, i4: di as i32, n: maxt as i32, k: ratio as i32,
-            sp_pad: budget_g as i32, sp: rd as i32, f0: eps, f1, x, y, p, s, ..Default::default()
-        };
-        let mut labels: Vec<&'static str> = vec!["embed"];
-        for (i, l) in layers.iter().enumerate() {
-            if let Some(pl) = &l.ple {
-                let emb = pl.emb.device_ptr(&stream).0;
-                ops.push(Op { ty: OP_GEMV, in_mode: IN_PLAIN, out_mode: OUT_BF16, n: (pl.n_kv as usize).next_multiple_of(HZ_ROWS) as i32, k: pl.k_emb, w: pl.kv, x: emb, y: proj, ..Default::default() });
-                ops.push(Op { ty: OP_PLE4, i0: hi, i1: nsi, f0: eps, x: proj, y: xn,
-                              p: [xn, hs, pl.norm_key, pl.norm_conv, pl.conv_w, pl.ring, pos_p], s: [l.attn_hc.norm, 0, 0], ..Default::default() });
-                labels.extend(["ple.proj", "ple.mix"]);
-            }
-            hc_ops(&mut ops, &l.attn_hc);
-            labels.extend(["hc.down", "hc.up"]);
-            match &l.mixer {
-                Mixer::Delta(d) => {
-                    ops.push(hcmix(d.n_in, d.w_in, proj, 0));
-                    ops.push(Op { ty: OP_DELTA, i0: nv as i32, i1: nk as i32, x: proj, y: act, w: d.state,
-                                  p: [d.ring, d.conv_w, d.neg_a, d.dt_bias, pos_p, 0, 0], ..Default::default() });
-                    let z = proj + 2 * (2 * nk * dk + nv * dv) as u64;
-                    ops.push(Op { ty: OP_GEMV, in_mode: IN_GATED, out_mode: OUT_BF16, n: hi, k: (nv * dv) as i32, f0: eps, w: d.w_out, x: act, y: yb,
-                                  p: [z, d.norm_w, 0, 0, 0, 0, 0], ..Default::default() });
-                    labels.extend(["delta.in_proj", "delta", "delta.out_proj"]);
-                }
-                Mixer::Attn(at) => {
-                    ops.push(hcmix(at.n_in, at.w_in, proj, 0));
-                    ops.push(qsa(OP_QSA, proj, 0, [at.k_norm, inv_freq, pos_p, at.kc, at.vc, at.icomp, at.itail], [at.iq_norm, at.ik_norm, iscore], 0.0));
-                    ops.push(qsa(OP_QSA_SEL, proj, 0, [0, 0, pos_p, 0, 0, isel, 0], [0, 0, iscore], 0.0));
-                    ops.push(qsa(OP_QSA_ATTN, proj, act, [at.q_norm, inv_freq, pos_p, at.kc, at.vc, isel, 0], [0; 3], 1.0 / (hd as f32).sqrt()));
-                    ops.push(Op { ty: OP_GEMV, in_mode: IN_PLAIN, out_mode: OUT_BF16, n: hi, k: (nh * hd) as i32, w: at.w_o, x: act, y: yb, ..Default::default() });
-                    labels.extend(["attn.in_proj", "qsa.index", "qsa.select", "qsa.attn", "attn.o_proj"]);
-                }
-            }
-            ops.push(Op { ty: OP_HCNORM, i0: hi, i1: nsi, i2: 1, f0: eps, f1: inv_n, x: yb, y: xn, p: [0, hs, l.mlp_hc.norm, 0, 0, inj, 0], ..Default::default() });
-            hc_ops(&mut ops, &l.mlp_hc);
-            labels.extend(["hc.inject", "hc.down", "hc.up"]);
-            let m = &l.moe;
-            ops.push(hcmix(m.n1, m.w1, proj, mixed));
-            ops.push(Op { ty: OP_MOE_UP, n: 2 * im as i32, k: hi, i0: ne as i32, i1: topk as i32, i3: c.norm_topk_prob as i32, i4: m.u_up,
-                          w: m.gate_up, x: mixed, y: gu, p: [proj, route, if counts_p != 0 { counts_p + (i * ne * 4) as u64 } else { 0 }, 0, 0, 0, 0],
-                          ..Default::default() });
-            ops.push(Op { ty: OP_MOE_DOWN, n: hi, k: im as i32, i1: topk as i32, i4: m.u_down, w: m.down, x: gu, y: ybuf,
-                          p: [proj + 2 * ne as u64, route, 0, 0, 0, 0, 0], s: [m.sh_down, 0, 0], ..Default::default() });
-            let next = layers.get(i + 1).map_or(mix.norm, first_norm);
-            ops.push(Op { ty: OP_HCNORM, i0: hi, i1: nsi, i2: 2, i3: topk as i32, f0: eps, f1: inv_n, x: ybuf, y: xn,
-                          p: [0, hs, next, route, proj + 2 * (ne + 2 * si) as u64, inj, 0], ..Default::default() });
-            labels.extend(["moe.router", "moe.up", "moe.down", "moe.inject"]);
-        }
-        ops.push(Op { ty: OP_GEMV, in_mode: IN_PLAIN, out_mode: OUT_BF16, n: mix.n_down, k: nsh as i32, w: mix.down, x: xn, y: hcd,
-                      sp: mix.sp, part: if mix.sp > 0 { part } else { 0 }, ..Default::default() });
-        ops.push(Op { ty: OP_GEMV, in_mode: IN_HCUP, out_mode: OUT_BF16, n: nsh as i32, k: lr as i32, f1: inv_n, w: mix.up, x: hcd, y: hcu, ..Default::default() });
-        labels.extend(["mixer.down", "mixer.up"]);
+        let net = Net { d: dims, layers, mix, embed, inv_freq, iscore, isel, part, counts: counts_p };
+        let bufs = Bufs::of(acts, tok_p, pos_p, ples.iter().map(|(_, e): &(qwen4::Ple, CudaSlice<u16>)| e.device_ptr(&stream).0).collect());
+        let (mut ops, mut labels, body) = net.ops(&bufs);
+        let (xn, hcu) = (bufs.xn, bufs.hcu);
 
         // Kernel and grid.
         let name = format!("mega{}_q4{}", if hz { "_hz" } else { "" }, if kvz { "_kvz" } else { "" });
@@ -890,7 +1091,7 @@ impl Q4Fast {
             (256 + ni * di) * 4,                    // QSA index
             (512 + 2 * tmax) * 4,                   // QSA attention
             (512 + 64 + 2048) * 4,                  // DeltaNet (as fast.rs)
-            layers.iter().filter_map(|l| l.ple.as_ref()).map(|p| p.k_emb as usize * 4).max().unwrap_or(0),
+            net.layers.iter().filter_map(|l| l.ple.as_ref()).map(|p| p.k_emb as usize * 4).max().unwrap_or(0),
         ]
         .into_iter()
         .max()
@@ -914,8 +1115,14 @@ impl Q4Fast {
         // SAFETY: as above.
         let pre_bytes = unsafe { std::slice::from_raw_parts(pre.as_ptr() as *const u8, std::mem::size_of_val(pre.as_slice())) };
         let pre_d = stream.clone_htod(pre_bytes)?;
-        let ples = layers.into_iter().filter_map(|l| l.ple).map(|p| (p.host, p.emb)).collect();
         Ok(Self {
+            net,
+            body,
+            module,
+            hzinfo: enc.info.into_inner(),
+            xl: xls,
+            pf: None,
+            pf_tried: false,
             kvz,
             stream: stream.clone(),
             func,
@@ -962,24 +1169,502 @@ impl Q4Fast {
     }
 
     /// Feed a prompt chunk; returns the greedy next token after its last id. Every id but
-    /// the last skips lm_head and the host round trip.
+    /// the last skips lm_head and the host round trip; from AMAF_Q4_PF_MIN (64) of them they
+    /// run batched (`Q4Pf`, AMAF_PREFILL=0: never).
     pub fn feed(&mut self, ids: &[u32]) -> Result<u32> {
         ensure!(!ids.is_empty(), "empty chunk");
+        let (head, last) = ids.split_at(ids.len() - 1);
+        let batched = self.times.is_none()
+            && head.len() >= env_or("AMAF_Q4_PF_MIN", 64usize)
+            && std::env::var("AMAF_PREFILL").map_or(true, |v| v != "0");
+        if batched && self.pf.is_none() && !self.pf_tried {
+            self.pf_tried = true;
+            if let Err(e) = self.prefill_setup() {
+                eprintln!("batched prefill off ({e:#}): prompts run token by token");
+            }
+        }
+        if batched && let Some(t) = self.pf.as_ref().map(|p| p.t) {
+            ensure!(self.host_pos + ids.len() <= self.maxt, "context limit {} reached", self.maxt);
+            // Equal chunks: every chunk reads the experts once.
+            let nc = head.len().div_ceil(t);
+            for c in head.chunks(head.len().div_ceil(nc)) {
+                self.prefill_chunk(c)?;
+            }
+            return self.step(Some(last[0]));
+        }
         if self.times.is_none() {
             // Expert cache: learn from the prompt too, every AMAF_EC_PREFILL tokens.
             let every = if self.cache.is_some() { env_or("AMAF_EC_PREFILL", 16usize).max(1) } else { usize::MAX };
-            for (j, &t) in ids[..ids.len() - 1].iter().enumerate() {
+            for (j, &t) in head.iter().enumerate() {
                 self.launch(t, true)?;
                 if (j + 1) % every == 0 {
                     self.after_step()?;
                 }
             }
         } else {
-            for &t in &ids[..ids.len() - 1] {
+            for &t in head {
                 self.step(Some(t))?;
             }
         }
-        self.step(Some(ids[ids.len() - 1]))
+        self.step(Some(last[0]))
+    }
+
+    fn xls(&self) -> &[XLayer] {
+        self.cache.as_ref().map_or(&self.xl, |c| &c.layers)
+    }
+
+    /// Set up batched prefill: chunks of up to AMAF_PREFILL_T tokens (default 2048, halved
+    /// while the buffers would take more than half the free VRAM), staging regions for the
+    /// experts outside VRAM (two, or one when two do not fit).
+    fn prefill_setup(&mut self) -> Result<()> {
+        let s = self.stream.clone();
+        let d = self.net.d;
+        let (h, topk, im) = (d.h, d.topk, d.im);
+        let hz = !self.hzinfo.is_empty();
+        let osz = std::mem::size_of::<Op>();
+        let dummy = Bufs { emb: vec![0; self.ples.len()], ..Default::default() };
+        let one = self.net.ops(&dummy).0;
+        let one = &one[..self.body];
+        let gemms = || one.iter().filter(|o| o.ty == OP_GEMV);
+        let kmax = gemms().map(|o| o.k as usize).max().unwrap_or(0);
+        let nmax = gemms().map(|o| o.n as usize).max().unwrap_or(0);
+        let wb = if hz { env_or("AMAF_Q4_PF_WB", 16usize).max(1) } else { 0 };
+        let wmax = if hz {
+            gemms().filter_map(|o| self.hzinfo.get(&o.w)).map(|&(_, r, k, _)| r * k).max().unwrap_or(0).max(wb * 2 * im * h).max(h * im)
+        } else {
+            0
+        };
+        // Staging regions.
+        let region = self.xls().iter().map(|l| l.pack.off.last().unwrap_or(&0) + l.pack.size.last().unwrap_or(&0)).max().unwrap_or(0);
+        let staged = self.cache.is_some() || self.xl.iter().any(|l| l.src != 0);
+        let free = self._ctx.mem_get_info()?.0;
+        // AMAF_Q4_PF_REGIONS=1: one staging region (tests; copies then wait for the previous layer).
+        let nreg = if !staged { 0 } else if 2 * region <= free / 2 { env_or("AMAF_Q4_PF_REGIONS", 2usize).clamp(1, 2) } else { 1 };
+        ensure!(nreg * region + (256 << 20) < free, "no VRAM for an expert staging region ({} MiB)", region >> 20);
+        let free = free - nreg * region;
+        // Per token.
+        let strides = d.buf_bytes().map(|b| b.next_multiple_of(256));
+        let emb_st = self.ples.iter().map(|(_, e)| e.len().next_multiple_of(128)).max().unwrap_or(0);
+        let (xw, yw, aw) = (kmax.max(topk * h), nmax.max(topk * 2 * im).max((topk + 1) * h), (topk + 1) * im);
+        let per_tok = strides.iter().sum::<usize>() + emb_st * 2 * self.ples.len() + 8 + one.len() * osz + xw * 2 + yw * 4 + aw * 2 + topk * 4;
+        let fixed = wmax * 2 + (64 << 20);
+        let mut t: usize = env_or("AMAF_PREFILL_T", 2048usize).max(1);
+        while t > 16 && t * per_tok + fixed > free / 2 {
+            t /= 2;
+        }
+        ensure!(t * per_tok + fixed <= free, "not enough free VRAM");
+        let mut acts = Vec::new();
+        for &st in &strides {
+            acts.push(s.alloc_zeros::<u8>(t * st)?);
+        }
+        let tok = s.alloc_zeros::<u32>(t)?;
+        let pos = s.alloc_zeros::<i32>(t)?;
+        let mut emb = Vec::new();
+        for _ in &self.ples {
+            emb.push(s.alloc_zeros::<u16>(t * emb_st)?);
+        }
+        let base: Vec<u64> = acts.iter().map(|a| a.device_ptr(&s).0).collect();
+        let (tok_p, pos_p) = (tok.device_ptr(&s).0, pos.device_ptr(&s).0);
+        let emb_p: Vec<u64> = emb.iter().map(|e| e.device_ptr(&s).0).collect();
+        let tables: Vec<Vec<Op>> = (0..t)
+            .map(|i| {
+                let a: [u64; 11] = std::array::from_fn(|k| base[k] + (i * strides[k]) as u64);
+                let b = Bufs::of(a, tok_p + 4 * i as u64, pos_p + 4 * i as u64, emb_p.iter().map(|&e| e + (i * emb_st * 2) as u64).collect());
+                let mut o = self.net.ops(&b).0;
+                o.truncate(self.body);
+                o
+            })
+            .collect();
+        let (mut flat, mut steps) = (Vec::<Op>::new(), Vec::new());
+        let (mut seqmax, mut layer, mut i) = (0usize, 0usize, 0usize);
+        let batched = |ty: i32| matches!(ty, OP_GEMV | OP_HCNORM | OP_DELTA | OP_MOE_UP);
+        while i < self.body {
+            let o = tables[0][i];
+            let at = flat.len();
+            let col = |flat: &mut Vec<Op>, i: usize| flat.extend(tables.iter().map(|tb| tb[i]));
+            match o.ty {
+                OP_GEMV => {
+                    let hzi = self.hzinfo.get(&o.w).copied();
+                    if let Some((_, rows, k, _)) = hzi {
+                        ensure!(k == o.k as usize && rows >= o.n as usize, "prefill: op {i} shape");
+                    }
+                    ensure!(hz == hzi.is_some(), "prefill: op {i} has an unknown matrix");
+                    steps.push(PfStep::Gemm { at, n: o.n, k: o.k, w: o.w, hz: hzi });
+                    col(&mut flat, i);
+                    i += 1;
+                }
+                OP_HCNORM => {
+                    steps.push(PfStep::Par { at });
+                    col(&mut flat, i);
+                    i += 1;
+                }
+                OP_DELTA => {
+                    steps.push(PfStep::Delta { at, items: (o.i0 * 4) as u32, conv: ((2 * o.i1 + o.i0) * 128) as u32 });
+                    col(&mut flat, i);
+                    i += 1;
+                }
+                OP_MOE_UP => {
+                    ensure!(tables[0][i + 1].ty == OP_MOE_DOWN, "prefill: MOE_UP without MOE_DOWN");
+                    steps.push(PfStep::Moe { at, layer });
+                    col(&mut flat, i);
+                    col(&mut flat, i + 1);
+                    layer += 1;
+                    i += 2;
+                }
+                _ => {
+                    let j = (i..self.body).find(|&j| batched(tables[0][j].ty)).unwrap_or(self.body);
+                    steps.push(PfStep::Seq { at, m: j - i });
+                    for tb in &tables {
+                        flat.extend_from_slice(&tb[i..j]);
+                    }
+                    seqmax = seqmax.max((j - i) * t);
+                    i = j;
+                }
+            }
+        }
+        let m = &self.module;
+        let f = PfFuncs {
+            stage: m.load_function("pf_stage")?,
+            finish: m.load_function("pf_finish")?,
+            dequant: m.load_function("pf_dequant")?,
+            dequant_n: m.load_function("pf_dequant_n")?,
+            delta: m.load_function("pf_delta")?,
+            delta_ring: m.load_function("pf_delta_ring")?,
+            par: m.load_function("pf_q4_par")?,
+            route: m.load_function("pf_q4_route")?,
+            group: m.load_function("pf_q4_group")?,
+            gather: m.load_function("pf_q4_gather")?,
+            act: m.load_function("pf_q4_act")?,
+            scatter: m.load_function("pf_q4_scatter")?,
+        };
+        for g in [&f.stage, &f.par] {
+            g.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, self.smem as i32)?;
+        }
+        let mut regions = Vec::new();
+        for _ in 0..nreg {
+            regions.push(s.alloc_zeros::<u8>(region)?);
+        }
+        let nl = self.net.layers.len();
+        // SAFETY: Op is repr(C) plain data.
+        let bytes = unsafe { std::slice::from_raw_parts(flat.as_ptr() as *const u8, std::mem::size_of_val(flat.as_slice())) };
+        if std::env::var_os("AMAF_PF_PROF").is_some() {
+            eprintln!("q4 prefill: chunk {t}, {} steps, staging {nreg} x {} MiB, {} MiB per token", steps.len(), region >> 20, per_tok >> 10 >> 10);
+        }
+        self.pf = Some(Q4Pf {
+            t,
+            blas: cudarc::cublas::CudaBlas::new(s.clone())?,
+            f,
+            ops: s.clone_htod(bytes)?,
+            steps,
+            cnts: s.alloc_zeros(seqmax.max(1))?,
+            tok,
+            pos,
+            _acts: acts,
+            emb,
+            emb_st,
+            x: s.alloc_zeros(t * xw)?,
+            y: s.alloc_zeros(t * yw)?,
+            a: s.alloc_zeros(t * aw)?,
+            w: s.alloc_zeros(wmax.max(1))?,
+            wb,
+            slot: s.alloc_zeros(t * topk)?,
+            cnt: s.alloc_zeros(d.ne)?,
+            list: s.alloc_zeros(d.ne)?,
+            prec: s.alloc_zeros(if hz { nl * 2 * d.ne * 6 } else { 1 })?,
+            free: (0..nreg).map(|_| None).collect(),
+            regions,
+            dma: s.fork()?,
+        });
+        Ok(())
+    }
+
+    /// Where every expert is for the next chunk: its records (`[layer][gate_up | down][E]`;
+    /// experts outside VRAM pointed at the staging region of their layer) and, per layer with
+    /// such experts in order, the host ranges to copy (region = index % regions).
+    fn expert_plan(&self) -> (Vec<[u64; 6]>, Vec<(usize, Ranges)>) {
+        let pf = self.pf.as_ref().unwrap();
+        let hz = !self.hzinfo.is_empty();
+        let ne = self.net.d.ne;
+        let (mut recs, mut plan) = (Vec::new(), Vec::new());
+        for (li, l) in self.xls().iter().enumerate() {
+            let resident = |e: usize| match &self.cache {
+                Some(c) => c.slot[li * ne + e].is_some(),
+                None => l.src == 0,
+            };
+            let (mut gu, mut dn) = (l.gu_rec.clone(), l.dn_rec.clone());
+            let mut ranges: Ranges = Vec::new();
+            if (0..ne).any(|e| !resident(e)) {
+                let region = pf.regions[plan.len() % pf.regions.len()].device_ptr(&self.stream).0;
+                let mut prev = false;
+                for e in 0..ne {
+                    if resident(e) {
+                        prev = false;
+                        continue;
+                    }
+                    let (off, size) = (l.pack.off[e], l.pack.size[e]);
+                    l.pack.point(hz, e, region + off as u64, &mut gu[e], &mut dn[e]);
+                    match ranges.last_mut() {
+                        Some(r) if prev => r.2 = off + size - r.1 as usize,
+                        _ => ranges.push((l.src + off, off as u64, size)),
+                    }
+                    prev = true;
+                }
+                plan.push((li, ranges));
+            }
+            recs.extend(gu);
+            recs.extend(dn);
+        }
+        (recs, plan)
+    }
+
+    /// Run a prompt chunk batched (no logits): caches and states advance by `ids.len()`.
+    fn prefill_chunk(&mut self, ids: &[u32]) -> Result<()> {
+        use cudarc::cublas::sys::{cublasComputeType_t, cublasGemmAlgo_t, cublasOperation_t, cudaDataType};
+        let n = ids.len();
+        let p0 = self.host_pos;
+        ensure!(p0 + n <= self.maxt, "context limit {} reached", self.maxt);
+        let s = self.stream.clone();
+        let d = self.net.d;
+        let (h, topk, im, ne) = (d.h, d.topk, d.im, d.ne);
+        let hz = !self.hzinfo.is_empty();
+        // KVZ: room for the chunk's worst case (set to the real use after it).
+        if let Some(k) = self.kvz.as_mut() {
+            let need = k.step * n;
+            k.reserve(&s, need)?;
+        }
+        // The tokens, positions and n-gram rows.
+        let mut ctxs = Vec::with_capacity(n);
+        let mut ctx = self.ple_ctx;
+        for &t in ids {
+            ctxs.push(ctx);
+            ctx = [ctx[1], t];
+        }
+        {
+            let pf = self.pf.as_mut().unwrap();
+            s.memcpy_htod(ids, &mut pf.tok.slice_mut(0..n))?;
+            let posv: Vec<i32> = (0..n).map(|i| (p0 + i) as i32).collect();
+            s.memcpy_htod(&posv, &mut pf.pos.slice_mut(0..n))?;
+            let st = pf.emb_st;
+            for ((p, _), e) in self.ples.iter().zip(pf.emb.iter_mut()) {
+                let rows = (0..n)
+                    .into_par_iter()
+                    .map(|i| -> Result<Vec<u16>> {
+                        let mut v = Vec::with_capacity(st);
+                        for r in p.ids(ctxs[i], ids[i], self.eos, self.hpn) {
+                            v.extend_from_slice(&p.row(r)?);
+                        }
+                        v.resize(st, 0);
+                        Ok(v)
+                    })
+                    .collect::<Result<Vec<_>>>()?
+                    .concat();
+                s.memcpy_htod(&rows, &mut e.slice_mut(0..rows.len()))?;
+            }
+        }
+        // Experts: copies in flight first.
+        if let Some(c) = self.cache.as_mut() {
+            c.finish(&s)?;
+        }
+        let (recs, plan) = self.expert_plan();
+        let pf = self.pf.as_mut().unwrap();
+        if hz {
+            let flat: Vec<u64> = recs.iter().flatten().copied().collect();
+            s.memcpy_htod(&flat, &mut pf.prec.slice_mut(0..flat.len()))?;
+        }
+        let nreg = pf.regions.len();
+        let mut lq = vec![None; self.net.layers.len()];
+        for (q, (l, _)) in plan.iter().enumerate() {
+            lq[*l] = Some(q);
+        }
+        let region = |pf: &Q4Pf, q: usize| pf.regions[q % nreg].device_ptr(&s).0;
+        let mut ready: Vec<Option<CudaEvent>> = (0..plan.len()).map(|_| None).collect();
+        for q in 0..plan.len().min(nreg) {
+            ready[q] = Some(stage_copy(&pf.dma, region(pf, q), &plan[q].1, pf.free[q % nreg].as_ref())?);
+        }
+
+        let t = pf.t;
+        let ops0 = pf.ops.device_ptr(&s).0;
+        let osz = std::mem::size_of::<Op>() as u64;
+        let (x, y, a, wbuf) = (pf.x.device_ptr(&s).0, pf.y.device_ptr(&s).0, pf.a.device_ptr(&s).0, pf.w.device_ptr(&s).0);
+        let (slot, cnt, list, prec) = (pf.slot.device_ptr(&s).0, pf.cnt.device_ptr(&s).0, pf.list.device_ptr(&s).0, pf.prec.device_ptr(&s).0);
+        let handle = *pf.blas.handle();
+        // C[n][m] (f32, column-major m x n) = W[m][k] (bf16 rows) . X[n][k].
+        let gemm = |w: u64, m: i32, nn: i32, k: i32, xp: u64, yp: u64| -> Result<()> {
+            let (one, zero) = (1.0f32, 0.0f32);
+            // SAFETY: pointers to device buffers of at least these sizes.
+            unsafe {
+                cudarc::cublas::result::gemm_ex(
+                    handle,
+                    cublasOperation_t::CUBLAS_OP_T,
+                    cublasOperation_t::CUBLAS_OP_N,
+                    m, nn, k,
+                    &one as *const f32 as *const _,
+                    w as *const _, cudaDataType::CUDA_R_16BF, k,
+                    xp as *const _, cudaDataType::CUDA_R_16BF, k,
+                    &zero as *const f32 as *const _,
+                    yp as *mut _, cudaDataType::CUDA_R_32F, m,
+                    cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                    cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                )?;
+            }
+            Ok(())
+        };
+        let dq_blocks = |slices: usize| ((slices * 32 * HZ_ROWS) as u32).div_ceil(128);
+        let prof = std::env::var_os("AMAF_PF_PROF").is_some();
+        let mut acc = [0f64; 9];
+        let ev = |s: &Arc<CudaStream>| -> Result<Option<CudaEvent>> {
+            Ok(if prof { Some(s.record_event(Some(cu::CUevent_flags::CU_EVENT_DEFAULT))?) } else { None })
+        };
+        let mut lastev = ev(&s)?;
+        macro_rules! tick {
+            ($i:expr) => {
+                if prof {
+                    let e = ev(&s)?;
+                    acc[$i] += lastev.as_ref().unwrap().elapsed_ms(e.as_ref().unwrap())? as f64;
+                    lastev = e;
+                }
+            };
+        }
+        let cfg = |g: (u32, u32), b: u32, sm: u32| LaunchConfig { grid_dim: (g.0, g.1, 1), block_dim: (b, 1, 1), shared_mem_bytes: sm };
+        let nt = n as i32;
+        for st in &pf.steps {
+            match *st {
+                PfStep::Gemm { at, n: rows, k, w, hz: hzi } => {
+                    let ops = ops0 + at as u64 * osz;
+                    // SAFETY (launches below): arguments match the kernels; the tables point at live buffers.
+                    unsafe { s.launch_builder(&pf.f.stage).arg(&ops).arg(&x).launch(cfg((n as u32, 1), 256, self.smem))? };
+                    tick!(0);
+                    let wd = match hzi {
+                        None => w,
+                        Some((sl, _, _, split)) => {
+                            let sp = split as i32;
+                            unsafe { s.launch_builder(&pf.f.dequant).arg(&w).arg(&k).arg(&sp).arg(&wbuf).launch(cfg((dq_blocks(sl), 1), 128, 0))? };
+                            tick!(1);
+                            wbuf
+                        }
+                    };
+                    gemm(wd, rows, nt, k, x, y)?;
+                    tick!(2);
+                    unsafe { s.launch_builder(&pf.f.finish).arg(&ops).arg(&y).arg(&rows).launch(cfg(((rows as u32).div_ceil(256), n as u32), 256, 0))? };
+                    tick!(3);
+                }
+                PfStep::Seq { at, m: per } => {
+                    let ops = ops0 + at as u64 * osz;
+                    let nops = (per * n) as i32;
+                    let null = 0u64;
+                    unsafe {
+                        let mut b = s.launch_builder(&self.func);
+                        b.arg(&ops).arg(&nops).arg(&mut self.bar).arg(&self.bar_base).arg(&null).arg(&mut pf.cnts);
+                        b.launch_cooperative(cfg((self.grid, 1), 256, self.smem))?;
+                    }
+                    self.bar_base += (nops as u64 - 1) * self.grid as u64;
+                    tick!(4);
+                }
+                PfStep::Par { at } => {
+                    let ops = ops0 + at as u64 * osz;
+                    unsafe { s.launch_builder(&pf.f.par).arg(&ops).launch(cfg((d.ns as u32, n as u32), 256, self.smem))? };
+                    tick!(5);
+                }
+                PfStep::Delta { at, items, conv } => {
+                    let ops = ops0 + at as u64 * osz;
+                    unsafe {
+                        s.launch_builder(&pf.f.delta).arg(&ops).arg(&nt).launch(cfg((items, 1), 256, 0))?;
+                        s.launch_builder(&pf.f.delta_ring).arg(&ops).arg(&nt).launch(cfg((conv.div_ceil(256), 1), 256, 0))?;
+                    }
+                    tick!(5);
+                }
+                PfStep::Moe { at, layer } => {
+                    let (up, dn) = (ops0 + at as u64 * osz, ops0 + (at + t) as u64 * osz);
+                    let moe = &self.net.layers[layer].moe;
+                    unsafe {
+                        s.launch_builder(&pf.f.route).arg(&up).launch(cfg((n as u32, 1), 256, 0))?;
+                        s.launch_builder(&pf.f.group).arg(&up).arg(&nt).arg(&cnt).arg(&slot).launch(cfg((1, 1), 1024, 0))?;
+                    }
+                    let counts = s.clone_dtoh(&pf.cnt)?;
+                    let tk = n * topk;
+                    unsafe { s.launch_builder(&pf.f.gather).arg(&up).arg(&slot).arg(&x).launch(cfg((tk as u32, 1), 128, 0))? };
+                    tick!(6);
+                    let q = lq[layer];
+                    if let Some(q) = q {
+                        s.wait(ready[q].as_ref().unwrap())?;
+                    }
+                    tick!(7);
+                    // Used experts: (expert, first slot, slots).
+                    let mut used = Vec::new();
+                    let mut o = 0usize;
+                    for (e, &c) in counts.iter().enumerate() {
+                        if c > 0 {
+                            used.push((e, o, c as usize));
+                        }
+                        o += c as usize;
+                    }
+                    let rec = |e: usize, half: usize| recs[(layer * 2 + half) * ne + e][0];
+                    if hz {
+                        let l: Vec<i32> = used.iter().map(|u| u.0 as i32).collect();
+                        s.memcpy_htod(&l, &mut pf.list.slice_mut(0..l.len()))?;
+                    }
+                    // gate_up [2I x H], then down [H x I]: per expert, batches of wb decoded (hz).
+                    for (half, rows, k, sl) in [(0usize, 2 * im, h, moe.u_up), (1, h, im, moe.u_down)] {
+                        let (xin, stride) = if half == 0 { (x, h) } else { (a, im) };
+                        let stride_w = (rows * k) as i64;
+                        let tab = prec + ((layer * 2 + half) * ne * 6 * 8) as u64;
+                        if half == 1 {
+                            unsafe { s.launch_builder(&pf.f.act).arg(&dn).arg(&(tk as i32)).arg(&y).arg(&a).launch(cfg(((tk + n) as u32, 1), 256, 0))? };
+                        }
+                        for (bi, batch) in used.chunks(if hz { pf.wb } else { usize::MAX }).enumerate() {
+                            if hz {
+                                let lp = list + (bi * pf.wb * 4) as u64;
+                                let ki = k as i32;
+                                unsafe {
+                                    s.launch_builder(&pf.f.dequant_n).arg(&tab).arg(&lp).arg(&ki).arg(&wbuf).arg(&stride_w)
+                                        .launch(cfg((dq_blocks(sl as usize), batch.len() as u32), 128, 0))?
+                                };
+                            }
+                            for (j, &(e, o, c)) in batch.iter().enumerate() {
+                                let wp = if hz { wbuf + (j as u64) * stride_w as u64 * 2 } else { rec(e, half) };
+                                gemm(wp, rows as i32, c as i32, k as i32, xin + (o * stride * 2) as u64, y + (o * rows * 4) as u64)?;
+                            }
+                        }
+                    }
+                    // The shared expert's down on every token.
+                    let shw = match self.hzinfo.get(&moe.sh_down) {
+                        Some(&(sl, _, _, _)) => {
+                            let (ki, sp) = (im as i32, 0i32);
+                            unsafe { s.launch_builder(&pf.f.dequant).arg(&moe.sh_down).arg(&ki).arg(&sp).arg(&wbuf).launch(cfg((dq_blocks(sl), 1), 128, 0))? };
+                            wbuf
+                        }
+                        None => moe.sh_down,
+                    };
+                    gemm(shw, h as i32, nt, im as i32, a + (tk * im * 2) as u64, y + (tk * h * 4) as u64)?;
+                    if let Some(q) = q {
+                        pf.free[q % nreg] = Some(s.record_event(None)?);
+                        if q + nreg < plan.len() {
+                            let r = q + nreg;
+                            ready[r] = Some(stage_copy(&pf.dma, region(pf, r), &plan[r].1, pf.free[r % nreg].as_ref())?);
+                        }
+                    }
+                    unsafe { s.launch_builder(&pf.f.scatter).arg(&dn).arg(&slot).arg(&(tk as i32)).arg(&y).launch(cfg(((tk + n) as u32, 1), 256, 0))? };
+                    tick!(8);
+                }
+            }
+        }
+        if prof {
+            s.synchronize()?;
+            eprintln!(
+                "q4 pf chunk {n}: stage {:.1} dequant {:.1} gemm {:.1} finish {:.1} seq {:.1} par+delta {:.1} route {:.1} dma wait {:.1} experts {:.1} ms",
+                acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7], acc[8]
+            );
+        }
+        s.memcpy_htod(&[(p0 + n) as i32], &mut self.pos)?;
+        if let Some(k) = self.kvz.as_mut() {
+            let (cnt, err) = k.counters(&s)?;
+            ensure!(err == 0, "KVZ overflow pool exhausted in a prefill chunk");
+            k.used = cnt;
+        }
+        self.ple_ctx = ctx;
+        self.host_pos += n;
+        self.since += n;
+        Ok(())
     }
 
     /// Upload `t` (and its n-gram rows) and launch the full table, or with `pre` the

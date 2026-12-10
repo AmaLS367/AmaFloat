@@ -34,6 +34,9 @@ struct Args {
     /// With --fast: KV cache in mapped host memory.
     #[arg(long)]
     kv_host: bool,
+    /// With --fast: feed the first N tokens as one prompt (batched prefill), check from there.
+    #[arg(long, default_value_t = 0)]
+    prefill: usize,
 }
 
 fn main() -> Result<()> {
@@ -51,7 +54,8 @@ fn main() -> Result<()> {
         .collect::<Vec<_>>();
     let n = a.tokens.unwrap_or(ids.len()).min(ids.len());
     let raw = loader::load_raw(&weights, "model.language_model.")?;
-    let mut run: Box<dyn FnMut(u32) -> Result<Vec<f32>>> = if a.fast {
+    let pre = a.prefill.min(n);
+    let mut run: Box<dyn FnMut(&[u32]) -> Result<Vec<f32>>> = if a.fast {
         #[cfg(feature = "cuda")]
         {
             use amafloat_engine::fast_q4::{ExpertMem, Q4Fast};
@@ -61,7 +65,7 @@ fn main() -> Result<()> {
             println!("fast: {:.1} MiB VRAM, {:.1} MiB host; experts {:.1} MiB VRAM, {:.1} MiB host", d as f64 / 1048576.0, h as f64 / 1048576.0,
                      f.experts_dev as f64 / 1048576.0, f.experts_host as f64 / 1048576.0);
             Box::new(move |t| {
-                f.step(Some(t))?;
+                f.feed(t)?;
                 f.logits()
             })
         }
@@ -70,12 +74,18 @@ fn main() -> Result<()> {
     } else {
         let m = qwen4::Model::new(cfg, raw)?;
         let mut c = m.new_cache();
-        Box::new(move |t| m.step(t, &mut c))
+        Box::new(move |t| {
+            let mut l = Vec::new();
+            for &x in t {
+                l = m.step(x, &mut c)?;
+            }
+            Ok(l)
+        })
     };
     let (mut worst, mut same, mut sum_mean) = (0.0f32, 0, 0.0f64);
     let t0 = std::time::Instant::now();
-    for (i, &t) in ids[..n].iter().enumerate() {
-        let l = run(t)?;
+    for i in pre.max(1) - 1..n {
+        let l = if pre > 0 && i + 1 == pre { run(&ids[..pre])? } else { run(&ids[i..i + 1])? };
         let r = &refl[i * vocab..(i + 1) * vocab];
         let max = l.iter().zip(r).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         let mean = l.iter().zip(r).map(|(a, b)| (a - b).abs() as f64).sum::<f64>() / vocab as f64;
@@ -88,6 +98,7 @@ fn main() -> Result<()> {
             println!("pos {i:4}: max |diff| {max:.4}, mean {mean:.5}, argmax {}", if ok { "same" } else { "DIFFERENT" });
         }
     }
+    let n = n - (pre.max(1) - 1);
     println!("{n} positions in {:.1}s: argmax same {same}/{n}, worst max |diff| {worst:.4}, avg mean |diff| {:.5}", t0.elapsed().as_secs_f64(), sum_mean / n as f64);
     Ok(())
 }
