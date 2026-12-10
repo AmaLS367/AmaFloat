@@ -139,7 +139,12 @@ prefill and decode speed.
 | `--host <addr>` | `127.0.0.1` | Address to listen on; `0.0.0.0` for every interface |
 | `--port <n>` | `8080` | Port |
 | `--alias <name>` | directory name | Model id reported by `/v1/models` |
-| `--api-key <key>` | none | Require `Authorization: Bearer <key>` (or `x-api-key: <key>`) |
+| `--api-key <key>` | none | Require `Authorization: Bearer <key>` (or `x-api-key: <key>`). Repeat it, or separate keys with commas, to accept several; `AMAFLOAT_API_KEY` works too |
+| `--cors-origin <url>` | any origin | Browser origins allowed by CORS, e.g. `http://localhost:3000`; repeat for several |
+| `--max-queue <n>` | 64 | Requests waiting for the model beyond this get `503` with `Retry-After` (0: no limit) |
+| `--rate-limit <n>` | off | Requests per minute per client IP; more get `429` with `Retry-After`. `/health` and `/metrics` are exempt |
+| `--no-access-log` | off | Stop printing one line per HTTP request (client, method, path, status, time) |
+| `--config <file>` | none | Read options from a TOML or JSON file ([below](#config-file)) |
 | `--chat-template-kwargs <json>` | `{}` | Default chat template variables, e.g. `'{"enable_thinking": true}'` |
 | `--reasoning-format <fmt>` | `deepseek` | `deepseek`: thinking goes to `reasoning_content`; `none`: it stays in `content` |
 | `--cache-slots <n>` | 8 | Earlier conversations kept in host RAM ([Conversation cache](#conversation-cache)); 0 turns it off |
@@ -148,6 +153,35 @@ prefill and decode speed.
 | `--expert-cache` | off | Qwen4 only: every expert in host RAM, the expert VRAM caches the most used ones (×2.6 decode at a 24 GB budget, more host RAM) |
 | `--reserve <MiB>` | 1024 | Qwen4 only: VRAM to leave free when placing the experts |
 | `--kv-host` | off | Qwen4 only: KV cache in host RAM (long contexts) |
+
+<a id="config-file"></a>
+
+### Config file
+
+Every option can also come from a TOML (or `.json`) file: keys are the long option names,
+lists repeat the option. Options on the command line win over the file.
+
+```toml
+# serve.toml
+model = "models/qwen3.5-0.8B"
+weights = ["qwen.amaf"]
+hz = true
+host = "0.0.0.0"
+port = 8080
+api_key = ["key-for-studio", "key-for-webui"]
+rate_limit = 120
+chat_template_kwargs = { enable_thinking = true }
+```
+
+```bash
+./target/release/amafloat-serve --config serve.toml
+./target/release/amafloat-serve --config serve.toml --port 8081   # same, another port
+```
+
+### Stopping
+
+`Ctrl-C` or `SIGTERM` (`systemctl stop`, `docker stop`) stops accepting connections and
+lets the requests in flight finish, streams included; a second `Ctrl-C` quits at once.
 
 ### Examples
 
@@ -574,6 +608,35 @@ msg = client.messages.create(model="x", max_tokens=512,
   as GEMMs, many times faster than decode.
 - **Cancellation.** If the client disconnects, generation stops.
 
+<a id="mock-engine"></a>
+
+### 🧪 Testing clients without a GPU (`--engine mock`)
+
+`--engine mock` loads no weights and needs no GPU: only `config.json` and `tokenizer.json`
+of the model directory. The "model" answers with the text of the last
+`<<reply>>...<</reply>>` in the conversation (or `Hello from the mock model.`), token by
+token, so a client, an agent loop or a tool-call round trip can be tested with known
+outputs. Everything else is the real server: chat template, streaming, thinking split,
+tool call parsing, grammars, conversation cache. `AMAF_MOCK_TOKEN_MS=50` slows each token
+down.
+
+```bash
+./target/release/amafloat-serve --engine mock --model models/qwen3-0.6b --port 8080
+curl -s http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/json' \
+  -d '{"messages":[{"role":"user","content":"<<reply>><think>2+2</think>It is 4.<</reply>>"}]}'
+# "content": "It is 4.", "reasoning_content": "2+2"
+```
+
+[`scripts/test_serve.py`](../scripts/test_serve.py) runs the server this way against the
+official `openai`, `anthropic` and `ollama` Python clients (chat, streaming, thinking,
+tools, forced tool choice, JSON schema, logprobs, logit bias, `n`, stop, errors, cache,
+rate limit, queue limit, graceful shutdown, config file, CORS), in about 10 seconds:
+
+```bash
+cargo build --release -p amafloat-engine --bin amafloat-serve
+uv run scripts/test_serve.py            # -k <name> for one test, --model <dir> for another tokenizer
+```
+
 <a id="10-limitations"></a>
 
 ## ⚠️ 10. Limitations
@@ -598,6 +661,8 @@ msg = client.messages.create(model="x", max_tokens=512,
 | Studio: "No /models endpoint at this URL" | The base URL must end in `/v1`, e.g. `http://127.0.0.1:8080/v1` |
 | A client in Docker cannot connect, or its connection check times out | Inside a container `127.0.0.1` is the container. On Linux, run it with `--network host`; on Docker Desktop, use `host.docker.internal`. See [Open WebUI](#open-webui) |
 | `401 invalid API key` | The server was started with `--api-key`. Put the same key in the client |
+| `429 rate limit ... exceeded` | More requests per minute than `--rate-limit` allows from this IP. Wait `Retry-After` seconds, or raise the limit |
+| `503 server busy` | `--max-queue` requests are already waiting (requests run one at a time). Retry later, or raise `--max-queue` |
 | The answer is all thinking, with an empty `content` | The model ran out of `max_tokens` while thinking. Raise `max_tokens`, or turn thinking off with `chat_template_kwargs` |
 | `no chat template ... /v1/chat/completions disabled` | The model has no chat template and no known special tokens (a base model). Use `/v1/completions` |
 | The first build fails in candle's kernels | Check that `nvcc --version` works and that the toolkit path in `.cargo/config.toml` is correct |

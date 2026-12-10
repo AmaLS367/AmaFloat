@@ -11,6 +11,9 @@ mod worker;
 mod ollama;
 mod openai;
 
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc as std_mpsc;
@@ -22,8 +25,9 @@ use amafloat_engine::runtime::{self, EngineArgs};
 use amafloat_engine::sampling::SamplingParams;
 use amafloat_engine::tools::ToolFormat;
 use anyhow::{Context, Result};
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -33,7 +37,7 @@ use worker::{Event, Job, Metrics, TokLp};
 use serde_json::{Map, Value, json};
 use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 #[derive(Clone, Copy, ValueEnum, PartialEq)]
 enum ReasoningFormat {
@@ -44,8 +48,16 @@ enum ReasoningFormat {
 }
 
 #[derive(Parser)]
-#[command(about = "OpenAI-, Ollama- and Anthropic-compatible server for AmaFloat models")]
+#[command(
+    about = "OpenAI-, Ollama- and Anthropic-compatible server for AmaFloat models",
+    args_override_self = true,
+    after_help = "Options can also come from a TOML or JSON file (--config): keys are the long option names, \
+e.g. port = 8080, hz = true, api_key = [\"k1\", \"k2\"]. Command-line options win over the file."
+)]
 struct Args {
+    /// Read options from this TOML (or .json) file.
+    #[arg(long)]
+    config: Option<std::path::PathBuf>,
     #[command(flatten)]
     engine: EngineArgs,
     #[arg(long, default_value = "127.0.0.1")]
@@ -55,9 +67,21 @@ struct Args {
     /// Model id reported by /v1/models (default: the model directory's name).
     #[arg(long)]
     alias: Option<String>,
-    /// Require `Authorization: Bearer <key>` (or `x-api-key: <key>`).
+    /// Require `Authorization: Bearer <key>` (or `x-api-key: <key>`); repeat for several keys.
+    #[arg(long, env = "AMAFLOAT_API_KEY", value_delimiter = ',')]
+    api_key: Vec<String>,
+    /// Origins allowed by CORS, e.g. http://localhost:3000 (default: any).
     #[arg(long)]
-    api_key: Option<String>,
+    cors_origin: Vec<String>,
+    /// Requests waiting for the model beyond this get 503 (0: no limit).
+    #[arg(long, default_value_t = 64)]
+    max_queue: usize,
+    /// Requests per minute per client IP; more get 429 (0: no limit). /health and /metrics are exempt.
+    #[arg(long, default_value_t = 0)]
+    rate_limit: u32,
+    /// Do not log one line per HTTP request.
+    #[arg(long)]
+    no_access_log: bool,
     /// Default chat template variables, as JSON, e.g. '{"enable_thinking": true}'.
     /// Requests can override them with `chat_template_kwargs`.
     #[arg(long, default_value = "{}")]
@@ -81,7 +105,8 @@ pub struct AppState {
     model_type: String,
     model_id: String,
     context: usize,
-    api_key: Option<String>,
+    api_keys: Vec<String>,
+    max_queue: usize,
     template_kwargs: Map<String, Value>,
     reasoning: ReasoningFormat,
     /// generation_config.json sampling defaults.
@@ -92,8 +117,60 @@ pub struct AppState {
     started: SystemTime,
 }
 
+/// The command line with the options of `--config` in front (so the command line wins).
+fn args_with_config() -> Result<Vec<OsString>> {
+    let argv: Vec<OsString> = std::env::args_os().collect();
+    let mut path = None;
+    for (i, a) in argv.iter().enumerate().skip(1) {
+        let a = a.to_string_lossy();
+        if a == "--config" {
+            path = argv.get(i + 1).map(std::path::PathBuf::from);
+        } else if let Some(p) = a.strip_prefix("--config=") {
+            path = Some(p.into());
+        }
+    }
+    let Some(path) = path else { return Ok(argv) };
+    let text = std::fs::read_to_string(&path).with_context(|| format!("--config {}", path.display()))?;
+    let table: Map<String, Value> = if path.extension().is_some_and(|e| e == "json") {
+        serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?
+    } else {
+        let t: toml::Table = toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        serde_json::to_value(t)?.as_object().cloned().unwrap_or_default()
+    };
+    let mut out = vec![argv[0].clone()];
+    for (k, v) in table {
+        let flag = format!("--{}", k.replace('_', "-"));
+        let scalar = |v: &Value| match v {
+            Value::String(s) => Ok(s.clone()),
+            Value::Number(n) => Ok(n.to_string()),
+            Value::Bool(b) => Ok(b.to_string()),
+            _ => anyhow::bail!("{}: `{k}` must be a string, number, boolean or list of them", path.display()),
+        };
+        match &v {
+            Value::Bool(true) => out.push(flag.into()),
+            Value::Bool(false) | Value::Null => {}
+            Value::Array(items) => {
+                for x in items {
+                    out.push(flag.clone().into());
+                    out.push(scalar(x)?.into());
+                }
+            }
+            Value::Object(_) if k == "chat_template_kwargs" => {
+                out.push(flag.into());
+                out.push(v.to_string().into());
+            }
+            _ => {
+                out.push(flag.into());
+                out.push(scalar(&v)?.into());
+            }
+        }
+    }
+    out.extend(argv.into_iter().skip(1));
+    Ok(out)
+}
+
 fn main() -> Result<()> {
-    let a = Args::parse();
+    let a = Args::parse_from(args_with_config()?);
     let template_kwargs: Map<String, Value> = serde_json::from_str(&a.chat_template_kwargs).context("--chat-template-kwargs")?;
     let model_id = a.alias.clone().unwrap_or_else(|| {
         a.engine.model.canonicalize().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "amafloat".into())
@@ -165,7 +242,8 @@ fn main() -> Result<()> {
         model_type,
         model_id,
         context,
-        api_key: a.api_key,
+        api_keys: a.api_key.into_iter().filter(|k| !k.is_empty()).collect(),
+        max_queue: a.max_queue,
         template_kwargs,
         reasoning: a.reasoning_format,
         defaults,
@@ -174,9 +252,16 @@ fn main() -> Result<()> {
         started: SystemTime::now(),
     });
 
-    let app = Router::new()
-        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
-        .route("/metrics", get(metrics_text))
+    let cors = if a.cors_origin.is_empty() {
+        CorsLayer::permissive()
+    } else {
+        let origins = a.cors_origin.iter().map(|o| HeaderValue::from_str(o).with_context(|| format!("--cors-origin {o}"))).collect::<Result<Vec<_>>>()?;
+        CorsLayer::permissive().allow_origin(AllowOrigin::list(origins))
+    };
+    let limiter = Arc::new(RateLimiter::new(a.rate_limit));
+    let access_log = !a.no_access_log;
+
+    let api = Router::new()
         .route("/tokenize", post(tokenize))
         .route("/detokenize", post(detokenize))
         .route("/apply-template", post(apply_template))
@@ -191,18 +276,132 @@ fn main() -> Result<()> {
         .route("/api/show", post(ollama::show))
         .route("/api/chat", post(ollama::chat))
         .route("/api/generate", post(ollama::generate))
+        .layer(middleware::from_fn_with_state(limiter, rate_limit));
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/metrics", get(metrics_text))
+        .merge(api)
         .layer(DefaultBodyLimit::max(64 << 20))
-        .layer(CorsLayer::permissive())
-        .with_state(state);
+        .layer(cors)
+        .layer(middleware::from_fn(move |r, n| log_request(access_log, r, n)))
+        .with_state(state.clone());
 
     let addr = format!("{}:{}", a.host, a.port);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("bind {addr}"))?;
         println!("listening on http://{addr}/v1");
-        axum::serve(listener, app).await?;
+        axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+            .with_graceful_shutdown(shutdown_signal(state))
+            .await?;
+        println!("stopped");
         anyhow::Ok(())
     })
+}
+
+/// Ctrl-C or SIGTERM: stop accepting connections; requests in flight finish first.
+async fn shutdown_signal(s: Arc<AppState>) {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        if let Ok(mut t) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            t.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = term => {}
+    }
+    // A second Ctrl-C quits at once.
+    tokio::spawn(async {
+        let _ = tokio::signal::ctrl_c().await;
+        println!("forced exit");
+        std::process::exit(130);
+    });
+    let m = &s.metrics;
+    let busy = m.processing.load(Ordering::Relaxed) + m.queued.load(Ordering::Relaxed).max(0);
+    if busy > 0 {
+        println!("shutting down: finishing {busy} request(s) first");
+    } else {
+        println!("shutting down");
+    }
+}
+
+/// One line per request: client, method, path, status, time.
+async fn log_request(on: bool, req: Request, next: Next) -> Response {
+    if !on {
+        return next.run(req).await;
+    }
+    let ip = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_string()).unwrap_or_else(|| "-".into());
+    let (method, path) = (req.method().clone(), req.uri().path().to_string());
+    let t = Instant::now();
+    let res = next.run(req).await;
+    // Streams: the time to the response headers, not to the last token.
+    println!("{ip} {method} {path} {} {:.1}ms", res.status().as_u16(), t.elapsed().as_secs_f64() * 1e3);
+    res
+}
+
+/// Per-client-IP token bucket: `per_min` requests a minute, bursts up to `per_min`.
+struct RateLimiter {
+    per_min: u32,
+    buckets: std::sync::Mutex<HashMap<IpAddr, (f64, Instant)>>,
+}
+
+impl RateLimiter {
+    fn new(per_min: u32) -> Self {
+        RateLimiter { per_min, buckets: Default::default() }
+    }
+
+    /// `Err(seconds to wait)` when over the limit.
+    fn take(&self, ip: IpAddr) -> Result<(), u64> {
+        if self.per_min == 0 {
+            return Ok(());
+        }
+        let cap = self.per_min as f64;
+        let rate = cap / 60.0;
+        let now = Instant::now();
+        let mut b = self.buckets.lock().unwrap();
+        if b.len() > 10_000 {
+            b.retain(|_, (tokens, at)| *tokens + now.duration_since(*at).as_secs_f64() * rate < cap);
+        }
+        let (tokens, at) = b.entry(ip).or_insert((cap, now));
+        *tokens = (*tokens + now.duration_since(*at).as_secs_f64() * rate).min(cap);
+        *at = now;
+        if *tokens >= 1.0 {
+            *tokens -= 1.0;
+            Ok(())
+        } else {
+            Err(((1.0 - *tokens) / rate).ceil() as u64)
+        }
+    }
+}
+
+async fn rate_limit(State(l): State<Arc<RateLimiter>>, req: Request, next: Next) -> Response {
+    let ip = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
+    if let Some(ip) = ip
+        && let Err(wait) = l.take(ip)
+    {
+        let mut r = ApiError(StatusCode::TOO_MANY_REQUESTS, format!("rate limit of {} requests per minute exceeded", l.per_min)).into_response();
+        r.headers_mut().insert("retry-after", HeaderValue::from(wait.max(1)));
+        return r;
+    }
+    next.run(req).await
+}
+
+async fn health(State(s): State<Arc<AppState>>) -> Json<Value> {
+    let m = &s.metrics;
+    Json(json!({
+        "status": "ok",
+        "model": s.model_id,
+        "context": s.context,
+        "requests_processing": m.processing.load(Ordering::Relaxed),
+        "requests_queued": m.queued.load(Ordering::Relaxed).max(0),
+        "uptime_secs": s.started.elapsed().map(|d| d.as_secs()).unwrap_or(0),
+    }))
 }
 
 /// Sampling defaults from generation_config.json (greedy when it says `do_sample: false`).
@@ -239,8 +438,18 @@ pub struct ApiError(StatusCode, String);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let ty = if self.0 == StatusCode::UNAUTHORIZED { "authentication_error" } else if self.0.is_client_error() { "invalid_request_error" } else { "server_error" };
-        (self.0, Json(json!({"error": {"message": self.1, "type": ty, "code": self.0.as_u16()}}))).into_response()
+        let ty = match self.0 {
+            StatusCode::UNAUTHORIZED => "authentication_error",
+            StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
+            StatusCode::SERVICE_UNAVAILABLE => "overloaded_error",
+            c if c.is_client_error() => "invalid_request_error",
+            _ => "server_error",
+        };
+        let mut r = (self.0, Json(json!({"error": {"message": self.1, "type": ty, "code": self.0.as_u16()}}))).into_response();
+        if self.0 == StatusCode::SERVICE_UNAVAILABLE {
+            r.headers_mut().insert("retry-after", HeaderValue::from_static("1"));
+        }
+        r
     }
 }
 
@@ -249,10 +458,18 @@ pub fn bad(msg: impl std::fmt::Display) -> ApiError {
 }
 
 pub fn check_key(s: &AppState, h: &HeaderMap) -> Result<(), ApiError> {
-    let Some(key) = &s.api_key else { return Ok(()) };
+    if s.api_keys.is_empty() {
+        return Ok(());
+    }
     let bearer = h.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
     let x = h.get("x-api-key").and_then(|v| v.to_str().ok());
-    if bearer == Some(key.as_str()) || x == Some(key.as_str()) { Ok(()) } else { Err(ApiError(StatusCode::UNAUTHORIZED, "invalid API key".into())) }
+    let ok = [bearer, x].into_iter().flatten().any(|given| s.api_keys.iter().any(|k| eq_ct(k.as_bytes(), given.as_bytes())));
+    if ok { Ok(()) } else { Err(ApiError(StatusCode::UNAUTHORIZED, "invalid API key".into())) }
+}
+
+/// Comparison in time independent of where the inputs differ.
+fn eq_ct(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
 pub fn now() -> u64 {
@@ -391,6 +608,9 @@ pub fn submit(s: &AppState, p: Prepared, g: Gen, tx: mpsc::UnboundedSender<Event
     let n = p.prompt.len();
     if n >= s.context {
         return Err(bad(format!("prompt has {n} tokens; the context is {}", s.context)));
+    }
+    if s.max_queue > 0 && s.metrics.queued.load(Ordering::Relaxed) >= s.max_queue as i64 {
+        return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, format!("server busy: {} requests waiting", s.max_queue)));
     }
     let room = s.context - n;
     let job = Job {

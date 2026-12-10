@@ -32,8 +32,9 @@ impl SafeTensorsFile {
         // SAFETY: read-only map; we assume the file is not modified while open.
         let mmap = unsafe { Mmap::map(&file)? };
         ensure!(mmap.len() >= 8, "file too small for safetensors");
-        let hlen = u64::from_le_bytes(mmap[..8].try_into().unwrap()) as usize;
-        ensure!(8 + hlen <= mmap.len(), "header length out of range");
+        let hlen = u64::from_le_bytes(mmap[..8].try_into().unwrap());
+        ensure!(hlen <= mmap.len() as u64 - 8, "header length out of range: not a .safetensors file?");
+        let hlen = hlen as usize;
         let header = std::str::from_utf8(&mmap[8..8 + hlen])
             .context("header is not UTF-8")?
             .to_owned();

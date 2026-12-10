@@ -11,9 +11,15 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 
 mod bench;
+mod info;
 
 #[derive(Parser)]
-#[command(name = "amafloat", version, about = "Lossless compression of LLM weights")]
+#[command(
+    name = "amafloat",
+    version,
+    about = "Lossless compression of LLM weights",
+    after_help = "Examples:\n  amafloat compress models/qwen3-0.6b out/qwen3-0.6b   # every .safetensors in a directory\n  amafloat info out/qwen3-0.6b/model.amaf\n  amafloat check out/qwen3-0.6b                        # integrity, no original needed\n  amafloat decompress out/qwen3-0.6b restored/         # byte-identical .safetensors"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -31,15 +37,40 @@ enum Cmd {
     },
     /// .safetensors -> .amaf (a directory maps to a directory).
     Compress {
+        /// A .safetensors file or a directory of them.
         input: PathBuf,
+        /// The .amaf file, or a directory when the input is one.
         output: PathBuf,
+        /// Values per independently decodable block.
         #[arg(long, default_value_t = DEFAULT_BLOCK_SIZE)]
         block_size: u32,
+        /// Overwrite existing outputs.
+        #[arg(short, long)]
+        force: bool,
     },
-    /// .amaf -> the original .safetensors, byte for byte.
-    Decompress { input: PathBuf, output: PathBuf },
+    /// .amaf -> the original .safetensors, byte for byte (a directory maps to a directory).
+    Decompress {
+        input: PathBuf,
+        output: PathBuf,
+        /// Overwrite existing outputs.
+        #[arg(short, long)]
+        force: bool,
+    },
     /// Check that an .amaf decodes to exactly the original .safetensors.
     Verify { original: PathBuf, amaf: PathBuf },
+    /// Decode every tensor and check its checksum: integrity without the original file.
+    Check {
+        /// An .amaf file or a directory of them.
+        path: PathBuf,
+    },
+    /// Format version, sizes and compression ratio of an .amaf (or .safetensors) file.
+    Info {
+        /// A file or a directory of .amaf / .safetensors files.
+        path: PathBuf,
+        /// One row per tensor.
+        #[arg(long)]
+        tensors: bool,
+    },
     /// CPU GEMV over every linear weight: plain BF16 vs AmaFloat (lossless check included).
     Bench {
         /// A .safetensors file or a model directory.
@@ -56,18 +87,25 @@ enum Cmd {
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Analyze { path, per_tensor } => analyze(&path, per_tensor),
-        Cmd::Compress { input, output, block_size } => {
-            for (src, dst) in pairs(&input, &output, "amaf")? {
+        Cmd::Compress { input, output, block_size, force } => {
+            ensure!(block_size > 0, "--block-size must be > 0");
+            let jobs = pairs(&input, &output, "safetensors", "amaf", force)?;
+            for (src, dst) in jobs {
                 compress(&src, &dst, block_size)?;
             }
             Ok(())
         }
-        Cmd::Decompress { input, output } => {
-            let t = Instant::now();
-            let n = AmafFile::open(&input)?.decompress_to(&output)?;
-            println!("{} -> {}: {} in {:.2}s", input.display(), output.display(), gb(n), t.elapsed().as_secs_f64());
+        Cmd::Decompress { input, output, force } => {
+            for (src, dst) in pairs(&input, &output, "amaf", "safetensors", force)? {
+                let t = Instant::now();
+                let f = AmafFile::open(&src)?;
+                let n = write_atomic(&dst, |tmp| f.decompress_to(tmp))?;
+                println!("{} -> {}: {} in {:.2}s", src.display(), dst.display(), gb(n), t.elapsed().as_secs_f64());
+            }
             Ok(())
         }
+        Cmd::Check { path } => check(&path),
+        Cmd::Info { path, tensors } => info::run(&path, tensors),
         Cmd::Bench { model, iters, threads } => bench::run(&model, iters, threads),
         Cmd::Verify { original, amaf } => {
             let src = SafeTensorsFile::open(&original)?;
@@ -85,30 +123,115 @@ fn main() -> Result<()> {
     }
 }
 
-/// Input files and their output paths: file -> file, dir -> dir/<stem>.<ext>.
-fn pairs(input: &Path, output: &Path, ext: &str) -> Result<Vec<(PathBuf, PathBuf)>> {
-    if input.is_file() {
-        return Ok(vec![(input.to_path_buf(), output.to_path_buf())]);
+/// Input files and their output paths: file -> file, dir -> dir/<stem>.<to>.
+/// Refuses to overwrite anything (or to write over an input) unless `force`.
+fn pairs(input: &Path, output: &Path, from: &str, to: &str, force: bool) -> Result<Vec<(PathBuf, PathBuf)>> {
+    ensure!(input.exists(), "{} does not exist", input.display());
+    let jobs: Vec<(PathBuf, PathBuf)> = if input.is_file() {
+        let out = if output.is_dir() {
+            output.join(out_name(input, to)?)
+        } else {
+            output.to_path_buf()
+        };
+        vec![(input.to_path_buf(), out)]
+    } else {
+        ensure!(!output.is_file(), "input {} is a directory, output {} is a file", input.display(), output.display());
+        let files = find_ext(input, from)?;
+        std::fs::create_dir_all(output).with_context(|| format!("create {}", output.display()))?;
+        files.into_iter().map(|f| Ok((output.join(out_name(&f, to)?), f)).map(|(o, i)| (i, o))).collect::<Result<_>>()?
+    };
+    for (src, dst) in &jobs {
+        if dst.exists() {
+            ensure!(
+                !same_file(src, dst),
+                "output {} is the input file",
+                dst.display()
+            );
+            ensure!(force, "{} exists (use --force to overwrite)", dst.display());
+        }
     }
-    std::fs::create_dir_all(output).with_context(|| format!("create {}", output.display()))?;
-    find_files(input)?
-        .into_iter()
-        .map(|f| {
-            let stem = f.file_stem().context("bad file name")?.to_owned();
-            // Append, not replace: shards such as model.safetensors-00001-of-00004.safetensors
-            // have a dot in the stem, with_extension would map them all to model.amaf.
-            let mut name = stem;
-            name.push(format!(".{ext}"));
-            Ok((f, output.join(name)))
-        })
-        .collect()
+    Ok(jobs)
+}
+
+/// `dir/model-00001-of-00002.safetensors` -> `model-00001-of-00002.<ext>`. Appends to the
+/// stem: shard names have dots, `with_extension` would map them all to one file.
+fn out_name(f: &Path, ext: &str) -> Result<std::ffi::OsString> {
+    let mut name = f.file_stem().context("bad file name")?.to_owned();
+    name.push(format!(".{ext}"));
+    Ok(name)
+}
+
+/// Every `*.<ext>` in `dir`, sorted.
+fn find_ext(dir: &Path, ext: &str) -> Result<Vec<PathBuf>> {
+    let mut v: Vec<_> = std::fs::read_dir(dir)
+        .with_context(|| format!("read dir {}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == ext))
+        .collect();
+    v.sort();
+    ensure!(!v.is_empty(), "no .{ext} files in {}", dir.display());
+    Ok(v)
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Write through `<dst>.part` and rename: an interrupted run never leaves a
+/// truncated file under the final name.
+fn write_atomic<T>(dst: &Path, f: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    let mut tmp = dst.as_os_str().to_owned();
+    tmp.push(".part");
+    let tmp = PathBuf::from(tmp);
+    match f(&tmp) {
+        Ok(v) => {
+            std::fs::rename(&tmp, dst).with_context(|| format!("rename to {}", dst.display()))?;
+            Ok(v)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+fn check(path: &Path) -> Result<()> {
+    let files = if path.is_dir() { find_ext(path, "amaf")? } else { vec![path.to_path_buf()] };
+    let mut bad = 0;
+    for p in &files {
+        let t = Instant::now();
+        // `open` errors name the file already.
+        let res = AmafFile::open(p).and_then(|f| {
+            let r = f.check().with_context(|| p.display().to_string())?;
+            Ok((f.version(), r))
+        });
+        match res {
+            Ok((ver, r)) => {
+                let s = t.elapsed().as_secs_f64();
+                let crc = if r.checksummed == r.tensors {
+                    "all checksums match".to_string()
+                } else {
+                    format!("decodes, {} of {} tensors have checksums (format v{ver})", r.checksummed, r.tensors)
+                };
+                println!("OK   {}: {} tensors, {}, {crc} ({s:.2}s)", p.display(), r.tensors, gb(r.bytes));
+            }
+            Err(e) => {
+                bad += 1;
+                println!("FAIL {e:#}");
+            }
+        }
+    }
+    ensure!(bad == 0, "{bad} of {} files failed", files.len());
+    Ok(())
 }
 
 fn compress(src: &Path, dst: &Path, block_size: u32) -> Result<()> {
-    ensure!(block_size > 0, "--block-size must be > 0");
     let t = Instant::now();
     let f = SafeTensorsFile::open(src)?;
-    let r = container::compress(&f, dst, block_size)?;
+    let r = write_atomic(dst, |tmp| container::compress(&f, tmp, block_size))?;
     let s = t.elapsed().as_secs_f64();
     println!(
         "{} -> {}\n  file     {} -> {} ({:.2}%)",
@@ -274,14 +397,15 @@ fn accumulate(sum: &mut Bf16Stats, s: &Bf16Stats) {
     sum.huff_hi += s.huff_hi * w;
 }
 
-fn trunc(s: &str, n: usize) -> String {
-    if s.len() <= n { s.to_owned() } else { format!("…{}", &s[s.len() - (n - 1)..]) }
+pub(crate) fn trunc(s: &str, n: usize) -> String {
+    let c = s.chars().count();
+    if c <= n { s.to_owned() } else { format!("…{}", s.chars().skip(c - (n - 1)).collect::<String>()) }
 }
 
-fn gb(b: u64) -> String {
+pub(crate) fn gb(b: u64) -> String {
     format!("{:.3} GB", b as f64 / 1e9)
 }
 
-fn pct(a: u64, b: u64) -> f64 {
+pub(crate) fn pct(a: u64, b: u64) -> f64 {
     a as f64 / b.max(1) as f64 * 100.0
 }

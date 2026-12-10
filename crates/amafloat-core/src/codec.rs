@@ -114,7 +114,7 @@ impl EncodedBf16 {
 pub fn decode_bf16(v: &Bf16View, out: &mut [u8]) -> Result<()> {
     let bs = v.block_size as usize;
     ensure!(bs > 0, "block_size must be > 0");
-    ensure!(out.len() as u64 == v.n * 2, "output size mismatch");
+    ensure!(v.n.checked_mul(2) == Some(out.len() as u64), "output size mismatch");
     ensure!(v.lo.len() as u64 == v.n, "low-byte plane size mismatch");
     ensure!(v.offsets.len() == n_blocks(v.n, v.block_size) + 1, "offset table size mismatch");
     let cb = Codebook::from_lengths(v.lengths)?;
@@ -145,7 +145,9 @@ pub fn decode_bf16(v: &Bf16View, out: &mut [u8]) -> Result<()> {
 pub fn decode_bf16_range(v: &Bf16View, cb: &Codebook, start: u64, out: &mut [u16]) -> Result<()> {
     let bs = v.block_size as u64;
     ensure!(bs > 0, "block_size must be > 0");
-    ensure!(start + out.len() as u64 <= v.n, "range out of bounds");
+    ensure!(start.checked_add(out.len() as u64).is_some_and(|e| e <= v.n), "range out of bounds");
+    ensure!(v.lo.len() as u64 == v.n, "low-byte plane size mismatch");
+    ensure!(v.offsets.len() == n_blocks(v.n, v.block_size) + 1, "offset table size mismatch");
     let mut i = 0usize;
     while i < out.len() {
         let pos = start + i as u64;

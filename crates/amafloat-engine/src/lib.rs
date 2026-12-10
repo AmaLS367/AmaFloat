@@ -9,6 +9,7 @@ pub mod chat;
 pub mod grammar;
 pub mod llama;
 pub mod loader;
+pub mod mock;
 pub mod qwen35;
 pub mod sampling;
 pub mod tools;
@@ -30,17 +31,31 @@ pub enum Arch {
 
 impl Arch {
     pub fn from_dir(dir: &std::path::Path) -> Result<Self> {
+        use anyhow::Context;
         let path = dir.join("config.json");
-        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        let bytes = std::fs::read(&path).with_context(|| {
+            if dir.is_dir() {
+                format!("no config.json in {}: --model wants a Hugging Face model directory", dir.display())
+            } else {
+                format!("{} is not a directory: --model wants a Hugging Face model directory", dir.display())
+            }
+        })?;
+        let v: serde_json::Value = serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
         let ty = v["model_type"].as_str().unwrap_or("");
-        if ty == "qwen4_moe" || ty == "qwen4_moe_text" {
-            return Ok(Arch::Qwen4(qwen4::Config::from_file(&path)?));
-        }
-        if llama::MODEL_TYPES.contains(&ty) {
-            return Ok(Arch::Llama(llama::Config::from_file(&path)?));
-        }
-        let (cfg, tied) = qwen35::Config::from_file(&path)?;
-        Ok(Arch::Qwen35 { cfg, tied })
+        let res = if ty == "qwen4_moe" || ty == "qwen4_moe_text" {
+            qwen4::Config::from_file(&path).map(Arch::Qwen4)
+        } else if llama::MODEL_TYPES.contains(&ty) {
+            llama::Config::from_file(&path).map(Arch::Llama)
+        } else if ty.starts_with("qwen3_5") {
+            qwen35::Config::from_file(&path).map(|(cfg, tied)| Arch::Qwen35 { cfg, tied })
+        } else {
+            anyhow::bail!(
+                "model_type {ty:?} in {} is not supported (supported: qwen3_5, qwen4_moe, {})",
+                path.display(),
+                llama::MODEL_TYPES.join(", ")
+            );
+        };
+        res.with_context(|| format!("model_type {ty:?}: unsupported config in {}", path.display()))
     }
 
     /// Prefix of the decoder's tensor names (all tensors are loaded with it).

@@ -12,6 +12,7 @@ amafloat-core = { path = "crates/amafloat-core" }
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive", "extern_crate_alloc"] }
 clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
 memmap2 = "0.9"
 rayon = "1"
 serde = { version = "1", features = ["derive"] }

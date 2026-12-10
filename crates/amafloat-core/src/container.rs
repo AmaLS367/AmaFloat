@@ -1,15 +1,21 @@
-//! `.amaf` container, format versions 1 and 2.
+//! `.amaf` container, format versions 1 to 3 (written: 3).
 //!
 //! ```text
 //! "AMAF" | version u32 | zero pad to 64
 //! sections, each 64-byte aligned
 //! manifest JSON
-//! footer: manifest_offset u64 | manifest_len u64 | "AMAFTAIL"
+//! footer v1/v2: manifest_offset u64 | manifest_len u64 | "AMAFTAIL"
+//! footer v3:    manifest_offset u64 | manifest_len u64 | manifest_crc32 u32 | 0 u32 | "AMAFTAIL"
 //! ```
 //!
 //! The manifest is written last so compression streams to disk. It keeps the
 //! source safetensors header verbatim: decompression rebuilds the original
-//! file byte for byte.
+//! file byte for byte. From v3 every tensor carries the CRC-32 of its original
+//! bytes, checked on every decode, and the manifest its own CRC-32 in the footer.
+//!
+//! [`AmafFile::open`] validates the whole manifest (tensor tiling, payload sizes,
+//! section ranges) before anything is decoded, so a damaged file fails with an
+//! error instead of a panic or a huge allocation.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -27,8 +33,14 @@ use crate::varbit::{self, EncodedPlane, PlaneSpec, PlaneView, VarBitView};
 
 pub const MAGIC: &[u8; 4] = b"AMAF";
 pub const TAIL: &[u8; 8] = b"AMAFTAIL";
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
+/// Oldest format version this build reads.
+pub const MIN_VERSION: u32 = 1;
 const ALIGN: u64 = 64;
+
+fn footer_len(version: u32) -> usize {
+    if version >= 3 { 32 } else { 24 }
+}
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
 pub struct Section {
@@ -76,8 +88,46 @@ pub struct TensorEntry {
     /// Byte range in the source safetensors data section.
     pub src_start: u64,
     pub src_end: u64,
+    /// CRC-32 (IEEE) of the original bytes; absent in files before v3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crc32: Option<u32>,
     #[serde(flatten)]
     pub payload: Payload,
+}
+
+impl TensorEntry {
+    /// Size of the original tensor in bytes.
+    pub fn src_len(&self) -> u64 {
+        self.src_end.saturating_sub(self.src_start)
+    }
+
+    /// Bytes its sections take in the file (alignment padding excluded).
+    pub fn stored_bytes(&self) -> u64 {
+        self.sections().iter().map(|s| s.len).sum()
+    }
+
+    pub fn encoding(&self) -> &'static str {
+        match self.payload {
+            Payload::Raw { .. } => "raw",
+            Payload::Bf16HiHuff { .. } => "bf16_hi_huff",
+            Payload::VarBit { .. } => "var_bit",
+        }
+    }
+
+    fn sections(&self) -> Vec<Section> {
+        match &self.payload {
+            Payload::Raw { data } => vec![*data],
+            Payload::Bf16HiHuff { offsets, stream, lo, .. } => vec![*offsets, *stream, *lo],
+            Payload::VarBit { planes, .. } => planes
+                .iter()
+                .flat_map(|p| match p {
+                    PlanePayload::Constant { .. } => vec![],
+                    PlanePayload::Raw { data, .. } => vec![*data],
+                    PlanePayload::Huffman { offsets, stream, .. } => vec![*offsets, *stream],
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -209,6 +259,7 @@ pub fn compress(src: &SafeTensorsFile, dst: &Path, block_size: u32) -> Result<Co
             shape: t.shape.clone(),
             src_start: t.start,
             src_end: t.end,
+            crc32: Some(crc32fast::hash(data)),
             payload,
         });
     }
@@ -225,6 +276,8 @@ pub fn compress(src: &SafeTensorsFile, dst: &Path, block_size: u32) -> Result<Co
     out.write(&json)?;
     out.write(&moff.to_le_bytes())?;
     out.write(&(json.len() as u64).to_le_bytes())?;
+    out.write(&crc32fast::hash(&json).to_le_bytes())?;
+    out.write(&0u32.to_le_bytes())?;
     out.write(TAIL)?;
     out.w.flush()?;
     Ok(CompressReport {
@@ -243,22 +296,101 @@ pub struct AmafFile {
     pub manifest: Manifest,
 }
 
+/// Result of [`AmafFile::check`].
+pub struct CheckReport {
+    pub tensors: usize,
+    /// Tensors whose CRC-32 was checked (all of them from format v3 on).
+    pub checksummed: usize,
+    pub bytes: u64,
+}
+
 impl AmafFile {
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         // SAFETY: read-only map; we assume the file is not modified while open.
         let mmap = unsafe { Mmap::map(&file)? };
-        let len = mmap.len();
-        ensure!(len >= 64 + 24 && &mmap[..4] == MAGIC, "not an .amaf file");
-        let ver = u32::from_le_bytes(mmap[4..8].try_into().unwrap());
-        ensure!(ver == 1 || ver == VERSION, "unsupported .amaf version {ver}");
-        ensure!(&mmap[len - 8..] == TAIL, "missing .amaf footer (truncated file?)");
-        let moff = u64::from_le_bytes(mmap[len - 24..len - 16].try_into().unwrap()) as usize;
-        let mlen = u64::from_le_bytes(mmap[len - 16..len - 8].try_into().unwrap()) as usize;
-        ensure!(moff.checked_add(mlen).is_some_and(|e| e <= len - 24), "bad manifest range");
-        let manifest: Manifest =
-            serde_json::from_slice(&mmap[moff..moff + mlen]).context("parse manifest")?;
-        Ok(Self { mmap, manifest })
+        Self::from_mmap(mmap).with_context(|| format!("{}", path.display()))
+    }
+
+    /// An in-memory copy of a file's bytes (tests, data from the network).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        ensure!(!bytes.is_empty(), "not an .amaf file (empty)");
+        let mut m = memmap2::MmapMut::map_anon(bytes.len())?;
+        m.copy_from_slice(bytes);
+        Self::from_mmap(m.make_read_only()?)
+    }
+
+    fn from_mmap(mmap: Mmap) -> Result<Self> {
+        let manifest = parse(&mmap)?;
+        let f = Self { mmap, manifest };
+        f.validate()?;
+        Ok(f)
+    }
+
+    /// Format version the file was written with.
+    pub fn version(&self) -> u32 {
+        self.manifest.format_version
+    }
+
+    /// Size of the file in bytes.
+    pub fn file_len(&self) -> u64 {
+        self.mmap.len() as u64
+    }
+
+    /// Structural checks that need no decoding.
+    fn validate(&self) -> Result<()> {
+        let m = &self.manifest;
+        let mut pos = 0u64;
+        for t in &m.tensors {
+            let name = &t.name;
+            ensure!(t.src_start <= t.src_end, "tensor {name}: bad source range");
+            ensure!(t.src_start == pos, "tensor {name}: tensors do not tile the data section");
+            pos = t.src_end;
+            ensure!(pos <= m.source_data_len, "tensor {name}: past the end of the data section");
+            for s in t.sections() {
+                self.bytes(s).with_context(|| format!("tensor {name}"))?;
+            }
+            let size = t.src_len();
+            match &t.payload {
+                Payload::Raw { data } => ensure!(data.len == size, "tensor {name}: raw size mismatch"),
+                Payload::Bf16HiHuff { n, block_size, lengths, offsets, stream, lo } => {
+                    ensure!(n.checked_mul(2) == Some(size), "tensor {name}: element count mismatch");
+                    ensure!(*block_size > 0, "tensor {name}: block_size is 0");
+                    ensure!(lengths.len() == 256, "tensor {name}: codebook must have 256 lengths");
+                    let nb = n.div_ceil(*block_size as u64);
+                    ensure!(offsets.len == (nb + 1) * 4, "tensor {name}: offset table size mismatch");
+                    ensure!(stream.len % 4 == 0, "tensor {name}: stream is not whole words");
+                    ensure!(lo.len == *n, "tensor {name}: low-byte plane size mismatch");
+                }
+                Payload::VarBit { n, bit_width, block_size, .. } => {
+                    ensure!((1..=64).contains(bit_width), "tensor {name}: bit_width {bit_width} out of 1..=64");
+                    ensure!(*block_size > 0, "tensor {name}: block_size is 0");
+                    let packed = (*n as u128 * *bit_width as u128).div_ceil(8);
+                    ensure!(packed == size as u128, "tensor {name}: element count mismatch");
+                }
+            }
+        }
+        ensure!(pos == m.source_data_len, "tensors do not cover the data section");
+        let h = &m.source_header;
+        ensure!(
+            serde_json::from_str::<serde_json::Value>(h).is_ok_and(|v| v.is_object()),
+            "stored safetensors header is not a JSON object"
+        );
+        Ok(())
+    }
+
+    /// Decode every tensor and check its CRC-32 (v3 files), without the source file.
+    pub fn check(&self) -> Result<CheckReport> {
+        self.manifest.tensors.par_iter().try_for_each(|t| {
+            let mut buf = vec![0u8; t.src_len() as usize];
+            self.decode_tensor(t, &mut buf)
+        })?;
+        let checksummed = self.manifest.tensors.iter().filter(|t| t.crc32.is_some()).count();
+        Ok(CheckReport {
+            tensors: self.manifest.tensors.len(),
+            checksummed,
+            bytes: self.manifest.source_data_len,
+        })
     }
 
     fn bytes(&self, s: Section) -> Result<&[u8]> {
@@ -288,9 +420,19 @@ impl AmafFile {
         }))
     }
 
-    /// Decode one tensor into `out` (its original bytes).
+    /// Decode one tensor into `out` (its original bytes); checks its CRC-32 when the
+    /// file has one.
     pub fn decode_tensor(&self, t: &TensorEntry, out: &mut [u8]) -> Result<()> {
-        ensure!(out.len() as u64 == t.src_end - t.src_start, "output size mismatch for {}", t.name);
+        ensure!(out.len() as u64 == t.src_len(), "output size mismatch for {}", t.name);
+        self.decode_payload(t, out).with_context(|| format!("tensor {}", t.name))?;
+        if let Some(want) = t.crc32 {
+            let got = crc32fast::hash(out);
+            ensure!(got == want, "tensor {}: checksum mismatch (file is corrupt)", t.name);
+        }
+        Ok(())
+    }
+
+    fn decode_payload(&self, t: &TensorEntry, out: &mut [u8]) -> Result<()> {
         match &t.payload {
             Payload::Raw { data } => out.copy_from_slice(self.bytes(*data)?),
             Payload::Bf16HiHuff { n, block_size, lengths, offsets, stream, lo } => {
@@ -366,7 +508,7 @@ impl AmafFile {
             if t.src_start != pos {
                 bail!("manifest tensors do not tile the data section at {}", t.name);
             }
-            buf.resize((t.src_end - t.src_start) as usize, 0);
+            buf.resize(t.src_len() as usize, 0);
             self.decode_tensor(t, &mut buf)?;
             w.write_all(&buf)?;
             pos = t.src_end;
@@ -383,7 +525,7 @@ impl AmafFile {
         ensure!(self.manifest.tensors.len() == src.tensors.len(), "tensor count differs");
         self.manifest.tensors.par_iter().zip(&src.tensors).try_for_each(|(t, s)| {
             ensure!(t.name == s.name && t.src_start == s.start, "tensor order differs at {}", t.name);
-            let mut buf = vec![0u8; (t.src_end - t.src_start) as usize];
+            let mut buf = vec![0u8; t.src_len() as usize];
             self.decode_tensor(t, &mut buf)?;
             if buf != src.data(s) {
                 let i = buf.iter().zip(src.data(s)).position(|(a, b)| a != b).unwrap_or(0);
@@ -393,6 +535,39 @@ impl AmafFile {
         })?;
         Ok(self.manifest.tensors.len())
     }
+}
+
+/// Header, footer and manifest of a mapped file.
+fn parse(m: &[u8]) -> Result<Manifest> {
+    let len = m.len();
+    ensure!(len >= 8 && &m[..4] == MAGIC, "not an .amaf file (bad magic)");
+    let ver = u32::from_le_bytes(m[4..8].try_into().unwrap());
+    if ver > VERSION {
+        bail!("format v{ver} was written by a newer amafloat; this build reads v{MIN_VERSION} to v{VERSION}");
+    }
+    ensure!(ver >= MIN_VERSION, "bad format version {ver} (corrupt header)");
+    let foot = footer_len(ver);
+    ensure!(len >= 64 + foot, "file too short ({len} bytes): truncated?");
+    ensure!(&m[len - 8..] == TAIL, "missing .amaf footer: truncated or incomplete file");
+    let f = &m[len - foot..];
+    let moff = u64::from_le_bytes(f[..8].try_into().unwrap());
+    let mlen = u64::from_le_bytes(f[8..16].try_into().unwrap());
+    ensure!(
+        moff >= 64 && moff.checked_add(mlen).is_some_and(|e| e <= (len - foot) as u64),
+        "manifest range out of bounds (corrupt footer)"
+    );
+    let json = &m[moff as usize..(moff + mlen) as usize];
+    if ver >= 3 {
+        let want = u32::from_le_bytes(f[16..20].try_into().unwrap());
+        ensure!(crc32fast::hash(json) == want, "manifest checksum mismatch (file is corrupt)");
+    }
+    let manifest: Manifest = serde_json::from_slice(json).context("parse manifest")?;
+    ensure!(
+        manifest.format_version == ver,
+        "manifest says format v{}, header says v{ver}",
+        manifest.format_version
+    );
+    Ok(manifest)
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@ use clap::ValueEnum;
 use tokenizers::Tokenizer;
 
 use crate::fast::FastModel;
+use crate::mock::MockModel;
 use crate::fast_q4::{ExpertMem, Q4Fast};
 use crate::{Arch, llama, loader, qwen4, qwen35};
 
@@ -18,6 +19,9 @@ pub enum Engine {
     Fast,
     /// candle reference implementation.
     Candle,
+    /// No model: replies with the last `<<reply>>...<</reply>>` text of the prompt (testing
+    /// servers and clients without a GPU; needs only config.json and tokenizer.json).
+    Mock,
 }
 
 /// Engine options common to the binaries.
@@ -68,6 +72,7 @@ pub enum Runner {
     Fast(Box<FastModel>),
     Q4(Box<Q4Fast>),
     Candle { model: CandleModel, dev: Device, last: Option<Tensor> },
+    Mock(Box<MockModel>),
 }
 
 pub enum CandleModel {
@@ -91,7 +96,13 @@ pub struct Loaded {
 pub fn load(a: &EngineArgs) -> Result<Loaded> {
     let arch = Arch::from_dir(&a.model)?;
     let tok = Tokenizer::from_file(a.model.join("tokenizer.json")).map_err(anyhow::Error::msg)?;
-    let weights = if a.weights.is_empty() { amafloat_core::safetensors::find_files(&a.model)? } else { expand_weights(&a.weights)? };
+    let weights = if a.engine == Engine::Mock {
+        Vec::new()
+    } else if a.weights.is_empty() {
+        amafloat_core::safetensors::find_files(&a.model)?
+    } else {
+        expand_weights(&a.weights)?
+    };
     let prefix = arch.prefix();
     let model_type = match &arch {
         Arch::Qwen35 { .. } => "qwen3_5".to_string(),
@@ -126,6 +137,11 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                 anyhow::bail!("Llama-like models run only in the megakernel (BF16 weights)");
             }
             Runner::Fast(Box::new(m))
+        }
+        Engine::Mock => {
+            let eos = eos_ids(&tok, &a.model).first().copied().context("mock: no end-of-sequence token in the tokenizer")?;
+            println!("mock engine: no weights, replies with <<reply>>...<</reply>> from the prompt");
+            Runner::Mock(Box::new(MockModel::new(tok.clone(), eos, a.ctx.unwrap_or(4096))))
         }
         Engine::Candle => {
             let dev = if a.cpu || matches!(arch, Arch::Qwen4(_)) { Device::Cpu } else { Device::new_cuda(0)? };
@@ -165,6 +181,10 @@ impl Runner {
                 }
                 Ok(())
             }
+            Runner::Mock(m) => {
+                m.reset();
+                Ok(())
+            }
         }
     }
 
@@ -173,6 +193,7 @@ impl Runner {
         match self {
             Runner::Fast(m) => m.feed(ids),
             Runner::Q4(m) => m.feed(ids),
+            Runner::Mock(m) => m.feed(ids),
             Runner::Candle { model, dev, last } => {
                 let x = Tensor::new(ids, dev)?.unsqueeze(0)?;
                 let l = match model {
@@ -208,6 +229,7 @@ impl Runner {
             Runner::Fast(m) => m.logits(),
             Runner::Q4(m) => m.logits(),
             Runner::Candle { last, .. } => Ok(last.as_ref().context("no step yet")?.flatten_all()?.to_vec1::<f32>()?),
+            Runner::Mock(m) => Ok(m.logits()),
         }
     }
 
@@ -216,22 +238,24 @@ impl Runner {
             Runner::Fast(m) => m.synchronize(),
             Runner::Q4(m) => m.synchronize(),
             Runner::Candle { dev, .. } => Ok(dev.synchronize()?),
+            Runner::Mock(_) => Ok(()),
         }
     }
 
     /// Whether `save` / `restore` work.
     pub fn can_snapshot(&self) -> bool {
-        matches!(self, Runner::Fast(m) if m.can_snapshot())
+        matches!(self, Runner::Fast(m) if m.can_snapshot()) || matches!(self, Runner::Mock(_))
     }
 
     /// Whether `rewind` works.
     pub fn can_rewind(&self) -> bool {
-        matches!(self, Runner::Fast(m) if m.can_rewind())
+        matches!(self, Runner::Fast(m) if m.can_rewind()) || matches!(self, Runner::Mock(_))
     }
 
     pub fn rewind(&mut self, p: usize) -> Result<()> {
         match self {
             Runner::Fast(m) => m.rewind(p),
+            Runner::Mock(m) => m.rewind(p),
             _ => anyhow::bail!("rewind not supported"),
         }
     }
@@ -239,6 +263,7 @@ impl Runner {
     pub fn save(&mut self) -> Result<crate::fast::Snapshot> {
         match self {
             Runner::Fast(m) => m.save(),
+            Runner::Mock(m) => Ok(crate::fast::Snapshot::of_tokens(m.tokens().to_vec())),
             _ => anyhow::bail!("snapshots not supported"),
         }
     }
@@ -246,6 +271,7 @@ impl Runner {
     pub fn restore(&mut self, s: &crate::fast::Snapshot) -> Result<()> {
         match self {
             Runner::Fast(m) => m.restore(s),
+            Runner::Mock(m) => m.restore(s.tokens()),
             _ => anyhow::bail!("snapshots not supported"),
         }
     }
@@ -256,6 +282,7 @@ impl Runner {
             Runner::Fast(m) => m.context(),
             Runner::Q4(m) => m.context(),
             Runner::Candle { .. } => usize::MAX,
+            Runner::Mock(m) => m.context(),
         }
     }
 }
