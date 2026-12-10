@@ -317,8 +317,12 @@ def run_engine(model: Path, variant: dict, tokens: int, extra: list[str]) -> dic
         oom = re.search(r"out of memory|OUT_OF_MEMORY|CUDA_ERROR_OUT_OF_MEMORY", out, re.I)
         return {"error": "out of memory (does not fit)" if oom else tail(out, 8)}
     r = {}
-    if m := re.search(r"^load: ([\d.]+)s, VRAM: (\d+) MiB", out, re.M):
-        r["load_s"], r["vram_load_mib"] = float(m.group(1)), int(m.group(2))
+    # On Windows (WDDM) nvidia-smi reports per-process memory as "[N/A]": parse load and VRAM separately,
+    # and fall back to the whole GPU's used memory (total - free) so the BF16 vs --hz delta still works.
+    if m := re.search(r"^load: ([\d.]+)s", out, re.M):
+        r["load_s"] = float(m.group(1))
+    if m := re.search(r"^load: .*VRAM: (\d+) MiB", out, re.M):
+        r["vram_load_mib"] = int(m.group(1))
     if m := re.search(r"GEMV weights in VRAM: ([\d.]+) MiB", out):
         r["gemv_weights_mib"] = float(m.group(1))
     if m := re.search(r"^decode : (\d+) tokens in [\d.]+s \(([\d.]+) tok/s", out, re.M):
@@ -327,6 +331,8 @@ def run_engine(model: Path, variant: dict, tokens: int, extra: list[str]) -> dic
         r["prefill_tok_s"] = float(m.group(2))
     if m := re.search(r"^VRAM   : (\d+) MiB", out, re.M):
         r["vram_mib"] = int(m.group(1))
+    elif m := re.search(r"^VRAM   : .*free (\d+) / (\d+) MiB", out, re.M):
+        r["vram_mib"], r["vram_whole_gpu"] = int(m.group(2)) - int(m.group(1)), True
     if m := re.search(r"max \|diff\| ([\d.]+), mean \|diff\| ([\d.]+), argmax \d+ vs \d+ \((\w+)\)", out):
         r["logits_max_diff"], r["argmax"] = float(m.group(1)), m.group(3).lower()
     if "tok_s" not in r:
@@ -368,6 +374,8 @@ def suite_gpu(model: Path, amaf_dir: Path | None, a, work: Path) -> dict:
                 vals = [r[k] for r in ok if k in r]
                 if vals:
                     d[k] = round(statistics.mean(vals), 2) if k in ("load_s", "prefill_tok_s") else max(vals)
+            if any(r.get("vram_whole_gpu") for r in ok):
+                d["vram_whole_gpu"] = True
             first = runs[v["key"]][0]
             if "logits_max_diff" in first:
                 d["logits_vs_bf16"] = "identical" if first["logits_max_diff"] == 0 else \
@@ -401,6 +409,11 @@ def _cell(value) -> str:
 
 def _first_line(text: str) -> str:
     return _cell(text.splitlines()[0] if text else text)
+
+
+def _vram(v: dict) -> str:
+    """Per-process VRAM, or the whole GPU's used memory (marked) where the driver hides per-process usage (WDDM)."""
+    return f"{v.get('vram_mib', '?')} MiB" + (" (whole GPU)" if v.get("vram_whole_gpu") else "")
 
 
 def _vram_delta(g: dict) -> str | None:
@@ -444,7 +457,7 @@ def markdown(res: dict) -> str:
                     lines.append(f"| {_cell(v['label'])} | {_first_line(v['error'])} | | | | |" + (" |" if res["args"].get("ppl") else ""))
                     continue
                 t = v["tok_s"]
-                lines.append(f"| {_cell(v['label'])} | {t['mean']:.1f} ({t['min']:.1f}–{t['max']:.1f}) | {v.get('vram_mib', '?')} MiB | "
+                lines.append(f"| {_cell(v['label'])} | {t['mean']:.1f} ({t['min']:.1f}–{t['max']:.1f}) | {_vram(v)} | "
                              f"{v.get('gemv_weights_mib', '?')} MiB | {v.get('load_s', '?')} s | {_cell(v.get('logits_vs_bf16', '—'))} |"
                              + (f" {v.get('ppl', '—')} |" if res["args"].get("ppl") else ""))
             if "speedup_pct" in g:
@@ -545,7 +558,7 @@ def doc_section(res: dict, number: int, issue: int | None = None, by: str | None
                     out.append(f"| {label} | **failed**: {_first_line(v['error'])} | | | | |" + (" |" if ppl else ""))
                     continue
                 t = v["tok_s"]
-                out.append(f"| {label} | {t['mean']:.1f} ({t['min']:.1f}–{t['max']:.1f}) | {v.get('vram_mib', '?')} MiB | "
+                out.append(f"| {label} | {t['mean']:.1f} ({t['min']:.1f}–{t['max']:.1f}) | {_vram(v)} | "
                            f"{v.get('gemv_weights_mib', '?')} MiB | {v.get('load_s', '?')} s | {_cell(v.get('logits_vs_bf16', '—'))} |"
                            + (f" {v.get('ppl', '—')} |" if ppl else ""))
             if "speedup_pct" in g:
