@@ -1,21 +1,41 @@
-# Diffusion models (PyTorch / diffusers)
+# 🎨 Diffusion models: diffusers and ComfyUI
 
-`crates/amafloat-torch` is a Python package (`amafloat`, built with maturin) that keeps the BF16
-weights of a PyTorch model Huffman-coded in VRAM. Before a layer runs, its weight is decoded into a
-shared BF16 scratch buffer; the next group of layers is decoded ahead on a side CUDA stream. The
-decoded weights are bit-identical to the originals, so a diffusion pipeline produces **bit-identical
-latents and images** to the BF16 pipeline.
+AmaFloat keeps the weights of an image or video diffusion model **Huffman-coded in VRAM, at about 2/3
+of their BF16 size**, and decodes each group of layers right before it runs. The decode is exact, so the
+generated latents and images are **identical to BF16, bit for bit**. It works with any PyTorch model:
+DiTs, UNets and video models need no per-architecture code.
 
-It works on any module with a BF16 `weight` parameter that its `forward` reads from `self.weight`
-(`nn.Linear`, `nn.Conv1d/2d/3d`, `nn.Embedding`, …), so DiTs, UNets and video models need no
-per-architecture code.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/diffusion-benchmarks-dark.svg">
+  <img src="assets/diffusion-benchmarks-light.svg" alt="RTX 3050 4 GB: denoiser weights in VRAM and peak VRAM while generating, BF16 vs AmaFloat, for SANA 600M in diffusers and Wan2.1 1.3B in ComfyUI" width="900">
+</picture>
 
-## Usage
+**Part 1 · Use it:** [diffusers](#diffusers) · [ComfyUI](#comfyui) · [VRAM budget](#vram-budget)
+
+**Part 2 · Results:** [SANA 600M](#sana-600m) · [Wan2.1 1.3B in ComfyUI](#wan21-13b-in-comfyui) · [Speed vs. VRAM budget](#speed-vs-vram-budget)
+
+**Part 3 · Under the hood:** [How it works](#how-it-works) · [ComfyUI integration](#comfyui-integration) · [Where the time goes](#where-the-time-goes) · [Limitations](#limitations) · [Reproduce](#reproduce)
+
+> [!TIP]
+> **In one line:** `amafloat.compress(pipe.transformer)` in diffusers, or one **AmaFloat Compress
+> Model** node after *Load Diffusion Model* in ComfyUI. Same images, **−280 to −896 MiB of VRAM** on a
+> 4 GB card, and a VRAM budget that buys the BF16 speed back when memory is free.
+
+---
+
+# 🚀 Part 1 · Use it
+
+<a id="diffusers"></a>
+
+## 🧨 diffusers
+
+The package lives in [`crates/amafloat-torch`](../crates/amafloat-torch) and is built with maturin
+(needs `nvcc`, CUDA 12 or 13):
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install maturin torch diffusers transformers accelerate
-cd crates/amafloat-torch && maturin develop --release   # needs nvcc (CUDA 12 or 13)
+cd crates/amafloat-torch && maturin develop --release
 ```
 
 ```python
@@ -26,209 +46,271 @@ pipe = SanaPipeline.from_pretrained("Efficient-Large-Model/Sana_600M_1024px_diff
                                     variant="fp16", torch_dtype=torch.bfloat16)
 amafloat.compress(pipe.transformer)   # encodes on the CPU, compressed weights go to the GPU
 pipe.to("cuda")                       # the rest of the model (norms, biases, VAE, ...)
-image = pipe("a cat").images[0]
-
-amafloat.save(pipe.transformer, "transformer.amaf.safetensors")   # compressed + other tensors
-# later: build the model on the meta device and amafloat.load(model, path)
+image = pipe("a cat").images[0]       # bit-identical to the BF16 pipeline
 ```
 
-`compress(module, min_numel=65536, exclude=(), gps=0, unit_elems=1<<24, block=64, prefetch=True, budget=None)`:
-weights with fewer than `min_numel` values stay BF16. Inference only (`torch.no_grad()`): a decoded
-weight lives in the scratch buffer only until later layers reuse it.
-
-### VRAM budget (hybrid)
+Save once, then load without ever building the BF16 weights:
 
 ```python
-pipe.to("cuda")
-amafloat.set_budget(pipe.transformer)              # free VRAM minus 1 GiB reserve for activations
-amafloat.set_budget(pipe.transformer, 256 << 20)   # or: at most 256 MiB more than fully compressed
-amafloat.set_budget(pipe.transformer, 0)           # back to fully compressed
+amafloat.save(pipe.transformer, "transformer.amaf.safetensors")   # compressed + every other tensor
+# later: build the model on the meta device, then
+amafloat.load(model, "transformer.amaf.safetensors")
 ```
 
-Weights within the budget are decoded once and kept as BF16 (*resident*): they cost no decode time,
-and their compressed copy moves to host RAM (kept for `save` and for streaming them again when the
-budget shrinks). The budget counts the extra VRAM: BF16 size minus the compressed blob. Resident
-weights are chosen by the fewest activation rows per weight row seen on the first forward pass (the
-layers whose decode is hardest to hide, e.g. cross-attention K/V over the caption), so a budget set
-before that pass is applied right after it. `set_budget` can be called again at any time; outputs
-stay bit-identical. With the whole budget the model runs at BF16 speed with BF16 memory; with none it
-saves the most memory.
+| Call | What it does |
+| :--- | :--- |
+| `compress(module, min_numel=65536, exclude=(), offloaded=False, budget=None)` | Compresses the BF16 `weight` of every submodule with at least `min_numel` values (`Linear`, `Conv1d/2d/3d`, `Embedding`, ...). |
+| `set_budget(module, nbytes=None, reserve=1 << 30)` | Keeps layers decoded within a VRAM budget, see [below](#vram-budget). |
+| `save(module, path)` / `load(module, path)` | One `.safetensors` file with the compressed weights and everything else. |
+| `cm.offload()` / `cm.onload()` | Moves the compressed weights to pinned host RAM and back; `offload()` frees all their VRAM. |
+| `cm.set_dtype(torch.float16)` | Decodes straight into FP16, exactly as `weight.to(torch.float16)` would round it, for pipelines that compute in FP16. Also takes a function of the module, for a dtype per layer. |
 
-### Placement and dtype
+`cm` is the `CompressedModel` that `compress` / `load` return (also `module._amafloat`). Inference only:
+run under `torch.no_grad()`.
 
-`cm.offload()` moves the compressed weights to pinned host memory and frees all their VRAM;
-`cm.onload()` brings them back (and applies a changed budget). `cm.set_dtype(torch.float16)` makes
-the kernel write FP16 instead of BF16, rounded to nearest even exactly like `weight.to(torch.float16)`
-(checked on all 65 280 non-NaN BF16 values), for pipelines that compute in FP16; it also takes a
-function of the module, for a dtype per layer. `compress(..., offloaded=True)` and
-`load(..., offloaded=True)` leave the weights in host memory until `onload()`.
+<a id="comfyui"></a>
 
-## ComfyUI
+## 🧩 ComfyUI
 
-[`comfyui/`](../comfyui) holds three nodes: **AmaFloat Compress Model** (after *Load Diffusion
-Model*), **AmaFloat Save Compressed Model** and **AmaFloat Load Compressed Model** (never builds the
-BF16 weights). Install and limits: [comfyui/README.md](../comfyui/README.md).
+Three nodes in [`comfyui/`](../comfyui), category **AmaFloat**:
 
-How it fits into ComfyUI's model management:
+| Node | |
+| :--- | :--- |
+| 🗜️ **AmaFloat Compress Model** | `MODEL` → `MODEL`. Put it right after *Load Diffusion Model* (BF16 checkpoint, `weight_dtype` default). Encodes on the CPU in a few seconds. |
+| 💾 **AmaFloat Save Compressed Model** | Writes `models/diffusion_models/<name>.amaf.safetensors`. |
+| 📂 **AmaFloat Load Compressed Model** | Loads that file: the BF16 weights never exist, neither in RAM nor in VRAM. |
 
-- The compressed layers become plain `torch.nn` modules (a forward that casts weight and bias to the
-  input's dtype and device, like `comfy.ops`), so ComfyUI's dynamic VRAM loader neither stages nor
-  casts their weights; their biases and every other parameter stay under ComfyUI's control.
-- Each layer is decoded straight into the dtype ComfyUI would cast it to (`weight_comfy_model_dtype`):
-  on GPUs where ComfyUI computes in FP16, BF16 checkpoints run in FP16, so most layers are decoded to
-  FP16 and nothing is cast per step.
-- `ON_LOAD` / `ON_DETACH` callbacks of the `ModelPatcher` call `onload()` / `offload()`: unloading the
-  model (for the VAE, the text encoder, another model) frees all of its VRAM.
-- `budget_mb = -1` is resolved after the first sampling step, from the free VRAM minus the working
-  memory measured during that step minus `reserve_mb`.
-- Weight patches (LoRA) on compressed layers are refused with an error.
+```bash
+# the amafloat package, into ComfyUI's Python
+cd AmaFloat/crates/amafloat-torch
+/path/to/ComfyUI/python -m pip install maturin && /path/to/ComfyUI/python -m maturin build --release
+/path/to/ComfyUI/python -m pip install ../../target/wheels/amafloat-*.whl
+# the nodes
+ln -s "$PWD/../../comfyui" /path/to/ComfyUI/custom_nodes/ComfyUI-AmaFloat
+```
 
-### Wan2.1 T2V 1.3B in ComfyUI
+The compressed weights follow ComfyUI's model management: they go to the GPU when ComfyUI loads the
+model and back to host RAM when it unloads it, e.g. to make room for the text encoder or the VAE.
 
-ComfyUI 0.48.0 (dynamic VRAM, the default), RTX 3050 Laptop 4 GB,
-[`wan2.1_t2v_1.3B_bf16.safetensors`](https://hf.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged), 480×320,
-17 frames, 10 steps, CFG 5, euler. Conditioning is random (the 11 GB UMT5-XXL text encoder does not
-fit on the local disk), which does not change the denoiser's cost. ComfyUI computes this model in FP16
-on this GPU.
+<a id="vram-budget"></a>
 
-| | BF16 | AmaFloat | Delta |
-| :--- | :--- | :--- | :--- |
-| Latents | `361fad6c…` | `361fad6c…` | **bit-identical** |
-| Compressed layers | 307 layers, 2704 MiB | 1859 MiB | **68.8 %** |
-| VRAM peak while sampling (nvidia-smi) | 3370 MiB | 2474 MiB | **−896 MiB** |
+## 🎚️ VRAM budget
 
-Bit-identical latents were also checked for *Save → Load Compressed Model*, for `budget_mb = -1`, and
-with `--disable-dynamic-vram --bf16-unet` (BF16 compute: latents `4755b2fb…` in both modes).
+Compression makes a model fit; free VRAM buys the speed back. Layers within the budget are decoded
+once and stay decoded (*resident*), so they cost no decode work at all:
 
-Speed, transformer step (CFG batch 2), 12 consecutive steps from a cooled GPU, same sequence in
-both runs (this laptop GPU loses ~5 % over 12 steps as it heats up, so only sequence-matched runs
-are compared):
+```python
+amafloat.set_budget(pipe.transformer)              # all free VRAM, minus 1 GiB for activations
+amafloat.set_budget(pipe.transformer, 256 << 20)   # at most 256 MiB more than fully compressed
+amafloat.set_budget(pipe.transformer, 0)           # fully compressed again
+```
 
-| | ms per step (mean of 12) | Delta |
-| :--- | :--- | :--- |
-| BF16 (ComfyUI) | 1829.6 | |
-| AmaFloat, fully compressed | 1873.2 | +2.4 % |
-| AmaFloat, `budget_mb = 768` (252 of 307 layers resident) | 1847.6 | +1.0 % |
+In ComfyUI the same knob is the `budget_mb` input of the nodes: `0` = fully compressed, `-1` = what is
+free after the first sampling step, minus `reserve_mb`.
 
-The profiler shows where the 2.4 % goes: the GEMMs on the compute stream take ~3 % longer while the
-side stream decodes (shared memory bandwidth), and the compute stream waits ~30 ms per step for
-decodes; the decode kernels themselves take 31 ms of GPU time per step.
+- 🎯 Layers with the least compute per weight byte go first (measured on the first forward pass, e.g.
+  cross-attention K/V over the prompt): their decode is the hardest to hide.
+- 🔁 The budget can be changed at any time, outputs stay bit-identical.
+- ⚡ With the whole budget the model runs at BF16 speed with BF16 memory. On the 4 GB card, SANA's full
+  pipeline with `set_budget()` makes all 285 layers resident: 7.28 s per image vs 7.24 s for BF16, within
+  run-to-run noise.
 
-With `--disable-dynamic-vram --bf16-unet` the BF16 model does not fit next to its activations in
-4 GB and ComfyUI keeps part of it in host memory: there the compressed model is faster (1.77 s vs
-1.91 s per step, 10-step progress bar) and peaks 508 MiB lower (2474 vs 2982 MiB).
+---
 
-## Format and kernel
+# 📊 Part 2 · Results
 
-- A tensor of `n` BF16 values, zero-padded to rows of 256 (a multiple of 4 rows), is stored as the
-  same layout as the GEMV path (`amafloat-core` `hgemv.rs`): 4 rows per group, code length limit 8,
-  64 row groups per slice. High bytes (sign + exponent + top mantissa bit) are Huffman-coded per
-  tensor, low bytes stay raw.
-- `kernels/flat.cu`: one thread decodes one stream; a warp writes 512 contiguous bytes per row
-  group. Several tensors (a *unit*, up to 16 M values of consecutive layers) are decoded in one
-  launch. On the RTX 3050 the decoder writes BF16 at **~93 GB/s** (plus ~64 GB/s of compressed
-  reads): faster than a plain BF16 `copy_` of the same tensor, i.e. memory-bound.
-- Two scratch slots: unit *i* computes from one slot while unit *i + 1* is decoded into the other on
-  a side stream; the order of units is learned on the first forward pass.
-- Decoded views keep the original strides (cuBLAS / cuDNN pick kernels by stride).
+All on an **RTX 3050 Laptop GPU** (4 GB, sm_86, 40 W), PyTorch 2.14.1 + CUDA 13.0.
 
-## Benchmarks
+<a id="sana-600m"></a>
 
-RTX 3050 Laptop GPU (4 GB, sm_86, 40 W), PyTorch 2.14.1 + CUDA 13.0, diffusers 0.43.0.
-Model: [SANA 600M 1024px](https://hf.co/Efficient-Large-Model/Sana_600M_1024px_diffusers)
-(fp16 checkpoint loaded as BF16 — the BF16 pipeline is the reference), CFG (batch 2), 20 steps,
-seed 42. Prompt embeddings are precomputed (the 2.6B Gemma 2 text encoder does not fit next to the
-denoiser in 4 GB). GPU cooled to ≤ 55 °C before every run, BF16 and AmaFloat runs interleaved.
+## 🖼️ SANA 600M · diffusers
 
-### Quality
+[SANA 600M 1024px](https://hf.co/Efficient-Large-Model/Sana_600M_1024px_diffusers), diffusers 0.43.0,
+1024×1024, 20 steps, CFG, seed 42.
 
-| | BF16 | AmaFloat |
-| :--- | :--- | :--- |
-| Final latents (SHA-256) | `f38b0fb58a80e1a3…` | `f38b0fb58a80e1a3…` |
-| Max abs difference of latents | — | **0.0** |
-| Decoded PNG | — | **byte-identical** |
-
-### Memory
-
-| | BF16 | AmaFloat | Delta |
-| :--- | :--- | :--- | :--- |
-| Transformer weights (285 layers compressed) | 1124 MiB | 772 MiB (+ 63 MiB scratch) | **−289 MiB** |
-| Compression ratio of compressed layers | — | **68.6 %** | |
-| Allocated after load (transformer + VAE) | 1735 MiB | 1453 MiB | −282 MiB |
-| Peak allocated while generating | 1815 MiB | 1535 MiB | −280 MiB |
-| Load time (`from_pretrained` + compress + `.to`) | 0.75 s | 1.41 s | +0.66 s (CPU encode) |
-
-### Speed
-
-Full pipeline, 1024×1024, 20 steps (`scripts/diffusion_bench.py`, median of 2 runs, 2 rounds):
-
-| | BF16 | AmaFloat | Delta |
-| :--- | :--- | :--- | :--- |
+| | BF16 | AmaFloat | |
+| :--- | ---: | ---: | :--- |
+| Final latents | `f38b0fb58a80e1a3…` | `f38b0fb58a80e1a3…` | ✅ **identical** (max abs diff 0.0) |
+| Decoded PNG | | | ✅ **byte-identical** |
+| Transformer weights in VRAM (285 layers) | 1124 MiB | **835 MiB** | 68.6 % compressed + 63 MiB scratch |
+| Allocated after load (transformer + VAE) | 1735 MiB | **1453 MiB** | −282 MiB |
+| Peak while generating | 1815 MiB | **1535 MiB** | −280 MiB |
 | Time per image | 7.19 s | 7.50 s | +4.3 % |
+| Load (`from_pretrained` + compress + `.to`) | 0.75 s | 1.41 s | +0.66 s, CPU encode |
 
-Transformer forward only, ms per step (CFG batch 2, average of 3 interleaved rounds):
+Transformer step alone (CFG batch 2), ms, mean of 3 interleaved rounds:
 
-| Resolution (latent) | BF16 | AmaFloat | Delta |
-| :--- | :--- | :--- | :--- |
-| 512² (16²) | 101.2 | 112.9 | +11.6 % |
-| 1024² (32²) | 348.8 | 356.4 | +2.2 % |
-| 2048² (64²) | 1352.2 | 1361.5 | +0.7 % |
+| Resolution | BF16 | AmaFloat | vs BF16 |
+| :--- | ---: | ---: | ---: |
+| 512² | 101.2 | 112.9 | +11.6 % |
+| 1024² | 348.8 | 356.4 | +2.2 % |
+| 2048² | 1352.2 | 1361.5 | **+0.7 %** |
 
-Decoding the whole transformer once takes 13.2 ms. That cost is per forward pass and does not grow
-with resolution, so its share falls as the compute per step grows (higher resolution, video).
+**Reading the numbers**
 
-### Speed vs. VRAM budget
+- ✅ **Same image.** The decoder rebuilds every weight exactly, so the whole pipeline is the BF16
+  pipeline: same latents, same PNG bytes.
+- 💾 **−280 MiB on a 1.1 GB denoiser.** The compressed layers take 68.6 % of their BF16 size.
+- 📈 **The bigger the image, the cheaper the decode.** Decoding the whole transformer costs about
+  13 ms per step at any resolution, while the compute grows with the number of pixels: +11.6 % at 512²,
+  +0.7 % at 2048². Video models, with thousands of tokens per step, sit at the cheap end.
 
-Transformer forward only, ms per step, BF16 reference without `requires_grad` (same matmul path as
-AmaFloat, so these deltas are a little larger than in the table above); average of 3 interleaved
-rounds. "Weights" = VRAM of the transformer's large layers (compressed + resident + scratch).
+<a id="wan21-13b-in-comfyui"></a>
+
+## 🎬 Wan2.1 1.3B in ComfyUI
+
+ComfyUI 0.48.0 with its default dynamic VRAM,
+[`wan2.1_t2v_1.3B_bf16.safetensors`](https://hf.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged), text to
+video, 480×320, 17 frames, 10 steps, CFG 5, euler.
+
+| | BF16 | AmaFloat | |
+| :--- | ---: | ---: | :--- |
+| Latents | `361fad6c…` | `361fad6c…` | ✅ **identical** |
+| Denoiser weights in VRAM (307 layers) | 2704 MiB | **1922 MiB** | 68.8 % compressed + scratch |
+| **Peak VRAM while sampling** (`nvidia-smi`) | 3370 MiB | **2474 MiB** | **−896 MiB** |
+| Transformer step, ms (mean of 12) | 1829.6 | 1873.2 | +2.4 % |
+| … with `budget_mb = 768` | | 1847.6 | +1.0 % |
+
+Also bit-identical: *Save* → *Load Compressed Model*, `budget_mb = -1`, and the legacy model patcher
+(`--disable-dynamic-vram --bf16-unet`, latents `4755b2fb…` in both).
+
+**Reading the numbers**
+
+- 💾 **Almost 900 MiB freed on a 4 GB card**, a quarter of it: room for a longer clip, a higher
+  resolution, or the VAE next to the model.
+- ⚖️ **+2.4 % per step** when fully compressed, +1.0 % with 768 MiB of budget.
+- 🏎️ **Faster than BF16 when BF16 does not fit.** With the legacy patcher the BF16 model does not fit
+  next to its activations, so ComfyUI keeps part of it in host RAM: there AmaFloat runs at **1.77 s
+  per step vs 1.91 s** and peaks 508 MiB lower (2474 vs 2982 MiB).
+- 🧠 **ComfyUI computes this model in FP16** on GPUs like this one. AmaFloat decodes straight into
+  FP16, rounded exactly as ComfyUI's own cast, so there is no extra cast per step and the result is
+  still bit-identical.
+
+<a id="speed-vs-vram-budget"></a>
+
+## 🎚️ Speed vs. VRAM budget
+
+SANA 600M, transformer step, ms, mean of 3 interleaved rounds. *Weights* = VRAM of the compressed
+layers: compressed + resident + scratch. The BF16 reference has `requires_grad` off here (same matmul
+path as AmaFloat), so the deltas are a little larger than in the table above.
 
 | Budget | Resident layers (512² / 1024²) | Weights | 512² | 1024² |
-| :--- | :--- | :--- | :--- | :--- |
+| :--- | :--- | ---: | ---: | ---: |
 | BF16 | — | 1124 MiB | 102.2 | 359.3 |
-| 0 (fully compressed) | 0 / 285 | 835 MiB | 114.1 (+11.7 %) | 371.9 (+3.5 %) |
+| 0 (fully compressed) | 0 / 0 | **835 MiB** | 114.1 (+11.7 %) | 371.9 (+3.5 %) |
 | 64 MiB | 18 / 66 | 899 MiB | 112.6 (+10.2 %) | 370.6 (+3.1 %) |
 | 128 MiB | 37 / 82 | 963 MiB | 109.9 (+7.5 %) | 369.1 (+2.7 %) |
 | 256 MiB | 163 / 162 | 1088 MiB | 105.2 (+3.0 %) | 364.2 (+1.4 %) |
-| all | 285 | 1124 MiB | 102.2 (+0.0 %) | 361.5 (+0.6 %) |
+| all | 285 / 285 | 1124 MiB | **102.2 (+0.0 %)** | **361.5 (+0.6 %)** |
 
-Full pipeline, 1024², `set_budget` auto on the 4 GB card (everything fits, so all 285 layers become
-resident): 7.28 s vs 7.24 s per image for BF16 (+0.6 %, within run-to-run noise), latents identical.
-The step time falls about linearly with the bytes kept resident: on this memory-bound GPU the
-decode is mostly paid as extra memory traffic, wherever it is scheduled. The budget is a straight
-memory/speed knob — compressed weights make a model fit, the free VRAM buys the speed back.
+The step time falls about linearly with the bytes kept resident: on a memory-bound GPU the decode is
+paid as memory traffic, wherever it is scheduled. Pick the point on the line that fits your card.
 
-### Why it is not free yet
+---
 
-The diffusion denoiser is compute-bound (M = tokens × batch ≫ 1), so compressed weights cannot make
-the GEMMs faster: BF16 reads the weights once per step (~7 ms here), AmaFloat additionally writes the
-decoded BF16 copy and reads the compressed one (~1.7× the weight bytes, ~13 ms). Overlapping the
-decode with compute on a side stream hides only part of it:
+# 🔧 Part 3 · Under the hood
 
-Each row: AmaFloat vs BF16 measured in the same interleaved series (1024², transformer step, ms):
+<a id="how-it-works"></a>
 
-| Variant | BF16 | AmaFloat | Delta |
-| :--- | :--- | :--- | :--- |
-| Decode on the compute stream (`prefetch=False`), 256-thread blocks | 355.3 | 364.5 | +2.6 % |
-| Side-stream prefetch, 256-thread blocks | 355.3 | 363.6 | +2.3 % |
-| Side-stream prefetch, 256-thread blocks | 349.1 | 355.7 | +1.9 % |
-| Side-stream prefetch, 64-thread blocks (default) | 349.1 | 354.8 | +1.6 % |
-| Side-stream decode capped at 1 / 2 / 4 blocks per SM | 346.7 | 375.7 / 364.3 / 358.4 | +8.4 / +5.1 / +3.4 % |
-| Side-stream decode, full grid (default) | 346.7 | 355.5 | +2.5 % |
+## ⚙️ How it works
 
-- 64-thread decode blocks (38 registers) fit beside cuBLAS GEMM blocks on the same SM; 256-thread
-  blocks do not.
+1. **Encode once, on the CPU.** Each large BF16 weight is padded to rows of 256 values and stored in the
+   same layout as AmaFloat's GEMV path: the high byte (sign, exponent, top mantissa bit) is Huffman-coded
+   per tensor, the low byte stays raw. Small weights (< 65536 values) stay BF16.
+2. **Decode per group of layers.** Consecutive layers are grouped into *units* of up to 16 M values. A
+   forward pre-hook decodes a unit into one of two scratch slots in a single kernel launch
+   ([`kernels/flat.cu`](../crates/amafloat-torch/kernels/flat.cu)): one thread per Huffman stream, a warp
+   writes 512 contiguous bytes per row group. It writes BF16 at **~93 GB/s** on the RTX 3050, faster than
+   a plain `copy_` of the same tensor.
+3. **Prefetch on a side stream.** While unit *i* computes from one slot, unit *i + 1* is decoded into the
+   other. The order of units is learned on the first forward pass. 64-thread decode blocks fit next to
+   the cuBLAS GEMM blocks on the same SM.
+4. **Same layout as the original.** Decoded views keep the original strides (cuBLAS and cuDNN choose
+   kernels by stride), so every GEMM and convolution runs exactly as on the BF16 model.
+
+<a id="comfyui-integration"></a>
+
+## 🧩 ComfyUI integration
+
+- 🔌 **Out of ComfyUI's weight loader.** The compressed layers become plain `torch.nn` modules whose
+  forward casts weight and bias to the input's dtype, as `comfy.ops` does. ComfyUI's dynamic VRAM
+  loader then neither stages nor casts their weights; biases and all other parameters stay under its
+  control.
+- 🎯 **Decoded into ComfyUI's dtype.** Each layer is decoded straight into the dtype ComfyUI would cast
+  it to (`weight_comfy_model_dtype`): FP16 for most layers when ComfyUI computes in FP16, BF16 for the
+  rest. The FP16 output of the kernel rounds to nearest even, checked against `weight.to(torch.float16)`
+  on all 65 280 non-NaN BF16 values.
+- 🔄 **Loads and unloads with the model.** `ON_LOAD` / `ON_DETACH` callbacks of the `ModelPatcher`
+  move the compressed weights to the GPU and back. Unloading frees all of their VRAM (2.2 GB → 17 MB
+  on Wan2.1 1.3B).
+- 📏 **Measured auto budget.** `budget_mb = -1` is resolved after the first sampling step: free VRAM,
+  minus the working memory measured during that step, minus `reserve_mb`.
+
+<a id="where-the-time-goes"></a>
+
+## ⏱️ Where the time goes
+
+A denoiser is compute-bound (thousands of tokens per weight), so compressed weights cannot make its
+GEMMs faster. BF16 reads each weight once per step; AmaFloat also reads the compressed copy and writes
+the decoded one, about 1.7× the weight bytes. The side stream hides part of it, not all:
+
+- On Wan2.1 1.3B the decode kernels take 31 ms of a 1.9 s step; the GEMMs run ~3 % longer while they
+  share memory bandwidth with the decoder, and the compute stream waits ~30 ms per step for decodes.
+- On SANA the decode of the whole transformer takes 13.2 ms per step, which is why its share falls with
+  resolution.
+
+What was tried on the 3050:
+
+| Variant | 1024² step vs BF16 |
+| :--- | ---: |
+| Decode on the compute stream, 256-thread blocks | +2.6 % |
+| Side-stream prefetch, 256-thread blocks | +1.9 to +2.3 % |
+| **Side-stream prefetch, 64-thread blocks (default)** | **+1.6 to +2.5 %** |
+| Side-stream decode capped at 1 / 2 / 4 blocks per SM | +8.4 / +5.1 / +3.4 % |
+
 - Capping the background decode at a few blocks per SM makes it finish too late: the compute stream
   waits for it.
 - A higher side-stream priority made no difference.
-- With BF16, diffusers parameters have `requires_grad=True`, so `torch.matmul` folds 3-D inputs with
-  an extra copy (`mm` + `copy_`); AmaFloat's decoded views do not require grad and run `bmm` without
-  the copy (~4 ms per step less). The numbers above include this effect.
+- diffusers parameters have `requires_grad=True`, so with BF16 `torch.matmul` folds 3-D inputs with an
+  extra copy; AmaFloat's decoded views do not require grad and skip it (~4 ms per step on SANA). The
+  diffusers tables above include this effect.
 
-## Not yet covered
+<a id="limitations"></a>
 
-- Larger models (FLUX.1, Wan2.1 14B, SD3.5) on Modal; Wan2.1 1.3B with its real text encoder (the
-  UMT5-XXL encoder does not fit on the local disk).
-- LoRA on compressed layers (would need the patch applied after the decode, per layer).
-- FP16-native checkpoints (SD 1.5 / SDXL in FP16): only BF16 weights are compressed.
-- `torch.compile` / CUDA graphs: the decode schedule runs in Python forward hooks.
+## ⚠️ Limitations
+
+- 🔤 **BF16 weights only.** FP16-native checkpoints (SD 1.5 / SDXL in FP16) are not compressed.
+- 🧩 **ComfyUI's legacy patcher** (`--disable-dynamic-vram`) converts BF16 checkpoints to FP16 at load
+  on GPUs where it computes in FP16: start it with `--bf16-unet` then. The default dynamic VRAM mode
+  needs nothing.
+- 🩹 **No LoRA on compressed layers** yet: the node refuses weight patches with an error. Patches that do
+  not touch weights (sampling, attention, ...) work.
+- 🐍 **No `torch.compile` / CUDA graphs**: the decode schedule runs in Python forward hooks.
+- 🧪 **Inference only** (`torch.no_grad()`).
+
+Next: FLUX.1, Wan2.1 14B and SD3.5 on bigger GPUs, Wan2.1 1.3B with its real text encoder, LoRA on
+compressed layers.
+
+<a id="reproduce"></a>
+
+## 🔁 Reproduce
+
+SANA, full pipeline ([`scripts/diffusion_bench.py`](../scripts/diffusion_bench.py)):
+
+```bash
+python scripts/diffusion_bench.py embed   --model models/sana-600m-1024 --out out/diff  # text encoder once, on the CPU
+python scripts/diffusion_bench.py run     --model models/sana-600m-1024 --out out/diff --mode bf16
+python scripts/diffusion_bench.py run     --model models/sana-600m-1024 --out out/diff --mode amaf  # --budget auto | MiB
+python scripts/diffusion_bench.py compare --out out/diff                                     # latents identical?
+```
+
+Methodology:
+
+- The prompt embeddings are computed once, so only the denoiser and the VAE are on the GPU: SANA's
+  2.6B Gemma 2 text encoder does not fit next to them in 4 GB. In the Wan runs the conditioning is
+  random (the 11 GB UMT5-XXL encoder did not fit on the test machine's disk), which does not change
+  the cost of a denoising step.
+- The GPU is cooled to ≤ 55 °C before every run, BF16 and AmaFloat runs are interleaved. The laptop
+  GPU loses ~5 % over 12 steps as it heats up, so Wan's step times come from 12 consecutive steps from
+  a cooled GPU, in the same sequence for both.
+- SANA's checkpoint is the fp16 variant loaded as BF16: the BF16 pipeline is the reference.

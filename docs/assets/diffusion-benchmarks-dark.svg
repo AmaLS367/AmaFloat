@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="330" viewBox="0 0 1440 330" role="img" aria-labelledby="title desc">
+<title id="title">Diffusion models on an RTX 3050 4 GB · BF16 vs AmaFloat</title><desc id="desc">bit-identical latents · gray: BF16 · teal: AmaFloat, fully compressed. All axes start at zero; exact values are printed beside the bars.</desc>
+<g font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Noto Sans, Helvetica, Arial, sans-serif">
+<text x="30.0" y="40.0" font-size="28" fill="#e6edf3" font-weight="700" text-anchor="start">Diffusion models on an RTX 3050 4 GB · BF16 vs AmaFloat</text>
+<text x="30.0" y="70.0" font-size="19" fill="#9198a1" font-weight="400" text-anchor="start">bit-identical latents · gray: BF16 · teal: AmaFloat, fully compressed</text>
+<text x="30.0" y="122.0" font-size="22" fill="#e6edf3" font-weight="700" text-anchor="start">Denoiser weights in VRAM, MiB · lower is better</text>
+<line x1="280.0" y1="148" x2="280.0" y2="278" stroke="#30363d"/>
+<text x="280.0" y="302.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">0</text>
+<line x1="375.0" y1="148" x2="375.0" y2="278" stroke="#30363d"/>
+<text x="375.0" y="302.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">1 000</text>
+<line x1="470.0" y1="148" x2="470.0" y2="278" stroke="#30363d"/>
+<text x="470.0" y="302.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">2 000</text>
+<line x1="565.0" y1="148" x2="565.0" y2="278" stroke="#30363d"/>
+<text x="565.0" y="302.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">3 000</text>
+<line x1="660.0" y1="148" x2="660.0" y2="278" stroke="#30363d"/>
+<text x="660.0" y="302.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">4 000</text>
+<text x="266.0" y="185.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">SANA 600M · diffusers</text>
+<rect x="280" y="160" width="106.78" height="20" rx="3" fill="#768390"/>
+<text x="394.8" y="176.0" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">1 124</text>
+<rect x="280" y="187" width="79.33" height="20" rx="3" fill="#19b6a2"/>
+<text x="367.3" y="203.0" font-size="18" fill="#e6edf3" font-weight="700" text-anchor="start">835</text>
+<text x="266.0" y="249.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">Wan2.1 1.3B · ComfyUI</text>
+<rect x="280" y="224" width="256.88" height="20" rx="3" fill="#768390"/>
+<text x="544.9" y="240.0" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">2 704</text>
+<rect x="280" y="251" width="182.59" height="20" rx="3" fill="#19b6a2"/>
+<text x="470.6" y="267.0" font-size="18" fill="#e6edf3" font-weight="700" text-anchor="start">1 922</text>
+<text x="750.0" y="122.0" font-size="22" fill="#e6edf3" font-weight="700" text-anchor="start">Peak VRAM while generating, MiB · lower is better</text>
+<line x1="1000.0" y1="148" x2="1000.0" y2="278" stroke="#30363d"/>
+<text x="1000.0" y="302.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">0</text>
+<line x1="1095.0" y1="148" x2="1095.0" y2="278" stroke="#30363d"/>
+<text x="1095.0" y="302.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">1 000</text>
+<line x1="1190.0" y1="148" x2="1190.0" y2="278" stroke="#30363d"/>
+<text x="1190.0" y="302.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">2 000</text>
+<line x1="1285.0" y1="148" x2="1285.0" y2="278" stroke="#30363d"/>
+<text x="1285.0" y="302.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">3 000</text>
+<line x1="1380.0" y1="148" x2="1380.0" y2="278" stroke="#30363d"/>
+<text x="1380.0" y="302.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">4 000</text>
+<text x="986.0" y="185.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">SANA 600M · diffusers</text>
+<rect x="1000" y="160" width="172.42" height="20" rx="3" fill="#768390"/>
+<text x="1180.4" y="176.0" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">1 815</text>
+<rect x="1000" y="187" width="145.82" height="20" rx="3" fill="#19b6a2"/>
+<text x="1153.8" y="203.0" font-size="18" fill="#e6edf3" font-weight="700" text-anchor="start">1 535</text>
+<text x="986.0" y="249.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">Wan2.1 1.3B · ComfyUI</text>
+<rect x="1000" y="224" width="320.15" height="20" rx="3" fill="#768390"/>
+<text x="1328.2" y="240.0" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">3 370</text>
+<rect x="1000" y="251" width="235.03" height="20" rx="3" fill="#19b6a2"/>
+<text x="1243.0" y="267.0" font-size="18" fill="#e6edf3" font-weight="700" text-anchor="start">2 474</text>
+</g></svg>

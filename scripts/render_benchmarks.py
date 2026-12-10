@@ -29,7 +29,8 @@ THEMES = {
 WIDTH = 1440
 # Which doc's tables hold the numbers of each dataset in benchmarks.json.
 DOCS = {"rtx3050": "model-benchmarks.md", "t4": "model-benchmarks.md",
-        "qwen4": "model-benchmarks.md", "eightbit": "varbit-and-8bit.md"}
+        "qwen4": "model-benchmarks.md", "eightbit": "varbit-and-8bit.md",
+        "diffusion": "diffusion.md"}
 OUTPUT = {}  # file name -> SVG text, filled by Chart.save
 
 
@@ -134,6 +135,17 @@ def render(theme):
             [(r["mode"], [(r["tps"], fmt(r["tps"], 2), r["hz"])]) for r in eb],
             160, [0, 40, 80, 120, 160], label_w=180, width=420, step=56)
     c.save("8bit-benchmarks" + sfx)
+
+    df = data["diffusion"]
+    def dpair(a, b):
+        return [(r["model"], [(r[a], fmt(r[a], 0), False), (r[b], fmt(r[b], 0), True)]) for r in df]
+    c = Chart(theme, "Diffusion models on an RTX 3050 4 GB · BF16 vs AmaFloat",
+              "bit-identical latents · gray: BF16 · teal: AmaFloat, fully compressed", 330)
+    c.panel(30, "Denoiser weights in VRAM, MiB · lower is better", dpair("bf16_weights", "amaf_weights"),
+            4000, [0, 1000, 2000, 3000, 4000], label_w=250, width=380)
+    c.panel(750, "Peak VRAM while generating, MiB · lower is better", dpair("bf16_peak", "amaf_peak"),
+            4000, [0, 1000, 2000, 3000, 4000], label_w=250, width=380)
+    c.save("diffusion-benchmarks" + sfx)
 
 
 def missing_from_docs(data):

@@ -1,5 +1,5 @@
 {
-  "_comment": "Chart inputs for scripts/render_benchmarks.py. The same numbers are written out in the tables of docs/model-benchmarks.md and docs/varbit-and-8bit.md; update both together (python3 scripts/render_benchmarks.py --check verifies it).",
+  "_comment": "Chart inputs for scripts/render_benchmarks.py. The same numbers are written out in the tables of docs/model-benchmarks.md, docs/varbit-and-8bit.md and docs/diffusion.md; update both together (python3 scripts/render_benchmarks.py --check verifies it).",
   "rtx3050": [
     {"model": "SmolLM2-360M",   "bf16_vram": 934,  "hz_vram": 774,  "bf16_tps": 193.9, "hz_tps": 193.2},
     {"model": "Qwen2.5-0.5B",   "bf16_vram": 1062, "hz_vram": 806,  "bf16_tps": 152.9, "hz_tps": 163.2},
@@ -26,5 +26,9 @@
     {"mode": "FP8 E4M3 --hz",  "hz": true,  "gemv": 627.0,  "tps": 82.55},
     {"mode": "INT8",           "hz": false, "gemv": 719.6,  "tps": 147.49},
     {"mode": "INT8 --hz",      "hz": true,  "gemv": 681.6,  "tps": 78.91}
+  ],
+  "diffusion": [
+    {"model": "SANA 600M · diffusers",  "bf16_weights": 1124, "amaf_weights": 835,  "bf16_peak": 1815, "amaf_peak": 1535},
+    {"model": "Wan2.1 1.3B · ComfyUI",  "bf16_weights": 2704, "amaf_weights": 1922, "bf16_peak": 3370, "amaf_peak": 2474}
   ]
 }
