@@ -32,9 +32,27 @@ amafloat.save(pipe.transformer, "transformer.amaf.safetensors")   # compressed +
 # later: build the model on the meta device and amafloat.load(model, path)
 ```
 
-`compress(module, min_numel=65536, exclude=(), gps=0, unit_elems=1<<24, block=64, prefetch=True)`:
+`compress(module, min_numel=65536, exclude=(), gps=0, unit_elems=1<<24, block=64, prefetch=True, budget=None)`:
 weights with fewer than `min_numel` values stay BF16. Inference only (`torch.no_grad()`): a decoded
 weight lives in the scratch buffer only until later layers reuse it.
+
+### VRAM budget (hybrid)
+
+```python
+pipe.to("cuda")
+amafloat.set_budget(pipe.transformer)              # free VRAM minus 1 GiB reserve for activations
+amafloat.set_budget(pipe.transformer, 256 << 20)   # or: at most 256 MiB more than fully compressed
+amafloat.set_budget(pipe.transformer, 0)           # back to fully compressed
+```
+
+Weights within the budget are decoded once and kept as BF16 (*resident*): they cost no decode time,
+and their compressed copy moves to host RAM (kept for `save` and for streaming them again when the
+budget shrinks). The budget counts the extra VRAM: BF16 size minus the compressed blob. Resident
+weights are chosen by the fewest activation rows per weight row seen on the first forward pass (the
+layers whose decode is hardest to hide, e.g. cross-attention K/V over the caption), so a budget set
+before that pass is applied right after it. `set_budget` can be called again at any time; outputs
+stay bit-identical. With the whole budget the model runs at BF16 speed with BF16 memory; with none it
+saves the most memory.
 
 ## Format and kernel
 
@@ -94,6 +112,27 @@ Transformer forward only, ms per step (CFG batch 2, average of 3 interleaved rou
 
 Decoding the whole transformer once takes 13.2 ms. That cost is per forward pass and does not grow
 with resolution, so its share falls as the compute per step grows (higher resolution, video).
+
+### Speed vs. VRAM budget
+
+Transformer forward only, ms per step, BF16 reference without `requires_grad` (same matmul path as
+AmaFloat, so these deltas are a little larger than in the table above); average of 3 interleaved
+rounds. "Weights" = VRAM of the transformer's large layers (compressed + resident + scratch).
+
+| Budget | Resident layers (512² / 1024²) | Weights | 512² | 1024² |
+| :--- | :--- | :--- | :--- | :--- |
+| BF16 | — | 1124 MiB | 102.2 | 359.3 |
+| 0 (fully compressed) | 0 / 285 | 835 MiB | 114.1 (+11.7 %) | 371.9 (+3.5 %) |
+| 64 MiB | 18 / 66 | 899 MiB | 112.6 (+10.2 %) | 370.6 (+3.1 %) |
+| 128 MiB | 37 / 82 | 963 MiB | 109.9 (+7.5 %) | 369.1 (+2.7 %) |
+| 256 MiB | 163 / 162 | 1088 MiB | 105.2 (+3.0 %) | 364.2 (+1.4 %) |
+| all | 285 | 1124 MiB | 102.2 (+0.0 %) | 361.5 (+0.6 %) |
+
+Full pipeline, 1024², `set_budget` auto on the 4 GB card (everything fits, so all 285 layers become
+resident): 7.28 s vs 7.24 s per image for BF16 (+0.6 %, within run-to-run noise), latents identical.
+The step time falls about linearly with the bytes kept resident: on this memory-bound GPU the
+decode is mostly paid as extra memory traffic, wherever it is scheduled. The budget is a straight
+memory/speed knob — compressed weights make a model fit, the free VRAM buys the speed back.
 
 ### Why it is not free yet
 

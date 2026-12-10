@@ -77,3 +77,33 @@ def test_shuffled_order():
             for i in order:
                 a, b = lin[i](a), lin2[i](b)
             assert torch.equal(a, b)
+
+
+def test_budget():
+    """Resident (decoded once) weights within a VRAM budget, changed at run time."""
+    ref = model(2).cuda()
+    x = torch.randn(2, 4, 16, 16, device="cuda", dtype=torch.bfloat16)
+    want = run(ref, x)
+    m = copy.deepcopy(ref).cpu()
+    cm = amafloat.compress(m, min_numel=1024, unit_elems=1 << 17, budget=150_000)
+    m.cuda()
+    assert cm.stats()["resident_layers"] == 0  # deferred until the first pass has run
+    for step, budget in enumerate([None, 0, 10**9, 150_000, 0]):
+        if budget is not None:
+            cm.set_budget(budget)
+        got = run(m, x)
+        for a, b in zip(want, got):
+            assert torch.equal(a, b), budget
+        st = cm.stats()
+        if budget == 0:
+            assert cm.resident_bytes() <= 0  # only weights that compress to more than BF16
+        elif budget == 10**9:
+            assert st["resident_layers"] == 8 and st["units"] == 0 and st["scratch_bytes"] == 0
+        else:
+            assert 0 < st["resident_layers"] < 8 and cm.resident_bytes() <= 150_000
+    # remove() turns resident weights back into parameters too.
+    cm.set_budget(10**9)
+    assert amafloat.stats(m)["units"] == 0
+    m._amafloat.remove()
+    for (k, a), (k2, b) in zip(sorted(ref.state_dict().items()), sorted(m.state_dict().items())):
+        assert k == k2 and torch.equal(a, b), k

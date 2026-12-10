@@ -60,6 +60,8 @@ def run(a):
         cm = amafloat.compress(pipe.transformer, unit_elems=a.unit_elems)
         stats = cm.stats()
     pipe.to("cuda")
+    if a.mode == "amaf" and a.budget:
+        amafloat.set_budget(pipe.transformer, None if a.budget == "auto" else int(float(a.budget) * 2**20))
     load_t = time.time() - load_t
     if hasattr(pipe.vae, "enable_tiling"):
         pipe.vae.enable_tiling()
@@ -82,6 +84,8 @@ def run(a):
         torch.cuda.synchronize()
         if i:
             times.append(s.elapsed_time(e))
+        elif a.mode == "amaf":
+            stats = pipe.transformer._amafloat.stats()  # resident weights are chosen after pass 1
     peak = torch.cuda.max_memory_allocated()
     torch.save(lat.cpu(), out / f"latents_{a.mode}.pt")
     with torch.no_grad():
@@ -119,6 +123,7 @@ if __name__ == "__main__":
     p.add_argument("--size", type=int, default=1024)
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--budget", help="extra VRAM (MiB) for BF16-resident weights, or 'auto'")
     p.add_argument("--unit-elems", type=int, default=1 << 24)
     a = p.parse_args()
     {"embed": embed, "run": run, "compare": compare}[a.cmd](a)

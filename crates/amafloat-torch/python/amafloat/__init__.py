@@ -8,11 +8,12 @@ weights are bit-identical to the originals, so outputs are identical to the BF16
     pipe = SanaPipeline.from_pretrained(repo, torch_dtype=torch.bfloat16)
     amafloat.compress(pipe.transformer)        # encodes on the CPU, blobs go to the GPU
     pipe.to("cuda")
+    amafloat.set_budget(pipe.transformer)      # optional: spend free VRAM on BF16 copies
     amafloat.save(pipe.transformer, "transformer.amaf.safetensors")   # optional
 
 Inference only: decoded weights are overwritten as soon as later layers need the buffer.
 """
 
-from ._model import CompressedModel, compress, load, save, stats
+from ._model import CompressedModel, compress, load, save, set_budget, stats
 
-__all__ = ["CompressedModel", "compress", "load", "save", "stats"]
+__all__ = ["CompressedModel", "compress", "load", "save", "set_budget", "stats"]

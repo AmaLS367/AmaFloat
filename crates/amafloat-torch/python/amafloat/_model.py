@@ -1,4 +1,5 @@
 import json
+import os
 import struct
 
 import torch
@@ -14,7 +15,7 @@ BLOB_PREFIX = "amaf::"
 
 
 class _Entry:
-    __slots__ = ("name", "module", "shape", "stride", "n", "rows", "slices", "offsets", "blob", "unit", "idx", "pos")
+    __slots__ = ("name", "module", "shape", "stride", "n", "rows", "slices", "offsets", "blob", "unit", "idx", "pos", "dense")
 
     def padded(self):
         return self.rows * _C.K
@@ -68,19 +69,43 @@ def _encode(e, w, gps, device):
 
 
 class CompressedModel:
-    """Compressed weights of a module tree and the decode schedule (attached as `root._amafloat`)."""
+    """Compressed weights of a module tree and the decode schedule (attached as `root._amafloat`).
 
-    def __init__(self, root, entries, device, slots=2, prefetch=True, unit_elems=UNIT_ELEMS, block=64, side_grid=None):
+    Streamed weights are decoded before every use into two scratch slots. With a VRAM budget
+    (`set_budget`), some weights are instead decoded once and kept as BF16 (*resident*): they
+    cost no decode time. Weights with the least compute per weight byte (measured on the
+    first forward pass) become resident first, since their decode is the hardest to hide."""
+
+    def __init__(self, root, entries, device, slots=2, prefetch=True, unit_elems=UNIT_ELEMS, block=64, side_grid=None, budget=None):
         assert slots >= 2
-        self.block = block
-        # Background decode: a few blocks per SM, beside the compute stream's kernels.
+        self.block, self.nslots, self.unit_elems = block, slots, unit_elems
         sms = torch.cuda.get_device_properties(device).multi_processor_count
-        self.side_grid = sms * int(__import__("os").environ.get("AMAF_SIDE_PER_SM", "0")) if side_grid is None else side_grid
+        self.side_grid = sms * int(os.environ.get("AMAF_SIDE_PER_SM", "0")) if side_grid is None else side_grid
         self.root, self.entries, self.device, self.prefetch = root, entries, torch.device(device), prefetch
+        self.side = torch.cuda.Stream(self.device, priority=int(os.environ.get("AMAF_SIDE_PRIO", "0")))
+        for e in entries:
+            e.dense = None
+            e.module._parameters.pop("weight", None)
+        # Activation rows per weight row (≈ FLOPs per weight byte), recorded on the first pass.
+        self.rows_seen, self.profiling, self.pending = {}, True, None
+        self.hooks = []
+        self.root_hook = root.register_forward_hook(self._after_forward)
+        self._build()
+        if budget is not None:
+            self.set_budget(budget)
+
+    # --- layout ---------------------------------------------------------------------------
+
+    def _build(self):
+        """(Re)build units, scratch slots, descriptors and hooks for the streamed entries."""
+        for h in self.hooks:
+            h.remove()
+        self.hooks = []
+        streamed = [e for e in self.entries if e.dense is None]
         # Units: consecutive entries (registration order ~ execution order) up to unit_elems.
         self.units, cur, size = [], [], 0
-        for e in entries:
-            if cur and size + e.padded() > unit_elems:
+        for e in streamed:
+            if cur and size + e.padded() > self.unit_elems:
                 self.units.append(cur)
                 cur, size = [], 0
             e.unit, e.idx, e.pos = len(self.units), len(cur), size
@@ -88,7 +113,9 @@ class CompressedModel:
             size += e.padded()
         if cur:
             self.units.append(cur)
-        self.slot_elems = max(sum(e.padded() for e in u) for u in self.units)
+        self.scratch, self.table = [], None  # free the old slots before allocating new ones
+        slots = self.nslots if self.units else 0
+        self.slot_elems = max((sum(e.padded() for e in u) for u in self.units), default=0)
         self.scratch = [torch.empty(self.slot_elems, dtype=torch.bfloat16, device=self.device) for _ in range(slots)]
         # Descriptors for every (unit, slot), and the weight views.
         table, self.launch_args, self.views = bytearray(), [], []
@@ -99,16 +126,16 @@ class CompressedModel:
                 out = self.scratch[s].data_ptr()
                 for e in u:
                     table += _C.desc(e.blob.data_ptr(), tuple(e.offsets), out + 2 * e.pos, e.slices, e.rows // _C.HR, block0)
-                    block0 += (e.slices * 32 * _C.HR + block - 1) // block
+                    block0 += self._blocks(e)
                 args.append((start, len(u), block0))
                 views.append([self.scratch[s].as_strided(e.shape, e.stride, e.pos) for e in u])
             self.launch_args.append(args)
             self.views.append(views)
-        self.table = torch.frombuffer(table, dtype=torch.uint8).to(self.device)
-        base = self.table.data_ptr()
-        self.launch_args = [[(base + o, nd, b) for (o, nd, b) in a] for a in self.launch_args]
+        if table:
+            self.table = torch.frombuffer(table, dtype=torch.uint8).to(self.device)
+            base = self.table.data_ptr()
+            self.launch_args = [[(base + o, nd, b) for (o, nd, b) in a] for a in self.launch_args]
         # Schedule state.
-        self.side = torch.cuda.Stream(self.device, priority=int(__import__("os").environ.get("AMAF_SIDE_PRIO", "0")))
         self.resident = [None] * slots  # unit held by each slot
         self.ready = [torch.cuda.Event() for _ in range(slots)]  # decode done (side stream)
         self.waited = [True] * slots
@@ -117,13 +144,69 @@ class CompressedModel:
         for ev in self.free + self.ready:
             ev.record(cur_stream)
         self.active, self.active_slot, self.next_of = None, None, {}
-        self.hooks = []
-        for e in entries:
-            m = e.module
-            m._parameters.pop("weight", None)
-            m.__dict__["weight"] = self.views[e.unit][0][e.idx]
-            self.hooks.append(m.register_forward_pre_hook(self._pre_hook(e.unit)))
+        for e in self.entries:
+            if e.dense is not None:
+                e.module.__dict__["weight"] = e.dense.as_strided(e.shape, e.stride, 0)
+            else:
+                e.module.__dict__["weight"] = self.views[e.unit][0][e.idx]
+                self.hooks.append(e.module.register_forward_pre_hook(self._pre_hook(e)))
         torch.cuda.synchronize(self.device)
+
+    def _blocks(self, e):
+        return (e.slices * 32 * _C.HR + self.block - 1) // self.block
+
+    def _decode_one(self, e, out, stream):
+        """Decode entry `e` into the BF16 buffer `out` (its blob must be on the GPU)."""
+        d = torch.frombuffer(bytearray(_C.desc(e.blob.data_ptr(), tuple(e.offsets), out.data_ptr(), e.slices, e.rows // _C.HR, 0)), dtype=torch.uint8).to(self.device)
+        _C.launch(d.data_ptr(), 1, self._blocks(e), self.block, 0, stream.cuda_stream)
+        stream.synchronize()  # keeps `d` alive until the kernel has run
+
+    @staticmethod
+    def _cost(e):
+        """Extra VRAM of keeping `e` resident: its BF16 copy minus the compressed blob."""
+        return 2 * e.padded() - e.blob.numel()
+
+    # --- budget ---------------------------------------------------------------------------
+
+    def resident_bytes(self):
+        return sum(self._cost(e) for e in self.entries if e.dense is not None)
+
+    def set_budget(self, nbytes):
+        """Keep weights decoded as BF16 within `nbytes` of extra VRAM (0 = stream everything).
+        Before the first forward pass the choice is deferred until that pass has run."""
+        if self.profiling:
+            self.pending = int(nbytes)
+            return
+        self.pending = None
+        order = sorted(self.entries, key=lambda e: (self.rows_seen.get(id(e), float("inf")), -e.n))
+        keep, used = set(), 0
+        for e in order:
+            c = self._cost(e)
+            if used + c <= nbytes:
+                keep.add(id(e))
+                used += c
+        if keep == {id(e) for e in self.entries if e.dense is not None}:
+            return
+        cs = torch.cuda.current_stream(self.device)
+        cs.wait_stream(self.side)
+        torch.cuda.synchronize(self.device)
+        self.scratch, self.views, self.table = [], [], None
+        for e in self.entries:  # release first, then allocate
+            if e.dense is not None and id(e) not in keep:
+                e.dense = None
+                e.blob = e.blob.to(self.device)
+        for e in self.entries:
+            if e.dense is None and id(e) in keep:
+                e.dense = torch.empty(e.padded(), dtype=torch.bfloat16, device=self.device)
+                self._decode_one(e, e.dense, cs)
+                e.blob = e.blob.to("cpu")  # kept for save() and for streaming it again
+        self._build()
+
+    def _after_forward(self, _m, _args, _out):
+        if self.profiling:
+            self.profiling = False
+            if self.pending is not None:
+                self.set_budget(self.pending)
 
     # --- schedule -------------------------------------------------------------------------
 
@@ -172,10 +255,21 @@ class CompressedModel:
         self.ready[s2].record(self.side)
         self.resident[s2], self.waited[s2] = j, False
 
-    def _pre_hook(self, u):
-        activate = self._activate
+    def _pre_hook(self, e):
+        activate, u, key, rows = self._activate, e.unit, id(e), self.rows_seen
+        conv = isinstance(e.module, nn.modules.conv._ConvNd)
+        emb = isinstance(e.module, nn.Embedding)
 
-        def hook(_m, _args):
+        def hook(_m, args):
+            if self.profiling and args and isinstance(args[0], torch.Tensor):
+                x = args[0]
+                if emb:
+                    r = x.numel()
+                elif conv:
+                    r = x.numel() // max(1, x.shape[1] if x.dim() > 1 else 1)
+                else:
+                    r = x.numel() // max(1, x.shape[-1] if x.dim() else 1)
+                rows[key] = max(rows.get(key, 0), r)
             activate(u)
 
         return hook
@@ -185,6 +279,7 @@ class CompressedModel:
     def stats(self):
         orig = sum(e.n * 2 for e in self.entries)
         comp = sum(e.blob.numel() for e in self.entries)
+        res = [e for e in self.entries if e.dense is not None]
         return {
             "layers": len(self.entries),
             "units": len(self.units),
@@ -192,19 +287,27 @@ class CompressedModel:
             "compressed_bytes": comp,
             "ratio": comp / orig if orig else 1.0,
             "scratch_bytes": sum(t.numel() * 2 for t in self.scratch),
+            "resident_layers": len(res),
+            "resident_bytes": sum(2 * e.padded() for e in res),
+            "vram_bytes": sum(e.blob.numel() for e in self.entries if e.dense is None)
+            + sum(2 * e.padded() for e in res) + sum(t.numel() * 2 for t in self.scratch),
         }
 
     def remove(self):
         """Decode every weight back into a regular BF16 parameter and drop the hooks."""
         for h in self.hooks:
             h.remove()
+        self.root_hook.remove()
         cs = torch.cuda.current_stream(self.device)
         cs.wait_stream(self.side)
-        for u in range(len(self.units)):
-            self._launch(u, 0, cs)
-            for e, v in zip(self.units[u], self.views[u][0]):
-                e.module.__dict__.pop("weight", None)
-                e.module.weight = nn.Parameter(v.clone(), requires_grad=False)
+        for e in self.entries:
+            if e.dense is not None:
+                w = e.dense.as_strided(e.shape, e.stride, 0).clone()
+            else:
+                self._launch(e.unit, 0, cs)
+                w = self.views[e.unit][0][e.idx].clone()
+            e.module.__dict__.pop("weight", None)
+            e.module.weight = nn.Parameter(w, requires_grad=False)
         del self.root._amafloat
 
 
@@ -232,6 +335,20 @@ def compress(module, device="cuda", min_numel=1 << 16, exclude=(), gps=0, **kw):
     if not entries:
         raise ValueError("no BF16 weights to compress")
     return _attach(module, entries, device, **kw)
+
+
+def set_budget(module, nbytes=None, reserve=1 << 30):
+    """Let `module` keep weights decoded as BF16 (no decode cost) within `nbytes` of extra
+    VRAM. `nbytes=None`: use what is free on the device now (plus what resident weights
+    already hold) minus `reserve` for activations. Call it after moving the rest of the
+    pipeline to the GPU. Returns the extra bytes in use."""
+    cm = module._amafloat
+    if nbytes is None:
+        free, _ = torch.cuda.mem_get_info(cm.device)
+        cached = torch.cuda.memory_reserved(cm.device) - torch.cuda.memory_allocated(cm.device)
+        nbytes = max(0, free + cached + cm.resident_bytes() - reserve)
+    cm.set_budget(nbytes)
+    return cm.resident_bytes()
 
 
 def stats(module):
