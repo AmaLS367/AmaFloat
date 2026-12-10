@@ -219,6 +219,37 @@ impl Runner {
         }
     }
 
+    /// Whether `save` / `restore` work.
+    pub fn can_snapshot(&self) -> bool {
+        matches!(self, Runner::Fast(m) if m.can_snapshot())
+    }
+
+    /// Whether `rewind` works.
+    pub fn can_rewind(&self) -> bool {
+        matches!(self, Runner::Fast(m) if m.can_rewind())
+    }
+
+    pub fn rewind(&mut self, p: usize) -> Result<()> {
+        match self {
+            Runner::Fast(m) => m.rewind(p),
+            _ => anyhow::bail!("rewind not supported"),
+        }
+    }
+
+    pub fn save(&mut self) -> Result<crate::fast::Snapshot> {
+        match self {
+            Runner::Fast(m) => m.save(),
+            _ => anyhow::bail!("snapshots not supported"),
+        }
+    }
+
+    pub fn restore(&mut self, s: &crate::fast::Snapshot) -> Result<()> {
+        match self {
+            Runner::Fast(m) => m.restore(s),
+            _ => anyhow::bail!("snapshots not supported"),
+        }
+    }
+
     /// Maximum number of positions (the KV cache length; unbounded for candle).
     pub fn context(&self) -> usize {
         match self {

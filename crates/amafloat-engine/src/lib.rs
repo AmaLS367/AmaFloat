@@ -6,6 +6,7 @@ pub mod fast;
 #[cfg(feature = "cuda")]
 pub mod fast_q4;
 pub mod chat;
+pub mod grammar;
 pub mod llama;
 pub mod loader;
 pub mod qwen35;

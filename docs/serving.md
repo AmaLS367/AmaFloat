@@ -1,8 +1,9 @@
-# 🛰️ Serving AmaFloat models over an OpenAI-compatible API
+# 🛰️ Serving AmaFloat models over OpenAI, Ollama and Anthropic APIs
 
-`amafloat-serve` runs a model on the AmaFloat megakernel and exposes it as an
-OpenAI-compatible HTTP server. Any client that can talk to the OpenAI API can use
-it: Unsloth Studio, Open WebUI, the `openai` Python package, `curl`, and others.
+`amafloat-serve` runs a model on the AmaFloat megakernel and serves it over HTTP with
+three APIs at once: OpenAI (`/v1/chat/completions`), Ollama (`/api/chat`) and Anthropic
+(`/v1/messages`). Any client that talks one of them can use it: Unsloth Studio, Open WebUI,
+the `openai`, `ollama` and `anthropic` Python packages, `curl`, and others.
 
 > [!NOTE]
 > The weights stay losslessly compressed in VRAM (`--hz`). The outputs are the same as
@@ -46,7 +47,7 @@ This builds three binaries in `target/release/`:
 | :--- | :--- |
 | `amafloat` | Compress `.safetensors` to `.amaf` and verify the result |
 | `amafloat-run` | Run one prompt from the command line (speed, VRAM, perplexity) |
-| `amafloat-serve` | The OpenAI-compatible server |
+| `amafloat-serve` | The server (OpenAI, Ollama and Anthropic APIs) |
 
 If the CUDA toolkit is not in `/opt/cuda`, edit [`.cargo/config.toml`](../.cargo/config.toml).
 
@@ -138,9 +139,11 @@ prefill and decode speed.
 | `--host <addr>` | `127.0.0.1` | Address to listen on; `0.0.0.0` for every interface |
 | `--port <n>` | `8080` | Port |
 | `--alias <name>` | directory name | Model id reported by `/v1/models` |
-| `--api-key <key>` | none | Require `Authorization: Bearer <key>` |
+| `--api-key <key>` | none | Require `Authorization: Bearer <key>` (or `x-api-key: <key>`) |
 | `--chat-template-kwargs <json>` | `{}` | Default chat template variables, e.g. `'{"enable_thinking": true}'` |
 | `--reasoning-format <fmt>` | `deepseek` | `deepseek`: thinking goes to `reasoning_content`; `none`: it stays in `content` |
+| `--cache-slots <n>` | 8 | Earlier conversations kept in host RAM ([Conversation cache](#conversation-cache)); 0 turns it off |
+| `--cache-ram <MiB>` | 4096 | Host RAM for those conversations |
 | `--expert-vram <MiB>` | free VRAM | Qwen4 only: VRAM for the routed experts; the rest stay in host RAM |
 | `--expert-cache` | off | Qwen4 only: every expert in host RAM, the expert VRAM caches the most used ones (×2.6 decode at a 24 GB budget, more host RAM) |
 | `--reserve <MiB>` | 1024 | Qwen4 only: VRAM to leave free when placing the experts |
@@ -411,12 +414,29 @@ options:
 | `POST` | `/v1/chat/completions` | Chat; `stream` for SSE |
 | `POST` | `/v1/completions` | Raw text completion; `stream` for SSE |
 | `POST` | `/apply-template` | Returns `{"prompt": ...}`: the chat prompt the model would see |
+| `POST` | `/tokenize` | `{"content": ..., "with_pieces": bool}` → `{"tokens": [...]}` |
+| `POST` | `/detokenize` | `{"tokens": [...]}` → `{"content": ...}` |
+| `GET` | `/metrics` | Prometheus counters: requests, tokens, time, queue, cache |
+| `POST` | `/v1/messages` | Anthropic Messages API ([below](#anthropic-api)) |
+| `POST` | `/v1/messages/count_tokens` | Anthropic: prompt length |
+| `GET` / `POST` | `/api/tags`, `/api/ps`, `/api/show`, `/api/version`, `/api/chat`, `/api/generate` | Ollama API ([below](#ollama-api)) |
 
-**Supported request fields:** `messages`, `prompt`, `max_tokens` /
+**Supported request fields (OpenAI):** `messages`, `prompt`, `max_tokens` /
 `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`,
 `repetition_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, `stop` (a string
 or a list), `stream`, `stream_options.include_usage`, `chat_template_kwargs`, `tools`,
-`tool_choice` (only `"none"` changes anything). Other fields are ignored.
+`tool_choice`, `response_format`, `n` (up to 16), `logprobs`, `top_logprobs` (up to 20),
+`logit_bias`, and two non-OpenAI fields: `json_schema` (a schema, as in llama.cpp) and
+`grammar` (a [Lark grammar](https://github.com/guidance-ai/llguidance/blob/main/docs/syntax.md)
+in llguidance's dialect). Other fields are ignored.
+
+- **`n`:** the choices are generated one after another, with seeds `seed`, `seed + 1`, ...
+  The prompt is processed once.
+- **`logprobs`:** log probabilities of the model's own distribution (before sampling
+  settings, `logit_bias` and constraints). `/v1/completions` takes `logprobs: <k>` as in
+  the legacy API.
+- **`logit_bias`:** `{"<token id>": bias}`, added to the logits; `-100` bans a token.
+  `/tokenize` gives the ids.
 
 - **Sampling defaults** come from the model's `generation_config.json`. `temperature: 0`
   is greedy decoding.
@@ -437,8 +457,8 @@ or a list), `stream`, `stream_options.include_usage`, `chat_template_kwargs`, `t
   system messages become user messages, and consecutive messages of the same role are
   joined. If no user message is left, the system message becomes the user message. Only
   if that also fails does the request get the template's error (400).
-- **`finish_reason`** is `stop` (end of sequence or a stop string) or `length`
-  (`max_tokens` or the context is full).
+- **`finish_reason`** is `stop` (end of sequence, a stop string, or the end of a
+  grammar), `length` (`max_tokens` or the context is full) or `tool_calls`.
 - **Errors** use the OpenAI format:
   `{"error": {"message": ..., "type": "invalid_request_error", "code": 400}}`.
 
@@ -459,9 +479,12 @@ OpenAI API.
 
 - **Streaming:** the text before a call streams as usual. The call itself arrives in one
   chunk once the model has finished it, with the whole `arguments` string.
-- **The model decides.** Nothing forces the output to match the tool schema:
-  `tool_choice: "required"` or a named function is not enforced, and a malformed call is
-  returned as plain `content`. `tool_choice: "none"` leaves the tools out of the prompt.
+- **`tool_choice`:** `"auto"` (the default) lets the model decide; a malformed call is
+  then returned as plain `content`. `"required"` or `{"type": "function", "function":
+  {"name": ...}}` makes the answer a call, with a grammar: in the JSON format the arguments
+  follow the tool's schema; in the other two formats the grammar fixes the function name
+  and the call's structure, not the argument types. `"none"` leaves the tools out of the
+  prompt.
 - Other models (SmolLM2, LFM3 without a chat template, ...) get the tools in the
   prompt only if their template supports them, and their calls come back as text.
 
@@ -469,25 +492,95 @@ OpenAI API.
 > Tested with Qwen3-0.6B, Qwen3.5-0.8B and Gemma 4 E2B: a call, the tool result, then the
 > final answer, streaming and not.
 
+<a id="structured-output"></a>
+
+### 🧩 Structured output
+
+`response_format` makes the answer valid JSON:
+
+```json
+{"response_format": {"type": "json_object"}}
+{"response_format": {"type": "json_schema", "json_schema": {"name": "person", "schema": {
+  "type": "object", "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
+  "required": ["name", "age"]}}}}
+```
+
+The server masks every token the schema does not allow
+([llguidance](https://github.com/guidance-ai/llguidance)). A thinking model thinks first;
+the constraint starts after `</think>`. The same works with `/v1/completions`, with
+Ollama's `format` and with the `grammar` field.
+
+> [!TIP]
+> Tell the model the fields in the prompt too. The mask only removes tokens: a model that
+> wants to add a field the schema forbids keeps choosing among what is left (for example,
+> more digits of a number).
+
+<a id="ollama-api"></a>
+
+### 🦙 Ollama API
+
+Clients that only speak Ollama connect to `http://127.0.0.1:8080` (no `/v1`).
+`/api/chat` and `/api/generate` stream NDJSON by default, as Ollama does; `"stream": false`
+returns one object. Supported: `messages` (with `tool_calls`, `tool_name`, `thinking`),
+`tools`, `format` (`"json"` or a schema), `think`, `system`, `raw`, and in `options`:
+`temperature`, `top_p`, `top_k`, `min_p`, `num_predict`, `stop`, `seed`,
+`repeat_penalty`, `presence_penalty`, `frequency_penalty`. `/api/tags`, `/api/ps` and
+`/api/show` describe the one loaded model; the `model` field of a request is ignored.
+
+```bash
+curl http://127.0.0.1:8080/api/chat -d '{"model": "x", "stream": false,
+  "messages": [{"role": "user", "content": "Hi!"}]}'
+```
+
+<a id="anthropic-api"></a>
+
+### 🅰️ Anthropic API
+
+`POST /v1/messages` takes Anthropic Messages requests: `system`, `messages` with text,
+`tool_use`, `tool_result` and `thinking` blocks, `tools` (`input_schema`), `tool_choice`
+(`auto`, `any`, `tool`, `none`), `thinking` (`enabled` / `disabled`: the template's
+`enable_thinking`), `max_tokens`, `stop_sequences`, `temperature`, `top_p`, `top_k`,
+`stream`. Streaming sends the usual events (`message_start`, `content_block_*`,
+`message_delta`, `message_stop`). The API key goes in `x-api-key`. Thinking blocks carry
+an empty `signature`.
+
+```python
+import anthropic
+client = anthropic.Anthropic(base_url="http://127.0.0.1:8080", api_key="none")
+msg = client.messages.create(model="x", max_tokens=512,
+                             messages=[{"role": "user", "content": "Hi!"}])
+```
+
+<a id="conversation-cache"></a>
+
 ### How requests are processed
 
 - **One at a time.** One model instance serves the requests in order. While one request
   is generating, the others wait in a queue.
-- **Prefix reuse.** The server keeps the tokens it has already processed. When a new
-  prompt continues them, as the next turn of a chat does, only the new part is processed.
-  Qwen3.5's template rewrites earlier assistant turns, so with Qwen3.5 every turn is
-  processed in full.
+- **Prefix reuse.** The server keeps the tokens it has already processed. A new prompt
+  only processes what it does not share with them. With attention-only models (Llama-like,
+  Qwen2/3, Gemma 4) any shared prefix counts, so a regenerated answer or another choice of
+  `n` costs one token of prefill.
+- **Conversation cache.** When the server switches to another conversation, it copies the
+  model state (the KV rows in use, plus DeltaNet and convolution states) to host RAM, up to
+  `--cache-slots` conversations and `--cache-ram` MiB, the least recently used dropped
+  first. Coming back to a conversation copies its state back instead of processing it
+  again. For Qwen3.5 and LFM3, whose state cannot go back, the server also saves the state
+  at the end of each conversation before the assistant's turn: the next turn, a
+  regenerated answer and `n` all start from there, although Qwen3.5's template rewrites
+  earlier assistant turns. The answers are the same with and without the cache. Not with
+  Qwen4 or `--kvz`.
 - **Prompt speed.** The prompt is processed in batches of up to 512 tokens (1024 with `--hz`)
-  as GEMMs, many times faster than decode. Qwen4 is the exception: its prompt runs one token
-  at a time.
+  as GEMMs, many times faster than decode.
 - **Cancellation.** If the client disconnects, generation stops.
 
 <a id="10-limitations"></a>
 
 ## ⚠️ 10. Limitations
 
-- Tool calls only in the formats listed in [Tool calls](#tool-calls), and the call format
-  is not enforced with a grammar.
+- Tool calls only in the formats listed in [Tool calls](#tool-calls).
+- Structured output needs a byte-level or byte-fallback BPE tokenizer (every supported
+  model has one).
 - Text only: no images or audio.
 - One request at a time, with no batching.
 - NVIDIA GPUs only. `--engine candle --cpu` runs on the CPU, but it is a slow reference

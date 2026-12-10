@@ -1863,6 +1863,107 @@ impl FastModel {
         Ok(())
     }
 
+    /// Whether `save` / `restore` work: the megakernel with plain (not KVZ) KV caches.
+    pub fn can_snapshot(&self) -> bool {
+        self.mega.is_some() && self.kvz.is_none() && !self.kvz_on
+    }
+
+    /// Whether `rewind` works: snapshots work and every layer is attention (the KV cache
+    /// is the only state, indexed by position).
+    pub fn can_rewind(&self) -> bool {
+        self.can_snapshot() && self.layers.iter().all(|l| matches!(l.mixer, Mixer::Std(_) | Mixer::Attn(_)))
+    }
+
+    /// Go back to position `p` (≤ the current one): the KV rows after it are overwritten
+    /// by the next tokens fed.
+    pub fn rewind(&mut self, p: usize) -> Result<()> {
+        ensure!(self.can_rewind() && p <= self.host_pos, "rewind not possible");
+        self.stream.memcpy_htod(&[p as i32], &mut self.pos)?;
+        self.host_pos = p;
+        Ok(())
+    }
+
+    /// The position (tokens fed since the last reset).
+    pub fn position(&self) -> usize {
+        self.host_pos
+    }
+
+    /// The KV caches as (K, V, rows per head, head_dim), Gemma's shared layers left out.
+    fn kv_views(&mut self) -> Vec<(&mut CudaSlice<u16>, &mut CudaSlice<u16>, usize, usize)> {
+        let (ctx, hd) = (self.d.ctx, self.d.hd);
+        let mut v = Vec::new();
+        for l in &mut self.layers {
+            match &mut l.mixer {
+                Mixer::Std(a) if a.donor.is_none() => v.push((&mut a.kc, &mut a.vc, ctx, a.hd)),
+                Mixer::Attn(a) => v.push((&mut a.kc, &mut a.vc, MAX_CONTEXT, hd)),
+                _ => {}
+            }
+        }
+        v
+    }
+
+    /// The recurrent states (DeltaNet, short convolution), whole.
+    fn state_views(&mut self) -> Vec<&mut CudaSlice<f32>> {
+        let mut v = Vec::new();
+        for l in &mut self.layers {
+            match &mut l.mixer {
+                Mixer::Delta(d) => v.extend([&mut d.conv_state, &mut d.ring, &mut d.state]),
+                Mixer::Conv(c) => v.push(&mut c.ring),
+                _ => {}
+            }
+        }
+        v
+    }
+
+    /// Copy the state (KV rows up to the position, recurrent states) to host memory.
+    pub fn save(&mut self) -> Result<Snapshot> {
+        ensure!(self.can_snapshot(), "snapshots need the megakernel without --kvz");
+        let p = self.host_pos;
+        let stream = self.stream.clone();
+        let mut kv = Vec::new();
+        for (k, vv, rows, hd) in self.kv_views() {
+            let nkv = k.len() / (rows * hd);
+            for c in [&*k, &*vv] {
+                for h in 0..nkv {
+                    let a = h * rows * hd;
+                    let mut buf = vec![0u16; p * hd];
+                    stream.memcpy_dtoh(&c.slice(a..a + p * hd), &mut buf)?;
+                    kv.push(buf);
+                }
+            }
+        }
+        let mut st = Vec::new();
+        for s in self.state_views() {
+            st.push(stream.clone_dtoh(&*s)?);
+        }
+        stream.synchronize()?;
+        Ok(Snapshot { pos: p, kv, state: st })
+    }
+
+    /// Load a state saved by `save` on this model.
+    pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
+        ensure!(self.can_snapshot(), "snapshots need the megakernel without --kvz");
+        let stream = self.stream.clone();
+        let mut i = 0;
+        for (k, vv, rows, hd) in self.kv_views() {
+            let nkv = k.len() / (rows * hd);
+            for c in [k, vv] {
+                for h in 0..nkv {
+                    let a = h * rows * hd;
+                    stream.memcpy_htod(&s.kv[i], &mut c.slice_mut(a..a + s.pos * hd))?;
+                    i += 1;
+                }
+            }
+        }
+        for (d, h) in self.state_views().into_iter().zip(&s.state) {
+            stream.memcpy_htod(h, d)?;
+        }
+        stream.memcpy_htod(&[s.pos as i32], &mut self.pos)?;
+        self.host_pos = s.pos;
+        stream.synchronize()?;
+        Ok(())
+    }
+
     /// Clear recurrent state and KV position.
     pub fn reset(&mut self) -> Result<()> {
         for l in &mut self.layers {
@@ -2402,5 +2503,18 @@ impl FastModel {
 
     pub fn synchronize(&self) -> Result<()> {
         Ok(self.stream.synchronize()?)
+    }
+}
+
+/// A model state in host memory (`FastModel::save`).
+pub struct Snapshot {
+    pos: usize,
+    kv: Vec<Vec<u16>>,
+    state: Vec<Vec<f32>>,
+}
+
+impl Snapshot {
+    pub fn bytes(&self) -> usize {
+        self.kv.iter().map(|v| v.len() * 2).sum::<usize>() + self.state.iter().map(|v| v.len() * 4).sum::<usize>()
     }
 }

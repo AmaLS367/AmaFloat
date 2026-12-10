@@ -5,10 +5,11 @@ use serde_json::{Map, Value};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ToolFormat {
-    /// `<tool_call>{"name": ..., "arguments": {...}}</tool_call>` (Qwen2.5, Qwen3, Hermes),
-    /// or `<tool_call><function=name><parameter=k>v</parameter></function></tool_call>`
-    /// (Qwen3.5, Qwen4, Qwen3-Coder).
-    Qwen,
+    /// `<tool_call>{"name": ..., "arguments": {...}}</tool_call>` (Qwen2.5, Qwen3, Hermes).
+    QwenJson,
+    /// `<tool_call><function=name><parameter=k>v</parameter></function></tool_call>`
+    /// (Qwen3.5, Qwen4, Qwen3-Coder). Either Qwen format parses both.
+    QwenXml,
     /// `<|tool_call>call:name{k:v,...}<tool_call|>`, strings quoted with `<|"|>` (Gemma 4).
     Gemma,
 }
@@ -27,8 +28,10 @@ impl ToolFormat {
     pub fn from_template(src: &str) -> Option<Self> {
         if src.contains("<|tool_call>") {
             Some(ToolFormat::Gemma)
+        } else if src.contains("<tool_call>") && src.contains("<function=") {
+            Some(ToolFormat::QwenXml)
         } else if src.contains("<tool_call>") {
-            Some(ToolFormat::Qwen)
+            Some(ToolFormat::QwenJson)
         } else {
             None
         }
@@ -37,14 +40,14 @@ impl ToolFormat {
     /// The text that opens a call.
     pub fn open(self) -> &'static str {
         match self {
-            ToolFormat::Qwen => "<tool_call>",
+            ToolFormat::QwenJson | ToolFormat::QwenXml => "<tool_call>",
             ToolFormat::Gemma => "<|tool_call>",
         }
     }
 
     fn close(self) -> &'static str {
         match self {
-            ToolFormat::Qwen => "</tool_call>",
+            ToolFormat::QwenJson | ToolFormat::QwenXml => "</tool_call>",
             ToolFormat::Gemma => "<tool_call|>",
         }
     }
@@ -68,7 +71,7 @@ impl ToolFormat {
                 None => (r, ""),
             };
             calls.push(match self {
-                ToolFormat::Qwen => qwen_call(body, tools)?,
+                ToolFormat::QwenJson | ToolFormat::QwenXml => qwen_call(body, tools)?,
                 ToolFormat::Gemma => gemma_call(body)?,
             });
             rest = after.trim_start();
@@ -225,16 +228,16 @@ mod tests {
     #[test]
     fn qwen_json() {
         let t = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\", \"days\": 3}}\n</tool_call>\n<tool_call>\n{\"name\": \"now\", \"arguments\": \"{}\"}\n</tool_call>";
-        let (c, rest) = ToolFormat::Qwen.parse(t, &Value::Null).unwrap();
+        let (c, rest) = ToolFormat::QwenJson.parse(t, &Value::Null).unwrap();
         assert_eq!(c, vec![call("get_weather", json!({"city": "Paris", "days": 3})), call("now", json!({}))]);
         assert_eq!(rest, "");
         // Unclosed at the end, text after the calls.
-        let (c, _) = ToolFormat::Qwen.parse("<tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n", &Value::Null).unwrap();
+        let (c, _) = ToolFormat::QwenJson.parse("<tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n", &Value::Null).unwrap();
         assert_eq!(c, vec![call("f", json!({}))]);
-        let (_, rest) = ToolFormat::Qwen.parse("<tool_call>{\"name\": \"f\"}</tool_call>\nDone.", &Value::Null).unwrap();
+        let (_, rest) = ToolFormat::QwenJson.parse("<tool_call>{\"name\": \"f\"}</tool_call>\nDone.", &Value::Null).unwrap();
         assert_eq!(rest, "Done.");
         // Broken JSON (cut by max_tokens): not a call.
-        assert!(ToolFormat::Qwen.parse("<tool_call>\n{\"name\": \"f\", \"argu", &Value::Null).is_none());
+        assert!(ToolFormat::QwenJson.parse("<tool_call>\n{\"name\": \"f\", \"argu", &Value::Null).is_none());
     }
 
     #[test]
@@ -242,7 +245,7 @@ mod tests {
         let tools = json!([{"type": "function", "function": {"name": "search", "parameters": {"type": "object",
             "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}, "code": {"type": "string"}}}}}]);
         let t = "<tool_call>\n<function=search>\n<parameter=query>\nrust\nlang\n</parameter>\n<parameter=limit>\n5\n</parameter>\n<parameter=code>\n42\n</parameter>\n<parameter=opts>\n{\"a\": [1]}\n</parameter>\n</function>\n</tool_call>";
-        let (c, _) = ToolFormat::Qwen.parse(t, &tools).unwrap();
+        let (c, _) = ToolFormat::QwenJson.parse(t, &tools).unwrap();
         assert_eq!(c, vec![call("search", json!({"query": "rust\nlang", "limit": 5, "code": "42", "opts": {"a": [1]}}))]);
     }
 

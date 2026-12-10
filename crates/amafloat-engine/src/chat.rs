@@ -81,9 +81,14 @@ impl ChatTemplate {
     /// Render `messages` (OpenAI format, content already plain text) with a generation
     /// prompt. `kwargs` become template variables (`enable_thinking`, ...).
     pub fn render(&self, messages: &Json, tools: Option<&Json>, kwargs: &Map<String, Json>) -> Result<String> {
+        self.render_opts(messages, tools, kwargs, true)
+    }
+
+    /// `render`, with or without the generation prompt.
+    pub fn render_opts(&self, messages: &Json, tools: Option<&Json>, kwargs: &Map<String, Json>, generation_prompt: bool) -> Result<String> {
         let mut ctx = kwargs.clone();
         ctx.insert("messages".into(), messages.clone());
-        ctx.insert("add_generation_prompt".into(), Json::Bool(true));
+        ctx.insert("add_generation_prompt".into(), Json::Bool(generation_prompt));
         ctx.insert("bos_token".into(), Json::String(self.bos.clone()));
         ctx.insert("eos_token".into(), Json::String(self.eos.clone()));
         if let Some(t) = tools {
