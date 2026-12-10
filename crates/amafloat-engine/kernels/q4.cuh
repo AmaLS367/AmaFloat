@@ -701,3 +701,70 @@ extern "C" __global__ void pf_q4_scatter(const Op* ops, const int* slot, int Tk,
     const float* src = Y + (size_t)s * H;
     for (int i = threadIdx.x; i < H; i += blockDim.x) y[i] = f2bf(src[i]);
 }
+
+// Prefill QSA of tokens whose attention takes every complete group (nc <= B): ops[tt * st]
+// = token tt's OP_QSA (+2: its OP_QSA_ATTN). pf_qsa_kv (grid kv heads x tokens): k and v
+// into the caches, as qsa_op. pf_qsa_comp (block = group g0 + blockIdx.x completed by these
+// tokens): its compressed indexer key, from the tokens' raw keys and the tail (earlier
+// positions). pf_qsa_tail: the tail gets the raw keys of the last min(T, R) tokens. No
+// scores: no token here selects. pf_qsa_attn (grid heads x tokens): qsa_attn_op.
+extern "C" __global__ void __launch_bounds__(NT) pf_qsa_kv(const Op* ops, int st) {
+    extern __shared__ float sm[];
+    __shared__ float red[32];
+    const Op& op = ops[(size_t)blockIdx.y * st];
+    const QsaArgs a = qsa_args(op);
+    const int t = threadIdx.x, b = blockIdx.x, pos = __ldcg((const int*)op.p[2]);
+    const bf16* kp = (const bf16*)op.x + (size_t)a.nh * 2 * a.hd;
+    const float kx = t < a.hd ? ldf(kp + b * a.hd + t) : 0.0f;
+    const float kr = q4_norm_rope(kx, (const float*)op.p[0], op.f0, a.hd, a.rd, (const float*)op.p[1], pos, sm, red);
+    if (KVZ_ON) {
+        const size_t row = (size_t)b * a.maxt + pos;
+        const bf16 vx = t < a.hd ? kp[(size_t)a.nkv * a.hd + b * a.hd + t] : (bf16)0;
+        kvz_store(kvz_at(op.p[3], a.nkv, a.maxt, a.hd), row, f2bf(kr));
+        kvz_store(kvz_at(op.p[4], a.nkv, a.maxt, a.hd), row, vx);
+    } else if (t < a.hd) {
+        const size_t o = ((size_t)b * a.maxt + pos) * a.hd + t;
+        ((bf16*)op.p[3])[o] = f2bf(kr);
+        ((bf16*)op.p[4])[o] = kp[(size_t)a.nkv * a.hd + b * a.hd + t];
+    }
+}
+
+__device__ __forceinline__ const bf16* qsa_ikey(const Op& op, const QsaArgs& a) {
+    return (const bf16*)op.x + (size_t)a.nh * 2 * a.hd + 2 * (size_t)a.nkv * a.hd + (size_t)a.ni * a.di;
+}
+
+extern "C" __global__ void __launch_bounds__(NT) pf_qsa_comp(const Op* ops, int st, int g0) {
+    extern __shared__ float sm[];
+    __shared__ float red[32];
+    const Op& op0 = ops[0];
+    const QsaArgs a = qsa_args(op0);
+    const int t = threadIdx.x, g = g0 + blockIdx.x, pos0 = __ldcg((const int*)op0.p[2]);
+    const bf16* tail = (const bf16*)op0.p[6];
+    float m = 0.0f;
+    if (t < a.di)
+        for (int j = 0; j < a.R; j++) {
+            const int q = g * a.R + j;
+            m += q >= pos0 ? ldf(qsa_ikey(ops[(size_t)(q - pos0) * st], a) + t) : ldf(tail + j * a.di + t);
+        }
+    m = t < a.di ? bfr(m / (float)a.R) : 0.0f;
+    const float kv = q4_norm_rope(m, (const float*)op0.s[1], op0.f0, a.di, a.rd, (const float*)op0.p[1], g * a.R, sm, red);
+    if (t < a.di) ((bf16*)op0.p[5])[(size_t)g * a.di + t] = f2bf(kv);
+}
+
+extern "C" __global__ void pf_qsa_tail(const Op* ops, int st, int T) {
+    const Op& op0 = ops[0];
+    const QsaArgs a = qsa_args(op0);
+    const int t = threadIdx.x;
+    if (t >= a.di) return;
+    bf16* tail = (bf16*)op0.p[6];
+    for (int tt = max(0, T - a.R); tt < T; tt++) {
+        const Op& op = ops[(size_t)tt * st];
+        tail[(__ldcg((const int*)op.p[2]) % a.R) * a.di + t] = qsa_ikey(op, a)[t];
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(NT) pf_qsa_attn(const Op* ops, int st) {
+    extern __shared__ float sm[];
+    __shared__ float red[32];
+    qsa_attn_op(ops[(size_t)blockIdx.y * st + 2], sm, red);
+}

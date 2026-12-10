@@ -478,7 +478,9 @@ struct XLayer {
 /// Expert cache (`--expert-cache`): VRAM slots holding copies of the experts used most of
 /// late (score = usage counts decayed per step). After each step the host reads the routing
 /// counters, repoints evicted experts at host memory and copies the new ones on a side
-/// stream; they are used from the step after next. Results do not depend on the placement.
+/// stream, in batches of COPY_BATCH with an event each; an expert is used from VRAM once its
+/// batch has landed (checked at the next update, no waiting). Results do not depend on the
+/// placement.
 struct ExpertCache {
     hz: bool,
     ne: usize,
@@ -486,17 +488,24 @@ struct ExpertCache {
     slot_bytes: usize,
     _slots: CudaSlice<u8>,
     slot_base: u64,
-    /// Slot of each (layer, expert) whose copy is ready, and the copies in flight.
+    /// Slot of each (layer, expert) whose copy is ready; the copies in flight (batches and
+    /// their events, the batch being filled) and which experts they are.
     slot: Vec<Option<u32>>,
-    pending: Vec<(usize, u32)>,
+    pending: std::collections::VecDeque<(Vec<(usize, u32)>, CudaEvent)>,
+    batch: Vec<(usize, u32)>,
+    busy: Vec<bool>,
+    /// AMAF_EC_BLOCK=1: wait for every copy in flight on the stream (A/B).
+    block: bool,
     side: Arc<CudaStream>,
-    copied: Option<CudaEvent>,
     score: Vec<f32>,
     decay: f32,
     margin: f32,
     max_swaps: usize,
     swaps: u64,
 }
+
+/// Expert cache copies per event.
+const COPY_BATCH: usize = 64;
 
 fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
@@ -516,9 +525,11 @@ impl ExpertCache {
             slot_bytes,
             _slots: slots,
             slot_base,
-            pending: Vec::new(),
+            pending: Default::default(),
+            batch: Vec::new(),
+            busy: Vec::new(),
+            block: env_or("AMAF_EC_BLOCK", 0u32) != 0,
             side: stream.fork()?,
-            copied: None,
             score: Vec::new(),
             decay: env_or("AMAF_EC_DECAY", 0.95),
             margin: env_or("AMAF_EC_MARGIN", 0.5),
@@ -526,13 +537,15 @@ impl ExpertCache {
             swaps: 0,
         };
         c.score = vec![0.0; c.slot.len()];
+        c.busy = vec![false; c.slot.len()];
         // Start with the same number of experts in every layer.
         let nl = c.layers.len();
         for s in 0..n {
             let i = (s % nl) * ne + s / nl;
             c.copy_in(i, s as u32)?;
-            c.pending.push((i, s as u32));
+            c.queue(i, s as u32)?;
         }
+        c.close()?;
         c.side.synchronize()?;
         c.finish(stream)?;
         c.swaps = 0;
@@ -540,7 +553,7 @@ impl ExpertCache {
     }
 
     fn slots(&self) -> usize {
-        self.slot.iter().filter(|s| s.is_some()).count() + self.pending.len()
+        self.slot.iter().filter(|s| s.is_some()).count() + self.busy.iter().filter(|&&b| b).count()
     }
 
     /// Copy expert `i` (layer * E + expert) into slot `s` on the side stream.
@@ -579,14 +592,38 @@ impl ExpertCache {
         Ok(())
     }
 
-    /// The copies issued after the previous step: wait for them on `stream`, point at them.
-    fn finish(&mut self, stream: &CudaStream) -> Result<()> {
-        if let Some(ev) = self.copied.take() {
-            stream.wait(&ev)?;
+    /// Expert `i` is being copied into slot `s`.
+    fn queue(&mut self, i: usize, s: u32) -> Result<()> {
+        self.busy[i] = true;
+        self.batch.push((i, s));
+        if self.batch.len() >= COPY_BATCH {
+            self.close()?;
         }
-        for (i, s) in std::mem::take(&mut self.pending) {
-            self.point(stream, i, Some(s))?;
-            self.slot[i] = Some(s);
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<()> {
+        if !self.batch.is_empty() {
+            let ev = self.side.record_event(None)?;
+            self.pending.push_back((std::mem::take(&mut self.batch), ev));
+        }
+        Ok(())
+    }
+
+    /// Point at the copies that have landed (record writes ordered on `stream`).
+    fn finish(&mut self, stream: &CudaStream) -> Result<()> {
+        while let Some((_, ev)) = self.pending.front() {
+            if self.block {
+                stream.wait(ev)?;
+            } else if !ev.try_is_complete()? {
+                break;
+            }
+            let (b, _) = self.pending.pop_front().unwrap();
+            for (i, s) in b {
+                self.point(stream, i, Some(s))?;
+                self.slot[i] = Some(s);
+                self.busy[i] = false;
+            }
         }
         Ok(())
     }
@@ -602,7 +639,7 @@ impl ExpertCache {
             *sc = *sc * d + u as f32;
         }
         let sc = &self.score;
-        let mut cand: Vec<usize> = (0..sc.len()).filter(|&i| self.slot[i].is_none() && sc[i] > 0.0).collect();
+        let mut cand: Vec<usize> = (0..sc.len()).filter(|&i| self.slot[i].is_none() && !self.busy[i] && sc[i] > 0.0).collect();
         if cand.is_empty() {
             return Ok(());
         }
@@ -627,12 +664,9 @@ impl ExpertCache {
             let s = self.slot[v].take().unwrap();
             self.point(stream, v, None)?;
             self.copy_in(c, s)?;
-            self.pending.push((c, s));
+            self.queue(c, s)?;
         }
-        if !self.pending.is_empty() {
-            self.copied = Some(self.side.record_event(None)?);
-        }
-        Ok(())
+        self.close()
     }
 }
 
@@ -701,6 +735,10 @@ struct PfFuncs {
     gather: CudaFunction,
     act: CudaFunction,
     scatter: CudaFunction,
+    qsa_kv: CudaFunction,
+    qsa_comp: CudaFunction,
+    qsa_tail: CudaFunction,
+    qsa_attn: CudaFunction,
 }
 
 enum PfStep {
@@ -714,6 +752,9 @@ enum PfStep {
     Delta { at: usize, items: u32, conv: u32 },
     /// MOE_UP ops from `at`, MOE_DOWN ops from `at + t`; MoE layer `layer`.
     Moe { at: usize, layer: usize },
+    /// OP_QSA, OP_QSA_SEL, OP_QSA_ATTN per token, token-major from `at`: tokens that take every
+    /// group batched (pf_qsa_*), the rest in mega_step.
+    Qsa { at: usize },
 }
 
 /// Host ranges (address, offset in the staging region, bytes) to copy for a layer.
@@ -1313,7 +1354,8 @@ impl Q4Fast {
                 }
                 _ => {
                     let j = (i..self.body).find(|&j| batched(tables[0][j].ty)).unwrap_or(self.body);
-                    steps.push(PfStep::Seq { at, m: j - i });
+                    let qsa = j == i + 3 && [OP_QSA, OP_QSA_SEL, OP_QSA_ATTN].iter().enumerate().all(|(k, &ty)| tables[0][i + k].ty == ty);
+                    steps.push(if qsa { PfStep::Qsa { at } } else { PfStep::Seq { at, m: j - i } });
                     for tb in &tables {
                         flat.extend_from_slice(&tb[i..j]);
                     }
@@ -1336,8 +1378,12 @@ impl Q4Fast {
             gather: m.load_function("pf_q4_gather")?,
             act: m.load_function("pf_q4_act")?,
             scatter: m.load_function("pf_q4_scatter")?,
+            qsa_kv: m.load_function("pf_qsa_kv")?,
+            qsa_comp: m.load_function("pf_qsa_comp")?,
+            qsa_tail: m.load_function("pf_qsa_tail")?,
+            qsa_attn: m.load_function("pf_qsa_attn")?,
         };
-        for g in [&f.stage, &f.par] {
+        for g in [&f.stage, &f.par, &f.qsa_kv, &f.qsa_comp, &f.qsa_attn] {
             g.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, self.smem as i32)?;
         }
         let mut regions = Vec::new();
@@ -1527,6 +1573,8 @@ impl Q4Fast {
         }
         let cfg = |g: (u32, u32), b: u32, sm: u32| LaunchConfig { grid_dim: (g.0, g.1, 1), block_dim: (b, 1, 1), shared_mem_bytes: sm };
         let nt = n as i32;
+        // AMAF_Q4_PF_QSA=0: QSA token by token (A/B).
+        let qsa_on = std::env::var("AMAF_Q4_PF_QSA").map_or(true, |v| v != "0");
         for st in &pf.steps {
             match *st {
                 PfStep::Gemm { at, n: rows, k, w, hz: hzi } => {
@@ -1558,6 +1606,37 @@ impl Q4Fast {
                         b.launch_cooperative(cfg((self.grid, 1), 256, self.smem))?;
                     }
                     self.bar_base += (nops as u64 - 1) * self.grid as u64;
+                    tick!(4);
+                }
+                PfStep::Qsa { at } => {
+                    let ops = ops0 + at as u64 * osz;
+                    // Tokens with nc = (pos + 1) / R <= B attend to every complete group.
+                    let (r, b) = (d.ratio, d.budget_g);
+                    let j0 = if qsa_on { n.min(((b + 1) * r - 1).saturating_sub(p0)) } else { 0 };
+                    let st = 3i32;
+                    if j0 > 0 {
+                        let (g0, g1) = (p0 / r, (p0 + j0) / r);
+                        let (j0i, g0i) = (j0 as i32, g0 as i32);
+                        unsafe {
+                            s.launch_builder(&pf.f.qsa_kv).arg(&ops).arg(&st).launch(cfg((d.nkv as u32, j0 as u32), 256, self.smem))?;
+                            if g1 > g0 {
+                                s.launch_builder(&pf.f.qsa_comp).arg(&ops).arg(&st).arg(&g0i).launch(cfg(((g1 - g0) as u32, 1), 256, self.smem))?;
+                            }
+                            s.launch_builder(&pf.f.qsa_tail).arg(&ops).arg(&st).arg(&j0i).launch(cfg((1, 1), 256, 0))?;
+                            s.launch_builder(&pf.f.qsa_attn).arg(&ops).arg(&st).launch(cfg((d.nh as u32, j0 as u32), 256, self.smem))?;
+                        }
+                    }
+                    if j0 < n {
+                        let ops = ops + (3 * j0) as u64 * osz;
+                        let nops = (3 * (n - j0)) as i32;
+                        let null = 0u64;
+                        unsafe {
+                            let mut b = s.launch_builder(&self.func);
+                            b.arg(&ops).arg(&nops).arg(&mut self.bar).arg(&self.bar_base).arg(&null).arg(&mut pf.cnts);
+                            b.launch_cooperative(cfg((self.grid, 1), 256, self.smem))?;
+                        }
+                        self.bar_base += (nops as u64 - 1) * self.grid as u64;
+                    }
                     tick!(4);
                 }
                 PfStep::Par { at } => {
