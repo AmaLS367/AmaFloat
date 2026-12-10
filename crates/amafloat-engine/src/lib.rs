@@ -10,6 +10,7 @@ pub mod llama;
 pub mod loader;
 pub mod qwen35;
 pub mod sampling;
+pub mod tools;
 pub mod qwen4;
 #[cfg(feature = "cuda")]
 pub mod runtime;

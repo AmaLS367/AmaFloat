@@ -14,6 +14,8 @@ pub struct ChatTemplate {
     eos: String,
     /// Where the template came from (for the startup log).
     pub source: String,
+    /// How the template writes tool calls, if it is a format we parse.
+    pub tool_format: Option<crate::tools::ToolFormat>,
 }
 
 const CHATML: &str = "{%- for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}\
@@ -71,8 +73,9 @@ impl ChatTemplate {
         });
         env.add_function("strftime_now", strftime_now);
         env.add_filter("tojson", tojson);
+        let tool_format = crate::tools::ToolFormat::from_template(&src);
         env.add_template_owned("chat", src).map_err(|e| anyhow::anyhow!("chat template: {e:#}"))?;
-        Ok(ChatTemplate { env, bos, eos, source })
+        Ok(ChatTemplate { env, bos, eos, source, tool_format })
     }
 
     /// Render `messages` (OpenAI format, content already plain text) with a generation

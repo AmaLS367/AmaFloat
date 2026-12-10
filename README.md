@@ -316,7 +316,7 @@ Step-by-step guide (build, models, all options, Unsloth Studio, Open WebUI, Pyth
 
 Point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`, for example Unsloth Studio (Settings → Connections) or Open WebUI. Prompts use the model's own chat template (`chat_template.jinja` or `tokenizer_config.json`, rendered as in `transformers`). Template variables such as `enable_thinking` can be set with `--chat-template-kwargs '{"enable_thinking": true}'` or per request with `chat_template_kwargs`. Reasoning between `<think>` and `</think>` is returned in `reasoning_content`; pass `--reasoning-format none` to keep it in `content`. Sampling defaults come from `generation_config.json`. Requests support `temperature`, `top_p`, `top_k`, `min_p`, the repetition, presence and frequency penalties, `seed`, `stop` and `max_tokens`.
 
-Requests run one at a time. When a prompt continues the tokens the model has already processed, as the next turn of a chat does, only the new part is prefilled. Qwen3.5 templates rewrite earlier assistant turns, so Qwen3.5 chats are prefilled in full on every turn. Tool calls and images are not supported yet. `--api-key` makes the server require `Authorization: Bearer <key>`.
+Requests run one at a time. When a prompt continues the tokens the model has already processed, as the next turn of a chat does, only the new part is prefilled. Qwen3.5 templates rewrite earlier assistant turns, so Qwen3.5 chats are prefilled in full on every turn. Tool calls work with Qwen2.5/3/3.5/4 and Gemma 4 ([docs/serving.md](docs/serving.md#tool-calls)); images are not supported yet. `--api-key` makes the server require `Authorization: Bearer <key>`.
 
 ---
 
@@ -354,7 +354,8 @@ Requests run one at a time. When a prompt continues the tokens the model has alr
 - [x] OpenAI-compatible server (`amafloat-serve`): chat template, streaming, sampling, prefix reuse
 - [x] Batched prefill: per-token op tables, GEMM (cuBLAS) over a chunk, multi-token DeltaNet and flash attention kernels
 - [x] Lossless compressed KV cache (`--kvz`): Llama-like models, LFM3, Qwen3.5, Gemma 4, Qwen4
-- [ ] `amafloat-serve`: tool calls, concurrent requests
+- [x] `amafloat-serve`: tool calls
+- [ ] `amafloat-serve`: concurrent requests
 - [ ] Metal: run and tune on Apple Silicon
 - [ ] Vulkan / Metal backends in `mistral.rs` and a Vulkan / Metal `amafloat-run`
 - [ ] FP16 (`F16`) weight support: lossless entropy coding for FP16-native models (~15–17% reduction over raw storage)

@@ -219,8 +219,8 @@ port other than Studio's).
 open the **AmaFloat** tab and pick the model. Studio's sampling settings (temperature,
 top-p, top-k, min-p, penalties, max tokens) are passed to the server.
 
-Studio's **Search** and **Tools** buttons need tool calls, which `amafloat-serve` does
-not support yet. With them on, the model answers without tools.
+Studio's **Search** and **Tools** buttons use tool calls, which the server supports for
+the Qwen and Gemma 4 models (see [Tool calls](#tool-calls)).
 
 <a id="7-other-clients"></a>
 
@@ -384,9 +384,8 @@ models:
 ```
 
 Tested with the Continue CLI (`cn -p "..." --config config.yaml`). The VS Code and
-JetBrains extensions read the same `config.yaml`, but we have not tested them. The server
-ignores tool definitions (see [section 10](#10-limitations)), so in Continue's agent mode
-the model answers in text and cannot call tools.
+JetBrains extensions read the same `config.yaml`, but we have not tested them. In agent mode
+the model can call tools if it is one of the models listed in [Tool calls](#tool-calls).
 
 <a id="8-access-from-another-machine"></a>
 
@@ -416,8 +415,8 @@ options:
 **Supported request fields:** `messages`, `prompt`, `max_tokens` /
 `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`,
 `repetition_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, `stop` (a string
-or a list), `stream`, `stream_options.include_usage`, `chat_template_kwargs`. Other
-fields are ignored.
+or a list), `stream`, `stream_options.include_usage`, `chat_template_kwargs`, `tools`,
+`tool_choice` (only `"none"` changes anything). Other fields are ignored.
 
 - **Sampling defaults** come from the model's `generation_config.json`. `temperature: 0`
   is greedy decoding.
@@ -443,6 +442,33 @@ fields are ignored.
 - **Errors** use the OpenAI format:
   `{"error": {"message": ..., "type": "invalid_request_error", "code": 400}}`.
 
+<a id="tool-calls"></a>
+
+### 🧰 Tool calls
+
+A request with `tools` gets them in its prompt, written by the model's chat template. When
+the model calls a tool, the response has `tool_calls` in the OpenAI format and
+`finish_reason: "tool_calls"`. Send the result back as a `tool` message, as with the
+OpenAI API.
+
+| Call format | Models |
+| :--- | :--- |
+| `<tool_call>{"name": ..., "arguments": ...}</tool_call>` | Qwen2.5, Qwen3 |
+| `<tool_call><function=...><parameter=...>` | Qwen3.5, Qwen4 |
+| `<\|tool_call>call:name{...}<tool_call\|>` | Gemma 4 |
+
+- **Streaming:** the text before a call streams as usual. The call itself arrives in one
+  chunk once the model has finished it, with the whole `arguments` string.
+- **The model decides.** Nothing forces the output to match the tool schema:
+  `tool_choice: "required"` or a named function is not enforced, and a malformed call is
+  returned as plain `content`. `tool_choice: "none"` leaves the tools out of the prompt.
+- Other models (SmolLM2, LFM3 without a chat template, ...) get the tools in the
+  prompt only if their template supports them, and their calls come back as text.
+
+> [!TIP]
+> Tested with Qwen3-0.6B, Qwen3.5-0.8B and Gemma 4 E2B: a call, the tool result, then the
+> final answer, streaming and not.
+
 ### How requests are processed
 
 - **One at a time.** One model instance serves the requests in order. While one request
@@ -460,7 +486,8 @@ fields are ignored.
 
 ## ⚠️ 10. Limitations
 
-- No tool or function calling. A `tools` field in the request is ignored.
+- Tool calls only in the formats listed in [Tool calls](#tool-calls), and the call format
+  is not enforced with a grammar.
 - Text only: no images or audio.
 - One request at a time, with no batching.
 - NVIDIA GPUs only. `--engine candle --cpu` runs on the CPU, but it is a slow reference

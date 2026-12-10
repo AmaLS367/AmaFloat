@@ -12,6 +12,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use amafloat_engine::chat::{ChatTemplate, content_text, normalize_roles};
 use amafloat_engine::runtime::{self, EngineArgs, Runner};
 use amafloat_engine::sampling::{Sampler, SamplingParams};
+use amafloat_engine::tools::ToolFormat;
 use anyhow::{Context, Result};
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -66,11 +67,15 @@ struct Job {
     /// Split <think>...</think> into reasoning; `think_open`: the prompt already opened it.
     split_think: bool,
     think_open: bool,
+    /// Parse tool calls in this format; the request's tool list.
+    tools: Option<(ToolFormat, Value)>,
     tx: mpsc::UnboundedSender<Event>,
 }
 
 enum Event {
     Delta { content: String, reasoning: String },
+    /// OpenAI `tool_calls` (sent once, before `Done`).
+    ToolCalls(Vec<Value>),
     Done { finish: &'static str, prompt_tokens: usize, completion_tokens: usize },
     Error(String),
 }
@@ -239,8 +244,9 @@ fn generate(r: &mut Runner, tok: &Tokenizer, eos: &[u32], fed: &mut Vec<u32>, jo
 
     let mut sampler = Sampler::new(job.sampling, &job.prompt);
     let greedy = sampler.is_greedy();
-    let mut decoder = Detok::default();
+    let mut decoder = Detok { keep_special: job.tools.as_ref().is_some_and(|(f, _)| f.keeps_special()), ..Detok::default() };
     let mut filter = Filter::new(job.stop, job.split_think, job.think_open);
+    filter.tool_open = job.tools.as_ref().map(|(f, _)| f.open());
     let mut ids: Vec<u32> = Vec::new();
     let mut t = if greedy { next } else { sampler.sample(&mut r.logits()?) };
     let finish = loop {
@@ -264,19 +270,43 @@ fn generate(r: &mut Runner, tok: &Tokenizer, eos: &[u32], fed: &mut Vec<u32>, jo
         fed.push(t);
         t = if greedy { next } else { sampler.sample(&mut r.logits()?) };
     };
-    let (content, reasoning) = filter.push("", true);
+    let (mut content, reasoning) = filter.push("", true);
+    let mut finish = finish;
+    let mut calls = Vec::new();
+    if let (Some(text), Some((fmt, tools))) = (filter.tool.take(), &job.tools) {
+        match fmt.parse(&text, tools) {
+            Some((parsed, rest)) => {
+                let id = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+                calls = parsed
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, c)| json!({"id": format!("call_{id:x}{i}"), "type": "function",
+                                         "function": {"name": c.name, "arguments": c.arguments.to_string()}}))
+                    .collect();
+                content.push_str(rest.trim_end());
+                finish = "tool_calls";
+            }
+            // Not a well-formed call: the client gets the text.
+            None => content.push_str(&text),
+        }
+    }
     if !content.is_empty() || !reasoning.is_empty() {
         let _ = job.tx.send(Event::Delta { content, reasoning });
+    }
+    let n_calls = calls.len();
+    if !calls.is_empty() {
+        let _ = job.tx.send(Event::ToolCalls(calls));
     }
     let _ = job.tx.send(Event::Done { finish, prompt_tokens: job.prompt.len(), completion_tokens: ids.len() });
     let (pf, dec) = ((t1 - t0).as_secs_f64(), t1.elapsed().as_secs_f64());
     println!(
-        "request: prompt {} tok ({} cached), prefill {:.1} tok/s; {} tok out, {:.1} tok/s; {finish}",
+        "request: prompt {} tok ({} cached), prefill {:.1} tok/s; {} tok out, {:.1} tok/s; {finish}{}",
         job.prompt.len(),
         reuse,
         (job.prompt.len() - reuse) as f64 / pf.max(1e-9),
         ids.len(),
-        ids.len() as f64 / dec.max(1e-9)
+        ids.len() as f64 / dec.max(1e-9),
+        if n_calls > 0 { format!(" ({n_calls} calls)") } else { String::new() }
     );
     Ok(())
 }
@@ -287,11 +317,12 @@ fn generate(r: &mut Runner, tok: &Tokenizer, eos: &[u32], fed: &mut Vec<u32>, jo
 struct Detok {
     prefix: usize,
     read: usize,
+    keep_special: bool,
 }
 
 impl Detok {
     fn push(&mut self, tok: &Tokenizer, ids: &[u32]) -> Result<String> {
-        let dec = |s: &[u32]| tok.decode(s, true).map_err(anyhow::Error::msg);
+        let dec = |s: &[u32]| tok.decode(s, !self.keep_special).map_err(anyhow::Error::msg);
         let before = dec(&ids[self.prefix..self.read])?;
         let now = dec(&ids[self.prefix..])?;
         if now.len() > before.len() && !now.ends_with('\u{FFFD}') {
@@ -314,6 +345,9 @@ struct Filter {
     /// Nothing emitted yet (a leading <think> is still possible).
     at_start: bool,
     stopped: bool,
+    /// The text that opens a tool call; from there on the output is collected in `tool`.
+    tool_open: Option<&'static str>,
+    tool: Option<String>,
 }
 
 const THINK_OPEN: &str = "<think>";
@@ -322,7 +356,7 @@ const THINK_CLOSE: &str = "</think>";
 impl Filter {
     fn new(stop: Vec<String>, split_think: bool, think_open: bool) -> Self {
         let stop = stop.into_iter().filter(|s| !s.is_empty()).collect();
-        Filter { buf: String::new(), stop, split_think, in_think: split_think && think_open, at_start: true, stopped: false }
+        Filter { buf: String::new(), stop, split_think, in_think: split_think && think_open, at_start: true, stopped: false, tool_open: None, tool: None }
     }
 
     /// Length of the longest suffix of `s` that is a proper prefix of one of `pats`.
@@ -342,6 +376,10 @@ impl Filter {
     fn push(&mut self, piece: &str, last: bool) -> (String, String) {
         let (mut content, mut reasoning) = (String::new(), String::new());
         if self.stopped {
+            return (content, reasoning);
+        }
+        if let Some(t) = &mut self.tool {
+            t.push_str(piece);
             return (content, reasoning);
         }
         self.buf.push_str(piece);
@@ -373,14 +411,29 @@ impl Filter {
                     break; // could still become <think>
                 }
             }
-            if let Some((i, _)) = self.stop.iter().filter_map(|s| self.buf.find(s.as_str()).map(|i| (i, s.len()))).min() {
+            let stop_at = self.stop.iter().filter_map(|s| self.buf.find(s.as_str())).min();
+            let tool_at = self.tool_open.and_then(|t| self.buf.find(t));
+            if let Some(i) = tool_at.filter(|&i| stop_at.is_none_or(|s| i < s)) {
+                let before = if self.at_start && self.split_think { self.buf[..i].trim_start_matches('\n') } else { &self.buf[..i] };
+                content.push_str(before.trim_end());
+                self.tool = Some(self.buf[i..].to_string());
+                self.buf.clear();
+                break;
+            }
+            if let Some(i) = stop_at {
                 content.push_str(&self.buf[..i]);
                 self.buf.clear();
                 self.stopped = true;
                 break;
             }
-            let pats: Vec<&str> = self.stop.iter().map(String::as_str).collect();
-            let keep = if last { 0 } else { Self::held(&self.buf, &pats) };
+            let mut pats: Vec<&str> = self.stop.iter().map(String::as_str).collect();
+            pats.extend(self.tool_open);
+            let mut keep = if last { 0 } else { Self::held(&self.buf, &pats) };
+            if self.tool_open.is_some() && !last {
+                // Whitespace that may precede a call is not part of the content.
+                let b = &self.buf[..self.buf.len() - keep];
+                keep += b.len() - b.trim_end().len();
+            }
             let cut = self.buf.len() - keep;
             if self.at_start && self.split_think {
                 // Text after </think> starts without the blank lines.
@@ -505,8 +558,9 @@ fn request_id(prefix: &str) -> String {
     format!("{prefix}-{:x}", SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0))
 }
 
-/// The prompt text of a chat request.
-fn render_chat(s: &AppState, b: &Value) -> Result<String, ApiError> {
+/// The prompt text of a chat request, and the tools to parse calls to (when the request
+/// has tools and the template's call format is one we parse).
+fn render_chat(s: &AppState, b: &Value) -> Result<(String, Option<(ToolFormat, Value)>), ApiError> {
     let template = s.template.as_ref().ok_or_else(|| bad("this model has no chat template; use /v1/completions"))?;
     let msgs = b["messages"].as_array().filter(|m| !m.is_empty()).ok_or_else(|| bad("`messages` must be a non-empty array"))?;
     let mut norm = Vec::with_capacity(msgs.len());
@@ -517,44 +571,61 @@ fn render_chat(s: &AppState, b: &Value) -> Result<String, ApiError> {
         if m.get("role").and_then(|r| r.as_str()) == Some("developer") {
             m.insert("role".into(), "system".into());
         }
+        // Templates want the arguments of earlier calls as an object; OpenAI sends a string.
+        if let Some(Value::Array(calls)) = m.get_mut("tool_calls") {
+            for c in calls {
+                if let Some(a) = c["function"].get_mut("arguments")
+                    && let Some(obj) = a.as_str().and_then(|t| serde_json::from_str::<Value>(t).ok())
+                {
+                    *a = obj;
+                }
+            }
+        }
         norm.push(Value::Object(m));
     }
     let mut kwargs = s.template_kwargs.clone();
     if let Some(k) = b["chat_template_kwargs"].as_object() {
         kwargs.extend(k.clone());
     }
-    // Tools are not passed on: tool calls in the output are not parsed yet.
-    match template.render(&Value::Array(norm.clone()), None, &kwargs) {
-        Ok(t) => Ok(t),
+    let tools = b["tools"].as_array().filter(|t| !t.is_empty() && b["tool_choice"] != "none").map(|t| Value::Array(t.clone()));
+    let text = match template.render(&Value::Array(norm.clone()), tools.as_ref(), &kwargs) {
+        Ok(t) => t,
         // A strict template (system message placement, role alternation): retry with the
         // roles rearranged the way most templates accept, keep the first error otherwise.
-        Err(e) => template.render(&Value::Array(normalize_roles(&norm)), None, &kwargs).map_err(|_| bad(e)),
-    }
+        Err(e) => template.render(&Value::Array(normalize_roles(&norm)), tools.as_ref(), &kwargs).map_err(|_| bad(e))?,
+    };
+    Ok((text, template.tool_format.zip(tools)))
 }
 
 /// llama.cpp's `/apply-template`: the rendered prompt, without generating.
 async fn apply_template(State(s): State<Arc<AppState>>, h: HeaderMap, Json(b): Json<Value>) -> Result<Json<Value>, ApiError> {
     check_key(&s, &h)?;
-    Ok(Json(json!({"prompt": render_chat(&s, &b)?})))
+    Ok(Json(json!({"prompt": render_chat(&s, &b)?.0})))
 }
 
 async fn chat_completions(State(s): State<Arc<AppState>>, h: HeaderMap, Json(b): Json<Value>) -> Result<Response, ApiError> {
     check_key(&s, &h)?;
-    let text = render_chat(&s, &b)?;
+    let (text, tools) = render_chat(&s, &b)?;
     let prompt = runtime::encode_with(&s.tok, &text, &s.model_type, false).map_err(bad)?;
     let c = common(&s, &b, prompt.len())?;
     let split = s.reasoning == ReasoningFormat::Deepseek;
     let think_open = split && text.trim_end().ends_with(THINK_OPEN);
     let (tx, rx) = mpsc::unbounded_channel();
-    submit(&s, Job { prompt, sampling: c.sampling, max_tokens: c.max_tokens, stop: c.stop, split_think: split, think_open, tx })?;
+    submit(&s, Job { prompt, sampling: c.sampling, max_tokens: c.max_tokens, stop: c.stop, split_think: split, think_open, tools, tx })?;
 
     let id = request_id("chatcmpl");
     let (model, created) = (s.model_id.clone(), now());
     if !c.stream {
-        let (content, reasoning, finish, pt, ct) = collect(rx).await?;
+        let (content, reasoning, calls, finish, pt, ct) = collect(rx).await?;
         let mut msg = json!({"role": "assistant", "content": content});
         if !reasoning.is_empty() {
             msg["reasoning_content"] = reasoning.into();
+        }
+        if !calls.is_empty() {
+            if msg["content"] == "" {
+                msg["content"] = Value::Null;
+            }
+            msg["tool_calls"] = Value::Array(calls);
         }
         return Ok(Json(json!({
             "id": id, "object": "chat.completion", "created": created, "model": model,
@@ -588,6 +659,17 @@ async fn chat_completions(State(s): State<Arc<AppState>>, h: HeaderMap, Json(b):
             }
             vec![chunk(Value::Object(d), None)]
         }
+        Event::ToolCalls(calls) => {
+            let calls: Vec<Value> = calls
+                .into_iter()
+                .enumerate()
+                .map(|(i, mut c)| {
+                    c["index"] = i.into();
+                    c
+                })
+                .collect();
+            vec![chunk(json!({"tool_calls": calls}), None)]
+        }
         Event::Done { finish, .. } => vec![chunk(json!({}), Some(finish))],
         Event::Error(_) => vec![],
     }, usage_chunk);
@@ -607,12 +689,12 @@ async fn completions(State(s): State<Arc<AppState>>, h: HeaderMap, Json(b): Json
         c.max_tokens = c.max_tokens.min(16); // OpenAI's default for completions
     }
     let (tx, rx) = mpsc::unbounded_channel();
-    submit(&s, Job { prompt, sampling: c.sampling, max_tokens: c.max_tokens, stop: c.stop, split_think: false, think_open: false, tx })?;
+    submit(&s, Job { prompt, sampling: c.sampling, max_tokens: c.max_tokens, stop: c.stop, split_think: false, think_open: false, tools: None, tx })?;
 
     let id = request_id("cmpl");
     let (model, created) = (s.model_id.clone(), now());
     if !c.stream {
-        let (content, _, finish, pt, ct) = collect(rx).await?;
+        let (content, _, _, finish, pt, ct) = collect(rx).await?;
         return Ok(Json(json!({
             "id": id, "object": "text_completion", "created": created, "model": model,
             "choices": [{"index": 0, "text": content, "logprobs": null, "finish_reason": finish}],
@@ -633,6 +715,7 @@ async fn completions(State(s): State<Arc<AppState>>, h: HeaderMap, Json(b): Json
     };
     let body = sse(rx, Value::Null, c.include_usage, move |ev| match ev {
         Event::Delta { content, .. } => vec![chunk(content, None)],
+        Event::ToolCalls(_) => vec![],
         Event::Done { finish, .. } => vec![chunk(String::new(), Some(finish))],
         Event::Error(_) => vec![],
     }, usage_chunk);
@@ -640,15 +723,17 @@ async fn completions(State(s): State<Arc<AppState>>, h: HeaderMap, Json(b): Json
 }
 
 /// Wait for the whole generation.
-async fn collect(mut rx: mpsc::UnboundedReceiver<Event>) -> Result<(String, String, &'static str, usize, usize), ApiError> {
-    let (mut content, mut reasoning) = (String::new(), String::new());
+#[allow(clippy::type_complexity)]
+async fn collect(mut rx: mpsc::UnboundedReceiver<Event>) -> Result<(String, String, Vec<Value>, &'static str, usize, usize), ApiError> {
+    let (mut content, mut reasoning, mut tool_calls) = (String::new(), String::new(), Vec::new());
     while let Some(ev) = rx.recv().await {
         match ev {
             Event::Delta { content: c, reasoning: r } => {
                 content.push_str(&c);
                 reasoning.push_str(&r);
             }
-            Event::Done { finish, prompt_tokens, completion_tokens } => return Ok((content, reasoning, finish, prompt_tokens, completion_tokens)),
+            Event::ToolCalls(c) => tool_calls = c,
+            Event::Done { finish, prompt_tokens, completion_tokens } => return Ok((content, reasoning, tool_calls, finish, prompt_tokens, completion_tokens)),
             Event::Error(e) => return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, e)),
         }
     }
@@ -733,6 +818,19 @@ mod tests {
         // Raw completions keep leading newlines.
         let mut f = Filter::new(vec![], false, false);
         assert_eq!(run(&mut f, &["\n\nx"]), ("\n\nx".into(), String::new(), false));
+    }
+
+    #[test]
+    fn tool_capture() {
+        let mut f = Filter::new(vec![], true, true);
+        f.tool_open = Some("<tool_call>");
+        assert_eq!(run(&mut f, &["hm</think>\n\nLet me check.\n\n<tool", "_call>\n{\"name\"", ": \"f\"}"]), ("Let me check.".into(), "hm".into(), false));
+        assert_eq!(f.tool.as_deref(), Some("<tool_call>\n{\"name\": \"f\"}"));
+        // A held prefix that is not a call is released.
+        let mut f = Filter::new(vec![], false, false);
+        f.tool_open = Some("<tool_call>");
+        assert_eq!(run(&mut f, &["a <tool", "s>"]), ("a <tools>".into(), String::new(), false));
+        assert!(f.tool.is_none());
     }
 
     #[test]
