@@ -140,16 +140,17 @@ fn function(nt: usize) -> Result<sys::CUfunction> {
 /// Size of one descriptor (`struct Desc` in flat.cu).
 pub const DESC_BYTES: usize = 56;
 
-/// Descriptor of one tensor: device addresses of its blob parts, the output, and its first block.
+/// Descriptor of one tensor: device addresses of its blob parts, the output, its first block,
+/// and the output format (0 = BF16, 1 = FP16).
 #[allow(clippy::too_many_arguments)]
-pub fn desc(base: u64, e_off: [usize; 4], out: u64, slices: usize, groups: usize, block0: usize) -> [u8; DESC_BYTES] {
+pub fn desc(base: u64, e_off: [usize; 4], out: u64, slices: usize, groups: usize, block0: usize, fmt: usize) -> [u8; DESC_BYTES] {
     let [off_lut, off_off, off_stream, off_lo] = e_off;
     let mut d = [0u8; DESC_BYTES];
     let ptrs = [base + off_stream as u64, base + off_off as u64, base + off_lo as u64, base + off_lut as u64, out];
     for (i, p) in ptrs.iter().enumerate() {
         d[i * 8..i * 8 + 8].copy_from_slice(&p.to_le_bytes());
     }
-    for (i, v) in [slices as i32, groups as i32, block0 as i32, 0].iter().enumerate() {
+    for (i, v) in [slices as i32, groups as i32, block0 as i32, fmt as i32].iter().enumerate() {
         d[40 + i * 4..44 + i * 4].copy_from_slice(&v.to_le_bytes());
     }
     d
@@ -209,10 +210,12 @@ mod py {
         Ok(PyBytes::new(py, bytemuck::cast_slice(&v)).unbind())
     }
 
-    /// desc(base, offsets, out, slices, groups, block0) -> bytes (one descriptor)
+    /// desc(base, offsets, out, slices, groups, block0, fmt=0) -> bytes (one descriptor)
     #[pyfunction]
-    fn desc(py: Python<'_>, base: u64, offsets: (usize, usize, usize, usize), out: u64, slices: usize, groups: usize, block0: usize) -> Py<PyBytes> {
-        let d = super::desc(base, [offsets.0, offsets.1, offsets.2, offsets.3], out, slices, groups, block0);
+    #[pyo3(signature = (base, offsets, out, slices, groups, block0, fmt=0))]
+    #[allow(clippy::too_many_arguments)]
+    fn desc(py: Python<'_>, base: u64, offsets: (usize, usize, usize, usize), out: u64, slices: usize, groups: usize, block0: usize, fmt: usize) -> Py<PyBytes> {
+        let d = super::desc(base, [offsets.0, offsets.1, offsets.2, offsets.3], out, slices, groups, block0, fmt);
         PyBytes::new(py, &d).unbind()
     }
 

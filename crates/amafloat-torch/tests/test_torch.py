@@ -107,3 +107,60 @@ def test_budget():
     m._amafloat.remove()
     for (k, a), (k2, b) in zip(sorted(ref.state_dict().items()), sorted(m.state_dict().items())):
         assert k == k2 and torch.equal(a, b), k
+
+
+def test_offload():
+    """offload() frees the VRAM of the weights, onload() restores them (also with a budget)."""
+    ref = model(3).cuda()
+    x = torch.randn(2, 4, 16, 16, device="cuda", dtype=torch.bfloat16)
+    want = run(ref, x)
+    m = copy.deepcopy(ref).cpu()
+    cm = amafloat.compress(m, min_numel=1024, unit_elems=1 << 17, offloaded=True)
+    m.cuda()
+    assert all(e.blob.device.type == "cpu" for e in cm.entries)
+    cm.onload()
+    for a, b in zip(want, run(m, x)):
+        assert torch.equal(a, b)
+    cm.set_budget(150_000)
+    for budget in [150_000, 0, 10**9]:
+        cm.set_budget(budget)
+        torch.cuda.synchronize()
+        before = torch.cuda.memory_allocated()
+        cm.offload()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_allocated() < before
+        assert all(e.blob.device.type == "cpu" and e.dense is None for e in cm.entries)
+        cm.onload()
+        for a, b in zip(want, run(m, x)):
+            assert torch.equal(a, b), budget
+
+
+def test_fp16_output():
+    """Decoding into FP16 equals weight.to(torch.float16), for every BF16 bit pattern."""
+    torch.manual_seed(4)
+    bits = torch.arange(0, 1 << 16, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+    bits = bits[~torch.isnan(bits)]
+    lin = nn.Linear(256, bits.numel() // 256, bias=False).to(torch.bfloat16)
+    with torch.no_grad():
+        lin.weight.copy_(bits[: lin.weight.numel()].view_as(lin.weight))
+    want = lin.weight.detach().clone()
+    m = nn.Sequential(lin, nn.Linear(256, 512, bias=False).to(torch.bfloat16))
+    want2 = m[1].weight.detach().clone()
+    cm = amafloat.compress(m, min_numel=1024)
+    for budget in [0, 10**9]:
+        cm.set_dtype(torch.float16)
+        cm.set_budget(budget)
+        cm.profiling = False
+        cm.set_budget(budget)
+        with torch.no_grad():
+            got = []
+            for mod in m:
+                h = mod.register_forward_pre_hook(lambda mod, a: got.append(mod.weight.clone()))
+                mod(torch.zeros(1, 256, device="cuda", dtype=torch.float16))
+                h.remove()
+        assert got[0].dtype == torch.float16
+        assert torch.equal(got[0].view(torch.int16), want.cuda().to(torch.float16).view(torch.int16)), budget
+        assert torch.equal(got[1], want2.cuda().to(torch.float16)), budget
+        cm.set_dtype(torch.bfloat16)
+    cm.remove()
+    assert m[0].weight.dtype == torch.bfloat16 and torch.equal(m[0].weight.view(torch.int16), want.cuda().view(torch.int16))

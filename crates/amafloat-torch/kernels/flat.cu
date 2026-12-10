@@ -7,6 +7,8 @@
 // dummy chunks. One thread decodes one stream (slice s, row r of the group, lane): its
 // chunk of row r of every group of the slice. A warp writes 512 contiguous bytes per group.
 
+#include <cuda_fp16.h>
+
 #define HR 4
 #define NC (32 * HR)  // streams per slice
 
@@ -17,10 +19,10 @@ struct Desc {
     const unsigned* off;        // S + 1 word offsets
     const unsigned char* lo;    // low bytes, row-major
     const unsigned short* lut;  // 256 entries: len | sym << 8
-    unsigned short* out;        // N * 256 BF16 values
+    unsigned short* out;        // N * 256 output values
     int S, G;
     int block0;  // first block of this tensor in the launch
-    int pad;
+    int fmt;     // output: 0 = BF16, 1 = FP16 (rounded to nearest even, like a PyTorch cast)
 };
 
 // Tensors d[0..nd) in one launch; blockIdx.x in [d[i].block0, d[i + 1].block0) decodes d[i].
@@ -93,6 +95,14 @@ __device__ __forceinline__ void decode_block(const Desc& d, int vb, const unsign
         for (int e = 0; e < 8; e += 2) {
             const unsigned w = e < 4 ? l.x : l.y;
             o[e / 2] = (v[e] | (w >> (8 * (e & 3)) & 0xff)) | (v[e + 1] | (w >> (8 * ((e + 1) & 3)) & 0xff)) << 16;
+        }
+        if (d.fmt == 1) {
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const __half lo = __float2half_rn(__uint_as_float(o[e] << 16));
+                const __half hi = __float2half_rn(__uint_as_float(o[e] & 0xffff0000u));
+                o[e] = (unsigned)__half_as_ushort(lo) | (unsigned)__half_as_ushort(hi) << 16;
+            }
         }
         *(uint4*)(d.out + base) = make_uint4(o[0], o[1], o[2], o[3]);
     }

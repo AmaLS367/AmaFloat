@@ -54,6 +54,70 @@ before that pass is applied right after it. `set_budget` can be called again at 
 stay bit-identical. With the whole budget the model runs at BF16 speed with BF16 memory; with none it
 saves the most memory.
 
+### Placement and dtype
+
+`cm.offload()` moves the compressed weights to pinned host memory and frees all their VRAM;
+`cm.onload()` brings them back (and applies a changed budget). `cm.set_dtype(torch.float16)` makes
+the kernel write FP16 instead of BF16, rounded to nearest even exactly like `weight.to(torch.float16)`
+(checked on all 65 280 non-NaN BF16 values), for pipelines that compute in FP16; it also takes a
+function of the module, for a dtype per layer. `compress(..., offloaded=True)` and
+`load(..., offloaded=True)` leave the weights in host memory until `onload()`.
+
+## ComfyUI
+
+[`comfyui/`](../comfyui) holds three nodes: **AmaFloat Compress Model** (after *Load Diffusion
+Model*), **AmaFloat Save Compressed Model** and **AmaFloat Load Compressed Model** (never builds the
+BF16 weights). Install and limits: [comfyui/README.md](../comfyui/README.md).
+
+How it fits into ComfyUI's model management:
+
+- The compressed layers become plain `torch.nn` modules (a forward that casts weight and bias to the
+  input's dtype and device, like `comfy.ops`), so ComfyUI's dynamic VRAM loader neither stages nor
+  casts their weights; their biases and every other parameter stay under ComfyUI's control.
+- Each layer is decoded straight into the dtype ComfyUI would cast it to (`weight_comfy_model_dtype`):
+  on GPUs where ComfyUI computes in FP16, BF16 checkpoints run in FP16, so most layers are decoded to
+  FP16 and nothing is cast per step.
+- `ON_LOAD` / `ON_DETACH` callbacks of the `ModelPatcher` call `onload()` / `offload()`: unloading the
+  model (for the VAE, the text encoder, another model) frees all of its VRAM.
+- `budget_mb = -1` is resolved after the first sampling step, from the free VRAM minus the working
+  memory measured during that step minus `reserve_mb`.
+- Weight patches (LoRA) on compressed layers are refused with an error.
+
+### Wan2.1 T2V 1.3B in ComfyUI
+
+ComfyUI 0.48.0 (dynamic VRAM, the default), RTX 3050 Laptop 4 GB,
+[`wan2.1_t2v_1.3B_bf16.safetensors`](https://hf.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged), 480×320,
+17 frames, 10 steps, CFG 5, euler. Conditioning is random (the 11 GB UMT5-XXL text encoder does not
+fit on the local disk), which does not change the denoiser's cost. ComfyUI computes this model in FP16
+on this GPU.
+
+| | BF16 | AmaFloat | Delta |
+| :--- | :--- | :--- | :--- |
+| Latents | `361fad6c…` | `361fad6c…` | **bit-identical** |
+| Compressed layers | 307 layers, 2704 MiB | 1859 MiB | **68.8 %** |
+| VRAM peak while sampling (nvidia-smi) | 3370 MiB | 2474 MiB | **−896 MiB** |
+
+Bit-identical latents were also checked for *Save → Load Compressed Model*, for `budget_mb = -1`, and
+with `--disable-dynamic-vram --bf16-unet` (BF16 compute: latents `4755b2fb…` in both modes).
+
+Speed, transformer step (CFG batch 2), 12 consecutive steps from a cooled GPU, same sequence in
+both runs (this laptop GPU loses ~5 % over 12 steps as it heats up, so only sequence-matched runs
+are compared):
+
+| | ms per step (mean of 12) | Delta |
+| :--- | :--- | :--- |
+| BF16 (ComfyUI) | 1829.6 | |
+| AmaFloat, fully compressed | 1873.2 | +2.4 % |
+| AmaFloat, `budget_mb = 768` (252 of 307 layers resident) | 1847.6 | +1.0 % |
+
+The profiler shows where the 2.4 % goes: the GEMMs on the compute stream take ~3 % longer while the
+side stream decodes (shared memory bandwidth), and the compute stream waits ~30 ms per step for
+decodes; the decode kernels themselves take 31 ms of GPU time per step.
+
+With `--disable-dynamic-vram --bf16-unet` the BF16 model does not fit next to its activations in
+4 GB and ComfyUI keeps part of it in host memory: there the compressed model is faster (1.77 s vs
+1.91 s per step, 10-step progress bar) and peaks 508 MiB lower (2474 vs 2982 MiB).
+
 ## Format and kernel
 
 - A tensor of `n` BF16 values, zero-padded to rows of 256 (a multiple of 4 rows), is stored as the
@@ -163,8 +227,8 @@ Each row: AmaFloat vs BF16 measured in the same interleaved series (1024², tran
 
 ## Not yet covered
 
-- ComfyUI nodes.
-- Larger models (FLUX.1, Wan2.1 1.3B / 14B, SD3.5) on Modal: Wan2.1 1.3B does not fit on the local
-  disk (its text encoder alone is 22.7 GB in FP32).
+- Larger models (FLUX.1, Wan2.1 14B, SD3.5) on Modal; Wan2.1 1.3B with its real text encoder (the
+  UMT5-XXL encoder does not fit on the local disk).
+- LoRA on compressed layers (would need the patch applied after the decode, per layer).
 - FP16-native checkpoints (SD 1.5 / SDXL in FP16): only BF16 weights are compressed.
 - `torch.compile` / CUDA graphs: the decode schedule runs in Python forward hooks.

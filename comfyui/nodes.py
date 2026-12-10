@@ -1,0 +1,279 @@
+"""ComfyUI nodes for AmaFloat: lossless Huffman-coded BF16 diffusion-model weights in VRAM.
+
+The compressed layers are plain `torch.nn` modules whose `weight` is decoded right before use
+(see `crates/amafloat-torch`). ComfyUI's own weight management (dynamic VRAM, LoRA patching,
+manual casting) does not apply to them; the model's other parameters stay under its control.
+The compressed weights follow the model: they go to the GPU when ComfyUI loads the model and
+back to (pinned) host memory when it unloads it.
+"""
+
+import json
+import logging
+import os
+
+import torch
+
+import comfy.model_detection
+import comfy.model_management
+import comfy.model_patcher
+import comfy.patcher_extension
+import comfy.utils
+import folder_paths
+
+import amafloat
+from amafloat._model import BLOB_PREFIX, FORMATS, META_KEY
+
+CB_KEY = "amafloat"
+SUFFIX = ".amaf.safetensors"
+
+
+def _cast(t, x):
+    if t is None or (t.dtype == x.dtype and t.device == x.device):
+        return t
+    return t.to(device=x.device, dtype=x.dtype)
+
+
+class _Linear(torch.nn.Linear):
+    def forward(self, x):
+        return torch.nn.functional.linear(x, _cast(self.weight, x), _cast(self.bias, x))
+
+
+def _conv(base):
+    class Conv(base):
+        def forward(self, x, *args, **kwargs):
+            return self._conv_forward(x, _cast(self.weight, x), _cast(self.bias, x))
+
+    Conv.__name__ = Conv.__qualname__ = "AmaFloat" + base.__name__
+    return Conv
+
+
+# Like comfy.ops: weight and bias follow the input's dtype (manual casting, float32 inputs).
+_PLAIN = {torch.nn.Linear: _Linear, **{c: _conv(c) for c in (torch.nn.Conv1d, torch.nn.Conv2d, torch.nn.Conv3d)}}
+
+
+def _plain_class(cls):
+    """A plain torch module class for a ComfyUI op class (comfy.ops.*.Linear -> _Linear)."""
+    for c in cls.__mro__:
+        if c.__module__.startswith("torch.nn."):
+            return _PLAIN.get(c, c)
+    return cls
+
+
+def _detach_from_comfy_ops(cm):
+    """Compressed layers run as plain torch modules: ComfyUI's cast path would copy the
+    decoded weight into its own buffers (or keep the BF16 weight resident)."""
+    for e in cm.entries:
+        m = e.module
+        plain = _plain_class(type(m))
+        if plain is not type(m):
+            m.__class__ = plain
+        for attr in ("_v", "_v_weight", "_v_signature", "comfy_cast_weights", "weight_function", "bias_function",
+                     "weight_lowvram_function", "bias_lowvram_function"):
+            m.__dict__.pop(attr, None)
+
+
+def _auto_budget(cm, reserve_mb):
+    """Budget for budget_mb = -1, evaluated after the first forward pass: free VRAM minus that
+    pass's working memory (activations, casts, scratch) minus the reserve."""
+    dev = cm.device
+    torch.cuda.synchronize(dev)
+    base = torch.cuda.memory_allocated(dev)
+    torch.cuda.reset_peak_memory_stats(dev)
+
+    def budget():
+        free, _ = torch.cuda.mem_get_info(dev)
+        cached = torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev)
+        work = max(0, torch.cuda.max_memory_allocated(dev) - base)
+        nbytes = max(0, free + cached + cm.resident_bytes() - work - int(reserve_mb * 2**20))
+        logging.info(f"AmaFloat: auto budget {nbytes / 2**20:.0f} MiB (free {free / 2**20:.0f}, working set {work / 2**20:.0f} MiB)")
+        return nbytes
+
+    return budget
+
+
+def _layer_dtype(m):
+    d = getattr(m, "weight_comfy_model_dtype", None)
+    return d if d in FORMATS else torch.bfloat16
+
+
+def _install(patcher, cm, budget_mb, reserve_mb):
+    """Keep the compressed weights in step with ComfyUI's loading / unloading of the model."""
+    names = {e.name + ".weight" for e in cm.entries}
+
+    def on_load(mp, device_to, *args, **kw):
+        patched = [k for k in mp.patches if k.startswith("diffusion_model.") and k[len("diffusion_model."):] in names]
+        if patched:
+            raise RuntimeError(f"AmaFloat: {len(patched)} compressed weights have patches (LoRA, ...), e.g. {patched[0]}. "
+                               "Compressed layers cannot be patched; apply LoRAs to a model that is not compressed.")
+        if device_to is not None and comfy.model_management.is_device_cpu(device_to):
+            return
+        # Decode straight into the dtype ComfyUI would cast each layer's weight to when it loads
+        # it (FP16 for most layers where it computes in FP16): no extra cast per forward pass.
+        cm.set_dtype(_layer_dtype)
+        if not cm.on_gpu:
+            cm.onload()
+        if budget_mb >= 0:
+            cm.set_budget(int(budget_mb * 2**20))
+        else:
+            if not cm.profiling:  # re-measure on the next pass with nothing resident
+                cm.set_budget(0)
+                cm.profiling = True
+            cm.set_budget(_auto_budget(cm, reserve_mb))
+
+    def on_detach(mp, *args, **kw):
+        if cm.on_gpu:
+            cm.offload()
+
+    for cb_type, fn in ((comfy.patcher_extension.CallbacksMP.ON_LOAD, on_load),
+                        (comfy.patcher_extension.CallbacksMP.ON_DETACH, on_detach)):
+        patcher.remove_callbacks_with_key(cb_type, CB_KEY)
+        patcher.add_callback_with_key(cb_type, CB_KEY, fn)
+
+
+def _budget_inputs():
+    return {
+        "budget_mb": ("INT", {"default": 0, "min": -1, "max": 1 << 20, "step": 64,
+                              "tooltip": "Extra VRAM (MiB) for layers kept decoded as BF16 (no decode cost). "
+                                         "0 = fully compressed, -1 = all free VRAM minus reserve_mb."}),
+        "reserve_mb": ("INT", {"default": 1024, "min": 0, "max": 1 << 20, "step": 64,
+                               "tooltip": "With budget_mb = -1: VRAM left free for activations, VAE, ..."}),
+    }
+
+
+class AmaFloatCompress:
+    """Compress the BF16 weights of a diffusion model (in place, on the CPU)."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "model": ("MODEL",),
+            **_budget_inputs(),
+            "min_numel": ("INT", {"default": 65536, "min": 1, "max": 1 << 30,
+                                  "tooltip": "Weights with fewer values stay BF16."}),
+        }}
+
+    RETURN_TYPES = ("MODEL",)
+    FUNCTION = "run"
+    CATEGORY = "AmaFloat"
+    DESCRIPTION = "Lossless: keeps the model's large BF16 weights Huffman-coded in VRAM (~2/3 of the size); outputs are bit-identical."
+
+    def run(self, model, budget_mb, reserve_mb, min_numel):
+        dm = model.model.diffusion_model
+        cm = getattr(dm, "_amafloat", None)
+        if cm is None:
+            device = comfy.model_management.get_torch_device()
+            try:
+                cm = amafloat.compress(dm, device=device, min_numel=min_numel, offloaded=True)
+            except ValueError:
+                raise RuntimeError("AmaFloat: the model has no BF16 weights (load it with weight_dtype 'default' "
+                                   "on a GPU with BF16 support, or start ComfyUI with --bf16-unet)")
+            _detach_from_comfy_ops(cm)
+            st = cm.stats()
+            logging.info(f"AmaFloat: {st['layers']} layers, {st['bf16_bytes'] / 2**20:.0f} -> {st['compressed_bytes'] / 2**20:.0f} MiB")
+        out = model.clone()
+        _install(out, cm, budget_mb, reserve_mb)
+        return (out,)
+
+
+class AmaFloatSave:
+    """Save a compressed diffusion model to models/diffusion_models/<name>.amaf.safetensors."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "model": ("MODEL",),
+            "filename": ("STRING", {"default": "model"}),
+        }}
+
+    RETURN_TYPES = ()
+    FUNCTION = "run"
+    OUTPUT_NODE = True
+    CATEGORY = "AmaFloat"
+
+    def run(self, model, filename):
+        dm = model.model.diffusion_model
+        if getattr(dm, "_amafloat", None) is None:
+            raise RuntimeError("AmaFloat Save: the model is not compressed (use AmaFloat Compress first)")
+        name = filename if filename.endswith(SUFFIX) else filename + SUFFIX
+        path = os.path.join(folder_paths.get_folder_paths("diffusion_models")[0], name)
+        amafloat.save(dm, path)
+        logging.info(f"AmaFloat: saved {path}")
+        return ()
+
+
+def _amaf_files():
+    return [f for f in folder_paths.get_filename_list("diffusion_models") if f.endswith(SUFFIX)]
+
+
+def load_compressed(path, budget_mb=0, reserve_mb=1024):
+    """Build a ComfyUI MODEL from a file written by AmaFloat Save, without ever holding the
+    BF16 weights."""
+    from safetensors import safe_open
+
+    with safe_open(path, framework="pt", device="cpu") as f:
+        meta = json.loads(f.metadata()[META_KEY])
+        sd = {k: f.get_slice(k) for k in f.keys() if not k.startswith(BLOB_PREFIX)}
+        sd = {k: torch.empty(v.get_shape(), dtype=_st_dtype(v.get_dtype()), device="meta") for k, v in sd.items()}
+    for name, md in meta.items():
+        sd[name + ".weight"] = torch.empty(md["shape"], dtype=torch.bfloat16, device="meta")
+
+    model_config = comfy.model_detection.model_config_from_unet(sd, "")
+    if model_config is None:
+        raise RuntimeError(f"AmaFloat: could not detect the model type of {path}")
+    load_device = comfy.model_management.get_torch_device()
+    offload_device = comfy.model_management.unet_offload_device()
+    # The same compute dtype as ComfyUI's own loader picks for the BF16 file.
+    dtype = comfy.model_management.unet_dtype(model_params=comfy.utils.calculate_parameters(sd),
+                                              supported_dtypes=list(model_config.supported_inference_dtypes),
+                                              weight_dtype=comfy.utils.weight_dtype(sd))
+    manual_cast = comfy.model_management.unet_manual_cast(dtype, load_device, model_config.supported_inference_dtypes)
+    model_config.set_inference_dtype(dtype, manual_cast, device=load_device)
+    model = model_config.get_model(sd, "")
+    patcher = comfy.model_patcher.CoreModelPatcher(model, load_device=load_device, offload_device=offload_device)
+    if not comfy.model_management.is_device_cpu(offload_device):
+        model.to(offload_device)
+    cm = amafloat.load(model.diffusion_model, path, device=load_device, offloaded=True, state=False)
+    # The other tensors go through ComfyUI's own loading (dtype handling, lazy init).
+    with safe_open(path, framework="pt", device="cpu") as f:
+        rest = {k: f.get_tensor(k) for k in f.keys() if not k.startswith(BLOB_PREFIX)}
+    model.load_model_weights(rest, "", assign=patcher.is_dynamic())
+    _detach_from_comfy_ops(cm)
+    _install(patcher, cm, budget_mb, reserve_mb)
+    return patcher
+
+
+def _st_dtype(name):
+    return {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32, "F64": torch.float64,
+            "I64": torch.int64, "I32": torch.int32, "I16": torch.int16, "I8": torch.int8, "U8": torch.uint8,
+            "BOOL": torch.bool, "F8_E4M3": torch.float8_e4m3fn, "F8_E5M2": torch.float8_e5m2}[name]
+
+
+class AmaFloatLoader:
+    """Load a compressed diffusion model (*.amaf.safetensors in models/diffusion_models)."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "unet_name": (_amaf_files(),),
+            **_budget_inputs(),
+        }}
+
+    RETURN_TYPES = ("MODEL",)
+    FUNCTION = "run"
+    CATEGORY = "AmaFloat"
+
+    def run(self, unet_name, budget_mb, reserve_mb):
+        path = folder_paths.get_full_path_or_raise("diffusion_models", unet_name)
+        return (load_compressed(path, budget_mb, reserve_mb),)
+
+
+NODE_CLASS_MAPPINGS = {
+    "AmaFloatCompress": AmaFloatCompress,
+    "AmaFloatSave": AmaFloatSave,
+    "AmaFloatLoader": AmaFloatLoader,
+}
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "AmaFloatCompress": "AmaFloat Compress Model",
+    "AmaFloatSave": "AmaFloat Save Compressed Model",
+    "AmaFloatLoader": "AmaFloat Load Compressed Model",
+}
