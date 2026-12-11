@@ -169,15 +169,15 @@ pub fn run(model: &Path, iters: usize, threads: Option<usize>) -> Result<()> {
     let (b, h) = (median(&mut tb), median(&mut th));
 
     // Same weights, different summation order: only rounding differences.
-    let rel = y0
-        .iter()
-        .flatten()
-        .zip(y1.iter().flatten())
-        .map(|(a, b)| ((a - b).abs() / a.abs().max(1e-3)) as f64)
-        .fold(0.0, f64::max);
+    let rel = y0.iter().flatten().zip(y1.iter().flatten()).map(|(a, b)| ((a - b).abs() / a.abs().max(1e-3)) as f64).fold(0.0, f64::max);
 
     let mib = |x: usize| x as f64 / (1 << 20) as f64;
-    println!("{} matrices, {:.1} M params ({skipped} BF16 2-D tensors, {:.1} M params, skipped: K % 256 != 0), {threads} threads", mats.len(), params as f64 / 1e6, skipped_params as f64 / 1e6);
+    println!(
+        "{} matrices, {:.1} M params ({skipped} BF16 2-D tensors, {:.1} M params, skipped: K % 256 != 0), {threads} threads",
+        mats.len(),
+        params as f64 / 1e6,
+        skipped_params as f64 / 1e6
+    );
     println!("encode {encode_s:.2}s, lossless check {verify_s:.2}s: OK, decoded weights bit-identical");
     println!("weights: BF16 {:.1} MiB, AmaFloat {:.1} MiB ({:.1} %)", mib(bf16_bytes), mib(hz_bytes), hz_bytes as f64 / bf16_bytes as f64 * 100.0);
     println!(

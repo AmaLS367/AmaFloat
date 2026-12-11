@@ -1,21 +1,21 @@
 //! AmaFloat inference engine: pure-Rust model code. `qwen35` and `llama` are the
 //! candle reference implementations; `fast` is the hand-written CUDA decode runtime.
 
+pub mod chat;
 #[cfg(feature = "cuda")]
 pub mod fast;
 #[cfg(feature = "cuda")]
 pub mod fast_q4;
-pub mod chat;
 pub mod grammar;
 pub mod llama;
 pub mod loader;
 pub mod mock;
 pub mod qwen35;
-pub mod sampling;
-pub mod tools;
 pub mod qwen4;
 #[cfg(feature = "cuda")]
 pub mod runtime;
+pub mod sampling;
+pub mod tools;
 
 use anyhow::Result;
 
@@ -49,11 +49,7 @@ impl Arch {
         } else if ty.starts_with("qwen3_5") {
             qwen35::Config::from_file(&path).map(|(cfg, tied)| Arch::Qwen35 { cfg, tied })
         } else {
-            anyhow::bail!(
-                "model_type {ty:?} in {} is not supported (supported: qwen3_5, qwen4_moe, {})",
-                path.display(),
-                llama::MODEL_TYPES.join(", ")
-            );
+            anyhow::bail!("model_type {ty:?} in {} is not supported (supported: qwen3_5, qwen4_moe, {})", path.display(), llama::MODEL_TYPES.join(", "));
         };
         res.with_context(|| format!("model_type {ty:?}: unsupported config in {}", path.display()))
     }

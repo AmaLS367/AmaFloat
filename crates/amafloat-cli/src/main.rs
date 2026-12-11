@@ -113,11 +113,7 @@ fn main() -> Result<()> {
             let t = Instant::now();
             let n = a.verify_against(&src)?;
             let s = t.elapsed().as_secs_f64();
-            println!(
-                "OK: {n} tensors bit-identical, decoded {} in {s:.2}s ({:.2} GB/s)",
-                gb(src.data_len()),
-                src.data_len() as f64 / s / 1e9
-            );
+            println!("OK: {n} tensors bit-identical, decoded {} in {s:.2}s ({:.2} GB/s)", gb(src.data_len()), src.data_len() as f64 / s / 1e9);
             Ok(())
         }
     }
@@ -128,11 +124,7 @@ fn main() -> Result<()> {
 fn pairs(input: &Path, output: &Path, from: &str, to: &str, force: bool) -> Result<Vec<(PathBuf, PathBuf)>> {
     ensure!(input.exists(), "{} does not exist", input.display());
     let jobs: Vec<(PathBuf, PathBuf)> = if input.is_file() {
-        let out = if output.is_dir() {
-            output.join(out_name(input, to)?)
-        } else {
-            output.to_path_buf()
-        };
+        let out = if output.is_dir() { output.join(out_name(input, to)?) } else { output.to_path_buf() };
         vec![(input.to_path_buf(), out)]
     } else {
         ensure!(!output.is_file(), "input {} is a directory, output {} is a file", input.display(), output.display());
@@ -142,11 +134,7 @@ fn pairs(input: &Path, output: &Path, from: &str, to: &str, force: bool) -> Resu
     };
     for (src, dst) in &jobs {
         if dst.exists() {
-            ensure!(
-                !same_file(src, dst),
-                "output {} is the input file",
-                dst.display()
-            );
+            ensure!(!same_file(src, dst), "output {} is the input file", dst.display());
             ensure!(force, "{} exists (use --force to overwrite)", dst.display());
         }
     }
@@ -233,23 +221,11 @@ fn compress(src: &Path, dst: &Path, block_size: u32) -> Result<()> {
     let f = SafeTensorsFile::open(src)?;
     let r = write_atomic(dst, |tmp| container::compress(&f, tmp, block_size))?;
     let s = t.elapsed().as_secs_f64();
-    println!(
-        "{} -> {}\n  file     {} -> {} ({:.2}%)",
-        src.display(),
-        dst.display(),
-        gb(r.src_bytes),
-        gb(r.out_bytes),
-        pct(r.out_bytes, r.src_bytes),
-    );
+    println!("{} -> {}\n  file     {} -> {} ({:.2}%)", src.display(), dst.display(), gb(r.src_bytes), gb(r.out_bytes), pct(r.out_bytes, r.src_bytes),);
     for (dtype, &(src_b, out_b)) in &r.by_dtype {
         if let Some(bw) = dtype_bit_width(dtype) {
             let bpw = out_b as f64 * bw as f64 / src_b.max(1) as f64;
-            println!(
-                "  {dtype:<8} {} -> {} ({:.2}%, {bpw:.3} bits/weight)",
-                gb(src_b),
-                gb(out_b),
-                pct(out_b, src_b),
-            );
+            println!("  {dtype:<8} {} -> {} ({:.2}%, {bpw:.3} bits/weight)", gb(src_b), gb(out_b), pct(out_b, src_b),);
         } else {
             println!("  {dtype:<8} {} -> {} ({:.2}%)", gb(src_b), gb(out_b), pct(out_b, src_b));
         }
@@ -276,10 +252,7 @@ fn analyze(path: &Path, per_tensor: bool) -> Result<()> {
     let mut total_tensors = 0usize;
 
     if per_tensor {
-        println!(
-            "{:<52} {:<7} {:>12} {:>7} {:>7} {:>7}",
-            "tensor", "dtype", "n", "Hplane", "coded", "ratio"
-        );
+        println!("{:<52} {:<7} {:>12} {:>7} {:>7} {:>7}", "tensor", "dtype", "n", "Hplane", "coded", "ratio");
     }
     for file in find_files(path)? {
         let f = SafeTensorsFile::open(&file)?;
@@ -304,32 +277,18 @@ fn analyze(path: &Path, per_tensor: bool) -> Result<()> {
                 acc.h_planes_sum += vs.h_planes * vs.n as f64;
                 acc.coded_bits_sum += vs.coded_bits * vs.n as f64;
                 if per_tensor {
-                    println!(
-                        "{:<52} {:<7} {:>12} {:>7.3} {:>7.3} {:>6.2}%",
-                        trunc(&t.name, 52),
-                        t.dtype,
-                        vs.n,
-                        vs.h_planes,
-                        vs.coded_bits,
-                        vs.ratio() * 100.0,
-                    );
+                    println!("{:<52} {:<7} {:>12} {:>7.3} {:>7.3} {:>6.2}%", trunc(&t.name, 52), t.dtype, vs.n, vs.h_planes, vs.coded_bits, vs.ratio() * 100.0,);
                 }
             }
         }
     }
     ensure!(total_tensors > 0, "no tensors found");
 
-    println!(
-        "\ndtypes: {}",
-        dtypes.iter().map(|(k, v)| format!("{k} {}", gb(*v))).collect::<Vec<_>>().join(", ")
-    );
+    println!("\ndtypes: {}", dtypes.iter().map(|(k, v)| format!("{k} {}", gb(*v))).collect::<Vec<_>>().join(", "));
 
     if !by_dtype.is_empty() {
         println!("\nvariable-length coding summary (per-tensor, MSB-first planes):");
-        println!(
-            "{:<10} {:>6} {:>12} {:>11} {:>9} {:>9} {:>8}",
-            "dtype", "bits", "tensors", "size", "Hplane", "coded", "ratio"
-        );
+        println!("{:<10} {:>6} {:>12} {:>11} {:>9} {:>9} {:>8}", "dtype", "bits", "tensors", "size", "Hplane", "coded", "ratio");
         let (mut tot_src_bits, mut tot_coded_bits) = (0.0f64, 0.0f64);
         for (dtype, acc) in &by_dtype {
             let n = acc.n.max(1) as f64;
@@ -338,21 +297,10 @@ fn analyze(path: &Path, per_tensor: bool) -> Result<()> {
             let ratio = cb / acc.bit_width.max(1) as f64 * 100.0;
             tot_src_bits += acc.n as f64 * acc.bit_width as f64;
             tot_coded_bits += acc.coded_bits_sum;
-            println!(
-                "{dtype:<10} {:>6} {:>12} {:>11} {:>9.3} {:>9.3} {:>7.2}%",
-                acc.bit_width,
-                acc.tensors,
-                gb(acc.bytes),
-                hp,
-                cb,
-                ratio,
-            );
+            println!("{dtype:<10} {:>6} {:>12} {:>11} {:>9.3} {:>9.3} {:>7.2}%", acc.bit_width, acc.tensors, gb(acc.bytes), hp, cb, ratio,);
         }
         if tot_src_bits > 0.0 {
-            println!(
-                "\npredicted total across supported dtypes: {:.2}%",
-                tot_coded_bits / tot_src_bits * 100.0
-            );
+            println!("\npredicted total across supported dtypes: {:.2}%", tot_coded_bits / tot_src_bits * 100.0);
         }
     }
 

@@ -46,10 +46,13 @@ pub fn hi_histogram(data: &[u8]) -> [u64; 256] {
             }
             h
         })
-        .reduce(|| [0u64; 256], |mut a, b| {
-            a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
-            a
-        })
+        .reduce(
+            || [0u64; 256],
+            |mut a, b| {
+                a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
+                a
+            },
+        )
 }
 
 /// `data`: little-endian BF16 bytes.
@@ -99,14 +102,7 @@ pub struct Bf16View<'a> {
 
 impl EncodedBf16 {
     pub fn view(&self) -> Bf16View<'_> {
-        Bf16View {
-            n: self.n,
-            block_size: self.block_size,
-            lengths: &self.lengths,
-            offsets: &self.offsets,
-            stream: &self.stream,
-            lo: &self.lo,
-        }
+        Bf16View { n: self.n, block_size: self.block_size, lengths: &self.lengths, offsets: &self.offsets, stream: &self.stream, lo: &self.lo }
     }
 }
 

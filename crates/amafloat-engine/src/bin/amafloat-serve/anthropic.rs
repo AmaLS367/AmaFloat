@@ -186,9 +186,12 @@ pub async fn messages(State(s): State<Arc<AppState>>, h: HeaderMap, Json(b): Jso
         .into_response());
     }
 
-    let start = ev("message_start", json!({"type": "message_start", "message": {
+    let start = ev(
+        "message_start",
+        json!({"type": "message_start", "message": {
         "id": id, "type": "message", "role": "assistant", "model": model, "content": [],
-        "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": n_prompt, "output_tokens": 0}}}));
+        "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": n_prompt, "output_tokens": 0}}}),
+    );
     let (mut open, mut index, mut finish) = (Block::None, 0usize, "stop");
     let body = event_stream(rx, move |e| {
         let mut out = Vec::new();
@@ -199,14 +202,22 @@ pub async fn messages(State(s): State<Arc<AppState>>, h: HeaderMap, Json(b): Jso
             }
             if *open != Block::None {
                 if *open == Block::Thinking {
-                    out.push(ev("content_block_delta", json!({"type": "content_block_delta", "index": *index, "delta": {"type": "signature_delta", "signature": ""}})));
+                    out.push(ev(
+                        "content_block_delta",
+                        json!({"type": "content_block_delta", "index": *index, "delta": {"type": "signature_delta", "signature": ""}}),
+                    ));
                 }
                 out.push(ev("content_block_stop", json!({"type": "content_block_stop", "index": *index})));
                 *index += 1;
             }
             match want {
-                Block::Thinking => out.push(ev("content_block_start", json!({"type": "content_block_start", "index": *index, "content_block": {"type": "thinking", "thinking": ""}}))),
-                Block::Text => out.push(ev("content_block_start", json!({"type": "content_block_start", "index": *index, "content_block": {"type": "text", "text": ""}}))),
+                Block::Thinking => out.push(ev(
+                    "content_block_start",
+                    json!({"type": "content_block_start", "index": *index, "content_block": {"type": "thinking", "thinking": ""}}),
+                )),
+                Block::Text => {
+                    out.push(ev("content_block_start", json!({"type": "content_block_start", "index": *index, "content_block": {"type": "text", "text": ""}})))
+                }
                 Block::None => {}
             }
             *open = want;
@@ -215,18 +226,30 @@ pub async fn messages(State(s): State<Arc<AppState>>, h: HeaderMap, Json(b): Jso
             Event::Delta { content, reasoning, .. } => {
                 if !reasoning.is_empty() {
                     switch(&mut out, Block::Thinking, &mut open, &mut index);
-                    out.push(ev("content_block_delta", json!({"type": "content_block_delta", "index": index, "delta": {"type": "thinking_delta", "thinking": reasoning}})));
+                    out.push(ev(
+                        "content_block_delta",
+                        json!({"type": "content_block_delta", "index": index, "delta": {"type": "thinking_delta", "thinking": reasoning}}),
+                    ));
                 }
                 if !content.is_empty() {
                     switch(&mut out, Block::Text, &mut open, &mut index);
-                    out.push(ev("content_block_delta", json!({"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": content}})));
+                    out.push(ev(
+                        "content_block_delta",
+                        json!({"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": content}}),
+                    ));
                 }
             }
             Event::ToolCalls { calls, .. } => {
                 switch(&mut out, Block::None, &mut open, &mut index);
                 for c in calls {
-                    out.push(ev("content_block_start", json!({"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": c.id, "name": c.name, "input": {}}})));
-                    out.push(ev("content_block_delta", json!({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": c.arguments.to_string()}})));
+                    out.push(ev(
+                        "content_block_start",
+                        json!({"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": c.id, "name": c.name, "input": {}}}),
+                    ));
+                    out.push(ev(
+                        "content_block_delta",
+                        json!({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": c.arguments.to_string()}}),
+                    ));
                     out.push(ev("content_block_stop", json!({"type": "content_block_stop", "index": index})));
                     index += 1;
                 }

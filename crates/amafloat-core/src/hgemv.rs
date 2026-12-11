@@ -277,9 +277,7 @@ pub fn lane_chunks(x: usize, lane: usize) -> usize {
 /// in order; `None` for a dummy chunk (before the slice, in its first window).
 pub fn stream_chunks(k: usize, rows: usize, g0: usize, g1: usize, c: usize) -> impl Iterator<Item = Option<usize>> {
     let (r, lane, kc) = (c / 32, c % 32, k / 8);
-    (slice_window0(k, g0) + lane..g1 * kc)
-        .step_by(32)
-        .map(move |j| (j >= g0 * kc).then(|| ((j / kc) * rows + r) * k + (j % kc) * 8))
+    (slice_window0(k, g0) + lane..g1 * kc).step_by(32).map(move |j| (j >= g0 * kc).then(|| ((j / kc) * rows + r) * k + (j % kc) * 8))
 }
 
 /// Elements of stream `r * 32 + lane` of a slice of groups `[g0, g1)`, in order (`None`: dummy).
@@ -313,9 +311,7 @@ pub fn encode_split(w: &[u16], n: usize, k: usize, rows: usize, slices: usize, l
 /// [`encode`] that also returns the random-access group offsets of
 /// [`group_offsets`] (`every` groups apart), recorded while encoding.
 /// `every = 0`: no offsets (empty vector).
-pub fn encode_with_offsets(
-    w: &[u16], n: usize, k: usize, rows: usize, slices: usize, lb: u32, every: usize,
-) -> Result<(HgemvLayout, Vec<u16>)> {
+pub fn encode_with_offsets(w: &[u16], n: usize, k: usize, rows: usize, slices: usize, lb: u32, every: usize) -> Result<(HgemvLayout, Vec<u16>)> {
     ensure!(w.len() == n * k, "size mismatch");
     let hist = hi_histogram(bytemuck::cast_slice(w));
     let enc = encode_sym_streams(&hist, n, k, rows, slices, lb, every, |e| (w[e] >> 8) as u8)?;
@@ -325,9 +321,7 @@ pub fn encode_with_offsets(
             *d = v as u8;
         }
     });
-    let l = HgemvLayout {
-        n, k, rows, slices, split: false, lb: enc.lb, lengths: enc.lengths, lut: enc.lut, slice_off: enc.slice_off, stream: enc.stream, lo,
-    };
+    let l = HgemvLayout { n, k, rows, slices, split: false, lb: enc.lb, lengths: enc.lengths, lut: enc.lut, slice_off: enc.slice_off, stream: enc.stream, lo };
     Ok((l, enc.goff))
 }
 
@@ -343,10 +337,8 @@ pub fn decode(h: &HgemvLayout) -> Vec<u16> {
             let mut buf = (st[c] as u64) << 32 | st[nc + c] as u64;
             let mut cnt = 64u32;
             let mut next = 2usize;
-            let elems: Vec<Option<usize>> = slice_chunks(h.n, h.k, h.rows, h.slices, h.split, s, c)
-                .into_iter()
-                .flat_map(|b| (0..8).map(move |e| b.map(|b| b + e)))
-                .collect();
+            let elems: Vec<Option<usize>> =
+                slice_chunks(h.n, h.k, h.rows, h.slices, h.split, s, c).into_iter().flat_map(|b| (0..8).map(move |e| b.map(|b| b + e))).collect();
             for grp in elems.chunks(gs) {
                 if cnt < (gs as u32) * h.lb {
                     buf |= (st[nc * next + c] as u64) << (32 - cnt);
@@ -661,15 +653,7 @@ impl Hgemv8Layout {
 }
 
 /// Encode 8-bit weights (`[n][k]`, row-major) into [`Hgemv8Layout`].
-pub fn encode_u8(
-    w: &[u8],
-    dtype: WeightDtype,
-    n: usize,
-    k: usize,
-    rows: usize,
-    slices: usize,
-    lb: u32,
-) -> Result<Hgemv8Layout> {
+pub fn encode_u8(w: &[u8], dtype: WeightDtype, n: usize, k: usize, rows: usize, slices: usize, lb: u32) -> Result<Hgemv8Layout> {
     Ok(encode_u8_with_offsets(w, dtype, n, k, rows, slices, lb, 0)?.0)
 }
 
@@ -697,10 +681,13 @@ pub fn encode_u8_with_offsets(
             }
             h
         })
-        .reduce(|| [0u64; 256], |mut a, b| {
-            a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
-            a
-        });
+        .reduce(
+            || [0u64; 256],
+            |mut a, b| {
+                a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
+                a
+            },
+        );
     let e = encode_sym_streams(&hist, n, k, rows, slices, lb, every, |e| w[e])?;
     Ok((Hgemv8Layout { n, k, rows, slices, lb: e.lb, dtype, lengths: e.lengths, lut: e.lut, slice_off: e.slice_off, stream: e.stream }, e.goff))
 }
@@ -814,10 +801,13 @@ pub fn encode_f32(w: &[f32], n: usize, k: usize, rows: usize, slices: usize, lb:
             }
             h
         })
-        .reduce(|| [0u64; 256], |mut a, b| {
-            a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
-            a
-        });
+        .reduce(
+            || [0u64; 256],
+            |mut a, b| {
+                a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
+                a
+            },
+        );
     let e = encode_sym_streams(&hist, n, k, rows, slices, lb, 0, |e| (w[e].to_bits() >> 24) as u8)?;
     let mut lo = vec![0u8; w.len() * 3];
     lo.par_chunks_mut(3 << 16).zip(w.par_chunks(1 << 16)).for_each(|(d, s)| {
@@ -925,8 +915,17 @@ mod tests {
 
     #[test]
     fn roundtrip_shapes() {
-        for (n, k, rows, slices) in [(64, 256, 2, 4), (70, 512, 2, 7), (36, 768, 4, 9), (8, 256, 2, 4), (6, 256, 2, 5),
-                                     (64, 960, 4, 5), (72, 896, 4, 9), (40, 264, 4, 3), (96, 1000, 4, 2)] {
+        for (n, k, rows, slices) in [
+            (64, 256, 2, 4),
+            (70, 512, 2, 7),
+            (36, 768, 4, 9),
+            (8, 256, 2, 4),
+            (6, 256, 2, 5),
+            (64, 960, 4, 5),
+            (72, 896, 4, 9),
+            (40, 264, 4, 3),
+            (96, 1000, 4, 2),
+        ] {
             let w = weights(n * k, (n * k) as u64);
             for lb in [8, 12] {
                 let h = encode(&w, n, k, rows, slices, lb).unwrap();
@@ -962,7 +961,7 @@ mod tests {
                 assert_eq!(decode_row(&h, &go, every, t), w[t * k..(t + 1) * k], "{n}x{k} slices {slices} every {every} row {t}");
             }
             if k % 256 != 0 {
-                continue;  // the CPU decoder needs K % 256 == 0
+                continue; // the CPU decoder needs K % 256 == 0
             }
             let ids: Vec<u32> = (0..n as u32).collect();
             let mut out = vec![0u16; n * k];
@@ -977,8 +976,8 @@ mod tests {
         let one = vec![0x3f80u16; 32 * 512];
         for lb in [8, 12] {
             assert_eq!(decode(&encode(&one, 32, 512, 2, 3, lb).unwrap()), one);
-        let flat: Vec<u16> = (0..64 * 1024).map(|i| (i as u16).wrapping_mul(40503)).collect();
-        assert_eq!(decode(&encode(&flat, 64, 1024, 2, 5, lb).unwrap()), flat);
+            let flat: Vec<u16> = (0..64 * 1024).map(|i| (i as u16).wrapping_mul(40503)).collect();
+            assert_eq!(decode(&encode(&flat, 64, 1024, 2, 5, lb).unwrap()), flat);
         }
     }
 
@@ -1013,10 +1012,7 @@ mod tests {
     #[test]
     fn roundtrip_hgemv8_and_random_rows() {
         for (n, k, rows, slices) in [(64, 256, 4, 4), (72, 512, 4, 5), (36, 768, 4, 9)] {
-            let w: Vec<u8> = weights(n * k, (n * 17 + k) as u64)
-                .into_iter()
-                .map(|b| (b >> 8) as u8)
-                .collect();
+            let w: Vec<u8> = weights(n * k, (n * 17 + k) as u64).into_iter().map(|b| (b >> 8) as u8).collect();
             for lb in [8, 12] {
                 let h = encode_u8(&w, WeightDtype::F8E4M3, n, k, rows, slices, lb).unwrap();
                 assert_eq!(decode_u8(&h), w, "u8 decode mismatch {n}x{k} lb={lb}");
@@ -1033,25 +1029,16 @@ mod tests {
     #[test]
     fn roundtrip_hgemv32_and_random_rows() {
         for (n, k, rows, slices) in [(64, 256, 4, 4), (36, 512, 4, 5)] {
-            let w: Vec<f32> = weights(n * k, (n * 29 + k) as u64)
-                .into_iter()
-                .enumerate()
-                .map(|(i, b)| f32::from_bits(((b as u32) << 16) | (i as u32 & 0xFFFF)))
-                .collect();
+            let w: Vec<f32> =
+                weights(n * k, (n * 29 + k) as u64).into_iter().enumerate().map(|(i, b)| f32::from_bits(((b as u32) << 16) | (i as u32 & 0xFFFF))).collect();
             for lb in [8, 12] {
                 let h = encode_f32(&w, n, k, rows, slices, lb).unwrap();
                 let dec = decode_f32(&h);
-                assert_eq!(
-                    dec.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    w.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                );
+                assert_eq!(dec.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), w.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),);
                 let go = group_offsets_f32(&w, &h, 4).unwrap();
                 for t in [0, 1, n / 2, n - 1] {
                     let row = decode_row_f32(&h, &go, 4, t);
-                    assert_eq!(
-                        row.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                        w[t * k..(t + 1) * k].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    );
+                    assert_eq!(row.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), w[t * k..(t + 1) * k].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),);
                 }
             }
         }

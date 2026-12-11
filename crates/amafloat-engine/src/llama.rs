@@ -347,11 +347,7 @@ impl RmsNorm {
         let xf = x.to_dtype(DType::F32)?.reshape(gd)?;
         let var = xf.sqr()?.mean_keepdim(D::Minus1)?;
         let n = xf.broadcast_mul(&(var + self.eps)?.sqrt()?.recip()?)?.reshape(dims)?;
-        if self.once {
-            Ok(n.broadcast_mul(&self.w.to_dtype(DType::F32)?)?.to_dtype(dt)?)
-        } else {
-            Ok(n.to_dtype(dt)?.broadcast_mul(&self.w)?)
-        }
+        if self.once { Ok(n.broadcast_mul(&self.w.to_dtype(DType::F32)?)?.to_dtype(dt)?) } else { Ok(n.to_dtype(dt)?.broadcast_mul(&self.w)?) }
     }
 }
 

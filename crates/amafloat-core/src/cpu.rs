@@ -49,7 +49,7 @@ impl Bits {
     fn refill(&mut self, st: &[u32], nc: usize, c: usize, need: u32) {
         let take = self.cnt < need;
         let w = (st[nc * self.next + c] as u64) << 32;
-        self.buf |= w.wrapping_shr(self.cnt) & (take as u64).wrapping_neg();  // w >> cnt = word << (32 - cnt)
+        self.buf |= w.wrapping_shr(self.cnt) & (take as u64).wrapping_neg(); // w >> cnt = word << (32 - cnt)
         self.next += take as usize;
         self.cnt += 32 * take as u32;
     }
@@ -311,8 +311,17 @@ fn slice_of_group(n: usize, rows: usize, slices: usize, g: usize) -> (usize, usi
 /// `&[]` to start at the slice). `f(lane, u, entries)`.
 #[inline(always)]
 fn walk_row<const LB: u32>(
-    stream: &[u32], slice_off: &[u32], lut: &[u16], n: usize, k: usize, rows: usize, slices: usize,
-    goff: &[u16], every: usize, t: usize, mut f: impl FnMut(usize, usize, &[u16; 8]),
+    stream: &[u32],
+    slice_off: &[u32],
+    lut: &[u16],
+    n: usize,
+    k: usize,
+    rows: usize,
+    slices: usize,
+    goff: &[u16],
+    every: usize,
+    t: usize,
+    mut f: impl FnMut(usize, usize, &[u16; 8]),
 ) {
     assert_eq!(lut.len(), 1 << LB, "LUT size does not match the code length limit");
     assert!(k % 256 == 0, "the CPU decoder needs K % 256 == 0 (got {k})");
@@ -362,12 +371,7 @@ pub fn decode_rows(h: &HgemvLayout, ids: &[u32], out: &mut [u16]) -> Result<()> 
 /// [`decode_rows`] starting from the group offsets of [`hgemv::encode_with_offsets`]
 /// (`every` groups apart) instead of the slice start.
 pub fn decode_rows_with_offsets(h: &HgemvLayout, goff: &[u16], every: usize, ids: &[u32], out: &mut [u16]) -> Result<()> {
-    ensure!(
-        out.len() == ids.len() * h.k,
-        "output buffer length {} != ids.len() * k ({})",
-        out.len(),
-        ids.len() * h.k
-    );
+    ensure!(out.len() == ids.len() * h.k, "output buffer length {} != ids.len() * k ({})", out.len(), ids.len() * h.k);
     ensure!(goff.is_empty() || every > 0, "every must be > 0 with group offsets");
     check_ids(h.n, ids)?;
     ids.par_iter().zip(out.par_chunks_mut(h.k)).for_each(|(&id, dst)| {
@@ -391,7 +395,12 @@ pub fn decode_rows_with_offsets(h: &HgemvLayout, goff: &[u16], every: usize, ids
 
 #[inline(always)]
 fn gemv8_slice<const R: usize, const LB: u32, const FMA: bool>(
-    h: &Hgemv8Layout, s: usize, x: &[f32], y: &mut [f32], val_lut: &[f32; 256], row_scales: Option<&[f32]>,
+    h: &Hgemv8Layout,
+    s: usize,
+    x: &[f32],
+    y: &mut [f32],
+    val_lut: &[f32; 256],
+    row_scales: Option<&[f32]>,
 ) {
     let p = Plane::new(&h.stream, &h.slice_off, &h.lut, h.lb, h.n, h.k, h.rows, h.slices, s);
     let row0 = hgemv::slice_groups(h.n, h.rows, h.slices, s).0 * h.rows;
@@ -418,7 +427,12 @@ fn gemv8_slice<const R: usize, const LB: u32, const FMA: bool>(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,bmi2")]
 unsafe fn gemv8_slice_avx2<const R: usize, const LB: u32>(
-    h: &Hgemv8Layout, s: usize, x: &[f32], y: &mut [f32], val_lut: &[f32; 256], row_scales: Option<&[f32]>,
+    h: &Hgemv8Layout,
+    s: usize,
+    x: &[f32],
+    y: &mut [f32],
+    val_lut: &[f32; 256],
+    row_scales: Option<&[f32]>,
 ) {
     gemv8_slice::<R, LB, true>(h, s, x, y, val_lut, row_scales)
 }
@@ -626,12 +640,7 @@ mod tests {
 
     #[test]
     fn dequant_matches_original() {
-        for (n, k, rows, slices) in [
-            (64, 256, 2, 4),
-            (70, 512, 2, 7),
-            (36, 768, 4, 9),
-            (8, 256, 2, 4),
-        ] {
+        for (n, k, rows, slices) in [(64, 256, 2, 4), (70, 512, 2, 7), (36, 768, 4, 9), (8, 256, 2, 4)] {
             let w = weights(n * k, (n * k) as u64);
             for lb in [8, 12] {
                 let h = hgemv::encode(&w, n, k, rows, slices, lb).unwrap();
@@ -670,10 +679,7 @@ mod tests {
         for (n, k, rows, slices) in [(64, 256, 4, 3), (72, 512, 4, 5), (36, 768, 4, 9)] {
             let w = weights(n * k, (n * 31 + k) as u64);
             let x_bits = weights(k, (n + k * 7) as u64);
-            let x: Vec<f32> = x_bits
-                .iter()
-                .map(|&b| f32::from_bits((b as u32) << 16))
-                .collect();
+            let x: Vec<f32> = x_bits.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
             for lb in [8, 12] {
                 let h = hgemv::encode(&w, n, k, rows, slices, lb).unwrap();
                 let mut y = vec![0.0f32; n];
@@ -689,10 +695,7 @@ mod tests {
                     }
                     let diff = (y[r] as f64 - ref_sum).abs();
                     let tol = 1e-4 * abs_sum + 1e-6;
-                    assert!(
-                        diff <= tol,
-                        "row {r} diff {diff} > tol {tol} ({n}x{k} slices {slices} lb {lb})"
-                    );
+                    assert!(diff <= tol, "row {r} diff {diff} > tol {tol} ({n}x{k} slices {slices} lb {lb})");
                 }
             }
         }
@@ -708,11 +711,7 @@ mod tests {
             decode_rows(&h, &ids, &mut out).unwrap();
             for (idx, &id) in ids.iter().enumerate() {
                 let r = id as usize;
-                assert_eq!(
-                    &out[idx * k..(idx + 1) * k],
-                    &w[r * k..(r + 1) * k],
-                    "row {r} mismatch"
-                );
+                assert_eq!(&out[idx * k..(idx + 1) * k], &w[r * k..(r + 1) * k], "row {r} mismatch");
             }
             let mut bad = vec![0u16; k];
             assert!(decode_rows(&h, &[n as u32], &mut bad).is_err());
@@ -805,11 +804,7 @@ mod tests {
         }
 
         // F32
-        let w32: Vec<f32> = weights(n * k, 888)
-            .into_iter()
-            .enumerate()
-            .map(|(i, b)| f32::from_bits(((b as u32) << 16) | (i as u32 & 0xFFFF)))
-            .collect();
+        let w32: Vec<f32> = weights(n * k, 888).into_iter().enumerate().map(|(i, b)| f32::from_bits(((b as u32) << 16) | (i as u32 & 0xFFFF))).collect();
         let h32 = hgemv::encode_f32(&w32, n, k, rows, slices, 8).unwrap();
         assert_eq!(dequant_f32(&h32), w32);
         let mut y32 = vec![0.0f32; n];

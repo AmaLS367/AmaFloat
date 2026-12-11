@@ -82,17 +82,9 @@ fn amaf(path: &Path, per_tensor: bool) -> Result<(u64, u64)> {
     }
     println!("\n  {:<9} {:>8} {:>12} {:>12} {:>8} {:>10}  encodings", "dtype", "tensors", "original", "stored", "ratio", "bits/w");
     for (dtype, r) in &rows {
-        let bpw = dtype_bit_width(dtype)
-            .map(|bw| format!("{:.3}", r.stored as f64 * bw as f64 / r.src.max(1) as f64))
-            .unwrap_or_else(|| "-".into());
+        let bpw = dtype_bit_width(dtype).map(|bw| format!("{:.3}", r.stored as f64 * bw as f64 / r.src.max(1) as f64)).unwrap_or_else(|| "-".into());
         let enc = r.encodings.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ");
-        println!(
-            "  {dtype:<9} {:>8} {:>12} {:>12} {:>7.2}% {bpw:>10}  {enc}",
-            r.tensors,
-            gb(r.src),
-            gb(r.stored),
-            pct(r.stored, r.src)
-        );
+        println!("  {dtype:<9} {:>8} {:>12} {:>12} {:>7.2}% {bpw:>10}  {enc}", r.tensors, gb(r.src), gb(r.stored), pct(r.stored, r.src));
     }
 
     if per_tensor {
@@ -131,13 +123,7 @@ fn safetensors(path: &Path, per_tensor: bool) -> Result<(u64, u64)> {
     if per_tensor {
         println!("\n  {:<56} {:<7} {:<18} {:>12}", "tensor", "dtype", "shape", "size");
         for t in &f.tensors {
-            println!(
-                "  {:<56} {:<7} {:<18} {:>12}",
-                trunc(&t.name, 56),
-                t.dtype,
-                trunc(&format!("{:?}", t.shape), 18),
-                gb(t.end - t.start)
-            );
+            println!("  {:<56} {:<7} {:<18} {:>12}", trunc(&t.name, 56), t.dtype, trunc(&format!("{:?}", t.shape), 18), gb(t.end - t.start));
         }
     }
     Ok((f.file_len(), f.file_len()))

@@ -23,8 +23,8 @@ impl Grammars {
     pub fn new(tokenizer_json: &std::path::Path, eos: u32) -> Result<Self> {
         let j: Value = serde_json::from_slice(&std::fs::read(tokenizer_json)?)?;
         // The llguidance helper panics on tokenizer types it does not know.
-        let bytes = std::panic::catch_unwind(|| llguidance::token_bytes_from_tokenizer_json(&j))
-            .map_err(|_| anyhow::anyhow!("unsupported tokenizer type"))??;
+        let bytes =
+            std::panic::catch_unwind(|| llguidance::token_bytes_from_tokenizer_json(&j)).map_err(|_| anyhow::anyhow!("unsupported tokenizer type"))??;
         let vocab = bytes.len();
         let trie = TokTrie::from(&TokRxInfo::new(vocab as u32, eos), &bytes);
         let env: toktrie::TokEnv = Arc::new(ApproximateTokEnv::new(trie));
@@ -86,13 +86,8 @@ fn lit(s: &str) -> String {
 /// Lark for one or more calls to the `tools` (OpenAI format) in the template's format;
 /// `only`: the one function that must be called.
 pub fn tool_lark(fmt: ToolFormat, tools: &Value, only: Option<&str>) -> Result<String> {
-    let fns: Vec<&Value> = tools
-        .as_array()
-        .context("tools must be an array")?
-        .iter()
-        .map(|t| &t["function"])
-        .filter(|f| only.is_none_or(|n| f["name"] == n))
-        .collect();
+    let fns: Vec<&Value> =
+        tools.as_array().context("tools must be an array")?.iter().map(|t| &t["function"]).filter(|f| only.is_none_or(|n| f["name"] == n)).collect();
     if fns.is_empty() {
         bail!("tool_choice names a function that is not in tools");
     }
@@ -184,7 +179,9 @@ mod tests {
             assert!(ok);
         }
         let g = tool_lark(ToolFormat::QwenXml, &tools, None).unwrap();
-        if let Some(ok) = passes("qwen3.5-0.8B", &g, "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis, FR\n</parameter>\n</function>\n</tool_call>") {
+        if let Some(ok) =
+            passes("qwen3.5-0.8B", &g, "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis, FR\n</parameter>\n</function>\n</tool_call>")
+        {
             assert!(ok);
         }
         let g = tool_lark(ToolFormat::Gemma, &tools, None).unwrap();

@@ -54,12 +54,29 @@ pub struct TokLp {
 }
 
 pub enum Event {
-    Delta { i: usize, content: String, reasoning: String, logprobs: Vec<TokLp> },
+    Delta {
+        i: usize,
+        content: String,
+        reasoning: String,
+        logprobs: Vec<TokLp>,
+    },
     /// Sent once per choice, before its `End`.
-    ToolCalls { i: usize, calls: Vec<Call> },
-    End { i: usize, finish: &'static str, tokens: usize },
+    ToolCalls {
+        i: usize,
+        calls: Vec<Call>,
+    },
+    End {
+        i: usize,
+        finish: &'static str,
+        tokens: usize,
+    },
     /// After every choice.
-    Done { prompt_tokens: usize, completion_tokens: usize, prompt_secs: f64, gen_secs: f64 },
+    Done {
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        prompt_secs: f64,
+        gen_secs: f64,
+    },
     Error(String),
 }
 
@@ -331,11 +348,8 @@ impl Worker {
             match fmt.parse(&text, tools) {
                 Some((parsed, rest)) => {
                     let id = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-                    calls = parsed
-                        .into_iter()
-                        .enumerate()
-                        .map(|(k, c)| Call { id: format!("call_{id:x}{i}{k}"), name: c.name, arguments: c.arguments })
-                        .collect();
+                    calls =
+                        parsed.into_iter().enumerate().map(|(k, c)| Call { id: format!("call_{id:x}{i}{k}"), name: c.name, arguments: c.arguments }).collect();
                     content.push_str(rest.trim_end());
                     finish = "tool_calls";
                 }

@@ -75,10 +75,8 @@ impl MockModel {
 
     fn predict(&self) -> Result<u32> {
         let text = self.tok.decode(&self.fed, false).map_err(anyhow::Error::msg)?;
-        let reply = text
-            .rfind(OPEN)
-            .and_then(|a| text[a + OPEN.len()..].find(CLOSE).map(|b| &text[a + OPEN.len()..a + OPEN.len() + b]))
-            .unwrap_or(DEFAULT_REPLY);
+        let reply =
+            text.rfind(OPEN).and_then(|a| text[a + OPEN.len()..].find(CLOSE).map(|b| &text[a + OPEN.len()..a + OPEN.len() + b])).unwrap_or(DEFAULT_REPLY);
         let script = self.tok.encode(reply, false).map_err(anyhow::Error::msg)?.get_ids().to_vec();
         // Longest tail of the fed tokens that starts the reply: that much is said already.
         let said = (1..=script.len().min(self.fed.len())).rev().find(|&k| self.fed.ends_with(&script[..k])).unwrap_or(0);

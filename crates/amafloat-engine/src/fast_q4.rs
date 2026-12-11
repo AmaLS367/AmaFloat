@@ -15,7 +15,7 @@ use cudarc::driver::sys as cu;
 use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
 use rayon::prelude::*;
 
-use crate::fast::{self, KvzPool, HZ_EVERY, HZ_LB, HZ_ROWS, IN_GATED, IN_PLAIN, OP_DELTA, OP_FEED, OP_GEMV, OUT_BF16, OUT_LOGITS, Op, Pinned};
+use crate::fast::{self, HZ_EVERY, HZ_LB, HZ_ROWS, IN_GATED, IN_PLAIN, KvzPool, OP_DELTA, OP_FEED, OP_GEMV, OUT_BF16, OUT_LOGITS, Op, Pinned};
 use crate::loader::RawTensor;
 use crate::qwen4::{self, Config};
 
@@ -289,8 +289,19 @@ impl Dims {
     /// act, yb, gu, ybuf, route.
     fn buf_bytes(&self) -> [usize; 11] {
         let nsh = self.ns * self.h;
-        [nsh * 2, nsh * 2, (self.lr + self.ns).next_multiple_of(HZ_ROWS) * 2, nsh * 2, self.h * 2, self.proj_n * 2,
-         (self.nv * self.dv).max(self.nh * self.hd) * 2, self.h * 2, self.topk * 2 * self.im * 2, (self.topk + 1) * self.h * 2, 32 * 4]
+        [
+            nsh * 2,
+            nsh * 2,
+            (self.lr + self.ns).next_multiple_of(HZ_ROWS) * 2,
+            nsh * 2,
+            self.h * 2,
+            self.proj_n * 2,
+            (self.nv * self.dv).max(self.nh * self.hd) * 2,
+            self.h * 2,
+            self.topk * 2 * self.im * 2,
+            (self.topk + 1) * self.h * 2,
+            32 * 4,
+        ]
     }
 }
 
@@ -351,18 +362,77 @@ impl Net {
         let first_norm = |l: &Layer| l.ple.as_ref().map_or(l.attn_hc.norm, |p| p.norm_query);
         // Hyper-connection block input: down + inject GEMV, then up.
         let hc_ops = |ops: &mut Vec<Op>, hc: &Hc| {
-            ops.push(Op { ty: OP_GEMV, in_mode: IN_PLAIN, out_mode: OUT_BF16, n: hc.n_down, k: nsh as i32, w: hc.down, x: b.xn, y: b.hcd,
-                          sp: hc.sp, part: if hc.sp > 0 { part } else { 0 }, ..Default::default() });
-            ops.push(Op { ty: OP_GEMV, in_mode: IN_HCUP, out_mode: OUT_BF16, n: nsh as i32, k: d.lr as i32, f1: inv_n, w: hc.up, x: b.hcd, y: b.hcu, ..Default::default() });
+            ops.push(Op {
+                ty: OP_GEMV,
+                in_mode: IN_PLAIN,
+                out_mode: OUT_BF16,
+                n: hc.n_down,
+                k: nsh as i32,
+                w: hc.down,
+                x: b.xn,
+                y: b.hcd,
+                sp: hc.sp,
+                part: if hc.sp > 0 { part } else { 0 },
+                ..Default::default()
+            });
+            ops.push(Op {
+                ty: OP_GEMV,
+                in_mode: IN_HCUP,
+                out_mode: OUT_BF16,
+                n: nsh as i32,
+                k: d.lr as i32,
+                f1: inv_n,
+                w: hc.up,
+                x: b.hcd,
+                y: b.hcu,
+                ..Default::default()
+            });
         };
         let hcmix = |n: i32, w: u64, y: u64, store: u64| Op {
-            ty: OP_GEMV, in_mode: IN_HCMIX, out_mode: OUT_BF16, n, k: hi, i0: nsi, f1: inv_n, w, x: b.hcu, y, s: [b.xn, store, 0], ..Default::default()
+            ty: OP_GEMV,
+            in_mode: IN_HCMIX,
+            out_mode: OUT_BF16,
+            n,
+            k: hi,
+            i0: nsi,
+            f1: inv_n,
+            w,
+            x: b.hcu,
+            y,
+            s: [b.xn, store, 0],
+            ..Default::default()
         };
         let inj = b.hcd + 2 * d.lr as u64;
-        ops.push(Op { ty: OP_HCNORM, i0: hi, i1: nsi, i2: 0, f0: eps, f1: inv_n, x: self.embed, y: b.xn, p: [b.tok, b.hs, first_norm(&self.layers[0]), 0, 0, 0, 0], ..Default::default() });
+        ops.push(Op {
+            ty: OP_HCNORM,
+            i0: hi,
+            i1: nsi,
+            i2: 0,
+            f0: eps,
+            f1: inv_n,
+            x: self.embed,
+            y: b.xn,
+            p: [b.tok, b.hs, first_norm(&self.layers[0]), 0, 0, 0, 0],
+            ..Default::default()
+        });
         let qsa = |ty: i32, x: u64, y: u64, p: [u64; 7], s: [u64; 3], f1: f32| Op {
-            ty, i0: d.nh as i32, i1: d.nkv as i32, i2: d.hd as i32, i3: d.ni as i32, i4: d.di as i32, n: d.maxt as i32, k: d.ratio as i32,
-            sp_pad: d.budget_g as i32, sp: d.rd as i32, f0: eps, f1, x, y, p, s, ..Default::default()
+            ty,
+            i0: d.nh as i32,
+            i1: d.nkv as i32,
+            i2: d.hd as i32,
+            i3: d.ni as i32,
+            i4: d.di as i32,
+            n: d.maxt as i32,
+            k: d.ratio as i32,
+            sp_pad: d.budget_g as i32,
+            sp: d.rd as i32,
+            f0: eps,
+            f1,
+            x,
+            y,
+            p,
+            s,
+            ..Default::default()
         };
         let mut labels: Vec<&'static str> = vec!["embed"];
         let mut pi = 0;
@@ -370,9 +440,28 @@ impl Net {
             if let Some(pl) = &l.ple {
                 let emb = b.emb[pi];
                 pi += 1;
-                ops.push(Op { ty: OP_GEMV, in_mode: IN_PLAIN, out_mode: OUT_BF16, n: (pl.n_kv as usize).next_multiple_of(HZ_ROWS) as i32, k: pl.k_emb, w: pl.kv, x: emb, y: b.proj, ..Default::default() });
-                ops.push(Op { ty: OP_PLE4, i0: hi, i1: nsi, f0: eps, x: b.proj, y: b.xn,
-                              p: [b.xn, b.hs, pl.norm_key, pl.norm_conv, pl.conv_w, pl.ring, b.pos], s: [l.attn_hc.norm, 0, 0], ..Default::default() });
+                ops.push(Op {
+                    ty: OP_GEMV,
+                    in_mode: IN_PLAIN,
+                    out_mode: OUT_BF16,
+                    n: (pl.n_kv as usize).next_multiple_of(HZ_ROWS) as i32,
+                    k: pl.k_emb,
+                    w: pl.kv,
+                    x: emb,
+                    y: b.proj,
+                    ..Default::default()
+                });
+                ops.push(Op {
+                    ty: OP_PLE4,
+                    i0: hi,
+                    i1: nsi,
+                    f0: eps,
+                    x: b.proj,
+                    y: b.xn,
+                    p: [b.xn, b.hs, pl.norm_key, pl.norm_conv, pl.conv_w, pl.ring, b.pos],
+                    s: [l.attn_hc.norm, 0, 0],
+                    ..Default::default()
+                });
                 labels.extend(["ple.proj", "ple.mix"]);
             }
             hc_ops(&mut ops, &l.attn_hc);
@@ -380,42 +469,151 @@ impl Net {
             match &l.mixer {
                 Mixer::Delta(dl) => {
                     ops.push(hcmix(dl.n_in, dl.w_in, b.proj, 0));
-                    ops.push(Op { ty: OP_DELTA, i0: d.nv as i32, i1: d.nk as i32, x: b.proj, y: b.act, w: dl.state,
-                                  p: [dl.ring, dl.conv_w, dl.neg_a, dl.dt_bias, b.pos, 0, 0], ..Default::default() });
+                    ops.push(Op {
+                        ty: OP_DELTA,
+                        i0: d.nv as i32,
+                        i1: d.nk as i32,
+                        x: b.proj,
+                        y: b.act,
+                        w: dl.state,
+                        p: [dl.ring, dl.conv_w, dl.neg_a, dl.dt_bias, b.pos, 0, 0],
+                        ..Default::default()
+                    });
                     let z = b.proj + 2 * (2 * d.nk * d.dk + d.nv * d.dv) as u64;
-                    ops.push(Op { ty: OP_GEMV, in_mode: IN_GATED, out_mode: OUT_BF16, n: hi, k: (d.nv * d.dv) as i32, f0: eps, w: dl.w_out, x: b.act, y: b.yb,
-                                  p: [z, dl.norm_w, 0, 0, 0, 0, 0], ..Default::default() });
+                    ops.push(Op {
+                        ty: OP_GEMV,
+                        in_mode: IN_GATED,
+                        out_mode: OUT_BF16,
+                        n: hi,
+                        k: (d.nv * d.dv) as i32,
+                        f0: eps,
+                        w: dl.w_out,
+                        x: b.act,
+                        y: b.yb,
+                        p: [z, dl.norm_w, 0, 0, 0, 0, 0],
+                        ..Default::default()
+                    });
                     labels.extend(["delta.in_proj", "delta", "delta.out_proj"]);
                 }
                 Mixer::Attn(at) => {
                     ops.push(hcmix(at.n_in, at.w_in, b.proj, 0));
-                    ops.push(qsa(OP_QSA, b.proj, 0, [at.k_norm, self.inv_freq, b.pos, at.kc, at.vc, at.icomp, at.itail], [at.iq_norm, at.ik_norm, self.iscore], 0.0));
+                    ops.push(qsa(
+                        OP_QSA,
+                        b.proj,
+                        0,
+                        [at.k_norm, self.inv_freq, b.pos, at.kc, at.vc, at.icomp, at.itail],
+                        [at.iq_norm, at.ik_norm, self.iscore],
+                        0.0,
+                    ));
                     ops.push(qsa(OP_QSA_SEL, b.proj, 0, [0, 0, b.pos, 0, 0, self.isel, 0], [0, 0, self.iscore], 0.0));
-                    ops.push(qsa(OP_QSA_ATTN, b.proj, b.act, [at.q_norm, self.inv_freq, b.pos, at.kc, at.vc, self.isel, 0], [0; 3], 1.0 / (d.hd as f32).sqrt()));
-                    ops.push(Op { ty: OP_GEMV, in_mode: IN_PLAIN, out_mode: OUT_BF16, n: hi, k: (d.nh * d.hd) as i32, w: at.w_o, x: b.act, y: b.yb, ..Default::default() });
+                    ops.push(qsa(
+                        OP_QSA_ATTN,
+                        b.proj,
+                        b.act,
+                        [at.q_norm, self.inv_freq, b.pos, at.kc, at.vc, self.isel, 0],
+                        [0; 3],
+                        1.0 / (d.hd as f32).sqrt(),
+                    ));
+                    ops.push(Op {
+                        ty: OP_GEMV,
+                        in_mode: IN_PLAIN,
+                        out_mode: OUT_BF16,
+                        n: hi,
+                        k: (d.nh * d.hd) as i32,
+                        w: at.w_o,
+                        x: b.act,
+                        y: b.yb,
+                        ..Default::default()
+                    });
                     labels.extend(["attn.in_proj", "qsa.index", "qsa.select", "qsa.attn", "attn.o_proj"]);
                 }
             }
-            ops.push(Op { ty: OP_HCNORM, i0: hi, i1: nsi, i2: 1, f0: eps, f1: inv_n, x: b.yb, y: b.xn, p: [0, b.hs, l.mlp_hc.norm, 0, 0, inj, 0], ..Default::default() });
+            ops.push(Op {
+                ty: OP_HCNORM,
+                i0: hi,
+                i1: nsi,
+                i2: 1,
+                f0: eps,
+                f1: inv_n,
+                x: b.yb,
+                y: b.xn,
+                p: [0, b.hs, l.mlp_hc.norm, 0, 0, inj, 0],
+                ..Default::default()
+            });
             hc_ops(&mut ops, &l.mlp_hc);
             labels.extend(["hc.inject", "hc.down", "hc.up"]);
             let m = &l.moe;
             ops.push(hcmix(m.n1, m.w1, b.proj, b.mixed));
-            ops.push(Op { ty: OP_MOE_UP, n: 2 * d.im as i32, k: hi, i0: ne as i32, i1: topk as i32, i3: d.norm_topk as i32, i4: m.u_up,
-                          w: m.gate_up, x: b.mixed, y: b.gu, p: [b.proj, b.route, if self.counts != 0 { self.counts + (i * ne * 4) as u64 } else { 0 }, 0, 0, 0, 0],
-                          ..Default::default() });
-            ops.push(Op { ty: OP_MOE_DOWN, n: hi, k: d.im as i32, i1: topk as i32, i4: m.u_down, w: m.down, x: b.gu, y: b.ybuf,
-                          p: [b.proj + 2 * ne as u64, b.route, 0, 0, 0, 0, 0], s: [m.sh_down, 0, 0], ..Default::default() });
+            ops.push(Op {
+                ty: OP_MOE_UP,
+                n: 2 * d.im as i32,
+                k: hi,
+                i0: ne as i32,
+                i1: topk as i32,
+                i3: d.norm_topk as i32,
+                i4: m.u_up,
+                w: m.gate_up,
+                x: b.mixed,
+                y: b.gu,
+                p: [b.proj, b.route, if self.counts != 0 { self.counts + (i * ne * 4) as u64 } else { 0 }, 0, 0, 0, 0],
+                ..Default::default()
+            });
+            ops.push(Op {
+                ty: OP_MOE_DOWN,
+                n: hi,
+                k: d.im as i32,
+                i1: topk as i32,
+                i4: m.u_down,
+                w: m.down,
+                x: b.gu,
+                y: b.ybuf,
+                p: [b.proj + 2 * ne as u64, b.route, 0, 0, 0, 0, 0],
+                s: [m.sh_down, 0, 0],
+                ..Default::default()
+            });
             let next = self.layers.get(i + 1).map_or(self.mix.norm, first_norm);
-            ops.push(Op { ty: OP_HCNORM, i0: hi, i1: nsi, i2: 2, i3: topk as i32, f0: eps, f1: inv_n, x: b.ybuf, y: b.xn,
-                          p: [0, b.hs, next, b.route, b.proj + 2 * (ne + 2 * si) as u64, inj, 0], ..Default::default() });
+            ops.push(Op {
+                ty: OP_HCNORM,
+                i0: hi,
+                i1: nsi,
+                i2: 2,
+                i3: topk as i32,
+                f0: eps,
+                f1: inv_n,
+                x: b.ybuf,
+                y: b.xn,
+                p: [0, b.hs, next, b.route, b.proj + 2 * (ne + 2 * si) as u64, inj, 0],
+                ..Default::default()
+            });
             labels.extend(["moe.router", "moe.up", "moe.down", "moe.inject"]);
         }
         let body = ops.len();
         let mix = &self.mix;
-        ops.push(Op { ty: OP_GEMV, in_mode: IN_PLAIN, out_mode: OUT_BF16, n: mix.n_down, k: nsh as i32, w: mix.down, x: b.xn, y: b.hcd,
-                      sp: mix.sp, part: if mix.sp > 0 { part } else { 0 }, ..Default::default() });
-        ops.push(Op { ty: OP_GEMV, in_mode: IN_HCUP, out_mode: OUT_BF16, n: nsh as i32, k: d.lr as i32, f1: inv_n, w: mix.up, x: b.hcd, y: b.hcu, ..Default::default() });
+        ops.push(Op {
+            ty: OP_GEMV,
+            in_mode: IN_PLAIN,
+            out_mode: OUT_BF16,
+            n: mix.n_down,
+            k: nsh as i32,
+            w: mix.down,
+            x: b.xn,
+            y: b.hcd,
+            sp: mix.sp,
+            part: if mix.sp > 0 { part } else { 0 },
+            ..Default::default()
+        });
+        ops.push(Op {
+            ty: OP_GEMV,
+            in_mode: IN_HCUP,
+            out_mode: OUT_BF16,
+            n: nsh as i32,
+            k: d.lr as i32,
+            f1: inv_n,
+            w: mix.up,
+            x: b.hcd,
+            y: b.hcu,
+            ..Default::default()
+        });
         labels.extend(["mixer.down", "mixer.up"]);
         (ops, labels, body)
     }
@@ -842,7 +1040,16 @@ impl Q4Fast {
     /// compressed K / V caches (kvz.cuh); `cache`: all experts in host memory, the expert
     /// VRAM budget used as a cache of the most used ones (`ExpertCache`).
     #[allow(clippy::too_many_arguments)]
-    pub fn new(cfg: &Config, hz: bool, ctx: usize, mut w: HashMap<String, RawTensor>, experts: ExpertMem, cache: bool, kv_host: bool, kvz: bool) -> Result<Self> {
+    pub fn new(
+        cfg: &Config,
+        hz: bool,
+        ctx: usize,
+        mut w: HashMap<String, RawTensor>,
+        experts: ExpertMem,
+        cache: bool,
+        kv_host: bool,
+        kvz: bool,
+    ) -> Result<Self> {
         let cctx = CudaContext::new(0)?;
         fast::check_device(&cctx)?;
         let stream = cctx.default_stream();
@@ -896,9 +1103,8 @@ impl Q4Fast {
         let ple_rows = nsh + h;
         let proj_n = n_delta.max(n_attn).max(n1).max(ple_rows).next_multiple_of(HZ_ROWS);
         let rd = 2 * c.inv_freq().len();
-        let dims = Dims {
-            h, ns, lr, nh, nkv, hd, nk, nv, dk, dv, ne, topk, im, si, ni, di, ratio, budget_g, rd, maxt, eps, norm_topk: c.norm_topk_prob, proj_n,
-        };
+        let dims =
+            Dims { h, ns, lr, nh, nkv, hd, nk, nv, dk, dv, ne, topk, im, si, ni, di, ratio, budget_g, rd, maxt, eps, norm_topk: c.norm_topk_prob, proj_n };
         let mut acts = [0u64; 11];
         for (a, n) in acts.iter_mut().zip(dims.buf_bytes()) {
             *a = mem.zeros(n, false)?.0;
@@ -1037,13 +1243,14 @@ impl Q4Fast {
                 };
                 let lg = enc_all(&gu_t, 2 * im, h, u_up)?;
                 let ld = enc_all(&dn_t, h, im, u_down)?;
-                let pack = ExpertPack::new((0..ne).map(|e| {
-                    vec![bytemuck::cast_slice(&lg[e].stream), &lg[e].lo[..], bytemuck::cast_slice(&ld[e].stream), &ld[e].lo[..]]
-                }));
+                let pack = ExpertPack::new(
+                    (0..ne).map(|e| vec![bytemuck::cast_slice(&lg[e].stream), &lg[e].lo[..], bytemuck::cast_slice(&ld[e].stream), &ld[e].lo[..]]),
+                );
                 let all: Vec<_> = lg.iter().map(|l| (l, 2 * im)).chain(ld.iter().map(|l| (l, h))).collect();
                 let small: Vec<&[u8]> = all.iter().flat_map(|(l, _)| [bytemuck::cast_slice(&l.slice_off), bytemuck::cast_slice(&l.lut)]).collect();
                 let sp = mem.pack(&small, false)?;
-                let recs: Vec<[u64; 6]> = all.iter().enumerate().map(|(j, (l, n))| [0, sp[2 * j], 0, sp[2 * j + 1], l.slices as u64 | (*n as u64) << 32, 0]).collect();
+                let recs: Vec<[u64; 6]> =
+                    all.iter().enumerate().map(|(j, (l, n))| [0, sp[2 * j], 0, sp[2 * j + 1], l.slices as u64 | (*n as u64) << 32, 0]).collect();
                 let (ls, _) = Enc::encode(&sh_dn, h, im, u_down, 0)?;
                 let sd = Enc::desc(&mut mem, &ls, &[], h, false)?;
                 let shp = mem.put(bytemuck::cast_slice(&sd), false)?;
@@ -1124,14 +1331,14 @@ impl Q4Fast {
         let hz_row = 32 * 4 * (((HZ_EVERY * kc(h) + 31) / 32) * 2 + 5) + 512;
         let tmax = budget_g * ratio + ratio;
         let smem = [
-            nsh * 4,                                // GEMV input (hc down)
-            h * 6 + hz_row,                         // seed (row decode)
-            8 * h,                                  // PLE
-            h * 4 + 4096,                           // MoE up
-            (topk + 1) * im * 4 + 4096,             // MoE down
-            (256 + ni * di) * 4,                    // QSA index
-            (512 + 2 * tmax) * 4,                   // QSA attention
-            (512 + 64 + 2048) * 4,                  // DeltaNet (as fast.rs)
+            nsh * 4,                    // GEMV input (hc down)
+            h * 6 + hz_row,             // seed (row decode)
+            8 * h,                      // PLE
+            h * 4 + 4096,               // MoE up
+            (topk + 1) * im * 4 + 4096, // MoE down
+            (256 + ni * di) * 4,        // QSA index
+            (512 + 2 * tmax) * 4,       // QSA attention
+            (512 + 64 + 2048) * 4,      // DeltaNet (as fast.rs)
             net.layers.iter().filter_map(|l| l.ple.as_ref()).map(|p| p.k_emb as usize * 4).max().unwrap_or(0),
         ]
         .into_iter()
@@ -1144,8 +1351,21 @@ impl Q4Fast {
         let pv = mem.zeros(grid as usize * 4, false)?.0;
         let pi = mem.zeros(grid as usize * 4, false)?.0;
         let done = mem.zeros(4, false)?.0;
-        ops.push(Op { ty: OP_GEMV, in_mode: IN_HCMIX, out_mode: OUT_LOGITS, n: c.vocab_size as i32, k: hi, i0: nsi, f1: inv_n, w: lm_head, x: hcu, y: logits_p,
-                      p: [tok_p, pos_p, 0, pv, pi, done, 0], s: [xn, 0, 0], ..Default::default() });
+        ops.push(Op {
+            ty: OP_GEMV,
+            in_mode: IN_HCMIX,
+            out_mode: OUT_LOGITS,
+            n: c.vocab_size as i32,
+            k: hi,
+            i0: nsi,
+            f1: inv_n,
+            w: lm_head,
+            x: hcu,
+            y: logits_p,
+            p: [tok_p, pos_p, 0, pv, pi, done, 0],
+            s: [xn, 0, 0],
+            ..Default::default()
+        });
         labels.push("lm_head");
         let profile = std::env::var_os("AMAF_Q4_PROFILE").is_some();
         // SAFETY: Op is repr(C) plain data.
@@ -1215,9 +1435,7 @@ impl Q4Fast {
     pub fn feed(&mut self, ids: &[u32]) -> Result<u32> {
         ensure!(!ids.is_empty(), "empty chunk");
         let (head, last) = ids.split_at(ids.len() - 1);
-        let batched = self.times.is_none()
-            && head.len() >= env_or("AMAF_Q4_PF_MIN", 64usize)
-            && std::env::var("AMAF_PREFILL").map_or(true, |v| v != "0");
+        let batched = self.times.is_none() && head.len() >= env_or("AMAF_Q4_PF_MIN", 64usize) && std::env::var("AMAF_PREFILL").map_or(true, |v| v != "0");
         if batched && self.pf.is_none() && !self.pf_tried {
             self.pf_tried = true;
             if let Err(e) = self.prefill_setup() {
@@ -1270,17 +1488,20 @@ impl Q4Fast {
         let kmax = gemms().map(|o| o.k as usize).max().unwrap_or(0);
         let nmax = gemms().map(|o| o.n as usize).max().unwrap_or(0);
         let wb = if hz { env_or("AMAF_Q4_PF_WB", 16usize).max(1) } else { 0 };
-        let wmax = if hz {
-            gemms().filter_map(|o| self.hzinfo.get(&o.w)).map(|&(_, r, k, _)| r * k).max().unwrap_or(0).max(wb * 2 * im * h).max(h * im)
-        } else {
-            0
-        };
+        let wmax =
+            if hz { gemms().filter_map(|o| self.hzinfo.get(&o.w)).map(|&(_, r, k, _)| r * k).max().unwrap_or(0).max(wb * 2 * im * h).max(h * im) } else { 0 };
         // Staging regions.
         let region = self.xls().iter().map(|l| l.pack.off.last().unwrap_or(&0) + l.pack.size.last().unwrap_or(&0)).max().unwrap_or(0);
         let staged = self.cache.is_some() || self.xl.iter().any(|l| l.src != 0);
         let free = self._ctx.mem_get_info()?.0;
         // AMAF_Q4_PF_REGIONS=1: one staging region (tests; copies then wait for the previous layer).
-        let nreg = if !staged { 0 } else if 2 * region <= free / 2 { env_or("AMAF_Q4_PF_REGIONS", 2usize).clamp(1, 2) } else { 1 };
+        let nreg = if !staged {
+            0
+        } else if 2 * region <= free / 2 {
+            env_or("AMAF_Q4_PF_REGIONS", 2usize).clamp(1, 2)
+        } else {
+            1
+        };
         ensure!(nreg * region + (256 << 20) < free, "no VRAM for an expert staging region ({} MiB)", region >> 20);
         let free = free - nreg * region;
         // Per token.
@@ -1543,12 +1764,20 @@ impl Q4Fast {
                     handle,
                     cublasOperation_t::CUBLAS_OP_T,
                     cublasOperation_t::CUBLAS_OP_N,
-                    m, nn, k,
+                    m,
+                    nn,
+                    k,
                     &one as *const f32 as *const _,
-                    w as *const _, cudaDataType::CUDA_R_16BF, k,
-                    xp as *const _, cudaDataType::CUDA_R_16BF, k,
+                    w as *const _,
+                    cudaDataType::CUDA_R_16BF,
+                    k,
+                    xp as *const _,
+                    cudaDataType::CUDA_R_16BF,
+                    k,
                     &zero as *const f32 as *const _,
-                    yp as *mut _, cudaDataType::CUDA_R_32F, m,
+                    yp as *mut _,
+                    cudaDataType::CUDA_R_32F,
+                    m,
                     cublasComputeType_t::CUBLAS_COMPUTE_32F,
                     cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
                 )?;
@@ -1695,8 +1924,11 @@ impl Q4Fast {
                                 let lp = list + (bi * pf.wb * 4) as u64;
                                 let ki = k as i32;
                                 unsafe {
-                                    s.launch_builder(&pf.f.dequant_n).arg(&tab).arg(&lp).arg(&ki).arg(&wbuf).arg(&stride_w)
-                                        .launch(cfg((dq_blocks(sl as usize), batch.len() as u32), 128, 0))?
+                                    s.launch_builder(&pf.f.dequant_n).arg(&tab).arg(&lp).arg(&ki).arg(&wbuf).arg(&stride_w).launch(cfg(
+                                        (dq_blocks(sl as usize), batch.len() as u32),
+                                        128,
+                                        0,
+                                    ))?
                                 };
                             }
                             for (j, &(e, o, c)) in batch.iter().enumerate() {

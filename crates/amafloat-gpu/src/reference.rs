@@ -96,8 +96,15 @@ pub fn gemv_bf16(w: &[u16], n: usize, k: usize, x: &[u16], bias: Option<&[u16]>,
 /// [`OutMode::ResidualBf16`]. Returns f32 bits for [`OutMode::F32`], bf16 otherwise.
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_u8(
-    w: &[u8], n: usize, k: usize, val_lut: &[f32; 256], row_scale: Option<&[f32]>, x: &[u16], mode: OutMode,
-    y_in: Option<&[u16]>, ftz: bool,
+    w: &[u8],
+    n: usize,
+    k: usize,
+    val_lut: &[f32; 256],
+    row_scale: Option<&[f32]>,
+    x: &[u16],
+    mode: OutMode,
+    y_in: Option<&[u16]>,
+    ftz: bool,
 ) -> Vec<u32> {
     let fp = Fp { ftz };
     let xf: Vec<f32> = x.iter().map(|&b| bf2f(b)).collect();
@@ -130,4 +137,3 @@ pub fn gather_bf16(w: &[u16], k: usize, ids: &[u32], scale: Option<f32>, ftz: bo
         })
         .collect()
 }
-

@@ -96,9 +96,7 @@ fn qwen_call(body: &str, tools: &Value) -> Option<Call> {
     let i = r.find('>')?;
     let name = r[..i].trim().to_string();
     let mut r = &r[i + 1..];
-    let props = tools.as_array().and_then(|t| {
-        t.iter().find(|t| t["function"]["name"] == name.as_str()).map(|t| &t["function"]["parameters"]["properties"])
-    });
+    let props = tools.as_array().and_then(|t| t.iter().find(|t| t["function"]["name"] == name.as_str()).map(|t| &t["function"]["parameters"]["properties"]));
     let mut args = Map::new();
     loop {
         r = r.trim_start();
@@ -253,6 +251,9 @@ mod tests {
     fn gemma() {
         let t = "<|tool_call>call:get_weather{city:<|\"|>Paris, FR<|\"|>,days:3,opts:{<|\"|>deep<|\"|>:true,tags:[<|\"|>a<|\"|>,2]},x:null}<tool_call|><|tool_call>call:now{}<tool_call|>";
         let (c, _) = ToolFormat::Gemma.parse(t, &Value::Null).unwrap();
-        assert_eq!(c, vec![call("get_weather", json!({"city": "Paris, FR", "days": 3, "opts": {"deep": true, "tags": ["a", 2]}, "x": null})), call("now", json!({}))]);
+        assert_eq!(
+            c,
+            vec![call("get_weather", json!({"city": "Paris, FR", "days": 3, "opts": {"deep": true, "tags": ["a", 2]}, "x": null})), call("now", json!({}))]
+        );
     }
 }

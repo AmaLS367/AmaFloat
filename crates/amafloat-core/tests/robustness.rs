@@ -43,10 +43,7 @@ fn write_safetensors(path: &Path, tensors: &[(String, &str, Vec<u64>, Vec<u8>)])
     let mut off = 0u64;
     for (name, dtype, shape, bytes) in tensors {
         let end = off + bytes.len() as u64;
-        header.insert(
-            name.clone(),
-            serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [off, end]}),
-        );
+        header.insert(name.clone(), serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [off, end]}));
         off = end;
     }
     let h = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
@@ -112,21 +109,13 @@ fn try_decode(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
         f.check().ok()?;
         rebuild(&f).ok()
     }))
-    .map_err(|e| {
-        e.downcast_ref::<String>()
-            .cloned()
-            .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
-            .unwrap_or_default()
-    })
+    .map_err(|e| e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default())
 }
 
 /// Manifest bounds of a v3 file: `(offset, len)`.
 fn manifest_range(b: &[u8]) -> (usize, usize) {
     let f = &b[b.len() - 32..];
-    (
-        u64::from_le_bytes(f[..8].try_into().unwrap()) as usize,
-        u64::from_le_bytes(f[8..16].try_into().unwrap()) as usize,
-    )
+    (u64::from_le_bytes(f[..8].try_into().unwrap()) as usize, u64::from_le_bytes(f[8..16].try_into().unwrap()) as usize)
 }
 
 /// Replace the manifest of a v3 file (and its CRC), as a buggy or hostile writer would.
@@ -303,10 +292,8 @@ fn bf16_data() -> impl Strategy<Value = Vec<u8>> {
         // Arbitrary bit patterns.
         prop::collection::vec(any::<u16>(), 0..3000),
         // Weight-like: few exponents, arbitrary mantissas.
-        prop::collection::vec((0u16..6, any::<u8>(), any::<bool>()), 0..3000).prop_map(|v| v
-            .into_iter()
-            .map(|(e, m, s)| (s as u16) << 15 | (0x3c - e) << 7 | (m as u16 & 0x7f))
-            .collect()),
+        prop::collection::vec((0u16..6, any::<u8>(), any::<bool>()), 0..3000)
+            .prop_map(|v| v.into_iter().map(|(e, m, s)| (s as u16) << 15 | (0x3c - e) << 7 | (m as u16 & 0x7f)).collect()),
         // One value repeated.
         (any::<u16>(), 0usize..3000).prop_map(|(x, n)| vec![x; n]),
     ]

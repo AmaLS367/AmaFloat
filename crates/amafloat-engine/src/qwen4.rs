@@ -201,10 +201,7 @@ impl W {
 fn mv(w: &[u16], k: usize, x: &[f32]) -> Vec<f32> {
     debug_assert_eq!(w.len() % k, 0);
     debug_assert_eq!(x.len(), k);
-    w.par_chunks(k)
-        .with_min_len(64)
-        .map(|r| bf(r.iter().zip(x).map(|(&a, &b)| b2f(a) * b).sum::<f32>()))
-        .collect()
+    w.par_chunks(k).with_min_len(64).map(|r| bf(r.iter().zip(x).map(|(&a, &b)| b2f(a) * b).sum::<f32>())).collect()
 }
 
 /// Zero-centered RMSNorm `bf16(norm(x) * (1 + w))` over groups of `g` channels.
@@ -522,7 +519,14 @@ impl Model {
     fn ple(&self, p: &Ple, hs: &[f32], tok: u32, ctx: [u32; 2], conv: &mut Vec<Vec<f32>>) -> Result<Vec<f32>> {
         let c = &self.cfg;
         let (h, n) = (c.hidden_size, c.hc_count);
-        let emb: Vec<f32> = p.ids(ctx, tok, c.eos(), c.heads_per_ngram).iter().map(|&r| p.row(r)).collect::<Result<Vec<_>>>()?.iter().flat_map(|r| r.iter().map(|&b| b2f(b))).collect();
+        let emb: Vec<f32> = p
+            .ids(ctx, tok, c.eos(), c.heads_per_ngram)
+            .iter()
+            .map(|&r| p.row(r))
+            .collect::<Result<Vec<_>>>()?
+            .iter()
+            .flat_map(|r| r.iter().map(|&b| b2f(b)))
+            .collect();
         let key = norm1p(&mv(p.key_proj.data(), emb.len(), &emb), &p.norm_key, h, self.eps);
         let val = mv(p.value_proj.data(), emb.len(), &emb);
         let q = norm1p(hs, &p.norm_query, h, self.eps);
@@ -531,7 +535,13 @@ impl Model {
             let dot: f32 = (0..h).map(|i| bf(key[s * h + i] * q[s * h + i])).sum();
             let g = bf(bf(dot) / (h as f32).sqrt());
             let r = bf(bf(g.abs().max(bf(1e-6))).sqrt());
-            let g = if g > 0.0 { r } else if g < 0.0 { -r } else { 0.0 };
+            let g = if g > 0.0 {
+                r
+            } else if g < 0.0 {
+                -r
+            } else {
+                0.0
+            };
             let sg = bf(sigmoid(g));
             for i in 0..h {
                 gv[s * h + i] = bf(sg * val[i]);
@@ -761,4 +771,3 @@ fn inject(hs: &mut [f32], out: &[f32], inj: &[f32]) {
         }
     }
 }
-

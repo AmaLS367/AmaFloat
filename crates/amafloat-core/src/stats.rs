@@ -15,10 +15,13 @@ pub fn hist16(data: &[u8]) -> Vec<u64> {
             }
             h
         })
-        .reduce(|| vec![0u64; 1 << 16], |mut a, b| {
-            a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
-            a
-        })
+        .reduce(
+            || vec![0u64; 1 << 16],
+            |mut a, b| {
+                a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
+                a
+            },
+        )
 }
 
 /// Shannon entropy in bits per symbol.
@@ -136,11 +139,7 @@ impl VarBitStats {
                 let lengths = code_lengths(hist, MAX_LEN);
                 let cb = Codebook::from_lengths(&lengths).unwrap();
                 let hb = cb.cost(hist) as f64 / n as f64;
-                if hb < spec.bit_width as f64 {
-                    (hb, hb, "huff")
-                } else {
-                    (hb, spec.bit_width as f64, "raw")
-                }
+                if hb < spec.bit_width as f64 { (hb, hb, "huff") } else { (hb, spec.bit_width as f64, "raw") }
             };
             h_planes += h;
             coded_bits += plane_coded;
@@ -162,10 +161,6 @@ impl VarBitStats {
 
     /// Predicted size ratio relative to uncompressed `bit_width` bits/value.
     pub fn ratio(&self) -> f64 {
-        if self.bit_width == 0 {
-            1.0
-        } else {
-            self.coded_bits / self.bit_width as f64
-        }
+        if self.bit_width == 0 { 1.0 } else { self.coded_bits / self.bit_width as f64 }
     }
 }

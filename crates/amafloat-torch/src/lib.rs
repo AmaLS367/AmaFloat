@@ -168,11 +168,7 @@ pub fn launch(descs: u64, nd: usize, blocks: usize, nt: usize, grid: usize, stre
     let mut p_nd = nd as i32;
     let mut p_blocks = blocks as i32;
     let grid = if grid == 0 { blocks } else { grid.min(blocks) };
-    let mut params = [
-        &mut p_descs as *mut u64 as *mut c_void,
-        &mut p_nd as *mut i32 as *mut c_void,
-        &mut p_blocks as *mut i32 as *mut c_void,
-    ];
+    let mut params = [&mut p_descs as *mut u64 as *mut c_void, &mut p_nd as *mut i32 as *mut c_void, &mut p_blocks as *mut i32 as *mut c_void];
     unsafe {
         check(
             sys::cuLaunchKernel(f, grid as u32, 1, 1, nt as u32, 1, 1, 0, stream as sys::CUstream, params.as_mut_ptr(), std::ptr::null_mut()),
@@ -214,7 +210,16 @@ mod py {
     #[pyfunction]
     #[pyo3(signature = (base, offsets, out, slices, groups, block0, fmt=0))]
     #[allow(clippy::too_many_arguments)]
-    fn desc(py: Python<'_>, base: u64, offsets: (usize, usize, usize, usize), out: u64, slices: usize, groups: usize, block0: usize, fmt: usize) -> Py<PyBytes> {
+    fn desc(
+        py: Python<'_>,
+        base: u64,
+        offsets: (usize, usize, usize, usize),
+        out: u64,
+        slices: usize,
+        groups: usize,
+        block0: usize,
+        fmt: usize,
+    ) -> Py<PyBytes> {
         let d = super::desc(base, [offsets.0, offsets.1, offsets.2, offsets.3], out, slices, groups, block0, fmt);
         PyBytes::new(py, &d).unbind()
     }

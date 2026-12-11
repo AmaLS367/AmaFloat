@@ -67,20 +67,12 @@ fn check_device(v: &Vulkan) {
         let y0: Vec<u16> = (0..n).map(|i| rf::f2bf(i as f32 * 0.01)).collect();
         let (x, sc, wd, vl) = (v.upload(&xh).unwrap(), v.upload(&scales).unwrap(), v.upload(&w).unwrap(), v.upload(&lut).unwrap());
         for mode in [OutMode::Bf16, OutMode::ResidualBf16, OutMode::F32] {
-            let (yh, yp) = if mode == OutMode::F32 {
-                (v.alloc(n * 4).unwrap(), v.alloc(n * 4).unwrap())
-            } else {
-                (v.upload(&y0).unwrap(), v.upload(&y0).unwrap())
-            };
-            v.run(&[v.hgemv8(&g, Some(&sc), &x, &yh, mode).unwrap(), v.pgemv8(&wd, &vl, Some(&sc), n, k, slices, &x, &yp, mode).unwrap()], 1)
-                .unwrap();
+            let (yh, yp) =
+                if mode == OutMode::F32 { (v.alloc(n * 4).unwrap(), v.alloc(n * 4).unwrap()) } else { (v.upload(&y0).unwrap(), v.upload(&y0).unwrap()) };
+            v.run(&[v.hgemv8(&g, Some(&sc), &x, &yh, mode).unwrap(), v.pgemv8(&wd, &vl, Some(&sc), n, k, slices, &x, &yp, mode).unwrap()], 1).unwrap();
             let want = rf::gemv_u8(&w, n, k, &lut, Some(&scales), &xh, mode, Some(&y0), ftz);
             let get = |b| -> Vec<u32> {
-                if mode == OutMode::F32 {
-                    v.read(b, n).unwrap()
-                } else {
-                    v.read::<u16>(b, n).unwrap().into_iter().map(u32::from).collect()
-                }
+                if mode == OutMode::F32 { v.read(b, n).unwrap() } else { v.read::<u16>(b, n).unwrap().into_iter().map(u32::from).collect() }
             };
             assert_eq!(get(&yh), want, "hgemv8 lb {} {mode:?}", h.lb);
             assert_eq!(get(&yp), want, "pgemv8 {mode:?}");

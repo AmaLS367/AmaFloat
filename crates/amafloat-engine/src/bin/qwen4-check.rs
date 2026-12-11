@@ -48,10 +48,8 @@ fn main() -> Result<()> {
     let lt = get("logits")?;
     let vocab = lt.shape[1] as usize;
     let refl: Vec<f32> = rf.data(lt).chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
-    let weights = amafloat_core::safetensors::find_files(&a.model)?
-        .into_iter()
-        .filter(|p| !p.file_name().is_some_and(|n| n == "ref.safetensors"))
-        .collect::<Vec<_>>();
+    let weights =
+        amafloat_core::safetensors::find_files(&a.model)?.into_iter().filter(|p| !p.file_name().is_some_and(|n| n == "ref.safetensors")).collect::<Vec<_>>();
     let n = a.tokens.unwrap_or(ids.len()).min(ids.len());
     let raw = loader::load_raw(&weights, "model.language_model.")?;
     let pre = a.prefill.min(n);
@@ -62,8 +60,13 @@ fn main() -> Result<()> {
             let em = a.expert_vram.map_or(ExpertMem::Auto { reserve: 512 << 20 }, |m| ExpertMem::Vram(m << 20));
             let mut f = Q4Fast::new(&cfg, a.hz, n.max(16), raw, em, a.expert_cache, a.kv_host, false)?;
             let (d, h) = f.mem_bytes();
-            println!("fast: {:.1} MiB VRAM, {:.1} MiB host; experts {:.1} MiB VRAM, {:.1} MiB host", d as f64 / 1048576.0, h as f64 / 1048576.0,
-                     f.experts_dev as f64 / 1048576.0, f.experts_host as f64 / 1048576.0);
+            println!(
+                "fast: {:.1} MiB VRAM, {:.1} MiB host; experts {:.1} MiB VRAM, {:.1} MiB host",
+                d as f64 / 1048576.0,
+                h as f64 / 1048576.0,
+                f.experts_dev as f64 / 1048576.0,
+                f.experts_host as f64 / 1048576.0
+            );
             Box::new(move |t| {
                 f.feed(t)?;
                 f.logits()
@@ -99,6 +102,10 @@ fn main() -> Result<()> {
         }
     }
     let n = n - (pre.max(1) - 1);
-    println!("{n} positions in {:.1}s: argmax same {same}/{n}, worst max |diff| {worst:.4}, avg mean |diff| {:.5}", t0.elapsed().as_secs_f64(), sum_mean / n as f64);
+    println!(
+        "{n} positions in {:.1}s: argmax same {same}/{n}, worst max |diff| {worst:.4}, avg mean |diff| {:.5}",
+        t0.elapsed().as_secs_f64(),
+        sum_mean / n as f64
+    );
     Ok(())
 }

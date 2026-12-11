@@ -51,33 +51,33 @@ pub struct Section {
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum PlanePayload {
-    Constant {
-        bit_offset: u8,
-        bit_width: u8,
-        value: u8,
-    },
-    Raw {
-        bit_offset: u8,
-        bit_width: u8,
-        data: Section,
-    },
-    Huffman {
-        bit_offset: u8,
-        bit_width: u8,
-        lengths: Vec<u8>,
-        offsets: Section,
-        stream: Section,
-    },
+    Constant { bit_offset: u8, bit_width: u8, value: u8 },
+    Raw { bit_offset: u8, bit_width: u8, data: Section },
+    Huffman { bit_offset: u8, bit_width: u8, lengths: Vec<u8>, offsets: Section, stream: Section },
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "encoding", rename_all = "snake_case")]
 pub enum Payload {
-    Raw { data: Section },
+    Raw {
+        data: Section,
+    },
     /// Codec v1 (BF16), see [`crate::codec`].
-    Bf16HiHuff { n: u64, block_size: u32, lengths: Vec<u8>, offsets: Section, stream: Section, lo: Section },
+    Bf16HiHuff {
+        n: u64,
+        block_size: u32,
+        lengths: Vec<u8>,
+        offsets: Section,
+        stream: Section,
+        lo: Section,
+    },
     /// Generalized arbitrary bit-width codec (1..=64 bits), see [`crate::varbit`].
-    VarBit { n: u64, bit_width: u8, block_size: u32, planes: Vec<PlanePayload> },
+    VarBit {
+        n: u64,
+        bit_width: u8,
+        block_size: u32,
+        planes: Vec<PlanePayload>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -194,14 +194,7 @@ pub fn compress(src: &SafeTensorsFile, dst: &Path, block_size: u32) -> Result<Co
                 let stream = out.section(bytemuck::cast_slice(&enc.stream))?;
                 let lo = out.section(&enc.lo)?;
                 was_compressed = true;
-                Payload::Bf16HiHuff {
-                    n: enc.n,
-                    block_size,
-                    lengths: enc.lengths.to_vec(),
-                    offsets,
-                    stream,
-                    lo,
-                }
+                Payload::Bf16HiHuff { n: enc.n, block_size, lengths: enc.lengths.to_vec(), offsets, stream, lo }
             } else {
                 Payload::Raw { data: out.section(data)? }
             }
@@ -211,25 +204,19 @@ pub fn compress(src: &SafeTensorsFile, dst: &Path, block_size: u32) -> Result<Co
                 let mut planes = Vec::with_capacity(enc.planes.len());
                 for p in &enc.planes {
                     let pp = match p {
-                        EncodedPlane::Constant { spec, value } => PlanePayload::Constant {
-                            bit_offset: spec.bit_offset,
-                            bit_width: spec.bit_width,
-                            value: *value,
-                        },
-                        EncodedPlane::Raw { spec, data } => PlanePayload::Raw {
-                            bit_offset: spec.bit_offset,
-                            bit_width: spec.bit_width,
-                            data: out.section(data)?,
-                        },
-                        EncodedPlane::Huffman { spec, lengths, offsets, stream } => {
-                            PlanePayload::Huffman {
-                                bit_offset: spec.bit_offset,
-                                bit_width: spec.bit_width,
-                                lengths: lengths.to_vec(),
-                                offsets: out.section(bytemuck::cast_slice(offsets))?,
-                                stream: out.section(bytemuck::cast_slice(stream))?,
-                            }
+                        EncodedPlane::Constant { spec, value } => {
+                            PlanePayload::Constant { bit_offset: spec.bit_offset, bit_width: spec.bit_width, value: *value }
                         }
+                        EncodedPlane::Raw { spec, data } => {
+                            PlanePayload::Raw { bit_offset: spec.bit_offset, bit_width: spec.bit_width, data: out.section(data)? }
+                        }
+                        EncodedPlane::Huffman { spec, lengths, offsets, stream } => PlanePayload::Huffman {
+                            bit_offset: spec.bit_offset,
+                            bit_width: spec.bit_width,
+                            lengths: lengths.to_vec(),
+                            offsets: out.section(bytemuck::cast_slice(offsets))?,
+                            stream: out.section(bytemuck::cast_slice(stream))?,
+                        },
                     };
                     planes.push(pp);
                 }
@@ -264,12 +251,7 @@ pub fn compress(src: &SafeTensorsFile, dst: &Path, block_size: u32) -> Result<Co
         });
     }
 
-    let manifest = Manifest {
-        format_version: VERSION,
-        source_header: src.header.clone(),
-        source_data_len: src.data_len(),
-        tensors,
-    };
+    let manifest = Manifest { format_version: VERSION, source_header: src.header.clone(), source_data_len: src.data_len(), tensors };
     let json = serde_json::to_vec(&manifest)?;
     out.align()?;
     let moff = out.pos;
@@ -372,10 +354,7 @@ impl AmafFile {
         }
         ensure!(pos == m.source_data_len, "tensors do not cover the data section");
         let h = &m.source_header;
-        ensure!(
-            serde_json::from_str::<serde_json::Value>(h).is_ok_and(|v| v.is_object()),
-            "stored safetensors header is not a JSON object"
-        );
+        ensure!(serde_json::from_str::<serde_json::Value>(h).is_ok_and(|v| v.is_object()), "stored safetensors header is not a JSON object");
         Ok(())
     }
 
@@ -386,11 +365,7 @@ impl AmafFile {
             self.decode_tensor(t, &mut buf)
         })?;
         let checksummed = self.manifest.tensors.iter().filter(|t| t.crc32.is_some()).count();
-        Ok(CheckReport {
-            tensors: self.manifest.tensors.len(),
-            checksummed,
-            bytes: self.manifest.source_data_len,
-        })
+        Ok(CheckReport { tensors: self.manifest.tensors.len(), checksummed, bytes: self.manifest.source_data_len })
     }
 
     fn bytes(&self, s: Section) -> Result<&[u8]> {
@@ -410,14 +385,7 @@ impl AmafFile {
             return Ok(None);
         };
         let lengths: &[u8; 256] = lengths.as_slice().try_into().context("codebook must have 256 lengths")?;
-        Ok(Some(Bf16View {
-            n: *n,
-            block_size: *block_size,
-            lengths,
-            offsets: self.words(*offsets)?,
-            stream: self.words(*stream)?,
-            lo: self.bytes(*lo)?,
-        }))
+        Ok(Some(Bf16View { n: *n, block_size: *block_size, lengths, offsets: self.words(*offsets)?, stream: self.words(*stream)?, lo: self.bytes(*lo)? }))
     }
 
     /// Decode one tensor into `out` (its original bytes); checks its CRC-32 when the
@@ -436,16 +404,9 @@ impl AmafFile {
         match &t.payload {
             Payload::Raw { data } => out.copy_from_slice(self.bytes(*data)?),
             Payload::Bf16HiHuff { n, block_size, lengths, offsets, stream, lo } => {
-                let lengths: &[u8; 256] =
-                    lengths.as_slice().try_into().context("codebook must have 256 lengths")?;
-                let v = Bf16View {
-                    n: *n,
-                    block_size: *block_size,
-                    lengths,
-                    offsets: self.words(*offsets)?,
-                    stream: self.words(*stream)?,
-                    lo: self.bytes(*lo)?,
-                };
+                let lengths: &[u8; 256] = lengths.as_slice().try_into().context("codebook must have 256 lengths")?;
+                let v =
+                    Bf16View { n: *n, block_size: *block_size, lengths, offsets: self.words(*offsets)?, stream: self.words(*stream)?, lo: self.bytes(*lo)? };
                 codec::decode_bf16(&v, out)?;
             }
             Payload::VarBit { n, bit_width, block_size, planes } => {
@@ -453,26 +414,13 @@ impl AmafFile {
                 for p in planes {
                     let pv = match p {
                         PlanePayload::Constant { bit_offset, bit_width, value } => {
-                            PlaneView::Constant {
-                                spec: PlaneSpec { bit_offset: *bit_offset, bit_width: *bit_width },
-                                value: *value,
-                            }
+                            PlaneView::Constant { spec: PlaneSpec { bit_offset: *bit_offset, bit_width: *bit_width }, value: *value }
                         }
-                        PlanePayload::Raw { bit_offset, bit_width, data } => PlaneView::Raw {
-                            spec: PlaneSpec { bit_offset: *bit_offset, bit_width: *bit_width },
-                            data: self.bytes(*data)?,
-                        },
-                        PlanePayload::Huffman {
-                            bit_offset,
-                            bit_width,
-                            lengths,
-                            offsets,
-                            stream,
-                        } => {
-                            let lengths: &[u8; 256] = lengths
-                                .as_slice()
-                                .try_into()
-                                .context("codebook must have 256 lengths")?;
+                        PlanePayload::Raw { bit_offset, bit_width, data } => {
+                            PlaneView::Raw { spec: PlaneSpec { bit_offset: *bit_offset, bit_width: *bit_width }, data: self.bytes(*data)? }
+                        }
+                        PlanePayload::Huffman { bit_offset, bit_width, lengths, offsets, stream } => {
+                            let lengths: &[u8; 256] = lengths.as_slice().try_into().context("codebook must have 256 lengths")?;
                             PlaneView::Huffman {
                                 spec: PlaneSpec { bit_offset: *bit_offset, bit_width: *bit_width },
                                 lengths,
@@ -483,12 +431,7 @@ impl AmafFile {
                     };
                     views.push(pv);
                 }
-                let v = VarBitView {
-                    n: *n,
-                    bit_width: *bit_width,
-                    block_size: *block_size,
-                    planes: views,
-                };
+                let v = VarBitView { n: *n, bit_width: *bit_width, block_size: *block_size, planes: views };
                 varbit::decode_packed(&v, out)?;
             }
         }
@@ -552,21 +495,14 @@ fn parse(m: &[u8]) -> Result<Manifest> {
     let f = &m[len - foot..];
     let moff = u64::from_le_bytes(f[..8].try_into().unwrap());
     let mlen = u64::from_le_bytes(f[8..16].try_into().unwrap());
-    ensure!(
-        moff >= 64 && moff.checked_add(mlen).is_some_and(|e| e <= (len - foot) as u64),
-        "manifest range out of bounds (corrupt footer)"
-    );
+    ensure!(moff >= 64 && moff.checked_add(mlen).is_some_and(|e| e <= (len - foot) as u64), "manifest range out of bounds (corrupt footer)");
     let json = &m[moff as usize..(moff + mlen) as usize];
     if ver >= 3 {
         let want = u32::from_le_bytes(f[16..20].try_into().unwrap());
         ensure!(crc32fast::hash(json) == want, "manifest checksum mismatch (file is corrupt)");
     }
     let manifest: Manifest = serde_json::from_slice(json).context("parse manifest")?;
-    ensure!(
-        manifest.format_version == ver,
-        "manifest says format v{}, header says v{ver}",
-        manifest.format_version
-    );
+    ensure!(manifest.format_version == ver, "manifest says format v{}, header says v{ver}", manifest.format_version);
     Ok(manifest)
 }
 
@@ -616,19 +552,10 @@ mod tests {
             })
             .collect();
 
-        let i8_data: Vec<u8> = gs
-            .iter()
-            .map(|&g| (g * 500.0).clamp(-127.0, 127.0).round() as i8 as u8)
-            .collect();
-        let bf16_data: Vec<u8> = gs
-            .iter()
-            .flat_map(|&g| (((g as f32).to_bits() >> 16) as u16).to_le_bytes())
-            .collect();
+        let i8_data: Vec<u8> = gs.iter().map(|&g| (g * 500.0).clamp(-127.0, 127.0).round() as i8 as u8).collect();
+        let bf16_data: Vec<u8> = gs.iter().flat_map(|&g| (((g as f32).to_bits() >> 16) as u16).to_le_bytes()).collect();
         let f32_data: Vec<u8> = gs.iter().flat_map(|&g| (g as f32).to_le_bytes()).collect();
-        let i32_data: Vec<u8> = gs
-            .iter()
-            .flat_map(|&g| ((g * 1000.0).round() as i32).to_le_bytes())
-            .collect();
+        let i32_data: Vec<u8> = gs.iter().flat_map(|&g| ((g * 1000.0).round() as i32).to_le_bytes()).collect();
         let f64_data: Vec<u8> = gs.iter().flat_map(|&g| g.to_le_bytes()).collect();
 
         let dir = std::env::temp_dir().join(format!("amaf_test_{}", std::process::id()));

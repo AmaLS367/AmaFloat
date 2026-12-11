@@ -37,12 +37,15 @@ fn main() -> Result<()> {
     let mut seed = 7u64;
     // BF16: real rows (lm_head) if a model is given, synthetic otherwise; plus a
     // k > 6144 case (x staged as bf16).
-    let real: Option<Vec<u16>> = args.get(2).map(|m| -> Result<Vec<u16>> {
-        let files = amafloat_core::safetensors::find_files(std::path::Path::new(m))?;
-        let st = amafloat_core::safetensors::SafeTensorsFile::open(&files[0])?;
-        let t = st.tensors.iter().find(|t| t.name.ends_with("embed_tokens.weight")).ok_or_else(|| anyhow::anyhow!("no embeddings"))?;
-        Ok(st.data(t)[..256 * 1024 * 2].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
-    }).transpose()?;
+    let real: Option<Vec<u16>> = args
+        .get(2)
+        .map(|m| -> Result<Vec<u16>> {
+            let files = amafloat_core::safetensors::find_files(std::path::Path::new(m))?;
+            let st = amafloat_core::safetensors::SafeTensorsFile::open(&files[0])?;
+            let t = st.tensors.iter().find(|t| t.name.ends_with("embed_tokens.weight")).ok_or_else(|| anyhow::anyhow!("no embeddings"))?;
+            Ok(st.data(t)[..256 * 1024 * 2].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
+        })
+        .transpose()?;
     let mut bf16_cases: Vec<(Vec<u16>, usize, usize, usize)> = Vec::new();
     let synth = |seed: &mut u64, n: usize, k: usize, sd: f64| -> Vec<u16> { (0..n * k).map(|_| rf::f2bf((gauss(seed) * sd) as f32)).collect() };
     bf16_cases.push((real.unwrap_or_else(|| synth(&mut seed, 256, 1024, 0.02)), 256, 1024, 24));

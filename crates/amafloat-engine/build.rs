@@ -8,7 +8,16 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    for f in ["kernels/common.cuh", "kernels/op.cuh", "kernels/fattn.cu", "kernels/decode.cu", "kernels/mega.cu", "kernels/hgemv.cu", "kernels/q4.cuh", "kernels/kvz.cuh"] {
+    for f in [
+        "kernels/common.cuh",
+        "kernels/op.cuh",
+        "kernels/fattn.cu",
+        "kernels/decode.cu",
+        "kernels/mega.cu",
+        "kernels/hgemv.cu",
+        "kernels/q4.cuh",
+        "kernels/kvz.cuh",
+    ] {
         println!("cargo:rerun-if-changed={f}");
     }
     println!("cargo:rerun-if-env-changed=AMAF_PTX_ARCH");
@@ -48,13 +57,9 @@ fn main() {
         ("fattn", "fattn", ""),
     ];
     // _kvz: the same megakernel builds with KVZ caches (lossless compressed KV, kvz.cuh).
-    let kvz: Vec<(String, &str, String)> = builds
-        .iter()
-        .filter(|b| b.1 == "mega")
-        .map(|&(name, src, defs)| (format!("{name}_kvz"), src, format!("{defs} -DKVZ")))
-        .collect();
-    let builds: Vec<(String, &str, String)> =
-        builds.iter().map(|&(n, s, d)| (n.to_string(), s, d.to_string())).chain(kvz).collect();
+    let kvz: Vec<(String, &str, String)> =
+        builds.iter().filter(|b| b.1 == "mega").map(|&(name, src, defs)| (format!("{name}_kvz"), src, format!("{defs} -DKVZ"))).collect();
+    let builds: Vec<(String, &str, String)> = builds.iter().map(|&(n, s, d)| (n.to_string(), s, d.to_string())).chain(kvz).collect();
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     // mega_ptx(name): every megakernel build by name.
     let table: String = builds

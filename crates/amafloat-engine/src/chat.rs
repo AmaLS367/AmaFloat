@@ -28,10 +28,7 @@ impl ChatTemplate {
     /// The template of the model in `dir`: `chat_template.jinja`, else tokenizer_config.json's
     /// `chat_template`, else a built-in one chosen from the tokenizer's special tokens.
     pub fn from_dir(dir: &Path, tok: &Tokenizer, model_type: &str) -> Result<Self> {
-        let cfg: Json = std::fs::read(dir.join("tokenizer_config.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or(Json::Null);
+        let cfg: Json = std::fs::read(dir.join("tokenizer_config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Json::Null);
         let special = |k: &str| match &cfg[k] {
             Json::String(s) => s.clone(),
             Json::Object(o) => o.get("content").and_then(|c| c.as_str()).unwrap_or("").to_string(),
@@ -68,9 +65,7 @@ impl ChatTemplate {
         env.set_trim_blocks(true);
         env.set_lstrip_blocks(true);
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-        env.add_function("raise_exception", |msg: String| -> Result<Value, Error> {
-            Err(Error::new(ErrorKind::InvalidOperation, msg))
-        });
+        env.add_function("raise_exception", |msg: String| -> Result<Value, Error> { Err(Error::new(ErrorKind::InvalidOperation, msg)) });
         env.add_function("strftime_now", strftime_now);
         env.add_filter("tojson", tojson);
         let tool_format = crate::tools::ToolFormat::from_template(&src);
@@ -150,7 +145,7 @@ fn py_dumps(v: &Json, indent: Option<usize>, level: usize, out: &mut String) {
             nl(out, level);
             out.push('}');
         }
-        x =>out.push_str(&x.to_string()),
+        x => out.push_str(&x.to_string()),
     }
 }
 
@@ -169,11 +164,7 @@ fn strftime_now(fmt: String) -> String {
     let y = yoe + era * 400 + i64::from(m <= 2);
     const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
     let name = MONTHS[(m - 1) as usize];
-    fmt.replace("%d", &format!("{d:02}"))
-        .replace("%m", &format!("{m:02}"))
-        .replace("%Y", &y.to_string())
-        .replace("%B", name)
-        .replace("%b", &name[..3])
+    fmt.replace("%d", &format!("{d:02}")).replace("%m", &format!("{m:02}")).replace("%Y", &y.to_string()).replace("%B", name).replace("%b", &name[..3])
 }
 
 /// A message list most chat templates accept, for clients that send what strict
@@ -199,7 +190,13 @@ pub fn normalize_roles(msgs: &[Json]) -> Vec<Json> {
         {
             let a = last["content"].as_str().unwrap_or("").to_string();
             let b = m["content"].as_str().unwrap_or("");
-            last["content"] = Json::String(if a.is_empty() { b.to_string() } else if b.is_empty() { a } else { format!("{a}\n\n{b}") });
+            last["content"] = Json::String(if a.is_empty() {
+                b.to_string()
+            } else if b.is_empty() {
+                a
+            } else {
+                format!("{a}\n\n{b}")
+            });
             continue;
         }
         out.push(m);

@@ -117,13 +117,7 @@ mod vk {
             return Ok(());
         }
         let v = Vulkan::new(args.device)?;
-        println!(
-            "Vulkan device: {} ({} cores, warps {}, f32 denormals {})",
-            v.name,
-            v.cores,
-            v.warps(),
-            if v.denorm_preserve { "kept" } else { "flushed" }
-        );
+        println!("Vulkan device: {} ({} cores, warps {}, f32 denormals {})", v.name, v.cores, v.warps(), if v.denorm_preserve { "kept" } else { "flushed" });
         let mut fails = 0;
         if args.what == "hg" || args.what == "all" {
             fails += hg(&v, args)?;
@@ -198,12 +192,7 @@ mod vk {
                     th += time(v, &dh, iters)?;
                 }
                 let (th, tp) = (th / 3.0, tp / 3.0);
-                format!(
-                    "bf16 {tp:8.2} us ({:5.1} GB/s)  huff {th:8.2} us ({:5.1} GB/s eff)  x{:.2}  ",
-                    plain / tp / 1e3,
-                    comp / th / 1e3,
-                    tp / th
-                )
+                format!("bf16 {tp:8.2} us ({:5.1} GB/s)  huff {th:8.2} us ({:5.1} GB/s eff)  x{:.2}  ", plain / tp / 1e3, comp / th / 1e3, tp / th)
             };
             println!(
                 "{label:<15} {n:>6}x{k:<5} slices {slices:>5}: ratio {:5.1}%  {timing}mismatches hgemv {m_h} pgemv {m_p} bias {m_b} dequant {m_dq} gather {m_g}/{m_gs}",
@@ -283,15 +272,7 @@ mod mtl {
                 let ids_h: Vec<u32> = [0, 1, 5, n / 3, n / 2 + 1, n - 4, n - 1].iter().map(|&i| i as u32).collect();
                 let ids = m.upload(&ids_h);
                 let go = m.alloc(ids_h.len() * k * 2);
-                m.run(
-                    &[
-                        m.hgemv(&g, &x, None, &yh)?,
-                        m.pgemv(&wd, n, k, slices, &x, &yp)?,
-                        m.dequant(&g, &dq),
-                        m.gather(&g, &ids, ids_h.len(), &go, None),
-                    ],
-                    1,
-                )?;
+                m.run(&[m.hgemv(&g, &x, None, &yh)?, m.pgemv(&wd, n, k, slices, &x, &yp)?, m.dequant(&g, &dq), m.gather(&g, &ids, ids_h.len(), &go, None)], 1)?;
                 let want = rf::gemv_bf16(&w, n, k, &xh, None, ftz);
                 let mh = mismatches(&m.read::<u16>(&yh, n), &want);
                 let mp = mismatches(&m.read::<u16>(&yp, n), &want);

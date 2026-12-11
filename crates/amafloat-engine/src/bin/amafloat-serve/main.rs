@@ -7,9 +7,9 @@
 //! conversations: a request that continues one of them only prefills the new part.
 
 mod anthropic;
-mod worker;
 mod ollama;
 mod openai;
+mod worker;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -33,11 +33,11 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::{Parser, ValueEnum};
 use futures_util::stream::{self, Stream, StreamExt};
-use worker::{Event, Job, Metrics, TokLp};
 use serde_json::{Map, Value, json};
 use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
 use tower_http::cors::{AllowOrigin, CorsLayer};
+use worker::{Event, Job, Metrics, TokLp};
 
 #[derive(Clone, Copy, ValueEnum, PartialEq)]
 enum ReasoningFormat {
@@ -291,9 +291,7 @@ fn main() -> Result<()> {
     rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("bind {addr}"))?;
         println!("listening on http://{addr}/v1");
-        axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-            .with_graceful_shutdown(shutdown_signal(state))
-            .await?;
+        axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown_signal(state)).await?;
         println!("stopped");
         anyhow::Ok(())
     })

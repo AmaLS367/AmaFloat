@@ -9,8 +9,8 @@ use clap::ValueEnum;
 use tokenizers::Tokenizer;
 
 use crate::fast::FastModel;
-use crate::mock::MockModel;
 use crate::fast_q4::{ExpertMem, Q4Fast};
+use crate::mock::MockModel;
 use crate::{Arch, llama, loader, qwen4, qwen35};
 
 #[derive(Clone, Copy, ValueEnum, PartialEq)]
@@ -116,8 +116,14 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
             let m = Q4Fast::new(cfg, a.hz, a.ctx.unwrap_or(4096), loader::load_raw(&weights, prefix)?, em, a.expert_cache, a.kv_host, a.kvz)?;
             let (d, h) = m.mem_bytes();
             let mib = |b: usize| b as f64 / (1 << 20) as f64;
-            println!("qwen4 megakernel: {:.0} MiB VRAM, {:.0} MiB host RAM; experts {:.0} MiB VRAM + {:.0} MiB RAM; context {}",
-                     mib(d), mib(h), mib(m.experts_dev), mib(m.experts_host), m.context());
+            println!(
+                "qwen4 megakernel: {:.0} MiB VRAM, {:.0} MiB host RAM; experts {:.0} MiB VRAM + {:.0} MiB RAM; context {}",
+                mib(d),
+                mib(h),
+                mib(m.experts_dev),
+                mib(m.experts_host),
+                m.context()
+            );
             Runner::Q4(Box::new(m))
         }
         Engine::Fast => {
@@ -129,8 +135,12 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                 let alt = std::env::var("AMAF_MEGA_PTX").ok().map(std::fs::read_to_string).transpose()?;
                 m.enable_mega(alt.as_deref())?;
                 let (g, n) = m.mega_info().unwrap();
-                println!("megakernel: {g} blocks, {n} ops, context {}, KV cache {:.1} MiB{}", m.context(),
-                         m.kv_bytes() as f64 / (1 << 20) as f64, if a.kvz { " (KVZ)" } else { "" });
+                println!(
+                    "megakernel: {g} blocks, {n} ops, context {}, KV cache {:.1} MiB{}",
+                    m.context(),
+                    m.kv_bytes() as f64 / (1 << 20) as f64,
+                    if a.kvz { " (KVZ)" } else { "" }
+                );
             } else if a.hz && !m.is_u8() {
                 anyhow::bail!("--hz on BF16 needs the megakernel");
             } else if matches!(arch, Arch::Llama(_)) {
@@ -295,10 +305,7 @@ pub fn expand_weights(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
             out.push(p.clone());
             continue;
         }
-        let mut v: Vec<_> = std::fs::read_dir(p)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|f| f.extension().is_some_and(|e| e == "amaf"))
-            .collect();
+        let mut v: Vec<_> = std::fs::read_dir(p)?.filter_map(|e| e.ok().map(|e| e.path())).filter(|f| f.extension().is_some_and(|e| e == "amaf")).collect();
         v.sort();
         anyhow::ensure!(!v.is_empty(), "no .amaf files in {}", p.display());
         out.extend(v);
@@ -327,10 +334,8 @@ pub fn encode_with(tok: &Tokenizer, text: &str, model_type: &str, special: bool)
 
 /// End-of-sequence tokens: the usual names, plus generation_config.json's `eos_token_id`.
 pub fn eos_ids(tok: &Tokenizer, model: &Path) -> Vec<u32> {
-    let mut eos: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>", "</s>", "<eos>"]
-        .iter()
-        .filter_map(|s| tok.token_to_id(s))
-        .collect();
+    let mut eos: Vec<u32> =
+        ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>", "</s>", "<eos>"].iter().filter_map(|s| tok.token_to_id(s)).collect();
     if let Some(v) = std::fs::read(model.join("generation_config.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) {
         let ids = match &v["eos_token_id"] {
             serde_json::Value::Array(a) => a.iter().filter_map(|x| x.as_u64()).collect(),

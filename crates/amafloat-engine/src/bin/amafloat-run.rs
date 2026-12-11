@@ -50,11 +50,7 @@ fn vram_mib() -> String {
         .output()
         .ok()
         .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .filter_map(|l| l.split_once(','))
-                .find(|(p, _)| p.trim() == me)
-                .map(|(_, m)| format!("{} MiB", m.trim()))
+            String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.split_once(',')).find(|(p, _)| p.trim() == me).map(|(_, m)| format!("{} MiB", m.trim()))
         })
         .unwrap_or_else(|| "?".into());
     let free = std::process::Command::new("nvidia-smi")
@@ -62,11 +58,7 @@ fn vram_mib() -> String {
         .output()
         .ok()
         .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .next()
-                .and_then(|l| l.split_once(','))
-                .map(|(f, t)| format!("free {} / {} MiB", f.trim(), t.trim()))
+            String::from_utf8_lossy(&o.stdout).lines().next().and_then(|l| l.split_once(',')).map(|(f, t)| format!("free {} / {} MiB", f.trim(), t.trim()))
         })
         .unwrap_or_else(|| "free ?".into());
     format!("{used} ({free})")
@@ -128,9 +120,15 @@ fn main() -> Result<()> {
             let (mut rows, mut total) = (Vec::new(), 0.0);
             for i in 0..68 {
                 let (r, t) = m.profile_mega(next)?;
-                if i < 4 { continue; }
-                if rows.is_empty() { rows = r.iter().map(|x| (x.0, x.1, 0.0)).collect(); }
-                for x in &r { rows.iter_mut().find(|y| y.0 == x.0).unwrap().2 += x.2 / 64.0; }
+                if i < 4 {
+                    continue;
+                }
+                if rows.is_empty() {
+                    rows = r.iter().map(|x| (x.0, x.1, 0.0)).collect();
+                }
+                for x in &r {
+                    rows.iter_mut().find(|y| y.0 == x.0).unwrap().2 += x.2 / 64.0;
+                }
                 total += t / 64.0;
             }
             rows.sort_by(|a: &(&str, usize, f64), b| b.2.total_cmp(&a.2));
@@ -167,11 +165,7 @@ fn main() -> Result<()> {
     println!("\n--- prompt ---\n{text}\n--- output ---\n{}", tok.decode(&out, false).map_err(anyhow::Error::msg)?);
     println!("---");
     println!("prefill: {} tokens in {:.3}s ({:.1} tok/s)", ids.len(), prefill_s, ids.len() as f64 / prefill_s);
-    println!(
-        "decode : {n_dec} tokens in {decode_s:.3}s ({:.2} tok/s, {:.3} ms/token)",
-        n_dec as f64 / decode_s,
-        decode_s * 1e3 / n_dec.max(1) as f64
-    );
+    println!("decode : {n_dec} tokens in {decode_s:.3}s ({:.2} tok/s, {:.3} ms/token)", n_dec as f64 / decode_s, decode_s * 1e3 / n_dec.max(1) as f64);
     println!("VRAM   : {}", vram_mib());
     if let Runner::Fast(m) = &r {
         if let Some(b) = m.kvz_overflow_bytes()? {

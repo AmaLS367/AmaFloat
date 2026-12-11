@@ -35,9 +35,7 @@ impl SafeTensorsFile {
         let hlen = u64::from_le_bytes(mmap[..8].try_into().unwrap());
         ensure!(hlen <= mmap.len() as u64 - 8, "header length out of range: not a .safetensors file?");
         let hlen = hlen as usize;
-        let header = std::str::from_utf8(&mmap[8..8 + hlen])
-            .context("header is not UTF-8")?
-            .to_owned();
+        let header = std::str::from_utf8(&mmap[8..8 + hlen]).context("header is not UTF-8")?.to_owned();
         let json: Value = serde_json::from_str(&header).context("parse header JSON")?;
         let obj = json.as_object().context("header is not a JSON object")?;
 
@@ -47,12 +45,7 @@ impl SafeTensorsFile {
                 continue;
             }
             let dtype = v["dtype"].as_str().context("missing dtype")?.to_owned();
-            let shape = v["shape"]
-                .as_array()
-                .context("missing shape")?
-                .iter()
-                .map(|x| x.as_u64().context("bad shape"))
-                .collect::<Result<_>>()?;
+            let shape = v["shape"].as_array().context("missing shape")?.iter().map(|x| x.as_u64().context("bad shape")).collect::<Result<_>>()?;
             let off = v["data_offsets"].as_array().context("missing data_offsets")?;
             ensure!(off.len() == 2, "bad data_offsets for {name}");
             let (start, end) = (off[0].as_u64().unwrap_or(u64::MAX), off[1].as_u64().unwrap_or(0));

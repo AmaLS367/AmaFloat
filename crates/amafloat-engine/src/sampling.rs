@@ -23,16 +23,7 @@ pub struct SamplingParams {
 
 impl Default for SamplingParams {
     fn default() -> Self {
-        SamplingParams {
-            temperature: 1.0,
-            top_k: 0,
-            top_p: 1.0,
-            min_p: 0.0,
-            repetition_penalty: 1.0,
-            presence_penalty: 0.0,
-            frequency_penalty: 0.0,
-            seed: 0,
-        }
+        SamplingParams { temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, repetition_penalty: 1.0, presence_penalty: 0.0, frequency_penalty: 0.0, seed: 0 }
     }
 }
 
@@ -53,10 +44,7 @@ impl Sampler {
 
     /// Plain argmax over unchanged logits: the engine's own greedy token can be used.
     pub fn is_greedy(&self) -> bool {
-        self.p.temperature <= 0.0
-            && self.p.repetition_penalty == 1.0
-            && self.p.presence_penalty == 0.0
-            && self.p.frequency_penalty == 0.0
+        self.p.temperature <= 0.0 && self.p.repetition_penalty == 1.0 && self.p.presence_penalty == 0.0 && self.p.frequency_penalty == 0.0
     }
 
     /// Record a generated token.

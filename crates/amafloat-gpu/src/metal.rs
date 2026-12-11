@@ -10,9 +10,8 @@ use bytemuck::{Pod, Zeroable};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder,
-    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDataType, MTLDevice, MTLFunctionConstantValues, MTLLibrary,
-    MTLResourceOptions, MTLSize,
+    MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MTLCreateSystemDefaultDevice, MTLDataType, MTLDevice, MTLFunctionConstantValues, MTLLibrary, MTLResourceOptions, MTLSize,
 };
 
 use crate::{NT, OutMode, ROWS, WPB, check_shape, half_xs};
@@ -102,10 +101,7 @@ impl Metal {
                 .map_err(|e| anyhow!("compiling amafloat.metal: {}", e.localizedDescription()))?;
             let cores = std::env::var("AMAF_MTL_CORES").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
             let max_threadgroup_memory = device.maxThreadgroupMemoryLength();
-            let dummy = Buffer {
-                buf: device.newBufferWithLength_options(16, MTLResourceOptions::StorageModeShared).context("Metal buffer")?,
-                size: 16,
-            };
+            let dummy = Buffer { buf: device.newBufferWithLength_options(16, MTLResourceOptions::StorageModeShared).context("Metal buffer")?, size: 16 };
             Ok(Self { device, queue, library, pipelines: RefCell::new(HashMap::new()), dummy, name, cores, max_threadgroup_memory })
         }
     }
@@ -127,9 +123,7 @@ impl Metal {
                 .library
                 .newFunctionWithName_constantValues_error(&NSString::from_str(kernel), &cv)
                 .map_err(|e| anyhow!("function {kernel}: {}", e.localizedDescription()))?;
-            self.device
-                .newComputePipelineStateWithFunction_error(&f)
-                .map_err(|e| anyhow!("pipeline {kernel}: {}", e.localizedDescription()))?
+            self.device.newComputePipelineStateWithFunction_error(&f).map_err(|e| anyhow!("pipeline {kernel}: {}", e.localizedDescription()))?
         };
         let w = unsafe { p.threadExecutionWidth() };
         ensure!(w == 32, "{kernel}: simdgroup width {w}, kernels need 32");
@@ -165,13 +159,7 @@ impl Metal {
         let mut out = vec![T::zeroed(); len];
         let bytes = len * size_of::<T>();
         assert!(bytes <= b.size, "read past the buffer end");
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                b.buf.contents().as_ptr().cast::<u8>(),
-                bytemuck::cast_slice_mut::<T, u8>(&mut out).as_mut_ptr(),
-                bytes,
-            )
-        };
+        unsafe { std::ptr::copy_nonoverlapping(b.buf.contents().as_ptr().cast::<u8>(), bytemuck::cast_slice_mut::<T, u8>(&mut out).as_mut_ptr(), bytes) };
         out
     }
 
@@ -220,12 +208,7 @@ impl Metal {
         let hx = half_xs(k);
         ensure!(!(hx && f32_only), "k = {k} above the f32 x staging limit");
         let bytes = k * if hx { 2 } else { 4 };
-        ensure!(
-            bytes + extra <= self.max_threadgroup_memory,
-            "k = {k} needs {} B of threadgroup memory ({} max)",
-            bytes + extra,
-            self.max_threadgroup_memory
-        );
+        ensure!(bytes + extra <= self.max_threadgroup_memory, "k = {k} needs {} B of threadgroup memory ({} max)", bytes + extra, self.max_threadgroup_memory);
         Ok((hx, bytes))
     }
 
@@ -260,7 +243,7 @@ impl Metal {
 
     /// `y = W x (+ bias)`, all bf16.
     pub fn hgemv<'a>(&self, w: &'a HgemvGpu, x: &'a Buffer, bias: Option<&'a Buffer>, y: &'a Buffer) -> Result<Dispatch<'a>> {
-        let (hx, xs_bytes) = self.xs(w.k, false, 4 << 8)?;  // lut
+        let (hx, xs_bytes) = self.xs(w.k, false, 4 << 8)?; // lut
         Ok(Dispatch {
             kernel: "hgemv",
             hx,
@@ -285,47 +268,39 @@ impl Metal {
         })
     }
 
-    pub fn hgemv8<'a>(
-        &self, w: &'a Hgemv8Gpu, row_scale: Option<&'a Buffer>, x: &'a Buffer, y: &'a Buffer, mode: OutMode,
-    ) -> Result<Dispatch<'a>> {
-        let (_, xs_bytes) = self.xs(w.k, true, (4 << w.lb) + 1024)?;  // lut + val_lut
+    pub fn hgemv8<'a>(&self, w: &'a Hgemv8Gpu, row_scale: Option<&'a Buffer>, x: &'a Buffer, y: &'a Buffer, mode: OutMode) -> Result<Dispatch<'a>> {
+        let (_, xs_bytes) = self.xs(w.k, true, (4 << w.lb) + 1024)?; // lut + val_lut
         Ok(Dispatch {
             kernel: if w.lb == 12 { "hgemv8_lb12" } else { "hgemv8_lb8" },
             hx: false,
             xs_bytes,
             bufs: [Some(&w.stream), Some(&w.off), None, Some(&w.lut), Some(x), Some(y), Some(&w.val_lut), row_scale],
-            params: Params {
-                n: w.n as i32,
-                k: w.k as i32,
-                s: w.slices as i32,
-                mode: mode as i32,
-                has_scale: row_scale.is_some() as i32,
-                ..Default::default()
-            },
+            params: Params { n: w.n as i32, k: w.k as i32, s: w.slices as i32, mode: mode as i32, has_scale: row_scale.is_some() as i32, ..Default::default() },
             groups: Self::gemv_groups(w.slices),
         })
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn pgemv8<'a>(
-        &self, w: &'a Buffer, val_lut: &'a Buffer, row_scale: Option<&'a Buffer>, n: usize, k: usize, slices: usize, x: &'a Buffer,
-        y: &'a Buffer, mode: OutMode,
+        &self,
+        w: &'a Buffer,
+        val_lut: &'a Buffer,
+        row_scale: Option<&'a Buffer>,
+        n: usize,
+        k: usize,
+        slices: usize,
+        x: &'a Buffer,
+        y: &'a Buffer,
+        mode: OutMode,
     ) -> Result<Dispatch<'a>> {
         check_shape(n, k)?;
-        let (_, xs_bytes) = self.xs(k, true, 1024)?;  // val_lut
+        let (_, xs_bytes) = self.xs(k, true, 1024)?; // val_lut
         Ok(Dispatch {
             kernel: "pgemv8",
             hx: false,
             xs_bytes,
             bufs: [None, None, Some(w), None, Some(x), Some(y), Some(val_lut), row_scale],
-            params: Params {
-                n: n as i32,
-                k: k as i32,
-                s: slices as i32,
-                mode: mode as i32,
-                has_scale: row_scale.is_some() as i32,
-                ..Default::default()
-            },
+            params: Params { n: n as i32, k: k as i32, s: slices as i32, mode: mode as i32, has_scale: row_scale.is_some() as i32, ..Default::default() },
             groups: Self::gemv_groups(slices),
         })
     }

@@ -25,10 +25,7 @@ fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     // Each kernel in 4 builds: stream buffer as 32-bit pair or u64 (`_u64`), and
     // with f32 DenormPreserve (`_dp`) or without.
-    let builds: Vec<_> = VARIANTS
-        .iter()
-        .flat_map(|v| [(v, false, false), (v, false, true), (v, true, false), (v, true, true)])
-        .collect();
+    let builds: Vec<_> = VARIANTS.iter().flat_map(|v| [(v, false, false), (v, false, true), (v, true, false), (v, true, true)]).collect();
     std::thread::scope(|sc| {
         for &((name, kernel, defs), u64, dp) in &builds {
             let (glslc, out) = (&glslc, &out);

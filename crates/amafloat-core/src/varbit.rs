@@ -89,9 +89,7 @@ pub enum EncodedPlane {
 impl EncodedPlane {
     pub fn spec(&self) -> PlaneSpec {
         match *self {
-            Self::Constant { spec, .. } | Self::Raw { spec, .. } | Self::Huffman { spec, .. } => {
-                spec
-            }
+            Self::Constant { spec, .. } | Self::Raw { spec, .. } | Self::Huffman { spec, .. } => spec,
         }
     }
 
@@ -99,9 +97,7 @@ impl EncodedPlane {
         match self {
             Self::Constant { .. } => 1,
             Self::Raw { data, .. } => data.len() as u64,
-            Self::Huffman { offsets, stream, .. } => {
-                (offsets.len() * 4 + stream.len() * 4 + 256) as u64
-            }
+            Self::Huffman { offsets, stream, .. } => (offsets.len() * 4 + stream.len() * 4 + 256) as u64,
         }
     }
 }
@@ -109,28 +105,15 @@ impl EncodedPlane {
 /// Borrowed view of a single encoded plane, for zero-copy decoding from mmap.
 #[derive(Clone, Copy, Debug)]
 pub enum PlaneView<'a> {
-    Constant {
-        spec: PlaneSpec,
-        value: u8,
-    },
-    Raw {
-        spec: PlaneSpec,
-        data: &'a [u8],
-    },
-    Huffman {
-        spec: PlaneSpec,
-        lengths: &'a [u8; 256],
-        offsets: &'a [u32],
-        stream: &'a [u32],
-    },
+    Constant { spec: PlaneSpec, value: u8 },
+    Raw { spec: PlaneSpec, data: &'a [u8] },
+    Huffman { spec: PlaneSpec, lengths: &'a [u8; 256], offsets: &'a [u32], stream: &'a [u32] },
 }
 
 impl<'a> PlaneView<'a> {
     pub fn spec(&self) -> PlaneSpec {
         match *self {
-            Self::Constant { spec, .. } | Self::Raw { spec, .. } | Self::Huffman { spec, .. } => {
-                spec
-            }
+            Self::Constant { spec, .. } | Self::Raw { spec, .. } | Self::Huffman { spec, .. } => spec,
         }
     }
 }
@@ -140,9 +123,7 @@ impl EncodedPlane {
         match self {
             Self::Constant { spec, value } => PlaneView::Constant { spec: *spec, value: *value },
             Self::Raw { spec, data } => PlaneView::Raw { spec: *spec, data },
-            Self::Huffman { spec, lengths, offsets, stream } => {
-                PlaneView::Huffman { spec: *spec, lengths, offsets, stream }
-            }
+            Self::Huffman { spec, lengths, offsets, stream } => PlaneView::Huffman { spec: *spec, lengths, offsets, stream },
         }
     }
 }
@@ -162,12 +143,7 @@ impl EncodedVarBit {
     }
 
     pub fn view(&self) -> VarBitView<'_> {
-        VarBitView {
-            n: self.n,
-            bit_width: self.bit_width,
-            block_size: self.block_size,
-            planes: self.planes.iter().map(EncodedPlane::view).collect(),
-        }
+        VarBitView { n: self.n, bit_width: self.bit_width, block_size: self.block_size, planes: self.planes.iter().map(EncodedPlane::view).collect() }
     }
 }
 
@@ -232,12 +208,7 @@ fn extract_plane_sym(val: u64, spec: PlaneSpec) -> u8 {
 pub fn plane_histograms_packed(data: &[u8], n: u64, bit_width: u8) -> Result<Vec<(PlaneSpec, [u64; 256])>> {
     let planes = plan_planes(bit_width)?;
     let expected = packed_bytes(n, bit_width);
-    ensure!(
-        data.len() == expected,
-        "packed buffer length {} != expected {} for {n} elements of {bit_width} bits",
-        data.len(),
-        expected
-    );
+    ensure!(data.len() == expected, "packed buffer length {} != expected {} for {n} elements of {bit_width} bits", data.len(), expected);
     let n_usize = n as usize;
     let n_planes = planes.len();
     if n_usize == 0 {
@@ -304,14 +275,7 @@ pub fn plane_histograms_packed(data: &[u8], n: u64, bit_width: u8) -> Result<Vec
 }
 
 /// Encode a single plane from a byte-aligned input buffer (`bit_width % 8 == 0`).
-fn encode_plane_byte_aligned(
-    data: &[u8],
-    n: u64,
-    stride: usize,
-    spec: PlaneSpec,
-    hist: &[u64; 256],
-    block_size: u32,
-) -> Result<EncodedPlane> {
+fn encode_plane_byte_aligned(data: &[u8], n: u64, stride: usize, spec: PlaneSpec, hist: &[u64; 256], block_size: u32) -> Result<EncodedPlane> {
     let byte_idx = (spec.bit_offset / 8) as usize;
     let raw_bytes = n;
 
@@ -370,22 +334,12 @@ fn encode_plane_byte_aligned(
     }
 
     // 3. Raw plane (1 byte per element).
-    let raw: Vec<u8> = data
-        .par_chunks(stride)
-        .map(|elem| elem[byte_idx])
-        .collect();
+    let raw: Vec<u8> = data.par_chunks(stride).map(|elem| elem[byte_idx]).collect();
     Ok(EncodedPlane::Raw { spec, data: raw })
 }
 
 /// Encode a single plane from an arbitrary bit-width packed buffer.
-fn encode_plane_general(
-    data: &[u8],
-    n: u64,
-    bit_width: u8,
-    spec: PlaneSpec,
-    hist: &[u64; 256],
-    block_size: u32,
-) -> Result<EncodedPlane> {
+fn encode_plane_general(data: &[u8], n: u64, bit_width: u8, spec: PlaneSpec, hist: &[u64; 256], block_size: u32) -> Result<EncodedPlane> {
     let raw_bytes = packed_bytes(n, spec.bit_width) as u64;
     let n_usize = n as usize;
 
@@ -462,12 +416,7 @@ fn encode_plane_general(
 }
 
 /// Encode `n` values packed LSB-first at `bit_width` (`1..=64`) bits per value.
-pub fn encode_packed(
-    data: &[u8],
-    n: u64,
-    bit_width: u8,
-    block_size: u32,
-) -> Result<EncodedVarBit> {
+pub fn encode_packed(data: &[u8], n: u64, bit_width: u8, block_size: u32) -> Result<EncodedVarBit> {
     ensure!(block_size > 0, "block_size must be > 0");
     let plane_hists = plane_histograms_packed(data, n, bit_width)?;
     let mut planes = Vec::with_capacity(plane_hists.len());
@@ -486,17 +435,9 @@ pub fn encode_packed(
 
 /// Convenience encoder for byte-aligned widths (`8, 16, 24, 32, 40, 48, 56, 64`).
 pub fn encode_bytes(data: &[u8], bit_width: u8, block_size: u32) -> Result<EncodedVarBit> {
-    ensure!(
-        (8..=64).contains(&bit_width) && bit_width % 8 == 0,
-        "encode_bytes requires a multiple-of-8 bit_width in 8..=64, got {bit_width}"
-    );
+    ensure!((8..=64).contains(&bit_width) && bit_width % 8 == 0, "encode_bytes requires a multiple-of-8 bit_width in 8..=64, got {bit_width}");
     let stride = (bit_width / 8) as usize;
-    ensure!(
-        data.len().is_multiple_of(stride),
-        "byte length {} is not a multiple of {} bytes ({bit_width} bits)",
-        data.len(),
-        stride
-    );
+    ensure!(data.len().is_multiple_of(stride), "byte length {} is not a multiple of {} bytes ({bit_width} bits)", data.len(), stride);
     let n = (data.len() / stride) as u64;
     encode_packed(data, n, bit_width, block_size)
 }
@@ -514,13 +455,7 @@ pub fn encode_u64(values: &[u64], bit_width: u8, block_size: u32) -> Result<Enco
 
 /// Decode one plane's block `b` (`count` elements starting at global element `elem_start`)
 /// into `syms[..count]`.
-fn decode_plane_block(
-    plane: &PlaneView<'_>,
-    cb: Option<&Codebook>,
-    b: usize,
-    elem_start: usize,
-    syms: &mut [u8],
-) -> Result<()> {
+fn decode_plane_block(plane: &PlaneView<'_>, cb: Option<&Codebook>, b: usize, elem_start: usize, syms: &mut [u8]) -> Result<()> {
     match *plane {
         PlaneView::Constant { value, .. } => {
             syms.fill(value);
@@ -586,11 +521,7 @@ fn prepare_decode(v: &VarBitView<'_>) -> Result<Vec<Option<Codebook>>> {
             }
             PlaneView::Raw { data, .. } => {
                 let expected = packed_bytes(v.n, spec.bit_width);
-                ensure!(
-                    data.len() == expected,
-                    "raw plane length {} != expected {expected}",
-                    data.len()
-                );
+                ensure!(data.len() == expected, "raw plane length {} != expected {expected}", data.len());
                 codebooks.push(None);
             }
             PlaneView::Huffman { lengths, offsets, .. } => {
@@ -618,8 +549,7 @@ pub fn decode_packed(v: &VarBitView<'_>, out: &mut [u8]) -> Result<()> {
     let n_usize = v.n as usize;
 
     // Fast path: byte-aligned element width (8, 16, 24, 32, 40, 48, 56, 64) with byte-aligned planes.
-    let all_byte_planes = v.bit_width % 8 == 0
-        && v.planes.iter().all(|p| p.spec().bit_width == 8 && p.spec().bit_offset % 8 == 0);
+    let all_byte_planes = v.bit_width % 8 == 0 && v.planes.iter().all(|p| p.spec().bit_width == 8 && p.spec().bit_offset % 8 == 0);
     if all_byte_planes {
         let stride = (v.bit_width / 8) as usize;
         return out.par_chunks_mut(bs * stride).enumerate().try_for_each(|(b, chunk)| {
@@ -750,11 +680,7 @@ mod tests {
                 .map(|(i, &g)| {
                     // Mix skewed float-like top bits and pseudo-random low bits.
                     let bits = g.to_bits();
-                    let shifted = if bw >= 12 {
-                        bits >> (64 - bw)
-                    } else {
-                        ((g * 200.0).round() as i64 as u64).wrapping_add((i & 1) as u64)
-                    };
+                    let shifted = if bw >= 12 { bits >> (64 - bw) } else { ((g * 200.0).round() as i64 as u64).wrapping_add((i & 1) as u64) };
                     shifted & mask
                 })
                 .collect();
@@ -784,10 +710,7 @@ mod tests {
         let gs = prng_gaussian(n, 42);
 
         // 8-bit INT8 Gaussian weights
-        let i8_bytes: Vec<u8> = gs
-            .iter()
-            .map(|&g| (g * 500.0).clamp(-127.0, 127.0).round() as i8 as u8)
-            .collect();
+        let i8_bytes: Vec<u8> = gs.iter().map(|&g| (g * 500.0).clamp(-127.0, 127.0).round() as i8 as u8).collect();
         let enc8 = encode_bytes(&i8_bytes, 8, DEFAULT_BLOCK_SIZE).unwrap();
         let mut dec8 = vec![0u8; i8_bytes.len()];
         decode_packed(&enc8.view(), &mut dec8).unwrap();
@@ -805,10 +728,7 @@ mod tests {
         assert!(r12 < 0.65, "12-bit ratio {r12}");
 
         // 16-bit BF16
-        let bf16_bytes: Vec<u8> = gs
-            .iter()
-            .flat_map(|&g| (((g as f32).to_bits() >> 16) as u16).to_le_bytes())
-            .collect();
+        let bf16_bytes: Vec<u8> = gs.iter().flat_map(|&g| (((g as f32).to_bits() >> 16) as u16).to_le_bytes()).collect();
         let enc16 = encode_bytes(&bf16_bytes, 16, DEFAULT_BLOCK_SIZE).unwrap();
         let mut dec16 = vec![0u8; bf16_bytes.len()];
         decode_packed(&enc16.view(), &mut dec16).unwrap();
@@ -826,10 +746,7 @@ mod tests {
         assert!(r32 < 0.86, "32-bit F32 ratio {r32}");
 
         // 32-bit BF16-promoted-to-F32 (lower 16 bits zero -> Constant planes!)
-        let bf16_in_f32: Vec<u8> = gs
-            .iter()
-            .flat_map(|&g| ((g as f32).to_bits() & 0xFFFF_0000).to_le_bytes())
-            .collect();
+        let bf16_in_f32: Vec<u8> = gs.iter().flat_map(|&g| ((g as f32).to_bits() & 0xFFFF_0000).to_le_bytes()).collect();
         let enc32_z = encode_bytes(&bf16_in_f32, 32, DEFAULT_BLOCK_SIZE).unwrap();
         let mut dec32_z = vec![0u8; bf16_in_f32.len()];
         decode_packed(&enc32_z.view(), &mut dec32_z).unwrap();

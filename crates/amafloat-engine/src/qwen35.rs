@@ -98,15 +98,12 @@ pub struct Rope {
 impl Rope {
     fn new(c: &Config, dev: &Device) -> Result<Self> {
         let rotary_dim = (c.head_dim as f64 * c.rope_parameters.partial_rotary_factor) as usize;
-        let inv: Vec<f32> = (0..rotary_dim / 2)
-            .map(|i| 1.0 / c.rope_parameters.rope_theta.powf(2.0 * i as f64 / rotary_dim as f64) as f32)
-            .collect();
+        let inv: Vec<f32> = (0..rotary_dim / 2).map(|i| 1.0 / c.rope_parameters.rope_theta.powf(2.0 * i as f64 / rotary_dim as f64) as f32).collect();
         Ok(Self { inv_freq: Tensor::new(inv, dev)?, rotary_dim })
     }
     /// (cos, sin), each `[t, rotary_dim / 2]`, in `dt`.
     fn cos_sin(&self, offset: usize, t: usize, dt: DType) -> Result<(Tensor, Tensor)> {
-        let pos = Tensor::arange(offset as u32, (offset + t) as u32, self.inv_freq.device())?
-            .to_dtype(DType::F32)?;
+        let pos = Tensor::arange(offset as u32, (offset + t) as u32, self.inv_freq.device())?.to_dtype(DType::F32)?;
         let f = pos.unsqueeze(1)?.broadcast_mul(&self.inv_freq.unsqueeze(0)?)?;
         Ok((f.cos()?.to_dtype(dt)?, f.sin()?.to_dtype(dt)?))
     }
@@ -235,8 +232,7 @@ fn l2norm(x: &Tensor) -> Result<Tensor> {
 
 impl GatedDeltaNet {
     fn new(c: &Config, vb: VarBuilder) -> Result<Self> {
-        let (nk, nv, dk, dv) =
-            (c.linear_num_key_heads, c.linear_num_value_heads, c.linear_key_head_dim, c.linear_value_head_dim);
+        let (nk, nv, dk, dv) = (c.linear_num_key_heads, c.linear_num_value_heads, c.linear_key_head_dim, c.linear_value_head_dim);
         let h = c.hidden_size;
         let conv_dim = 2 * nk * dk + nv * dv;
         let kernel = c.linear_conv_kernel_dim;
@@ -292,9 +288,7 @@ impl GatedDeltaNet {
         let v = conv.narrow(2, 2 * kd, self.nv * self.dv)?.reshape((b, t, self.nv, self.dv))?;
         let (q, k) = if self.nk != self.nv {
             let r = self.nv / self.nk;
-            let rep = |x: Tensor| -> Result<Tensor> {
-                Ok(x.unsqueeze(3)?.repeat((1, 1, 1, r, 1))?.reshape((b, t, self.nv, self.dk))?)
-            };
+            let rep = |x: Tensor| -> Result<Tensor> { Ok(x.unsqueeze(3)?.repeat((1, 1, 1, r, 1))?.reshape((b, t, self.nv, self.dk))?) };
             (rep(q)?, rep(k)?)
         } else {
             (q, k)

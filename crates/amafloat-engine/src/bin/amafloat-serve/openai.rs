@@ -12,7 +12,10 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use crate::worker::{Call, Event, TokLp};
-use crate::{ApiError, AppState, ChatIn, Gen, ToolChoice, bad, check_key, collect, event_stream, now, prepare_chat, prepare_raw, request_id, response_format_schema, submit};
+use crate::{
+    ApiError, AppState, ChatIn, Gen, ToolChoice, bad, check_key, collect, event_stream, now, prepare_chat, prepare_raw, request_id, response_format_schema,
+    submit,
+};
 
 pub async fn models(State(s): State<Arc<AppState>>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
     check_key(&s, &h)?;
@@ -82,7 +85,9 @@ pub fn chat_in(b: &Value) -> Result<ChatIn, ApiError> {
     let tool_choice = match &b["tool_choice"] {
         Value::String(c) if c == "none" => ToolChoice::None,
         Value::String(c) if c == "required" => ToolChoice::Required,
-        Value::Object(o) => ToolChoice::Named(o.get("function").and_then(|f| f["name"].as_str()).ok_or_else(|| bad("tool_choice.function.name missing"))?.to_string()),
+        Value::Object(o) => {
+            ToolChoice::Named(o.get("function").and_then(|f| f["name"].as_str()).ok_or_else(|| bad("tool_choice.function.name missing"))?.to_string())
+        }
         _ => ToolChoice::Auto,
     };
     Ok(ChatIn {

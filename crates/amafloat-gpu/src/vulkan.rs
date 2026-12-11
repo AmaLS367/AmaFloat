@@ -167,11 +167,7 @@ pub fn devices() -> Result<Vec<String>> {
         let entry = ash::Entry::load().context("loading the Vulkan loader")?;
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1);
         let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)?;
-        let names = instance
-            .enumerate_physical_devices()?
-            .into_iter()
-            .map(|p| cstr(&instance.get_physical_device_properties(p).device_name))
-            .collect();
+        let names = instance.enumerate_physical_devices()?.into_iter().map(|p| cstr(&instance.get_physical_device_properties(p).device_name)).collect();
         instance.destroy_instance(None);
         Ok(names)
     }
@@ -344,8 +340,7 @@ impl Vulkan {
         let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binds), None)? };
         let pcr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(size_of::<Push>() as u32)];
         let sls = [set_layout];
-        let pipe_layout =
-            unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sls).push_constant_ranges(&pcr), None)? };
+        let pipe_layout = unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sls).push_constant_ranges(&pcr), None)? };
         let mut modules = HashMap::new();
         // 64-bit stream buffers: one funnel shift per code on NVIDIA (+10 % GEMV),
         // but emulated on Intel (-30 %). AMAF_VK_U64=0/1 overrides.
@@ -493,9 +488,8 @@ impl Vulkan {
         unsafe {
             let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
             let cbs = [cb];
-            let r = d
-                .queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence)
-                .and_then(|_| d.wait_for_fences(&[fence], true, u64::MAX));
+            let r =
+                d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence).and_then(|_| d.wait_for_fences(&[fence], true, u64::MAX));
             d.destroy_fence(fence, None);
             r?;
         }
@@ -557,11 +551,8 @@ impl Vulkan {
         let spec_map = [vk::SpecializationMapEntry::default().constant_id(0).offset(0).size(4)];
         let spec = vk::SpecializationInfo::default().map_entries(&spec_map).data(&spec_data);
         let mut req = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
-        let mut stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(module)
-            .name(c"main")
-            .specialization_info(&spec);
+        let mut stage =
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main").specialization_info(&spec);
         if self.require_32 {
             stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS).push_next(&mut req);
         }
@@ -609,12 +600,7 @@ impl Vulkan {
     pub fn run(&self, list: &[Dispatch], repeat: usize) -> Result<f64> {
         for b in list.iter().flat_map(|x| x.bufs.iter().flatten()) {
             self.owns(b)?;
-            ensure!(
-                b.size <= self.max_storage_range,
-                "{} B buffer exceeds maxStorageBufferRange ({} B)",
-                b.size,
-                self.max_storage_range
-            );
+            ensure!(b.size <= self.max_storage_range, "{} B buffer exceeds maxStorageBufferRange ({} B)", b.size, self.max_storage_range);
         }
         let d = &self.inner.device;
         let pipes: Vec<_> = list.iter().map(|x| self.pipeline(x.kernel, x.xs_len)).collect::<Result<_>>()?;
@@ -733,18 +719,13 @@ impl Vulkan {
     fn xs(&self, k: usize, extra: usize) -> Result<(bool, u32)> {
         let hx = half_xs(k);
         let bytes = k * if hx { 2 } else { 4 };
-        ensure!(
-            bytes + extra <= self.max_shared as usize,
-            "k = {k} needs {} B of shared memory ({} max)",
-            bytes + extra,
-            self.max_shared
-        );
+        ensure!(bytes + extra <= self.max_shared as usize, "k = {k} needs {} B of shared memory ({} max)", bytes + extra, self.max_shared);
         Ok((hx, k as u32))
     }
 
     /// `y = W x (+ bias)`: x, bias, y bf16 (x has `k`, bias / y `n` elements).
     pub fn hgemv<'a>(&self, w: &'a HgemvGpu, x: &'a Buffer, bias: Option<&'a Buffer>, y: &'a Buffer) -> Result<Dispatch<'a>> {
-        let (hx, xs_len) = self.xs(w.k, 4 << 8)?;  // lut
+        let (hx, xs_len) = self.xs(w.k, 4 << 8)?; // lut
         Ok(Dispatch {
             kernel: if hx { "hgemv_hx" } else { "hgemv" },
             xs_len,
@@ -757,7 +738,7 @@ impl Vulkan {
     /// Plain BF16 GEMV with `hgemv`'s slicing and summation order (reference / baseline).
     pub fn pgemv<'a>(&self, w: &'a Buffer, n: usize, k: usize, slices: usize, x: &'a Buffer, y: &'a Buffer) -> Result<Dispatch<'a>> {
         check_shape(n, k)?;
-        let (hx, xs_len) = self.xs(k, 4 << 8)?;  // lut (declared in every kernel)
+        let (hx, xs_len) = self.xs(k, 4 << 8)?; // lut (declared in every kernel)
         Ok(Dispatch {
             kernel: if hx { "pgemv_hx" } else { "pgemv" },
             xs_len,
@@ -768,23 +749,14 @@ impl Vulkan {
     }
 
     /// 8-bit GEMV; `y` is bf16 or f32 per `mode`, `row_scale` f32 per row.
-    pub fn hgemv8<'a>(
-        &self, w: &'a Hgemv8Gpu, row_scale: Option<&'a Buffer>, x: &'a Buffer, y: &'a Buffer, mode: OutMode,
-    ) -> Result<Dispatch<'a>> {
+    pub fn hgemv8<'a>(&self, w: &'a Hgemv8Gpu, row_scale: Option<&'a Buffer>, x: &'a Buffer, y: &'a Buffer, mode: OutMode) -> Result<Dispatch<'a>> {
         ensure!(!half_xs(w.k), "hgemv8: k = {} above the f32 x staging limit", w.k);
-        let (_, xs_len) = self.xs(w.k, (4 << w.lb) + 1024)?;  // lut + val_lut
+        let (_, xs_len) = self.xs(w.k, (4 << w.lb) + 1024)?; // lut + val_lut
         Ok(Dispatch {
             kernel: if w.lb == 12 { "hgemv8_lb12" } else { "hgemv8_lb8" },
             xs_len,
             bufs: [Some(&w.stream), Some(&w.off), None, Some(&w.lut), Some(x), Some(y), Some(&w.val_lut), row_scale],
-            push: Push {
-                n: w.n as i32,
-                k: w.k as i32,
-                s: w.slices as i32,
-                mode: mode as i32,
-                has_scale: row_scale.is_some() as i32,
-                ..Default::default()
-            },
+            push: Push { n: w.n as i32, k: w.k as i32, s: w.slices as i32, mode: mode as i32, has_scale: row_scale.is_some() as i32, ..Default::default() },
             groups: Self::gemv_groups(w.slices),
         })
     }
@@ -792,24 +764,25 @@ impl Vulkan {
     /// Plain 8-bit GEMV with `hgemv8`'s order. `w`: `[n][k]` bytes, `val_lut`: 256 f32.
     #[allow(clippy::too_many_arguments)]
     pub fn pgemv8<'a>(
-        &self, w: &'a Buffer, val_lut: &'a Buffer, row_scale: Option<&'a Buffer>, n: usize, k: usize, slices: usize, x: &'a Buffer,
-        y: &'a Buffer, mode: OutMode,
+        &self,
+        w: &'a Buffer,
+        val_lut: &'a Buffer,
+        row_scale: Option<&'a Buffer>,
+        n: usize,
+        k: usize,
+        slices: usize,
+        x: &'a Buffer,
+        y: &'a Buffer,
+        mode: OutMode,
     ) -> Result<Dispatch<'a>> {
         check_shape(n, k)?;
         ensure!(!half_xs(k), "pgemv8: k = {k} above the f32 x staging limit");
-        let (_, xs_len) = self.xs(k, (4 << 8) + 1024)?;  // lut + val_lut
+        let (_, xs_len) = self.xs(k, (4 << 8) + 1024)?; // lut + val_lut
         Ok(Dispatch {
             kernel: "pgemv8",
             xs_len,
             bufs: [None, None, Some(w), None, Some(x), Some(y), Some(val_lut), row_scale],
-            push: Push {
-                n: n as i32,
-                k: k as i32,
-                s: slices as i32,
-                mode: mode as i32,
-                has_scale: row_scale.is_some() as i32,
-                ..Default::default()
-            },
+            push: Push { n: n as i32, k: k as i32, s: slices as i32, mode: mode as i32, has_scale: row_scale.is_some() as i32, ..Default::default() },
             groups: Self::gemv_groups(slices),
         })
     }

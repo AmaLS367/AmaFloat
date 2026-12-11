@@ -1,7 +1,7 @@
 //! Micro-benchmark of the decode GEMV kernels on the model's matrix shapes.
 use anyhow::Result;
-use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
 use cudarc::driver::sys::CUevent_flags;
+use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
 use cudarc::nvrtc::Ptx;
 
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/decode.ptx"));
@@ -41,16 +41,22 @@ fn main() -> Result<()> {
             let cfg = LaunchConfig { grid_dim: (blocks, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: (k * 4) as u32 };
             let iters = 200;
             let mut run = |i: usize| unsafe { s.launch_builder(&f).arg(&ws[i % copies]).arg(&x).arg(&mut y).arg(&ni).arg(&ki).launch(cfg) };
-            for i in 0..20 { run(i)?; }
+            for i in 0..20 {
+                run(i)?;
+            }
             let e0 = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
-            for i in 0..iters { run(i)?; }
+            for i in 0..iters {
+                run(i)?;
+            }
             let e1 = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
             s.synchronize()?;
             let us = e0.elapsed_ms(&e1)? as f64 * 1e3 / iters as f64;
             let bytes = (n * k * 2) as f64;
             // Same launches captured into one CUDA graph.
             s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-            for i in 0..iters { run(i)?; }
+            for i in 0..iters {
+                run(i)?;
+            }
             let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags_enum(0))?.unwrap();
             g.launch()?;
             let e2 = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
@@ -58,7 +64,11 @@ fn main() -> Result<()> {
             let e3 = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
             s.synchronize()?;
             let gus = e2.elapsed_ms(&e3)? as f64 * 1e3 / iters as f64;
-            println!("{n:>7} x {k:<5} blocks {blocks:>5}: stream {us:8.2} us, graph {gus:8.2} us  {:6.1} GB/s  (ideal@176: {:.2} us)", bytes / gus / 1e3, bytes / 176e3);
+            println!(
+                "{n:>7} x {k:<5} blocks {blocks:>5}: stream {us:8.2} us, graph {gus:8.2} us  {:6.1} GB/s  (ideal@176: {:.2} us)",
+                bytes / gus / 1e3,
+                bytes / 176e3
+            );
         }
     }
     // Pure streaming reads of the same sizes.
@@ -73,9 +83,13 @@ fn main() -> Result<()> {
             let cfg = LaunchConfig { grid_dim: (blocks, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
             let iters = if mb > 100 { 10 } else { 200 };
             let run = |i: usize| unsafe { s.launch_builder(&probe).arg(&bufs[i % copies]).arg(&n).arg(&out).launch(cfg) };
-            for i in 0..5 { run(i)?; }
+            for i in 0..5 {
+                run(i)?;
+            }
             let e0 = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
-            for i in 0..iters { run(i)?; }
+            for i in 0..iters {
+                run(i)?;
+            }
             let e1 = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
             s.synchronize()?;
             let us = e0.elapsed_ms(&e1)? as f64 * 1e3 / iters as f64;
@@ -106,11 +120,15 @@ pub fn barrier_bench(ptx: &str, grid: u32, n: usize) -> Result<f64> {
     let mut t = 0.0;
     for rep in 0..6 {
         let e0 = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
-        unsafe { s.launch_builder(&f).arg(&ops).arg(&nops).arg(&mut bar).arg(&base).arg(&null).launch_cooperative(cfg)?; }
+        unsafe {
+            s.launch_builder(&f).arg(&ops).arg(&nops).arg(&mut bar).arg(&base).arg(&null).launch_cooperative(cfg)?;
+        }
         let e1 = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
         s.synchronize()?;
         base += (n as u64 - 1) * grid as u64;
-        if rep > 0 { t += e0.elapsed_ms(&e1)? as f64; }
+        if rep > 0 {
+            t += e0.elapsed_ms(&e1)? as f64;
+        }
     }
     Ok(t / 5.0 * 1e3 / (n - 1) as f64)
 }
@@ -198,7 +216,9 @@ fn hg_bench(ctx: &std::sync::Arc<CudaContext>, model: &str) -> Result<()> {
                 }
             };
             s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-            for i in 0..iters { run(i, &mut yh)?; }
+            for i in 0..iters {
+                run(i, &mut yh)?;
+            }
             let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags_enum(0))?.unwrap();
             g.launch()?;
             let mut best = f64::MAX;
@@ -212,11 +232,18 @@ fn hg_bench(ctx: &std::sync::Arc<CudaContext>, model: &str) -> Result<()> {
             Ok(best)
         };
         let (mut th, mut tp) = (0.0, 0.0);
-        for _ in 0..3 { tp += time(false)?; th += time(true)?; }
+        for _ in 0..3 {
+            tp += time(false)?;
+            th += time(true)?;
+        }
         let (th, tp) = (th / 3.0, tp / 3.0);
         println!(
             "{label:<15} {n:>6}x{k:<5} grid {grid:>3} slices {slices:>5}: ratio {:5.1}%  bf16 {tp:8.2} us ({:5.1} GB/s)  huff {th:8.2} us ({:5.1} GB/s eff, {:5.1} Gsym/s)  x{:.2}  mismatches {bad}  (encode {enc_s:.2}s)",
-            100.0 * comp / plain, plain / tp / 1e3, comp / th / 1e3, (n * k) as f64 / th / 1e3, tp / th
+            100.0 * comp / plain,
+            plain / tp / 1e3,
+            comp / th / 1e3,
+            (n * k) as f64 / th / 1e3,
+            tp / th
         );
     }
     Ok(())
@@ -226,7 +253,10 @@ fn hg_bench(ctx: &std::sync::Arc<CudaContext>, model: &str) -> Result<()> {
 /// `gemv-bench hg8 [8bit.safetensors]`: benchmarks real 8-bit tensors if a path is given,
 /// or synthetic Gaussian INT8 matrices otherwise.
 fn hg8_bench(ctx: &std::sync::Arc<CudaContext>, model: Option<&str>) -> Result<()> {
-    use amafloat_core::{hgemv::{self, WeightDtype}, safetensors::SafeTensorsFile};
+    use amafloat_core::{
+        hgemv::{self, WeightDtype},
+        safetensors::SafeTensorsFile,
+    };
     let rows = 4usize;
     let s = ctx.new_stream()?;
     let m = ctx.load_module(Ptx::from_src(HG_PTX))?;
@@ -291,9 +321,11 @@ fn hg8_bench(ctx: &std::sync::Arc<CudaContext>, model: Option<&str>) -> Result<(
         let slices_est = (nw_est * ((n / rows) as f64 / (nw_est * 16) as f64).round().max(1.0) as usize).min(n / rows);
         let h_probe = hgemv::encode_u8(&w, dtype, n, k, rows, slices_est, 0)?;
         let fh = if h_probe.lb == 12 { &fh12 } else { &fh8 };
-        let occ = fh
-            .occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?
-            .min(fp.occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?);
+        let occ = fh.occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?.min(fp.occupancy_max_active_blocks_per_multiprocessor(
+            256,
+            smem as usize,
+            None,
+        )?);
         let grid = sms * occ;
         let nw = grid as usize * 8;
         let slices = (nw * ((n / rows) as f64 / (nw * 16) as f64).round().max(1.0) as usize).min(n / rows);
@@ -317,7 +349,19 @@ fn hg8_bench(ctx: &std::sync::Arc<CudaContext>, model: Option<&str>) -> Result<(
         let cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
 
         unsafe {
-            s.launch_builder(fh).arg(&sd[0]).arg(&od).arg(&lutd).arg(&vlutd).arg(&scaled).arg(&x).arg(&mut yh).arg(&ni).arg(&ki).arg(&si).arg(&mode).launch(cfg)?;
+            s.launch_builder(fh)
+                .arg(&sd[0])
+                .arg(&od)
+                .arg(&lutd)
+                .arg(&vlutd)
+                .arg(&scaled)
+                .arg(&x)
+                .arg(&mut yh)
+                .arg(&ni)
+                .arg(&ki)
+                .arg(&si)
+                .arg(&mode)
+                .launch(cfg)?;
             s.launch_builder(&fp).arg(&wd[0]).arg(&vlutd).arg(&scaled).arg(&x).arg(&mut yp).arg(&ni).arg(&ki).arg(&si).arg(&mode).launch(cfg)?;
         }
         let (a, b) = (s.clone_dtoh(&yh)?, s.clone_dtoh(&yp)?);
@@ -327,13 +371,27 @@ fn hg8_bench(ctx: &std::sync::Arc<CudaContext>, model: Option<&str>) -> Result<(
         let mut time = |hg: bool| -> Result<f64> {
             let run = |i: usize, y: &mut cudarc::driver::CudaSlice<u16>| unsafe {
                 if hg {
-                    s.launch_builder(fh).arg(&sd[i % copies]).arg(&od).arg(&lutd).arg(&vlutd).arg(&scaled).arg(&x).arg(y).arg(&ni).arg(&ki).arg(&si).arg(&mode).launch(cfg)
+                    s.launch_builder(fh)
+                        .arg(&sd[i % copies])
+                        .arg(&od)
+                        .arg(&lutd)
+                        .arg(&vlutd)
+                        .arg(&scaled)
+                        .arg(&x)
+                        .arg(y)
+                        .arg(&ni)
+                        .arg(&ki)
+                        .arg(&si)
+                        .arg(&mode)
+                        .launch(cfg)
                 } else {
                     s.launch_builder(&fp).arg(&wd[i % copies]).arg(&vlutd).arg(&scaled).arg(&x).arg(y).arg(&ni).arg(&ki).arg(&si).arg(&mode).launch(cfg)
                 }
             };
             s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-            for i in 0..iters { run(i, &mut yh)?; }
+            for i in 0..iters {
+                run(i, &mut yh)?;
+            }
             let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags_enum(0))?.unwrap();
             g.launch()?;
             let mut best = f64::MAX;
@@ -347,12 +405,19 @@ fn hg8_bench(ctx: &std::sync::Arc<CudaContext>, model: Option<&str>) -> Result<(
             Ok(best)
         };
         let (mut th, mut tp) = (0.0, 0.0);
-        for _ in 0..3 { tp += time(false)?; th += time(true)?; }
+        for _ in 0..3 {
+            tp += time(false)?;
+            th += time(true)?;
+        }
         let (th, tp) = (th / 3.0, tp / 3.0);
         let short = if label.len() > 36 { format!("…{}", &label[label.len() - 35..]) } else { label };
         println!(
             "{short:<36} {dtype:?} lb={:<2} {n:>6}x{k:<5}: ratio {:5.1}%  plain8 {tp:7.2} us ({:5.1} GB/s)  huff8 {th:7.2} us ({:5.1} GB/s eff)  x{:.2}  mismatches {bad}",
-            h.lb, 100.0 * comp / plain, plain / tp / 1e3, comp / th / 1e3, tp / th
+            h.lb,
+            100.0 * comp / plain,
+            plain / tp / 1e3,
+            comp / th / 1e3,
+            tp / th
         );
     }
     Ok(())

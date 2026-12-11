@@ -9,8 +9,7 @@ pub const MAX_LEN: u32 = 12;
 /// Symbols with zero frequency get length 0.
 pub fn code_lengths(freq: &[u64; 256], max_len: u32) -> [u8; 256] {
     let mut lengths = [0u8; 256];
-    let mut syms: Vec<(u64, usize)> =
-        freq.iter().enumerate().filter(|(_, f)| **f > 0).map(|(s, f)| (*f, s)).collect();
+    let mut syms: Vec<(u64, usize)> = freq.iter().enumerate().filter(|(_, f)| **f > 0).map(|(s, f)| (*f, s)).collect();
     match syms.len() {
         0 => return lengths,
         1 => {
@@ -24,8 +23,7 @@ pub fn code_lengths(freq: &[u64; 256], max_len: u32) -> [u8; 256] {
     let n = syms.len();
 
     // An item is (weight, leaf indices it contains, with repetition).
-    let leaves: Vec<(u64, Vec<u16>)> =
-        syms.iter().enumerate().map(|(i, &(w, _))| (w, vec![i as u16])).collect();
+    let leaves: Vec<(u64, Vec<u16>)> = syms.iter().enumerate().map(|(i, &(w, _))| (w, vec![i as u16])).collect();
     let mut cur = leaves.clone();
     for _ in 1..max_len {
         let packages = cur.as_chunks::<2>().0.iter().map(|p| {

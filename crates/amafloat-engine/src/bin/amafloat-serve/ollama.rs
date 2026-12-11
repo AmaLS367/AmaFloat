@@ -150,11 +150,8 @@ fn messages(b: &Value) -> Result<Vec<Value>, ApiError> {
             o["reasoning_content"] = t.into();
         }
         if let Some(calls) = m["tool_calls"].as_array() {
-            o["tool_calls"] = calls
-                .iter()
-                .enumerate()
-                .map(|(i, c)| json!({"id": format!("call_{k}_{i}"), "type": "function", "function": c["function"]}))
-                .collect();
+            o["tool_calls"] =
+                calls.iter().enumerate().map(|(i, c)| json!({"id": format!("call_{k}_{i}"), "type": "function", "function": c["function"]})).collect();
         }
         if let Some(n) = m["tool_name"].as_str() {
             o["name"] = n.into();
@@ -258,7 +255,14 @@ pub async fn chat(State(s): State<Arc<AppState>>, h: HeaderMap, Json(b): Json<Va
                                "message": {"role": "assistant", "content": ""}, "done": true, "done_reason": "load"}))
         .into_response());
     }
-    let c = ChatIn { messages: msgs, tools: b.get("tools").cloned(), tool_choice: ToolChoice::Auto, kwargs: think_kwargs(&b), schema: format_schema(&b), grammar: None };
+    let c = ChatIn {
+        messages: msgs,
+        tools: b.get("tools").cloned(),
+        tool_choice: ToolChoice::Auto,
+        kwargs: think_kwargs(&b),
+        schema: format_schema(&b),
+        grammar: None,
+    };
     let p = prepare_chat(&s, c)?;
     respond(&s, Kind::Chat, p, gen_params(&s, &b), b["stream"].as_bool().unwrap_or(true)).await
 }
@@ -270,7 +274,9 @@ pub async fn generate(State(s): State<Arc<AppState>>, h: HeaderMap, Json(b): Jso
     }
     let prompt = b["prompt"].as_str().unwrap_or("");
     if prompt.is_empty() {
-        return Ok(Json(json!({"model": s.model_id, "created_at": rfc3339(SystemTime::now()), "response": "", "done": true, "done_reason": "load"})).into_response());
+        return Ok(
+            Json(json!({"model": s.model_id, "created_at": rfc3339(SystemTime::now()), "response": "", "done": true, "done_reason": "load"})).into_response()
+        );
     }
     let schema = format_schema(&b);
     let p = if b["raw"].as_bool().unwrap_or(false) {
