@@ -83,3 +83,116 @@ impl MockModel {
         Ok(script.get(said).copied().unwrap_or(self.eos))
     }
 }
+
+/// A byte-level tokenizer built in memory, for tests: token `b` is byte `b` (no merges),
+/// then `special` as added special tokens with ids 256, 257, ... Decoding is exact, so
+/// multi-byte UTF-8 characters span several tokens like in a real BPE vocabulary.
+pub fn byte_tokenizer(special: &[&str]) -> Tokenizer {
+    // GPT-2 byte -> printable char mapping (what the ByteLevel pre-tokenizer emits).
+    let printable: Vec<u32> = (b'!' as u32..=b'~' as u32).chain(0xA1..=0xAC).chain(0xAE..=0xFF).collect();
+    let mut chars = vec!['\0'; 256];
+    let mut extra = 0;
+    for b in 0..256u32 {
+        let c = if printable.contains(&b) {
+            b
+        } else {
+            extra += 1;
+            256 + extra - 1
+        };
+        chars[b as usize] = char::from_u32(c).unwrap();
+    }
+    let vocab: serde_json::Map<String, serde_json::Value> = chars.iter().enumerate().map(|(i, c)| (c.to_string(), i.into())).collect();
+    let added: Vec<serde_json::Value> = special
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            serde_json::json!({"id": 256 + i, "content": s, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true})
+        })
+        .collect();
+    let byte_level = serde_json::json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true});
+    let json = serde_json::json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": added, "normalizer": null,
+        "pre_tokenizer": byte_level, "post_processor": null, "decoder": byte_level,
+        "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null, "end_of_word_suffix": null,
+                  "fuse_unk": false, "byte_fallback": false, "vocab": vocab, "merges": []},
+    });
+    json.to_string().parse().expect("byte tokenizer")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EOS: u32 = 256;
+
+    fn model(ctx: usize) -> (MockModel, Tokenizer) {
+        let tok = byte_tokenizer(&["<|im_end|>"]);
+        (MockModel::new(tok.clone(), EOS, ctx), tok)
+    }
+
+    fn ids(tok: &Tokenizer, s: &str) -> Vec<u32> {
+        tok.encode(s, false).unwrap().get_ids().to_vec()
+    }
+
+    /// Greedy generation from `prompt` until EOS.
+    fn generate(m: &mut MockModel, tok: &Tokenizer, prompt: &[u32]) -> String {
+        let mut out = Vec::new();
+        let mut t = m.feed(prompt).unwrap();
+        while t != EOS {
+            out.push(t);
+            t = m.feed(&[t]).unwrap();
+        }
+        tok.decode(&out, false).unwrap()
+    }
+
+    #[test]
+    fn byte_tokenizer_roundtrip() {
+        let tok = byte_tokenizer(&["<|im_end|>"]);
+        let s = "héllo 🦀 <<reply>>x<</reply>>\n\ttabs";
+        let v = ids(&tok, s);
+        assert_eq!(v.len(), s.len(), "one token per byte");
+        assert_eq!(tok.decode(&v, false).unwrap(), s);
+        assert_eq!(tok.token_to_id("<|im_end|>"), Some(EOS));
+    }
+
+    #[test]
+    fn default_and_scripted_reply() {
+        let (mut m, tok) = model(4096);
+        assert_eq!(generate(&mut m, &tok, &ids(&tok, "hi")), DEFAULT_REPLY);
+        m.reset();
+        // The last <<reply>> wins.
+        let p = format!("{OPEN}first{CLOSE} then {OPEN}Ответ: 42 ✓{CLOSE}");
+        assert_eq!(generate(&mut m, &tok, &ids(&tok, &p)), "Ответ: 42 ✓");
+    }
+
+    #[test]
+    fn rewind_and_restore_continue_like_a_model() {
+        let (mut m, tok) = model(4096);
+        let p = ids(&tok, &format!("{OPEN}abcdef{CLOSE}"));
+        m.feed(&p).unwrap();
+        let abc = ids(&tok, "abc");
+        let next = m.feed(&abc).unwrap();
+        assert_eq!(next, b'd' as u32);
+        let saved = m.tokens().to_vec();
+        // Rewind into the reply: it is said again from there.
+        m.rewind(p.len() + 1).unwrap();
+        assert_eq!(m.feed(&[]).unwrap(), b'b' as u32);
+        m.restore(&saved).unwrap();
+        assert_eq!(m.feed(&[]).unwrap(), b'd' as u32);
+        assert!(m.rewind(saved.len() + 1).is_err());
+        // The logits put the scripted token on top.
+        let l = m.logits();
+        let top = l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        assert_eq!(top, b'd' as usize);
+    }
+
+    #[test]
+    fn limits() {
+        let (mut m, tok) = model(8);
+        assert!(m.feed(&ids(&tok, "12345678")).is_ok());
+        assert!(m.feed(&[b'9' as u32]).is_err(), "context exceeded");
+        m.reset();
+        assert!(m.feed(&[100_000]).is_err(), "token id out of range");
+        assert_eq!(m.context(), 8);
+    }
+}

@@ -74,6 +74,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "tempfile",
  "tokenizers 0.22.2",
  "tokio",
  "toktrie",

@@ -606,3 +606,116 @@ mod tests {
         assert_eq!(run(&mut f, &["ab é", "x"]), ("ab éx".into(), String::new(), false));
     }
 }
+
+/// The conversation cache (`prepare` / `stash`) and incremental detokenization, on the
+/// mock engine: its state is the tokens fed, so a wrong restore or rewind shows directly.
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use amafloat_engine::mock::{MockModel, byte_tokenizer};
+
+    const EOS: u32 = 256;
+
+    fn worker(max_slots: usize) -> Worker {
+        let tok = byte_tokenizer(&["<|im_end|>"]);
+        let r = Runner::Mock(Box::new(MockModel::new(tok.clone(), EOS, 1 << 16)));
+        Worker::new(r, tok, vec![EOS], None, max_slots, 1 << 30, Arc::new(Metrics::default()))
+    }
+
+    /// A prompt of `n` bytes, distinct per `seed`.
+    fn prompt(seed: u8, n: usize) -> Vec<u32> {
+        (0..n).map(|i| (b'a' + (seed + i as u8 % 7) % 26) as u32).collect()
+    }
+
+    /// What `generate` does before sampling: reuse a prefix, prefill the rest. Returns
+    /// the reused length and checks the model state is exactly the prompt.
+    fn prefill(w: &mut Worker, p: &[u32]) -> usize {
+        let n = w.prepare(p).unwrap();
+        assert_eq!(&w.fed[..], &p[..n], "kept state is a prefix of the prompt");
+        w.r.feed(&p[n..]).unwrap();
+        w.fed.extend_from_slice(&p[n..]);
+        let Runner::Mock(m) = &w.r else { unreachable!() };
+        assert_eq!(m.tokens(), p, "model state after prefill");
+        n
+    }
+
+    #[test]
+    fn usable_prefix() {
+        assert_eq!(Worker::usable(&[1, 2, 3], &[1, 2, 3, 4], false), 3);
+        assert_eq!(Worker::usable(&[1, 2, 3], &[1, 2, 3], true), 2, "one prompt token is always fed");
+        assert_eq!(Worker::usable(&[1, 2, 3], &[1, 2, 3], false), 0, "... which needs a rewind");
+        assert_eq!(Worker::usable(&[1, 2, 9], &[1, 2, 3], true), 2, "rewind to the common prefix");
+        assert_eq!(Worker::usable(&[1, 2, 9], &[1, 2, 3], false), 0, "no rewind: all or nothing");
+        assert_eq!(Worker::usable(&[], &[1], true), 0);
+    }
+
+    #[test]
+    fn next_turn_reuses_the_live_state() {
+        let mut w = worker(8);
+        let a = prompt(0, 300);
+        assert_eq!(prefill(&mut w, &a), 0);
+        let mut a2 = a.clone();
+        a2.extend(prompt(1, 50));
+        assert_eq!(prefill(&mut w, &a2), 300);
+        // Regenerate the same prompt: everything but the last token.
+        assert_eq!(prefill(&mut w, &a2), 349);
+        assert!(w.slots.is_empty(), "nothing evicted, nothing saved");
+    }
+
+    #[test]
+    fn switching_chats_restores_a_saved_one() {
+        let mut w = worker(8);
+        let a = prompt(0, 300);
+        let b = prompt(5, 400);
+        prefill(&mut w, &a);
+        assert_eq!(prefill(&mut w, &b), 0, "other chat: from scratch");
+        assert_eq!(w.slots.len(), 1, "chat A saved");
+        let mut a2 = a.clone();
+        a2.extend(prompt(2, 40));
+        assert_eq!(prefill(&mut w, &a2), 300, "back to chat A from the saved state");
+        assert_eq!(w.slots.len(), 2, "chat B saved on the way");
+        // A shared system prompt: only that part is reused, by rewinding.
+        let mut c = a[..200].to_vec();
+        c.extend(prompt(9, 30));
+        assert_eq!(prefill(&mut w, &c), 200);
+    }
+
+    #[test]
+    fn short_states_are_not_saved() {
+        let mut w = worker(8);
+        prefill(&mut w, &prompt(0, MIN_SAVE - 1));
+        prefill(&mut w, &prompt(3, 100));
+        assert!(w.slots.is_empty());
+    }
+
+    #[test]
+    fn oldest_slot_is_evicted() {
+        let mut w = worker(1);
+        let (a, b, c) = (prompt(0, 200), prompt(4, 200), prompt(8, 200));
+        prefill(&mut w, &a);
+        prefill(&mut w, &b);
+        prefill(&mut w, &c);
+        assert_eq!(w.slots.len(), 1);
+        assert_eq!(w.slots[0].tokens, b, "A evicted for B");
+        let mut a2 = a.clone();
+        a2.push(b'!' as u32);
+        assert_eq!(prefill(&mut w, &a2), 0);
+        let mut b2 = b.clone();
+        b2.push(b'!' as u32);
+        assert_eq!(prefill(&mut w, &b2), 0, "B was evicted when A's state was saved");
+        assert_eq!(w.slots[0].tokens, a2);
+        assert!(w.metrics.slots.load(Ordering::Relaxed) == 1 && w.metrics.slot_bytes.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn detok_holds_partial_utf8() {
+        let tok = byte_tokenizer(&["<|im_end|>"]);
+        let all: Vec<u32> = tok.encode("a🦀b", false).unwrap().get_ids().iter().copied().chain([EOS]).collect();
+        let mut d = Detok::default();
+        let pieces: Vec<String> = (1..=all.len()).map(|n| d.push(&tok, &all[..n]).unwrap()).collect();
+        assert_eq!(pieces, ["a", "", "", "", "🦀", "b", ""], "the crab only once all 4 bytes are in; EOS is skipped");
+        let mut d = Detok { keep_special: true, ..Detok::default() };
+        let text: String = (1..=all.len()).map(|n| d.push(&tok, &all[..n]).unwrap()).collect();
+        assert_eq!(text, "a🦀b<|im_end|>");
+    }
+}

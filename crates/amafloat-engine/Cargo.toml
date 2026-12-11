@@ -30,6 +30,9 @@ tokenizers = { version = "0.22", default-features = false, features = ["fancy-re
 llguidance = "1.9.1"
 toktrie = "1.9.1"
 
+[dev-dependencies]
+tempfile = "3"
+
 # Benchmarks and the runner drive the CUDA engine directly; amafloat-serve also builds
 # without CUDA (--engine mock), which CI uses.
 [[bin]]

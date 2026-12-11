@@ -103,6 +103,8 @@ pub struct Loaded {
 
 /// Load the model described by `a`, printing what went where.
 pub fn load(a: &EngineArgs) -> Result<Loaded> {
+    #[cfg(not(feature = "cuda"))]
+    anyhow::ensure!(a.engine != Engine::Fast, "this build has no CUDA (built without the `cuda` feature): only --engine mock or candle on --cpu");
     let arch = Arch::from_dir(&a.model)?;
     let tok = Tokenizer::from_file(a.model.join("tokenizer.json")).map_err(anyhow::Error::msg)?;
     let weights = if a.engine == Engine::Mock {
@@ -160,7 +162,7 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
             Runner::Fast(Box::new(m))
         }
         #[cfg(not(feature = "cuda"))]
-        Engine::Fast => anyhow::bail!("this build has no CUDA (built without the `cuda` feature): only --engine mock or candle on --cpu"),
+        Engine::Fast => unreachable!("checked above"),
         Engine::Mock => {
             let eos = eos_ids(&tok, &a.model).first().copied().context("mock: no end-of-sequence token in the tokenizer")?;
             println!("mock engine: no weights, replies with <<reply>>...<</reply>> from the prompt");
@@ -384,4 +386,115 @@ pub fn eos_ids(tok: &Tokenizer, model: &Path) -> Vec<u32> {
         }
     }
     eos
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock::byte_tokenizer;
+
+    /// A model directory the mock engine can load: a small Qwen3 config and a byte tokenizer.
+    fn model_dir(model_type: &str, generation_config: Option<&str>) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = serde_json::json!({
+            "model_type": model_type, "hidden_size": 64, "intermediate_size": 128, "num_hidden_layers": 2,
+            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16, "rms_norm_eps": 1e-6,
+            "vocab_size": 300, "rope_theta": 1e6, "tie_word_embeddings": true,
+        });
+        std::fs::write(d.path().join("config.json"), cfg.to_string()).unwrap();
+        byte_tokenizer(&["<|im_end|>", "<bos>"]).save(d.path().join("tokenizer.json"), false).unwrap();
+        if let Some(g) = generation_config {
+            std::fs::write(d.path().join("generation_config.json"), g).unwrap();
+        }
+        d
+    }
+
+    fn args(model: &Path, engine: Engine) -> EngineArgs {
+        EngineArgs {
+            model: model.to_path_buf(),
+            weights: Vec::new(),
+            engine,
+            no_mega: false,
+            hz: false,
+            kvz: false,
+            ctx: Some(512),
+            cpu: true,
+            expert_vram: None,
+            expert_cache: false,
+            reserve: 1024,
+            kv_host: false,
+        }
+    }
+
+    #[test]
+    fn load_mock_engine() {
+        let d = model_dir("qwen3", None);
+        let Loaded { mut runner, tok, model_type, weights, .. } = load(&args(d.path(), Engine::Mock)).unwrap();
+        assert_eq!(model_type, "qwen3");
+        assert!(weights.is_empty(), "the mock engine reads no weights");
+        assert!(runner.can_snapshot() && runner.can_rewind());
+        assert_eq!(runner.context(), 512);
+        let first = runner.feed(&encode(&tok, "hi", &model_type).unwrap()).unwrap();
+        assert_eq!(first, b'H' as u32, "starts the default reply");
+        let snap = runner.save().unwrap();
+        assert_eq!(runner.next(first).unwrap(), b'e' as u32);
+        runner.restore(&snap).unwrap();
+        assert_eq!(runner.next(first).unwrap(), b'e' as u32);
+        runner.reset().unwrap();
+        runner.sync().unwrap();
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    #[test]
+    fn fast_engine_needs_cuda() {
+        let d = model_dir("qwen3", None);
+        let e = load(&args(d.path(), Engine::Fast)).err().unwrap();
+        assert!(format!("{e:#}").contains("no CUDA"), "{e:#}");
+    }
+
+    #[test]
+    fn unsupported_model_dir() {
+        let d = model_dir("bert", None);
+        let e = load(&args(d.path(), Engine::Mock)).err().unwrap();
+        assert!(format!("{e:#}").contains("not supported"), "{e:#}");
+        let e = load(&args(&d.path().join("missing"), Engine::Mock)).err().unwrap();
+        assert!(format!("{e:#}").contains("not a directory"), "{e:#}");
+        let empty = tempfile::tempdir().unwrap();
+        let e = load(&args(empty.path(), Engine::Mock)).err().unwrap();
+        assert!(format!("{e:#}").contains("no config.json"), "{e:#}");
+    }
+
+    #[test]
+    fn eos_from_names_and_generation_config() {
+        let tok = byte_tokenizer(&["<|im_end|>", "<bos>"]);
+        let d = model_dir("qwen3", Some(r#"{"eos_token_id": [256, 7, 9]}"#));
+        assert_eq!(eos_ids(&tok, d.path()), vec![256, 7, 9], "named token first, no duplicates");
+        let d = model_dir("qwen3", Some(r#"{"eos_token_id": 5}"#));
+        assert_eq!(eos_ids(&tok, d.path()), vec![256, 5]);
+        let d = model_dir("qwen3", Some("not json"));
+        assert_eq!(eos_ids(&tok, d.path()), vec![256]);
+    }
+
+    #[test]
+    fn gemma_gets_one_bos() {
+        let tok = byte_tokenizer(&["<|im_end|>", "<bos>"]);
+        let bos = 257;
+        assert_eq!(encode(&tok, "ab", "gemma4").unwrap(), vec![bos, b'a' as u32, b'b' as u32]);
+        // A chat template that already wrote <bos>: not doubled.
+        assert_eq!(encode_with(&tok, "<bos>ab", "gemma4", false).unwrap(), vec![bos, b'a' as u32, b'b' as u32]);
+        assert_eq!(encode(&tok, "ab", "qwen3").unwrap(), vec![b'a' as u32, b'b' as u32]);
+    }
+
+    #[test]
+    fn weight_paths() {
+        let d = tempfile::tempdir().unwrap();
+        for f in ["b.amaf", "a.amaf", "notes.txt"] {
+            std::fs::write(d.path().join(f), b"").unwrap();
+        }
+        let file = PathBuf::from("/x/model.safetensors");
+        let got = expand_weights(&[d.path().to_path_buf(), file.clone()]).unwrap();
+        assert_eq!(got, vec![d.path().join("a.amaf"), d.path().join("b.amaf"), file], "directory: its .amaf files, sorted");
+        let empty = tempfile::tempdir().unwrap();
+        assert!(expand_weights(&[empty.path().to_path_buf()]).is_err());
+    }
 }
