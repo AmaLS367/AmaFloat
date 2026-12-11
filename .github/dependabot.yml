@@ -8,6 +8,12 @@ updates:
     groups:
       cargo-minor:
         update-types: [minor, patch]
+    ignore:
+      # 3.x changed the API chat templates are rendered with (chat.rs); migrate by hand.
+      - dependency-name: minijinja
+        update-types: ["version-update:semver-major"]
+      - dependency-name: minijinja-contrib
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
@@ -15,3 +21,6 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+    ignore:
+      # Its refs are Rust versions (@stable, @master), not action versions.
+      - dependency-name: dtolnay/rust-toolchain

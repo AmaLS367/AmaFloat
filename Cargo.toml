@@ -9,7 +9,6 @@ edition = "2024"
 rust-version = "1.94"
 license = "Apache-2.0"
 repository = "https://github.com/AmaLS367/AmaFloat"
-homepage = "https://github.com/AmaLS367/AmaFloat"
 keywords = ["llm", "compression", "bf16", "huffman", "cuda"]
 categories = ["compression", "science", "algorithms"]
 

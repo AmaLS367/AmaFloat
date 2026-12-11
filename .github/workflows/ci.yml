@@ -85,11 +85,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.88
+      # The Rust version goes in `toolchain`, not in the action ref (Dependabot would bump it).
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88"
       - name: glslc
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends glslc
       - name: core, cli, gpu (rust-version 1.88)
         run: cargo check -p amafloat-core -p amafloat-cli -p amafloat-gpu --all-targets
-      - uses: dtolnay/rust-toolchain@1.94
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.94"
       - name: engine (rust-version 1.94, candle)
         run: cargo +1.94 check -p amafloat-engine --no-default-features --all-targets

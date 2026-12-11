@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 description = "CUDA inference with Huffman-coded weights in VRAM: persistent megakernel, amafloat-run and the OpenAI / Ollama / Anthropic compatible amafloat-serve"

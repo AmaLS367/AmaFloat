@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version = "1.88"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 description = "Lossless BF16 weight compression: Huffman codec, .amaf container with CRC-32, CPU decoder and GPU weight layout (pure Rust)"

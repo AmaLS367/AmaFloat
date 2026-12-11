@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version = "1.88"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 description = "The amafloat command: analyze, compress, decompress, verify, check and inspect .amaf files"
