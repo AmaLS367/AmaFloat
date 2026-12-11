@@ -22,7 +22,7 @@ jobs:
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -32,7 +32,7 @@ jobs:
     name: clippy + tests (no GPU)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -55,7 +55,7 @@ jobs:
           for f in config.json generation_config.json tokenizer.json tokenizer_config.json; do
             curl -fsSL --retry 3 -o models/qwen3-0.6b/$f https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/$f
           done
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v7
       - name: amafloat-serve against the official OpenAI / Anthropic / Ollama SDKs (mock engine)
         env:
           AMAFLOAT_SERVE_BIN: target/debug/amafloat-serve
@@ -70,7 +70,7 @@ jobs:
     steps:
       - name: build tools
         run: apt-get update && apt-get install -y --no-install-recommends curl ca-certificates build-essential pkg-config python3 git
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -84,7 +84,7 @@ jobs:
     name: minimum Rust version
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # The Rust version goes in `toolchain`, not in the action ref (Dependabot would bump it).
       - uses: dtolnay/rust-toolchain@master
         with:
