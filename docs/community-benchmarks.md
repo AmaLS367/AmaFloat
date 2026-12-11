@@ -57,7 +57,7 @@ the binaries, runs every suite the machine supports (5–10 min on a laptop, mos
 
 Results are comparable only on the same model, so please run the default model first; other models are
 welcome as extra runs. Supported architectures: Qwen3.5, Llama / Mistral / Qwen2 / Qwen2.5 / Qwen3, LFM3,
-Gemma 4 (GPU suite); the codec and CPU suites accept any BF16 `.safetensors` checkpoint.
+Gemma 4, Nanbeige 4.3 (GPU suite); the codec and CPU suites accept any BF16 `.safetensors` checkpoint.
 
 <a id="what-is-measured"></a>
 

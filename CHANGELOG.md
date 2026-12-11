@@ -7,6 +7,15 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+### 🔁 2026-12-11 — Nanbeige 4.3 (looped layers)
+- `model_type` `nanbeige`: the Llama layer stack runs `num_loops` times per token, with a KV cache per pass and
+  the final norm between passes (megakernel `OP_NORM`; candle reference too). Decode, batched prefill, `--hz`,
+  and `--kvz`.
+- Nanbeige4.3-3B on a T4: `.amaf` 67.3 %, `--hz` 8914 → 6706 MiB, logits bit-identical to BF16;
+  [benchmarks](docs/model-benchmarks.md#nanbeige43-3b-looped-layers).
+- `scripts/build_colab.sh` builds per crate (one cargo call unified cudarc's linking features and failed);
+  `CARGO_BUILD_JOBS` is passed to the container.
+
 ### 🧰 Project
 - CI ([`ci.yml`](.github/workflows/ci.yml)): rustfmt, clippy with `-D warnings`, tests, `amafloat-serve` against the
   official OpenAI / Anthropic / Ollama SDKs (mock engine, no GPU), CUDA build in an `nvidia/cuda` container

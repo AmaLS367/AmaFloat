@@ -28,6 +28,9 @@ enum { OP_GEMV = 0, OP_DELTA = 1, OP_ATTN = 2, OP_ATTN_STD = 3, OP_CONV = 4, OP_
 // Prefill: replaces the lm_head of a prompt token that is not the last (p0 = tok, p1 = pos,
 // p2 = prompt ids by position, i0 = their count): pos += 1, tok = ids[pos].
 enum { OP_FEED = 15 };
+// Nanbeige loops (between passes over the layer stack): y = RMSNorm(x) * p2 over i0 of K
+// (i1 bit 0: transformers rounding), or with i2 = 1 a copy y = x. Block 0 only.
+enum { OP_NORM = 16 };
 enum { IN_PLAIN = 0, IN_RMS = 1, IN_SWIGLU = 2, IN_GATED = 3, IN_EMBED = 4, IN_SANDWICH = 5, IN_GEGLU = 6 };
 enum { OUT_BF16 = 0, OUT_RES = 1, OUT_LOGITS = 2 };
 #ifdef Q4  // Qwen4 MoE (q4.cuh)
@@ -1881,6 +1884,29 @@ __device__ __forceinline__ void conv_chan(const Op& op, int c) {
     }
 }
 
+__device__ void norm_op(const Op& op, float* red) {
+    if (blockIdx.x != 0) return;
+    const bf16* x = (const bf16*)op.x;
+    bf16* y = (bf16*)op.y;
+    const int K = op.K;
+    if (op.i2) {
+        for (int i = threadIdx.x; i < K; i += NT) y[i] = __ldcg(x + i);
+        return;
+    }
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < K; i += NT) {
+        const float f = ldf(x + i);
+        ss += f * f;
+    }
+    const float inv = rsqrtf(block_sum(ss, red) / (float)(op.i0 ? op.i0 : K) + op.f0);
+    const float* w = (const float*)op.p[2];
+    const bool rw = op.i1 & 1;
+    for (int i = threadIdx.x; i < K; i += NT) {
+        const float f = ldf(x + i);
+        y[i] = f2bf(rw ? bfr(f * inv) * w[i] : f * inv * w[i]);
+    }
+}
+
 __device__ void conv_op(const Op& op) {
     for (int c = blockIdx.x * NT + threadIdx.x; c < op.i0; c += gridDim.x * NT) conv_chan(op, c);
 }
@@ -1998,6 +2024,7 @@ extern "C" __global__ void __launch_bounds__(NT, 2) mega_step(const Op* ops, int
 #endif
             case OP_ATTN_STD: if (KVZ_ON) attn_std_op_z(op, sm, red); else attn_std_op(op, sm, red); break;
             case OP_NOP: break;
+            case OP_NORM: norm_op(op, red); break;
             case OP_FEED:
                 if (blockIdx.x == 0 && threadIdx.x == 0) {
                     const int p = *(int*)op.p[1] + 1;

@@ -16,9 +16,11 @@ mkdir -p "$root/target/colab" "$HOME/.cache/amafloat-colab-cargo"
 docker run --rm --user "$(id -u):$(id -g)" \
     -v "$root:/src" -v "$HOME/.cache/amafloat-colab-cargo:/cargo-cache" -w /src \
     -e CARGO_HOME=/cargo-cache -e RUSTUP_HOME=/opt/rustup -e PATH=/opt/cargo/bin:/usr/local/cuda/bin:/usr/bin:/bin \
-    -e CUDA_ROOT=/usr/local/cuda -e AMAF_PTX_ARCH=75 -e CUDA_COMPUTE_CAP=75 \
-    "$img" cargo build --release --target-dir target/colab \
-        --bin amafloat --bin amafloat-run --bin amafloat-serve
+    -e CUDA_ROOT=/usr/local/cuda -e AMAF_PTX_ARCH=75 -e CUDA_COMPUTE_CAP=75 ${CARGO_BUILD_JOBS:+-e CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS} \
+    "$img" bash -c 'set -e
+        # Per crate: one cargo call would unify cudarc dynamic-linking (engine) with dynamic-loading (cli).
+        cargo build --release --target-dir target/colab -p amafloat-engine --bin amafloat-run --bin amafloat-serve
+        cargo build --release --target-dir target/colab -p amafloat-cli --bin amafloat'
 rev=$(git -C "$root" rev-parse --short HEAD)
 git -C "$root" diff --quiet HEAD || rev="$rev-dirty"
 pkg="$root/target/colab/amafloat-$rev.tar.gz"

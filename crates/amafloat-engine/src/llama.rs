@@ -1,4 +1,4 @@
-//! Llama-like decoder-only models (Llama, Mistral, Qwen2/2.5, Qwen3, SmolLM2, ...):
+//! Llama-like decoder-only models (Llama, Mistral, Qwen2/2.5, Qwen3, SmolLM2, Nanbeige, ...):
 //! RMSNorm -> attention (RoPE, GQA, optional q/k/v bias, optional per-head q/k norm)
 //! -> RMSNorm -> SwiGLU MLP. Mirrors the bf16 rounding of `transformers`'
 //! `modeling_llama.py` / `modeling_qwen3.py`. Decode-oriented candle reference.
@@ -9,7 +9,7 @@ use candle_nn::{Embedding, Linear, VarBuilder, linear_b, linear_no_bias};
 use serde::Deserialize;
 
 /// Model types this module (and the megakernel) accept; `lfm3` runs only in the megakernel.
-pub const MODEL_TYPES: &[&str] = &["llama", "mistral", "qwen2", "qwen3", "lfm3", "gemma4", "k2_horizon"];
+pub const MODEL_TYPES: &[&str] = &["llama", "mistral", "qwen2", "qwen3", "lfm3", "gemma4", "k2_horizon", "nanbeige"];
 
 /// Decoder family: tensor names, norm placement and rounding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +97,9 @@ pub struct Config {
     /// Hidden-size RMSNorms round once: bf16(w * x * inv) (K2 Horizon) instead of
     /// `transformers` bf16(w * bf16(x * inv)).
     pub norm_once: bool,
+    /// Nanbeige 4.3: the layer stack runs this many times per token (shared weights, a KV
+    /// cache per pass, the final norm applied to the residual after each pass); else 1.
+    pub loops: usize,
 }
 
 impl Config {
@@ -117,6 +120,18 @@ impl Config {
             ensure!(v["rope_head_dim"].is_null() || v["rope_head_dim"] == v["head_dim"], "K2 Horizon partial RoPE is not supported");
             ensure!(v["rope_parameters"]["rope_type"].as_str().unwrap_or("default") == "default", "K2 Horizon: only default RoPE");
         }
+        // Nanbeige 4.3 (modeling_nanbeige.py): Llama layers looped `num_loops` times.
+        let loops = if v["model_type"] == "nanbeige" {
+            ensure!(!v["skip_loop_final_norm"].as_bool().unwrap_or(false), "Nanbeige skip_loop_final_norm is not supported");
+            ensure!(v["pretraining_tp"].as_u64().unwrap_or(1) == 1, "Nanbeige pretraining_tp > 1 is not supported");
+            match v["loop_loss_weights"].as_array() {
+                Some(w) if !w.is_empty() => w.len() + 1,
+                _ => v["num_loops"].as_u64().unwrap_or(1) as usize,
+            }
+        } else {
+            1
+        };
+        ensure!(loops >= 1, "num_loops = 0");
         let mut r: RawConfig = serde_json::from_slice(&std::fs::read(path)?).context("parse config.json")?;
         if r.model_type == "k2_horizon" {
             r.rope_theta = v["rope_parameters"]["rope_theta"].as_f64();
@@ -154,6 +169,7 @@ impl Config {
             gemma: None,
             norm_groups: r.layernorm_num_groups.unwrap_or(1),
             norm_once,
+            loops,
         })
     }
 
@@ -207,6 +223,7 @@ impl Config {
             gemma: None,
             norm_groups: 1,
             norm_once: true,
+            loops: 1,
         })
     }
 
@@ -283,6 +300,7 @@ impl Config {
             }),
             norm_groups: 1,
             norm_once: true,
+            loops: 1,
         })
     }
 }
@@ -496,14 +514,20 @@ impl Model {
     }
 
     pub fn new_cache(&self) -> Cache {
-        Cache { kv: vec![None; self.layers.len()], pos: 0 }
+        Cache { kv: vec![None; self.layers.len() * self.cfg.loops], pos: 0 }
     }
 
     /// ids: `[b, t]`. Logits `[b, 1, vocab]` (f32) of the last position.
     pub fn forward(&self, ids: &Tensor, cache: &mut Cache) -> Result<Tensor> {
         let t = ids.dim(1)?;
         let mut h = self.embed.forward(ids)?;
-        for (layer, kv) in self.layers.iter().zip(cache.kv.iter_mut()) {
+        let nl = self.layers.len();
+        for (i, kv) in cache.kv.iter_mut().enumerate() {
+            // Nanbeige loops: the final norm closes every pass but the last (lm_head norms that).
+            if i > 0 && i % nl == 0 {
+                h = self.norm.forward(&h)?;
+            }
+            let layer = &self.layers[i % nl];
             let a = layer.attn.forward(&layer.ln1.forward(&h)?, &self.inv_freq, cache.pos, kv)?;
             h = (h + a)?;
             h = (&h + layer.mlp.forward(&layer.ln2.forward(&h)?)?)?;

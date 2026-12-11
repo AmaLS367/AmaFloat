@@ -3,7 +3,7 @@
 The standalone megakernel (`amafloat-run`) runs every model below in three ways, from the same weights.
 These are measured results for these models and GPUs, not a general speedup claim.
 
-[RTX 3050](#rtx-3050) · [Gemma 4 in 4 GB](#gemma-4-e2b-in-4-gb) · [T4](#t4) · [Qwen4-35B-A3B](#qwen4-35b-a3b-routed-experts-in-host-ram) · [Size on disk](#size-on-disk) · [Quality](#quality) · [Methodology](#methodology) · [Reproduce](#reproduce)
+[RTX 3050](#rtx-3050) · [Gemma 4 in 4 GB](#gemma-4-e2b-in-4-gb) · [T4](#t4) · [Nanbeige4.3-3B](#nanbeige43-3b-looped-layers) · [Qwen4-35B-A3B](#qwen4-35b-a3b-routed-experts-in-host-ram) · [Size on disk](#size-on-disk) · [Quality](#quality) · [Methodology](#methodology) · [Reproduce](#reproduce)
 
 ## ⚙️ Three ways to run the same weights
 
@@ -102,6 +102,34 @@ BF16 GEMV sizes marked ~ are computed from the shapes: the BF16 run stops before
   144 → 132). The T4 has little compute per byte of bandwidth, so decoding the Huffman stream, not reading
   memory, becomes the limit. On the RTX 3050 the same kernels are 7–20 % faster than BF16. On a T4 the
   gain is memory: 7–9B models that do not fit otherwise.
+
+<a id="nanbeige43-3b-looped-layers"></a>
+
+### 🔁 Nanbeige4.3-3B: looped layers
+
+[Nanbeige4.3-3B](https://huggingface.co/Nanbeige/Nanbeige4.3-3B) runs its 22 Llama layers **twice per token**
+(`num_loops: 2`): the same weights, a KV cache per pass, the final norm applied to the residual between
+passes. Every token streams the layers twice, so per token it reads about as much as a 6–7B model.
+
+| Variant | Load | VRAM (total) | GEMV weights | Decode, tok/s | vs BF16 | PPL | Logits vs BF16 |
+| :--- | ---: | ---: | ---: | :--- | ---: | ---: | :--- |
+| safetensors → BF16 | 43.1 s | 8914 MiB | 7953 MiB | 18.7 (18.70–18.73) | — | 25.0031 | — |
+| `.amaf` → BF16 | 41.3 s | 8914 MiB | 7953 MiB | 18.7 (18.69–18.70) | −0.1 % | — | identical |
+| `.amaf` → `--hz` | 76.9 s | **6706 MiB** | 5487 MiB | 15.0 (15.00–15.04) | −19.8 % | 25.0031 | identical |
+
+- 💾 **`--hz` saves 2.2 GB of VRAM** (GEMV weights −31 %). Decode is 20 % slower on the T4: each weight is
+  decoded twice per token, and the T4 is compute-bound on the Huffman stream (see above). On GPUs with more
+  compute per byte the same kernels beat BF16 on other models (RTX 3050: +7–20 %); this 3B model does not
+  fit in 4 GB even with `--hz` (6.7 GB), so it was measured on the T4 only.
+- 🧾 **`transformers` on the same T4** (BF16, eager attention): the same top-5 next tokens for the default
+  prompt (the 4th and 5th swapped), logits within 0.83 (mean 0.19) at a top logit of 26.9, perplexity
+  24.7929 vs 25.0031 over the same 1023 tokens (NLL +0.3 %), after 44 layer passes with a different
+  summation order. On a small random Nanbeige (3 layers × 2 loops) the megakernel is as close to the `fp32`
+  model as `transformers` BF16 itself (NLL 12.8998 vs fp32 12.8995, BF16 12.9024), for decode, batched
+  prefill, `--hz` and `--kvz`.
+- 🧩 **The DFlash2 draft model** ([Nanbeige4.3-3B-Dflash2](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2))
+  compresses the same way (table below); the megakernel does not run speculative decoding, so it is not
+  benchmarked. The FP8 / INT8 / INT4 / GGUF variants are already quantized: AmaFloat compresses BF16 only.
 
 <a id="kvz-t4"></a>
 
@@ -232,7 +260,11 @@ byte for byte.
 | Qwen2.5-7B-Instruct | 15.231 GB | 10.257 GB | 67.3 % | |
 | Qwen3-8B | 16.382 GB | 11.088 GB | 67.7 % | |
 | Qwen3.5-9B | 19.306 GB | 12.938 GB | 67.0 % | |
+| Nanbeige4.3-3B (2 shards) | 8.340 GB | 5.616 GB | 67.3 % | 54.0 s ¹ |
+| Nanbeige4.3-3B-Dflash2 | 1.745 GB | 1.173 GB | 67.2 % | 10.9 s ¹ |
 | Qwen4-35B-A3B (33 shards) | 113.647 GB | 76.309 GB | 67.1 % | 20.8 s |
+
+¹ On the Colab T4 VM (2 CPU cores); the other times are from the laptop.
 
 The Gemma 4 file includes the vision and audio towers; the megakernel loads only the text decoder from it.
 

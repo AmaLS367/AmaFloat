@@ -100,7 +100,7 @@ A directory compresses to a directory of `.amaf` shards, one per `.safetensors` 
 the server reads `config.json`, `tokenizer.json` and the chat template from it.
 
 **Supported architectures:** Qwen3.5, Qwen4 MoE, and Llama-like models (Llama,
-Mistral, Qwen2/2.5, Qwen3, LFM3, Gemma 4). The weights must be BF16.
+Mistral, Qwen2/2.5, Qwen3, LFM3, Gemma 4, Nanbeige 4.3). The weights must be BF16.
 
 <a id="4-start-the-server"></a>
 

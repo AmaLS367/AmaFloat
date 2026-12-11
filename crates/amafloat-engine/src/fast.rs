@@ -109,6 +109,8 @@ struct Dims {
     norm_groups: usize,
     /// LFM3 short convolution width.
     conv_width: usize,
+    /// Passes over the layer stack per token (Nanbeige 4.3 loops; else 1).
+    loops: usize,
 }
 
 struct Kernels {
@@ -244,6 +246,8 @@ struct StdAttnLayer {
     hd: usize,
     /// Gemma 4: KV of this earlier layer (w_in = q only; kc / vc unused).
     donor: Option<usize>,
+    /// KV caches of the later passes (Nanbeige loops): pass p > 0 uses kv_loops[p - 1].
+    kv_loops: Vec<(CudaSlice<u16>, CudaSlice<u16>)>,
 }
 
 /// Gemma 4 per-layer input block: x += post_norm(proj(gelu(gate(x)) * input)), x *= scalar.
@@ -580,6 +584,9 @@ const ATTN_PARTS: usize = 8;
 const OP_CONV: i32 = 4;
 const OP_ATTN_G: i32 = 6;
 const OP_PLE: i32 = 7;
+/// Nanbeige loops: y = bf16(w * bf16(x * inv)) over i0 of k (p2 = w, i1 bit 0: two roundings),
+/// or with i2 = 1 a plain copy y = x; block 0 writes.
+const OP_NORM: i32 = 16;
 pub(crate) const IN_PLAIN: i32 = 0;
 const IN_RMS: i32 = 1;
 const IN_SWIGLU: i32 = 2;
@@ -758,6 +765,7 @@ impl FastModel {
                     norm_once: true,
                     norm_groups: 1,
                     conv_width: 0,
+                    loops: 1,
                 }
             }
             Arch::Llama(c) => {
@@ -771,6 +779,7 @@ impl FastModel {
                     ensure!(g.ple_dim == 256, "Gemma 4 per-layer input width {} != 256", g.ple_dim);
                 }
                 ensure!(nh % nkv == 0, "num_attention_heads must be a multiple of num_key_value_heads");
+                ensure!(c.loops == 1 || c.family == Family::Llama, "looped layer stacks need the pre-norm Llama path");
                 ensure!(c.hidden_size % 8 == 0 && c.intermediate_size % 8 == 0, "dims must be multiples of 8");
                 ensure!(c.hidden_size <= 4096, "hidden_size > 4096 not supported yet (RMS staging)");
                 ensure!(
@@ -800,6 +809,7 @@ impl FastModel {
                     norm_once: c.family != Family::Llama || c.norm_once,
                     norm_groups: c.norm_groups,
                     conv_width: c.conv_width,
+                    loops: c.loops,
                 }
             }
         };
@@ -1061,6 +1071,7 @@ impl FastModel {
                         gate: false,
                         hd: lhd,
                         donor,
+                        kv_loops: Vec::new(),
                     });
                     let inter = gm.layer_inter[i];
                     let m = format!("{l}.mlp");
@@ -1185,6 +1196,9 @@ impl FastModel {
                                 gate: lfm,
                                 hd,
                                 donor: None,
+                                kv_loops: (1..d.loops)
+                                    .map(|_| Ok((stream.alloc_zeros(kv_len(nkv, d.ctx, hd, kvz))?, stream.alloc_zeros(kv_len(nkv, d.ctx, hd, kvz))?)))
+                                    .collect::<Result<_>>()?,
                             })
                         }
                         LayerKind::Conv => {
@@ -1791,11 +1805,31 @@ impl FastModel {
             });
             labels.push("lm_head");
         } else {
-            for (li, l) in self.layers.iter().enumerate() {
+            let nl = self.layers.len();
+            for (gi, l) in self.layers.iter().cycle().take(nl * c.loops).enumerate() {
+                let (li, pass) = (gi % nl, gi / nl);
+                if li == 0 && pass > 0 {
+                    // Nanbeige loops: h = final_norm(h) between passes (via h2, one block writes).
+                    for (x, y, copy) in [(ab.h, ab.h2, 0), (ab.h2, ab.h, 1)] {
+                        ops.push(Op {
+                            ty: OP_NORM,
+                            k: hp,
+                            i0: hidden,
+                            i1: rw,
+                            i2: copy,
+                            f0: eps,
+                            x,
+                            y,
+                            p: [0, 0, a!(self.final_norm), 0, 0, 0, 0],
+                            ..Default::default()
+                        });
+                        labels.push("loop.norm");
+                    }
+                }
                 let (w_in, _, n_in) = l.mixer.mats();
                 let bias = if let Mixer::Std(at) = &l.mixer { opt(&at.bias) } else { 0 };
                 // in_proj: the first layer reads the embedding row (and seeds h).
-                ops.push(if li == 0 {
+                ops.push(if gi == 0 {
                     Op {
                         ty: OP_GEMV,
                         in_mode: IN_EMBED,
@@ -1830,7 +1864,7 @@ impl FastModel {
                         ..Default::default()
                     }
                 });
-                labels.push(match (li, &l.mixer) {
+                labels.push(match (gi, &l.mixer) {
                     (0, _) => "in_proj (embed)",
                     (_, Mixer::Delta(_)) => "delta.in_proj",
                     (_, Mixer::Conv(_)) => "conv.in_proj",
@@ -1908,7 +1942,10 @@ impl FastModel {
                             y: ab.act,
                             i3: c.norm_once as i32,
                             i4: at.gate as i32,
-                            p: [opt(&at.q_norm), opt(&at.k_norm), a!(self.ropes[at.rope]), ab.pos, a!(at.kc), a!(at.vc), 0],
+                            p: {
+                                let (kc, vc) = if pass == 0 { (&at.kc, &at.vc) } else { (&at.kv_loops[pass - 1].0, &at.kv_loops[pass - 1].1) };
+                                [opt(&at.q_norm), opt(&at.k_norm), a!(self.ropes[at.rope]), ab.pos, a!(kc), a!(vc), 0]
+                            },
                             sp: ATTN_PARTS as i32,
                             part: self.attn_part.as_ref().map_or(0, |b| a!(b)),
                             ..Default::default()
@@ -2244,7 +2281,12 @@ impl FastModel {
         let mut v = Vec::new();
         for l in &mut self.layers {
             match &mut l.mixer {
-                Mixer::Std(a) if a.donor.is_none() => v.push((&mut a.kc, &mut a.vc, ctx, a.hd)),
+                Mixer::Std(a) if a.donor.is_none() => {
+                    v.push((&mut a.kc, &mut a.vc, ctx, a.hd));
+                    for (k, vv) in &mut a.kv_loops {
+                        v.push((k, vv, ctx, a.hd));
+                    }
+                }
                 Mixer::Attn(a) => v.push((&mut a.kc, &mut a.vc, MAX_CONTEXT, hd)),
                 _ => {}
             }
@@ -2882,7 +2924,7 @@ impl FastModel {
         let mut b = self.kvz.as_ref().map_or(0, |k| k.cap * 16);
         for l in &self.layers {
             match &l.mixer {
-                Mixer::Std(a) => b += (a.kc.len() + a.vc.len()) * 2,
+                Mixer::Std(a) => b += (a.kc.len() + a.vc.len() + a.kv_loops.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()) * 2,
                 Mixer::Attn(a) => b += (a.kc.len() + a.vc.len()) * 2,
                 _ => {}
             }
