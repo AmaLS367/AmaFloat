@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use amafloat_engine::fast::Snapshot;
 use amafloat_engine::grammar::{Constraint, Grammars};
 use amafloat_engine::runtime::Runner;
 use amafloat_engine::sampling::{Sampler, SamplingParams};
+use amafloat_engine::snapshot::Snapshot;
 use amafloat_engine::tools::ToolFormat;
 use anyhow::Result;
 use serde_json::Value;

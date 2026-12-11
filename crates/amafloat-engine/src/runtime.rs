@@ -8,9 +8,12 @@ use candle_core::{D, Device, Tensor};
 use clap::ValueEnum;
 use tokenizers::Tokenizer;
 
+#[cfg(feature = "cuda")]
 use crate::fast::FastModel;
+#[cfg(feature = "cuda")]
 use crate::fast_q4::{ExpertMem, Q4Fast};
 use crate::mock::MockModel;
+use crate::snapshot::Snapshot;
 use crate::{Arch, llama, loader, qwen4, qwen35};
 
 #[derive(Clone, Copy, ValueEnum, PartialEq)]
@@ -69,9 +72,15 @@ pub struct EngineArgs {
 
 /// One interface over the engines.
 pub enum Runner {
+    #[cfg(feature = "cuda")]
     Fast(Box<FastModel>),
+    #[cfg(feature = "cuda")]
     Q4(Box<Q4Fast>),
-    Candle { model: CandleModel, dev: Device, last: Option<Tensor> },
+    Candle {
+        model: CandleModel,
+        dev: Device,
+        last: Option<Tensor>,
+    },
     Mock(Box<MockModel>),
 }
 
@@ -110,6 +119,7 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         Arch::Qwen4(_) => "qwen4_moe".to_string(),
     };
     let runner = match a.engine {
+        #[cfg(feature = "cuda")]
         Engine::Fast if matches!(arch, Arch::Qwen4(_)) => {
             let Arch::Qwen4(cfg) = &arch else { unreachable!() };
             let em = a.expert_vram.map_or(ExpertMem::Auto { reserve: a.reserve << 20 }, |m| ExpertMem::Vram(m << 20));
@@ -126,6 +136,7 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
             );
             Runner::Q4(Box::new(m))
         }
+        #[cfg(feature = "cuda")]
         Engine::Fast => {
             let mut m = FastModel::new(&arch, a.hz, a.kvz, a.ctx, &loader::load_raw(&weights, prefix)?)?;
             println!("GEMV weights in VRAM: {:.1} MiB", m.weight_bytes() as f64 / (1 << 20) as f64);
@@ -148,6 +159,8 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
             }
             Runner::Fast(Box::new(m))
         }
+        #[cfg(not(feature = "cuda"))]
+        Engine::Fast => anyhow::bail!("this build has no CUDA (built without the `cuda` feature): only --engine mock or candle on --cpu"),
         Engine::Mock => {
             let eos = eos_ids(&tok, &a.model).first().copied().context("mock: no end-of-sequence token in the tokenizer")?;
             println!("mock engine: no weights, replies with <<reply>>...<</reply>> from the prompt");
@@ -181,7 +194,9 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
 impl Runner {
     pub fn reset(&mut self) -> Result<()> {
         match self {
+            #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.reset(),
+            #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.reset(),
             Runner::Candle { model, .. } => {
                 match model {
@@ -201,7 +216,9 @@ impl Runner {
     /// Feed tokens; return the greedy next token.
     pub fn feed(&mut self, ids: &[u32]) -> Result<u32> {
         match self {
+            #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.feed(ids),
+            #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.feed(ids),
             Runner::Mock(m) => m.feed(ids),
             Runner::Candle { model, dev, last } => {
@@ -228,7 +245,9 @@ impl Runner {
     /// Continue from the token returned by the previous call.
     pub fn next(&mut self, prev: u32) -> Result<u32> {
         match self {
+            #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.step(None),
+            #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.step(None),
             _ => self.feed(&[prev]),
         }
@@ -236,7 +255,9 @@ impl Runner {
 
     pub fn logits(&self) -> Result<Vec<f32>> {
         match self {
+            #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.logits(),
+            #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.logits(),
             Runner::Candle { last, .. } => Ok(last.as_ref().context("no step yet")?.flatten_all()?.to_vec1::<f32>()?),
             Runner::Mock(m) => Ok(m.logits()),
@@ -245,7 +266,9 @@ impl Runner {
 
     pub fn sync(&self) -> Result<()> {
         match self {
+            #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.synchronize(),
+            #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.synchronize(),
             Runner::Candle { dev, .. } => Ok(dev.synchronize()?),
             Runner::Mock(_) => Ok(()),
@@ -254,32 +277,43 @@ impl Runner {
 
     /// Whether `save` / `restore` work.
     pub fn can_snapshot(&self) -> bool {
-        matches!(self, Runner::Fast(m) if m.can_snapshot()) || matches!(self, Runner::Mock(_))
+        #[cfg(feature = "cuda")]
+        if let Runner::Fast(m) = self {
+            return m.can_snapshot();
+        }
+        matches!(self, Runner::Mock(_))
     }
 
     /// Whether `rewind` works.
     pub fn can_rewind(&self) -> bool {
-        matches!(self, Runner::Fast(m) if m.can_rewind()) || matches!(self, Runner::Mock(_))
+        #[cfg(feature = "cuda")]
+        if let Runner::Fast(m) = self {
+            return m.can_rewind();
+        }
+        matches!(self, Runner::Mock(_))
     }
 
     pub fn rewind(&mut self, p: usize) -> Result<()> {
         match self {
+            #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.rewind(p),
             Runner::Mock(m) => m.rewind(p),
             _ => anyhow::bail!("rewind not supported"),
         }
     }
 
-    pub fn save(&mut self) -> Result<crate::fast::Snapshot> {
+    pub fn save(&mut self) -> Result<Snapshot> {
         match self {
+            #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.save(),
-            Runner::Mock(m) => Ok(crate::fast::Snapshot::of_tokens(m.tokens().to_vec())),
+            Runner::Mock(m) => Ok(Snapshot::of_tokens(m.tokens().to_vec())),
             _ => anyhow::bail!("snapshots not supported"),
         }
     }
 
-    pub fn restore(&mut self, s: &crate::fast::Snapshot) -> Result<()> {
+    pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
         match self {
+            #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.restore(s),
             Runner::Mock(m) => m.restore(s.tokens()),
             _ => anyhow::bail!("snapshots not supported"),
@@ -289,7 +323,9 @@ impl Runner {
     /// Maximum number of positions (the KV cache length; unbounded for candle).
     pub fn context(&self) -> usize {
         match self {
+            #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.context(),
+            #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.context(),
             Runner::Candle { .. } => usize::MAX,
             Runner::Mock(m) => m.context(),

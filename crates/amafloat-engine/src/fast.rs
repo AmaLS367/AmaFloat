@@ -7,6 +7,7 @@
 //! reads the token and position from device memory, so consecutive steps chain on
 //! the GPU without host work in between.
 
+pub use crate::snapshot::Snapshot;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -2908,28 +2909,5 @@ impl FastModel {
 
     pub fn synchronize(&self) -> Result<()> {
         Ok(self.stream.synchronize()?)
-    }
-}
-
-/// A model state in host memory (`FastModel::save`).
-pub struct Snapshot {
-    pos: usize,
-    kv: Vec<Vec<u16>>,
-    state: Vec<Vec<f32>>,
-    /// The mock engine's whole state.
-    tokens: Vec<u32>,
-}
-
-impl Snapshot {
-    pub fn bytes(&self) -> usize {
-        self.kv.iter().map(|v| v.len() * 2).sum::<usize>() + self.state.iter().map(|v| v.len() * 4).sum::<usize>() + self.tokens.len() * 4
-    }
-
-    pub(crate) fn of_tokens(tokens: Vec<u32>) -> Self {
-        Snapshot { pos: tokens.len(), kv: Vec::new(), state: Vec::new(), tokens }
-    }
-
-    pub(crate) fn tokens(&self) -> &[u32] {
-        &self.tokens
     }
 }

@@ -12,9 +12,9 @@ pub mod loader;
 pub mod mock;
 pub mod qwen35;
 pub mod qwen4;
-#[cfg(feature = "cuda")]
 pub mod runtime;
 pub mod sampling;
+pub mod snapshot;
 pub mod tools;
 
 use anyhow::Result;

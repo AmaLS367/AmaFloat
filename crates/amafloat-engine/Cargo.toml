@@ -30,5 +30,22 @@ tokenizers = { version = "0.22", default-features = false, features = ["fancy-re
 llguidance = "1.9.1"
 toktrie = "1.9.1"
 
+# Benchmarks and the runner drive the CUDA engine directly; amafloat-serve also builds
+# without CUDA (--engine mock), which CI uses.
+[[bin]]
+name = "amafloat-run"
+path = "src/bin/amafloat-run.rs"
+required-features = ["cuda"]
+
+[[bin]]
+name = "gemv-bench"
+path = "src/bin/gemv-bench.rs"
+required-features = ["cuda"]
+
+[[bin]]
+name = "qwen4-check"
+path = "src/bin/qwen4-check.rs"
+required-features = ["cuda"]
+
 [lints]
 workspace = true

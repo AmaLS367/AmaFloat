@@ -32,7 +32,7 @@ import ollama
 import openai
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = ROOT / "target" / "release" / "amafloat-serve"
+BIN = Path(os.environ.get("AMAFLOAT_SERVE_BIN", ROOT / "target" / "release" / "amafloat-serve"))
 DEFAULT = "Hello from the mock model."
 KEY = "test-key"
 
