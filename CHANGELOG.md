@@ -1,0 +1,57 @@
+# 📜 Changelog
+
+All notable changes to AmaFloat. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
+versions follow [Semantic Versioning](https://semver.org/) once the first release is tagged.
+Benchmark numbers come from the commits that introduced them; current results live in the
+[README](README.md#benchmarks) and [docs/](docs/).
+
+## [Unreleased]
+
+### 🧰 Project
+- CI ([`ci.yml`](.github/workflows/ci.yml)): rustfmt, clippy with `-D warnings`, tests, `amafloat-serve` against the
+  official OpenAI / Anthropic / Ollama SDKs (mock engine, no GPU), CUDA build in an `nvidia/cuda` container
+  (every kernel compiled to PTX), minimum Rust version. [`scripts/check.sh`](scripts/check.sh) runs the same locally.
+- `amafloat-serve` builds without CUDA (`--no-default-features`): mock engine and candle on CPU.
+- Engine tests without a GPU: mock engine, model loading, conversation cache, UTF-8-safe streaming detokenization.
+- Code formatted with rustfmt (`max_width = 160`), clippy clean; crate metadata and `rust-version`
+  (1.88 for core / cli / gpu, 1.94 for the engine); issue forms, PR template, Dependabot.
+
+### 🛰️ 2026-12-10 — Serving
+- `amafloat-serve`: OpenAI (`/v1/chat/completions`, `/v1/completions`), Ollama (`/api/*`) and Anthropic
+  (`/v1/messages`) APIs with streaming; tool calls (Qwen JSON / XML, Gemma 4); structured output
+  (`response_format`, JSON schema, Lark grammar, enforced `tool_choice`) via llguidance; `logprobs`,
+  `logit_bias`, `n`; `/tokenize`, `/detokenize`, `/metrics`.
+- Conversation cache: the longest shared prefix is reused, up to 8 earlier chats kept in host RAM.
+- Shared deployments: several API keys, `--cors-origin`, `--max-queue`, `--rate-limit`, TOML / JSON `--config`,
+  access log, graceful shutdown; `--engine mock` for testing clients without a GPU.
+
+### 📦 2026-12-10 — `.amaf` v3
+- CRC-32 per tensor and on the manifest, validated on open, clean errors on corrupt files.
+- `amafloat check` / `amafloat info`, `--force`, atomic writes, decompressing a whole directory.
+- proptest roundtrips and corruption fuzz tests.
+
+### 🎨 2026-12-10 — Diffusion
+- `amafloat-torch`: PyTorch / diffusers models with Huffman-coded weights in VRAM, bit-identical outputs;
+  VRAM-budget hybrid (`set_budget`), offload / onload, FP16 decode output.
+- ComfyUI nodes (compress / save / load): Wan2.1 1.3B bit-identical, −896 MiB VRAM peak.
+
+### 🧠 2026-12-09 → 12-10 — Qwen4 MoE, prefill, KV cache
+- Qwen4-35B-A3B in the megakernel, experts that do not fit in VRAM read from host RAM;
+  `--expert-cache` keeps the hottest experts in VRAM (×2.6 decode at a 24 GB budget).
+- Batched prefill on every architecture (attention on tensor cores on sm_80+); Qwen4 2146-token prompt 94 → 2.4 s.
+- `--kvz`: lossless compressed KV cache on all architectures.
+
+### 🚀 2026-12-08 → 12-09 — More models, more GPUs
+- Megakernel runs Llama-like models (Llama, Mistral, Qwen2/2.5, Qwen3), LFM3 and Gemma 4, any `K`.
+- Portable PTX (sm_75+: T4 to B200, RTX 20xx–50xx), split-K GEMVs for wide GPUs, 7–9B models on a 16 GB T4.
+- Vulkan and Metal kernels (`amafloat-gpu`), bit-exact against the CPU replica.
+- Colab / Kaggle notebooks, ready-to-run `.amaf` models on Hugging Face, community benchmarks (`scripts/benchmark.py`).
+
+### 🌱 2026-12-07 — First steps
+- Lossless BF16 codec, `.amaf` container and the `amafloat` CLI; arbitrary bit widths (1–64) and 8-bit GEMV.
+- Hand-written CUDA decode runtime and persistent megakernel for Qwen3.5.
+- `--hz`: Huffman-coded weights decoded inside the megakernel's GEMVs, bit-exact:
+  102.6 → 118 tok/s and 1638 → 1222 MiB VRAM on an RTX 3050 4 GB.
+- CPU GEMV decoder; `mistral.rs --isq amaf` integration.
+
+[Unreleased]: https://github.com/AmaLS367/AmaFloat/commits/master

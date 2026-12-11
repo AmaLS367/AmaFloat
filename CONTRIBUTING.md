@@ -46,9 +46,10 @@ Also:
 
 | Requirement | Notes |
 | :--- | :--- |
-| **Rust** (2024 edition, stable) | `rustup update stable` |
+| **Rust** (2024 edition, stable; 1.94+ for the engine, 1.88+ for core / cli / gpu) | `rustup update stable` |
 | **CUDA toolkit** | Needed for `amafloat-engine` (the `cuda` feature is on by default). Paths and `sm_86` live in [`.cargo/config.toml`](.cargo/config.toml): adjust `CUDA_ROOT` / `CUDA_COMPUTE_CAP` (candle's kernels) locally, do not commit machine-specific values. The engine's kernels are portable PTX (oldest arch the toolkit supports, override with `AMAF_PTX_ARCH`). |
-| **Vulkan SDK / driver** | Only for `amafloat-gpu` Vulkan tests and `gpu-bench`. |
+| **Vulkan SDK / driver** | `glslc` to build `amafloat-gpu`; a Vulkan driver only for its GPU tests and `gpu-bench`. |
+| **[uv](https://docs.astral.sh/uv/)** | Runs `scripts/test_serve.py` (the server against the official OpenAI / Anthropic / Ollama SDKs). |
 | **Test models** | Put Hugging Face BF16 checkpoints in `models/` (git-ignored), e.g. `models/qwen3.5-0.8B`, `models/qwen3-0.6b`. |
 
 ```bash
@@ -57,10 +58,13 @@ cd AmaFloat
 cargo build --release
 ```
 
-No GPU? You can still work on the codec, container and CPU paths:
+No GPU? Almost everything can still be built and tested: the codec, the container, the CPU
+decoder, the kernels' CPU replica, and the whole server on the mock engine
+(`amafloat-serve` builds without CUDA):
 
 ```bash
-cargo test -p amafloat-core
+cargo test -p amafloat-core -p amafloat-cli -p amafloat-gpu --release
+cargo test -p amafloat-engine --no-default-features
 ```
 
 ---
@@ -80,13 +84,17 @@ cargo test -p amafloat-core
    docs: add RTX 4060 benchmark results
    ```
 
-4. Before pushing, run:
+4. Before pushing, run what CI runs ([`ci.yml`](.github/workflows/ci.yml)):
 
    ```bash
    cargo fmt --all
-   cargo clippy --workspace --all-targets -- -D warnings
-   cargo test --workspace
+   scripts/check.sh            # rustfmt, clippy -D warnings, tests, amafloat-serve SDK tests; no GPU
+   scripts/check.sh --cuda     # also clippy of the CUDA builds (needs nvcc)
    ```
+
+   Build the crates one by one (`-p`), not with `--workspace`: the engine links cudarc dynamically
+   and `amafloat-torch` loads it at run time, and cargo cannot build both features in one invocation.
+5. Add a line to [CHANGELOG.md](CHANGELOG.md) under **Unreleased** for anything users will notice.
 
 ---
 
@@ -130,7 +138,8 @@ Your PR description should cover:
 - [ ] **How it was tested**: commands and their output (roundtrip, kernel match, logits / PPL).
 - [ ] **Benchmarks** for any performance-related change, with hardware stated.
 - [ ] **Docs** updated: README tables, roadmap checkboxes, `docs/` pages.
-- [ ] `cargo fmt`, `clippy` and `test` pass.
+- [ ] `scripts/check.sh` passes (CI runs the same).
+- [ ] [CHANGELOG.md](CHANGELOG.md) updated for user-visible changes.
 
 Reviews focus on correctness first, then performance, then style. Expect questions about edge cases (odd `K`, padding, empty tensors, non-BF16 dtypes).
 
@@ -146,7 +155,7 @@ Please include:
 
 - Benchmarks on GPUs other than the RTX 3050 (especially Apple Silicon for the Metal kernels).
 - New model architectures in the megakernel (see the [Roadmap](README.md#roadmap)).
-- Tests for edge cases in `amafloat-core`.
+- Tests for edge cases in `amafloat-core`, and engine tests that run without a GPU (mock engine, `mock::byte_tokenizer`).
 - Documentation and typo fixes.
 
 ---

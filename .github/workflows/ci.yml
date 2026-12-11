@@ -1,0 +1,95 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+    paths-ignore: ["docs/**", "**/*.md", "notebooks/**", "comfyui/**"]
+  pull_request:
+    paths-ignore: ["docs/**", "**/*.md", "notebooks/**", "comfyui/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUSTFLAGS: -D warnings
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  cpu:
+    name: clippy + tests (no GPU)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: glslc (Vulkan shaders of amafloat-gpu)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends glslc
+      - name: clippy
+        run: |
+          cargo clippy -p amafloat-core -p amafloat-cli -p amafloat-gpu --all-targets -- -D warnings
+          cargo clippy -p amafloat-engine --no-default-features --all-targets -- -D warnings
+      - name: tests (codec, container, CPU decoder, kernels' CPU replica, engine without CUDA)
+        run: |
+          cargo test -p amafloat-core -p amafloat-cli -p amafloat-gpu --release
+          cargo test -p amafloat-engine --no-default-features
+      - name: build amafloat-serve without CUDA
+        run: cargo build -p amafloat-engine --no-default-features --bin amafloat-serve
+      - name: tokenizer and config of Qwen3-0.6B (no weights)
+        run: |
+          mkdir -p models/qwen3-0.6b
+          for f in config.json generation_config.json tokenizer.json tokenizer_config.json; do
+            curl -fsSL --retry 3 -o models/qwen3-0.6b/$f https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/$f
+          done
+      - uses: astral-sh/setup-uv@v6
+      - name: amafloat-serve against the official OpenAI / Anthropic / Ollama SDKs (mock engine)
+        env:
+          AMAFLOAT_SERVE_BIN: target/debug/amafloat-serve
+        run: uv run scripts/test_serve.py --model models/qwen3-0.6b
+
+  cuda:
+    name: CUDA build (kernels compiled to PTX, no GPU)
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:13.1.0-devel-ubuntu24.04
+    env:
+      CUDA_ROOT: /usr/local/cuda
+    steps:
+      - name: build tools
+        run: apt-get update && apt-get install -y --no-install-recommends curl ca-certificates build-essential pkg-config python3 git
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: clippy with the cuda feature (runs nvcc on every kernel build)
+        run: |
+          cargo clippy -p amafloat-engine --all-targets -- -D warnings
+          cargo clippy -p amafloat-torch --all-targets -- -D warnings
+
+  msrv:
+    name: minimum Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88
+      - name: glslc
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends glslc
+      - name: core, cli, gpu (rust-version 1.88)
+        run: cargo check -p amafloat-core -p amafloat-cli -p amafloat-gpu --all-targets
+      - uses: dtolnay/rust-toolchain@1.94
+      - name: engine (rust-version 1.94, candle)
+        run: cargo +1.94 check -p amafloat-engine --no-default-features --all-targets

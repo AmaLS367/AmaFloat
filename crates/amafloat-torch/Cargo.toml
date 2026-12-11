@@ -2,7 +2,12 @@
 name = "amafloat-torch"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "PyTorch bindings: Huffman-coded BF16 weights in VRAM, decoded whole before use (diffusion models)"
 
 [lib]

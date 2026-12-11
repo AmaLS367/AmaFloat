@@ -2,7 +2,12 @@
 name = "amafloat-gpu"
 version.workspace = true
 edition.workspace = true
+rust-version = "1.88"
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "AmaFloat Huffman GEMV / dequant / gather kernels on Vulkan and Metal"
 
 [features]

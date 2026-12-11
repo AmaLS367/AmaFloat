@@ -637,6 +637,16 @@ cargo build --release -p amafloat-engine --bin amafloat-serve
 uv run scripts/test_serve.py            # -k <name> for one test, --model <dir> for another tokenizer
 ```
 
+> [!TIP]
+> No CUDA toolkit on the machine? The server builds without it, with the mock engine (and
+> candle on `--cpu`) only. CI runs the tests this way on every push:
+>
+> ```bash
+> cargo build --release -p amafloat-engine --no-default-features --bin amafloat-serve
+> ```
+>
+> `AMAFLOAT_SERVE_BIN=<path>` points `test_serve.py` at another build.
+
 <a id="10-limitations"></a>
 
 ## ⚠️ 10. Limitations

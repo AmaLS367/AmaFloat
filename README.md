@@ -7,6 +7,7 @@
 <p align="center"><strong>Lossless BF16 weight compression for LLMs — bit-exact weights, less VRAM, faster decode</strong></p>
 
 <p align="center">
+  <a href="https://github.com/AmaLS367/AmaFloat/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/AmaLS367/AmaFloat/ci.yml?branch=master&style=flat-square&logo=githubactions&logoColor=white&label=CI" alt="CI"></a>
   <a href="https://github.com/AmaLS367/AmaFloat"><img src="https://img.shields.io/badge/Rust-2024%20Edition-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust"></a>
   <a href="#benchmarks"><img src="https://img.shields.io/badge/CUDA-sm__75%2B-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="CUDA sm_75+"></a>
   <a href="#cpu-benchmarks"><img src="https://img.shields.io/badge/CPU-x86__64%2FARM64-0EA5E9?style=flat-square" alt="CPU"></a>
@@ -358,6 +359,7 @@ Requests run one at a time. Only the part of a prompt the model has not processe
 - [x] Batched prefill: per-token op tables, GEMM (cuBLAS) over a chunk, multi-token DeltaNet and flash attention kernels
 - [x] Lossless compressed KV cache (`--kvz`): Llama-like models, LFM3, Qwen3.5, Gemma 4, Qwen4
 - [x] `amafloat-serve`: tool calls, structured output, logprobs, `n`, Ollama and Anthropic APIs, conversation cache
+- [x] CI without a GPU: clippy, tests, the server against the official SDKs (mock engine), CUDA kernels compiled in a container
 - [ ] `amafloat-serve`: concurrent requests
 - [ ] Metal: run and tune on Apple Silicon
 - [ ] Vulkan / Metal backends in `mistral.rs` and a Vulkan / Metal `amafloat-run`
@@ -372,6 +374,15 @@ Requests run one at a time. Only the part of a prompt the model has not processe
 - [ ] Fused QKV / Gate+Up group kernels (`group_member`) in `mistral.rs`
 - [ ] Fewer instructions per decoded weight (decoder is ALU/power-bound)
 - [ ] Cross-weight correlation modeling beyond per-weight entropy
+
+---
+
+<a id="contributing"></a>
+
+## 🤝 Contributing
+
+Bug reports, benchmarks on your hardware and new architectures are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
+`scripts/check.sh` runs what CI runs, without a GPU. What changed and when: [CHANGELOG.md](CHANGELOG.md).
 
 ---
 

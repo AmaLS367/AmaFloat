@@ -1,0 +1,33 @@
+name: 💡 Feature request
+description: A new model architecture, API, platform or tool
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Bigger changes (new kernels, `.amaf` format changes, new architectures) are best agreed on here before any code: see [CONTRIBUTING.md](https://github.com/AmaLS367/AmaFloat/blob/master/CONTRIBUTING.md#workflow).
+  - type: textarea
+    id: want
+    attributes:
+      label: What you would like
+      description: What it should do, and what you would use it for.
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model (for a new architecture)
+      description: Hugging Face repo id.
+      placeholder: org/model-name
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you use today
+      description: Workarounds or other tools you tried.
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Contribution
+      options:
+        - label: I could help implement or test it (benchmarks on my hardware count too)

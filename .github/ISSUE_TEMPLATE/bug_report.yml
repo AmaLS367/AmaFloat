@@ -1,0 +1,59 @@
+name: 🐛 Bug report
+description: Something crashes, gives wrong output, or does not match the docs
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Security issues go through [SECURITY.md](https://github.com/AmaLS367/AmaFloat/blob/master/SECURITY.md), not public issues.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - amafloat CLI / .amaf files (compress, verify, check)
+        - amafloat-run (megakernel)
+        - amafloat-serve (OpenAI / Ollama / Anthropic API)
+        - mistral.rs --isq amaf
+        - amafloat-gpu (Vulkan / Metal)
+        - amafloat-torch / ComfyUI (diffusion)
+        - Colab notebook
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you expected, and what you got instead. For wrong results, say which check fails (roundtrip, logits, perplexity, output text).
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command and model
+      description: The exact command, and the model (Hugging Face id or directory name).
+      render: shell
+      placeholder: |
+        ./target/release/amafloat-run --model models/qwen3-0.6b --hz --prompt "..."
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Full output
+      description: The complete error output (with RUST_BACKTRACE=1 for a panic).
+      render: text
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: AmaFloat commit, OS, Rust version, GPU and VRAM, driver and CUDA versions.
+      placeholder: |
+        commit: 27a996b
+        OS: Ubuntu 24.04
+        rustc: 1.94.0
+        GPU: RTX 3050 Laptop 4 GB, driver 580.xx, CUDA 13.0
+    validations:
+      required: true

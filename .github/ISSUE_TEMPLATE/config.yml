@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 🔒 Security vulnerability
+    url: https://github.com/AmaLS367/AmaFloat/security/advisories/new
+    about: Report it privately, not as a public issue.
+  - name: 🤗 Ready-to-run .amaf models
+    url: https://hf.co/collections/AmaLS367/amafloat
+    about: Compressed models on Hugging Face.
