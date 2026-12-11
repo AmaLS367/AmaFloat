@@ -31,7 +31,7 @@ minijinja = { version = "2.14", features = ["json", "loop_controls", "preserve_o
 minijinja-contrib = { version = "2.14", features = ["pycompat"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "signal", "time"] }
 tower-http = { version = "0.6", features = ["cors"] }
-toml = "0.9"
+toml = "1.2"
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 llguidance = "1.9.1"
 toktrie = "1.9.1"
