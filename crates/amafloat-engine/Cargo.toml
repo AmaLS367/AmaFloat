@@ -27,7 +27,7 @@ candle-core = "0.11.1"
 candle-nn = "0.11.1"
 axum = "0.8"
 futures-util = "0.3"
-minijinja = { version = "2.14", features = ["json", "loop_controls", "preserve_order"] }
+minijinja = { version = "3.1", features = ["json", "loop_controls", "preserve_order"] }
 minijinja-contrib = { version = "2.14", features = ["pycompat"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "signal", "time"] }
 tower-http = { version = "0.6", features = ["cors"] }
