@@ -22,3 +22,11 @@ serde_json = { version = "1", features = ["preserve_order"] }
 debug = 1
 codegen-units = 1
 lto = "thin"
+
+# Kernel-style code indexes several arrays in one loop and passes many buffers: these lints
+# would only make it harder to read next to the CUDA/GLSL it mirrors.
+[workspace.lints.clippy]
+needless_range_loop = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+large_enum_variant = "allow"

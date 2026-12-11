@@ -167,10 +167,10 @@ fn main() -> Result<()> {
     println!("prefill: {} tokens in {:.3}s ({:.1} tok/s)", ids.len(), prefill_s, ids.len() as f64 / prefill_s);
     println!("decode : {n_dec} tokens in {decode_s:.3}s ({:.2} tok/s, {:.3} ms/token)", n_dec as f64 / decode_s, decode_s * 1e3 / n_dec.max(1) as f64);
     println!("VRAM   : {}", vram_mib());
-    if let Runner::Fast(m) = &r {
-        if let Some(b) = m.kvz_overflow_bytes()? {
-            println!("KVZ    : {:.2} MiB of raw rows in the overflow pool", b as f64 / (1 << 20) as f64);
-        }
+    if let Runner::Fast(m) = &r
+        && let Some(b) = m.kvz_overflow_bytes()?
+    {
+        println!("KVZ    : {:.2} MiB of raw rows in the overflow pool", b as f64 / (1 << 20) as f64);
     }
     if let Runner::Q4(m) = &r {
         if let Some((hit, all, swaps)) = m.expert_stats() {
@@ -188,7 +188,7 @@ fn argmax(v: &[f32]) -> usize {
 }
 
 fn compare_logits(v: &[f32], path: &Path) -> Result<()> {
-    let r: Vec<f32> = std::fs::read(path)?.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+    let r: Vec<f32> = std::fs::read(path)?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     ensure!(r.len() == v.len(), "logit count differs: {} vs {}", r.len(), v.len());
     let max = v.iter().zip(&r).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     let mean = v.iter().zip(&r).map(|(a, b)| (a - b).abs() as f64).sum::<f64>() / v.len() as f64;

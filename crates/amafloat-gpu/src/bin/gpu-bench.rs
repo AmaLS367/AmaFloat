@@ -37,7 +37,7 @@ pub fn bf16_cases(model: &str) -> Result<Vec<(String, Vec<u16>, usize, usize)>> 
             let t = st.tensors.iter().find(|t| t.name == *name).ok_or_else(|| anyhow::anyhow!("no tensor {name}"))?;
             n += t.shape[0] as usize;
             k = t.shape[1] as usize;
-            v.extend(st.data(t).chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])));
+            v.extend(st.data(t).as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes([b[0], b[1]])));
         }
         Ok((v, n, k))
     };

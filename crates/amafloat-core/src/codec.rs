@@ -224,7 +224,7 @@ mod tests {
     #[test]
     fn range_decode() {
         let data = fake_weights(10_007, 3);
-        let vals: Vec<u16> = data.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        let vals: Vec<u16> = data.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
         for bs in [1, 64, 1000, 4096] {
             let enc = encode_bf16(&data, bs).unwrap();
             let cb = Codebook::from_lengths(&enc.lengths).unwrap();

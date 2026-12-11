@@ -43,7 +43,7 @@ fn main() -> Result<()> {
             let files = amafloat_core::safetensors::find_files(std::path::Path::new(m))?;
             let st = amafloat_core::safetensors::SafeTensorsFile::open(&files[0])?;
             let t = st.tensors.iter().find(|t| t.name.ends_with("embed_tokens.weight")).ok_or_else(|| anyhow::anyhow!("no embeddings"))?;
-            Ok(st.data(t)[..256 * 1024 * 2].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
+            Ok(st.data(t)[..256 * 1024 * 2].as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
         })
         .transpose()?;
     let mut bf16_cases: Vec<(Vec<u16>, usize, usize, usize)> = Vec::new();

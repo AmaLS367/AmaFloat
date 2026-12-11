@@ -547,7 +547,7 @@ const SPLIT_CMAX: usize = 64;
 /// SMs stay busy, only some warps get one group more. The same choice in the BF16 and
 /// Huffman runs keeps their sums identical. `factor` 0 disables (AMAF_HZ_SPLIT).
 fn split_slices(n: usize, k: usize, warps: usize, factor: usize) -> usize {
-    if factor == 0 || k % 256 != 0 || n % HZ_ROWS != 0 {
+    if factor == 0 || !k.is_multiple_of(256) || !n.is_multiple_of(HZ_ROWS) {
         return 0;
     }
     let (g, nu) = (n / HZ_ROWS, k / 256);
@@ -864,7 +864,7 @@ impl FastModel {
         let load_mat_k = |names: &[String], k_dim: usize, kd: usize, rows: bool, part_rows: Option<usize>| -> Result<(Mat, usize)> {
             let first = g(&names[0])?;
             if let Some(dt) = u8_dtype(&first.dtype) {
-                ensure!(part_rows.is_none() && (!hz || k_dim % 256 == 0), "8-bit Huffman weights need K % 256 == 0");
+                ensure!(part_rows.is_none() && (!hz || k_dim.is_multiple_of(256)), "8-bit Huffman weights need K % 256 == 0");
                 let mut raw = Vec::new();
                 let mut scales = Vec::new();
                 for name in names {
@@ -2066,7 +2066,7 @@ impl FastModel {
         // The _sp builds run every GEMV through the split-order loop (whole row groups of 4,
         // K % 256 == 0).
         let gemvs = || ops.iter().filter(|o| o.ty == OP_GEMV);
-        let any_split = gemvs().any(|o| o.sp > 0) && gemvs().all(|o| o.n as usize % HZ_ROWS == 0 && o.k % 256 == 0);
+        let any_split = gemvs().any(|o| o.sp > 0) && gemvs().all(|o| (o.n as usize).is_multiple_of(HZ_ROWS) && o.k % 256 == 0);
         let base = match (self.hz, anyk, self.d.sandwich) {
             (false, _, false) if any_split => "mega_sp",
             (false, _, true) if any_split => "mega_sw_sp",
@@ -2535,7 +2535,7 @@ impl FastModel {
                 if o.ty == OP_DELTA && delta.is_some() {
                     *st = PfStep::Delta { at, items: (o.i0 * 4) as u32, conv: ((2 * o.i1 + o.i0) * 128) as u32 };
                 } else if let Some((hd, qw)) = (o.ty == OP_ATTN || o.ty == OP_ATTN_STD || o.ty == OP_ATTN_G)
-                    .then(|| if o.ty == OP_ATTN { 256 } else { o.i2 as u32 })
+                    .then_some(if o.ty == OP_ATTN { 256 } else { o.i2 as u32 })
                     .and_then(|hd| attn_qw(hd).map(|q| (hd, q)))
                 {
                     let var = match (o.ty, hd) {

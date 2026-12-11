@@ -13,3 +13,6 @@ amafloat-core.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 rayon.workspace = true
+
+[lints]
+workspace = true

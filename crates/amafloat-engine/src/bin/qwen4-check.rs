@@ -44,10 +44,10 @@ fn main() -> Result<()> {
     let Arch::Qwen4(cfg) = Arch::from_dir(&a.model)? else { bail!("not a qwen4 model") };
     let rf = SafeTensorsFile::open(&a.reference.clone().unwrap_or(a.model.join("ref.safetensors")))?;
     let get = |n: &str| rf.tensors.iter().find(|t| t.name == n).with_context(|| format!("no {n} in reference"));
-    let ids: Vec<u32> = rf.data(get("ids")?).chunks_exact(8).map(|b| i64::from_le_bytes(b.try_into().unwrap()) as u32).collect();
+    let ids: Vec<u32> = rf.data(get("ids")?).as_chunks::<8>().0.iter().map(|b| i64::from_le_bytes(*b) as u32).collect();
     let lt = get("logits")?;
     let vocab = lt.shape[1] as usize;
-    let refl: Vec<f32> = rf.data(lt).chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+    let refl: Vec<f32> = rf.data(lt).as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     let weights =
         amafloat_core::safetensors::find_files(&a.model)?.into_iter().filter(|p| !p.file_name().is_some_and(|n| n == "ref.safetensors")).collect::<Vec<_>>();
     let n = a.tokens.unwrap_or(ids.len()).min(ids.len());

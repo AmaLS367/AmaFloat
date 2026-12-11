@@ -115,7 +115,7 @@ impl Enc {
 
     /// Huffman layout of `[n, k]` with `slices` slices (`every`: embedding row offsets).
     fn encode(v: &[u16], n: usize, k: usize, slices: usize, every: usize) -> Result<(amafloat_core::hgemv::HgemvLayout, Vec<u16>)> {
-        ensure!(k % 256 == 0, "qwen4 --hz needs K % 256 == 0 (got {k})");
+        ensure!(k.is_multiple_of(256), "qwen4 --hz needs K % 256 == 0 (got {k})");
         amafloat_core::hgemv::encode_with_offsets(v, n, k, HZ_ROWS, slices, HZ_LB, every)
     }
 
@@ -133,7 +133,7 @@ impl Enc {
     /// `fast::split_slices`), 0 = none.
     fn split(&self, n: usize, k: usize) -> usize {
         let (g, nu) = (n / HZ_ROWS, k / 256);
-        if k % 256 != 0 || g * 2 >= self.nw || g > 4096 || nu + 1 > 64 {
+        if !k.is_multiple_of(256) || g * 2 >= self.nw || g > 4096 || nu + 1 > 64 {
             return 0;
         }
         self.nw.min(g * nu / 2).max(g)
@@ -1328,7 +1328,7 @@ impl Q4Fast {
         };
         let func = module.load_function("mega_step")?;
         let kc = |k: usize| k / 8;
-        let hz_row = 32 * 4 * (((HZ_EVERY * kc(h) + 31) / 32) * 2 + 5) + 512;
+        let hz_row = 32 * 4 * ((HZ_EVERY * kc(h)).div_ceil(32) * 2 + 5) + 512;
         let tmax = budget_g * ratio + ratio;
         let smem = [
             nsh * 4,                    // GEMV input (hc down)
@@ -1480,7 +1480,6 @@ impl Q4Fast {
         let d = self.net.d;
         let (h, topk, im) = (d.h, d.topk, d.im);
         let hz = !self.hzinfo.is_empty();
-        let osz = std::mem::size_of::<Op>();
         let dummy = Bufs { emb: vec![0; self.ples.len()], ..Default::default() };
         let one = self.net.ops(&dummy).0;
         let one = &one[..self.body];
@@ -1508,7 +1507,7 @@ impl Q4Fast {
         let strides = d.buf_bytes().map(|b| b.next_multiple_of(256));
         let emb_st = self.ples.iter().map(|(_, e)| e.len().next_multiple_of(128)).max().unwrap_or(0);
         let (xw, yw, aw) = (kmax.max(topk * h), nmax.max(topk * 2 * im).max((topk + 1) * h), (topk + 1) * im);
-        let per_tok = strides.iter().sum::<usize>() + emb_st * 2 * self.ples.len() + 8 + one.len() * osz + xw * 2 + yw * 4 + aw * 2 + topk * 4;
+        let per_tok = strides.iter().sum::<usize>() + emb_st * 2 * self.ples.len() + 8 + std::mem::size_of_val(one) + xw * 2 + yw * 4 + aw * 2 + topk * 4;
         let fixed = wmax * 2 + (64 << 20);
         let mut t: usize = env_or("AMAF_PREFILL_T", 2048usize).max(1);
         while t > 16 && t * per_tok + fixed > free / 2 {

@@ -245,7 +245,7 @@ pub fn dummy_sym(lengths: &[u8; 256]) -> u8 {
 
 /// First chunk index (a multiple of 32) of a slice starting at group `g0`.
 pub fn slice_window0(k: usize, g0: usize) -> usize {
-    g0 * (k / 8) & !31
+    (g0 * (k / 8)) & !31
 }
 
 /// Decode work of a GEMV on `warps` warps, in 32-chunk windows: max(total / warps,
@@ -262,7 +262,7 @@ pub fn gemv_windows(n: usize, k: usize, rows: usize, slices: usize, warps: usize
 /// Slice count for about `want` slices on `warps` warps: with K % 256 != 0, the count
 /// in `[3/4 want, want]` with the least [`gemv_windows`] (the larger on ties).
 pub fn best_slices(n: usize, k: usize, rows: usize, want: usize, warps: usize) -> usize {
-    if k % 256 == 0 {
+    if k.is_multiple_of(256) {
         return want;
     }
     (want * 3 / 4..=want).filter(|&s| s > 0).rev().min_by_key(|&s| gemv_windows(n, k, rows, s, warps)).unwrap_or(want)
@@ -299,7 +299,7 @@ pub fn encode(w: &[u16], n: usize, k: usize, rows: usize, slices: usize, lb: u32
 /// [`encode`] into the split layout (module docs): K % 256 == 0, `slices` <= the number
 /// of 256-wide column blocks.
 pub fn encode_split(w: &[u16], n: usize, k: usize, rows: usize, slices: usize, lb: u32) -> Result<HgemvLayout> {
-    ensure!(k % 256 == 0, "split layout needs K % 256 == 0");
+    ensure!(k.is_multiple_of(256), "split layout needs K % 256 == 0");
     ensure!(slices <= n / rows * (k / 256), "more slices than column blocks");
     ensure!(w.len() == n * k, "size mismatch");
     let hist = hi_histogram(bytemuck::cast_slice(w));
@@ -423,7 +423,7 @@ pub fn decode_row(h: &HgemvLayout, goff: &[u16], every: usize, t: usize) -> Vec<
             let v = ((word(wi) as u64) << 32 | word(wi + 1) as u64) << sh >> 32;
             let e = h.lut[(v >> (32 - h.lb)) as usize];
             pos += (e & 0xff) as usize;
-            (e >> 8) as u16
+            e >> 8
         };
         let from = if a == g0 { slice_window0(k, g0) } else { a * k / 8 };
         for _ in 0..8 * (lane_chunks(g * k / 8, lane) - lane_chunks(from, lane)) {
@@ -487,8 +487,8 @@ fn encode_streams(
 ) -> Result<SymStreams> {
     ensure!(!split || every == 0, "split layout: no group offsets");
     ensure!(lb == 0 || lb == 8 || lb == 12, "code length limit must be 0 (auto), 8, or 12");
-    ensure!(k % 8 == 0 && k >= 256, "K must be a multiple of 8 and at least 256");
-    ensure!(rows > 0 && n % rows == 0, "N must be a multiple of the row group");
+    ensure!(k.is_multiple_of(8) && k >= 256, "K must be a multiple of 8 and at least 256");
+    ensure!(rows > 0 && n.is_multiple_of(rows), "N must be a multiple of the row group");
     ensure!(slices > 0, "need at least one slice");
     let lb = if lb == 0 { choose_lb(hist) } else { lb };
 
@@ -811,7 +811,7 @@ pub fn encode_f32(w: &[f32], n: usize, k: usize, rows: usize, slices: usize, lb:
     let e = encode_sym_streams(&hist, n, k, rows, slices, lb, 0, |e| (w[e].to_bits() >> 24) as u8)?;
     let mut lo = vec![0u8; w.len() * 3];
     lo.par_chunks_mut(3 << 16).zip(w.par_chunks(1 << 16)).for_each(|(d, s)| {
-        for (d, &v) in d.chunks_exact_mut(3).zip(s) {
+        for (d, &v) in d.as_chunks_mut::<3>().0.iter_mut().zip(s) {
             d.copy_from_slice(&v.to_bits().to_le_bytes()[..3]);
         }
     });

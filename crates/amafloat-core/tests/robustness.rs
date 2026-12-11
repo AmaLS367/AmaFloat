@@ -318,7 +318,7 @@ proptest! {
         let cb = Codebook::from_lengths(&enc.lengths).unwrap();
         let mut part = vec![0u16; e - s];
         decode_bf16_range(&enc.view(), &cb, s as u64, &mut part).unwrap();
-        let want: Vec<u16> = data[2 * s..2 * e].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let want: Vec<u16> = data[2 * s..2 * e].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         prop_assert_eq!(part, want);
     }
 

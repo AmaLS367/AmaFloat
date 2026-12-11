@@ -81,7 +81,7 @@ impl Config {
         ensure!(c.hidden_act == "silu", "qwen4: hidden_act {} not supported", c.hidden_act);
         ensure!(c.indexer_kv_heads == 1, "qwen4: QSA needs one indexer key head");
         ensure!(c.ngram_size == 3, "qwen4: ngram_size {} not supported (3)", c.ngram_size);
-        ensure!(c.indexer_budget % c.indexer_compress_ratio == 0, "qwen4: indexer budget not a multiple of the ratio");
+        ensure!(c.indexer_budget.is_multiple_of(c.indexer_compress_ratio), "qwen4: indexer budget not a multiple of the ratio");
         for t in &c.layer_types {
             ensure!(matches!(t.as_str(), "linear_attention" | "full_attention" | "indexed_attention"), "qwen4: layer type {t}");
         }
@@ -150,7 +150,7 @@ impl W {
     fn new(t: RawTensor) -> Result<Self> {
         ensure!(t.dtype == "BF16", "expected BF16, got {}", t.dtype);
         let aligned = match &t.bytes {
-            Bytes::Mapped(f, i) => f.data(&f.tensors[*i]).as_ptr() as usize % 2 == 0,
+            Bytes::Mapped(f, i) => (f.data(&f.tensors[*i]).as_ptr() as usize).is_multiple_of(2),
             _ => false,
         };
         let owned = if aligned { None } else { Some(t.bf16()?) };
@@ -342,7 +342,7 @@ fn take_f32(w: &mut HashMap<String, RawTensor>, name: &str) -> Result<Vec<f32>> 
 fn take_i64(w: &mut HashMap<String, RawTensor>, name: &str) -> Result<Vec<i64>> {
     let t = w.remove(name).with_context(|| format!("missing tensor {name}"))?;
     ensure!(t.dtype == "I64", "{name}: expected I64");
-    Ok(t.data()?.chunks_exact(8).map(|b| i64::from_le_bytes(b.try_into().unwrap())).collect())
+    Ok(t.data()?.as_chunks::<8>().0.iter().map(|b| i64::from_le_bytes(*b)).collect())
 }
 
 fn hc(w: &mut HashMap<String, RawTensor>, p: &str, combine: bool) -> Result<Hc> {

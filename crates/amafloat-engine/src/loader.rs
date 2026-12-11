@@ -135,7 +135,7 @@ impl RawTensor {
     /// Values as BF16 bits.
     pub fn bf16(&self) -> Result<Vec<u16>> {
         match self.dtype.as_str() {
-            "BF16" => Ok(self.data()?.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()),
+            "BF16" => Ok(self.data()?.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect()),
             d => bail!("expected BF16, got {d}"),
         }
     }
@@ -144,7 +144,7 @@ impl RawTensor {
     pub fn f32(&self) -> Result<Vec<f32>> {
         match self.dtype.as_str() {
             "BF16" => Ok(self.bf16()?.into_iter().map(|b| f32::from_bits((b as u32) << 16)).collect()),
-            "F32" => Ok(self.data()?.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()),
+            "F32" => Ok(self.data()?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()),
             d => bail!("expected BF16 or F32, got {d}"),
         }
     }

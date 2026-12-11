@@ -83,7 +83,7 @@ struct Plane<'a> {
 impl<'a> Plane<'a> {
     fn new(stream: &'a [u32], slice_off: &[u32], lut: &'a [u16], lb: u32, n: usize, k: usize, rows: usize, slices: usize, s: usize) -> Self {
         assert_eq!(lut.len(), 1 << lb, "LUT size does not match the code length limit");
-        assert!(k % 256 == 0, "the CPU decoder needs K % 256 == 0 (got {k})");
+        assert!(k.is_multiple_of(256), "the CPU decoder needs K % 256 == 0 (got {k})");
         let (g0, g1) = hgemv::slice_groups(n, rows, slices, s);
         Plane { st: &stream[slice_off[s] as usize..], lut, nc: 32 * rows, rows, ng: g1 - g0, nu: k / 256 }
     }
@@ -324,7 +324,7 @@ fn walk_row<const LB: u32>(
     mut f: impl FnMut(usize, usize, &[u16; 8]),
 ) {
     assert_eq!(lut.len(), 1 << LB, "LUT size does not match the code length limit");
-    assert!(k % 256 == 0, "the CPU decoder needs K % 256 == 0 (got {k})");
+    assert!(k.is_multiple_of(256), "the CPU decoder needs K % 256 == 0 (got {k})");
     let nc = 32 * rows;
     let (g, r) = (t / rows, t % rows);
     let (s, g0) = slice_of_group(n, rows, slices, g);

@@ -154,7 +154,7 @@ fn hg_bench(ctx: &std::sync::Arc<CudaContext>, model: &str) -> Result<()> {
             let t = st.tensors.iter().find(|t| t.name == *name).ok_or_else(|| anyhow::anyhow!("no tensor {name}"))?;
             n += t.shape[0] as usize;
             k = t.shape[1] as usize;
-            v.extend(st.data(t).chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])));
+            v.extend(st.data(t).as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)));
         }
         Ok((v, n, k))
     };
@@ -284,7 +284,7 @@ fn hg8_bench(ctx: &std::sync::Arc<CudaContext>, model: Option<&str>) -> Result<(
             }
             let sc_name = format!("{}_scale", t.name);
             let scales = if let Some(sc_t) = st.tensors.iter().find(|x| x.name == sc_name && x.dtype == "F32") {
-                st.data(sc_t).chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
+                st.data(sc_t).as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
             } else {
                 vec![1.0f32; n]
             };

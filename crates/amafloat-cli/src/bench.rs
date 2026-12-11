@@ -35,13 +35,13 @@ fn pick(name: &str, dtype: &str, shape: &[u64], has_lm_head: bool) -> Option<boo
     if n.contains("embed") && (has_lm_head || n.contains("per_layer") || !n.ends_with("embed_tokens.weight")) {
         return None;
     }
-    Some(shape[0] % ROWS as u64 == 0 && shape[1] % 256 == 0)
+    Some(shape[0].is_multiple_of(ROWS as u64) && shape[1].is_multiple_of(256))
 }
 
 #[inline(always)]
 fn dot<const FMA: bool>(w: &[u16], x: &[f32]) -> f32 {
     let mut acc = [0f32; 16];
-    for (wc, xc) in w.chunks_exact(16).zip(x.chunks_exact(16)) {
+    for (wc, xc) in w.as_chunks::<16>().0.iter().zip(x.as_chunks::<16>().0) {
         for j in 0..16 {
             let a = f32::from_bits((wc[j] as u32) << 16);
             acc[j] = if FMA { a.mul_add(xc[j], acc[j]) } else { acc[j] + a * xc[j] };
@@ -107,7 +107,7 @@ pub fn run(model: &Path, iters: usize, threads: Option<usize>) -> Result<()> {
                 Some(true) => {}
             }
             let (n, k) = (st.shape[0] as usize, st.shape[1] as usize);
-            let w: Vec<u16> = f.data(st).chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+            let w: Vec<u16> = f.data(st).as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
             let h = hgemv::encode(&w, n, k, ROWS, cpu::default_slices(n, ROWS, threads), LB)?;
             mats.push(Mat { name: st.name.clone(), n, k, w, h });
         }

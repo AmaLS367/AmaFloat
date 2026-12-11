@@ -215,7 +215,7 @@ pub fn plane_histograms_packed(data: &[u8], n: u64, bit_width: u8) -> Result<Vec
         return Ok(planes.into_iter().map(|s| (s, [0u64; 256])).collect());
     }
 
-    let hists: Vec<[u64; 256]> = if bit_width % 8 == 0 {
+    let hists: Vec<[u64; 256]> = if bit_width.is_multiple_of(8) {
         let stride = (bit_width / 8) as usize;
         let chunk_elems = (1 << 18) / stride.max(1);
         let chunk_bytes = chunk_elems.max(1) * stride;
@@ -420,7 +420,7 @@ pub fn encode_packed(data: &[u8], n: u64, bit_width: u8, block_size: u32) -> Res
     ensure!(block_size > 0, "block_size must be > 0");
     let plane_hists = plane_histograms_packed(data, n, bit_width)?;
     let mut planes = Vec::with_capacity(plane_hists.len());
-    if bit_width % 8 == 0 {
+    if bit_width.is_multiple_of(8) {
         let stride = (bit_width / 8) as usize;
         for (spec, hist) in &plane_hists {
             planes.push(encode_plane_byte_aligned(data, n, stride, *spec, hist, block_size)?);
@@ -435,7 +435,7 @@ pub fn encode_packed(data: &[u8], n: u64, bit_width: u8, block_size: u32) -> Res
 
 /// Convenience encoder for byte-aligned widths (`8, 16, 24, 32, 40, 48, 56, 64`).
 pub fn encode_bytes(data: &[u8], bit_width: u8, block_size: u32) -> Result<EncodedVarBit> {
-    ensure!((8..=64).contains(&bit_width) && bit_width % 8 == 0, "encode_bytes requires a multiple-of-8 bit_width in 8..=64, got {bit_width}");
+    ensure!((8..=64).contains(&bit_width) && bit_width.is_multiple_of(8), "encode_bytes requires a multiple-of-8 bit_width in 8..=64, got {bit_width}");
     let stride = (bit_width / 8) as usize;
     ensure!(data.len().is_multiple_of(stride), "byte length {} is not a multiple of {} bytes ({bit_width} bits)", data.len(), stride);
     let n = (data.len() / stride) as u64;
@@ -549,7 +549,7 @@ pub fn decode_packed(v: &VarBitView<'_>, out: &mut [u8]) -> Result<()> {
     let n_usize = v.n as usize;
 
     // Fast path: byte-aligned element width (8, 16, 24, 32, 40, 48, 56, 64) with byte-aligned planes.
-    let all_byte_planes = v.bit_width % 8 == 0 && v.planes.iter().all(|p| p.spec().bit_width == 8 && p.spec().bit_offset % 8 == 0);
+    let all_byte_planes = v.bit_width.is_multiple_of(8) && v.planes.iter().all(|p| p.spec().bit_width == 8 && p.spec().bit_offset % 8 == 0);
     if all_byte_planes {
         let stride = (v.bit_width / 8) as usize;
         return out.par_chunks_mut(bs * stride).enumerate().try_for_each(|(b, chunk)| {
@@ -570,7 +570,7 @@ pub fn decode_packed(v: &VarBitView<'_>, out: &mut [u8]) -> Result<()> {
     // General path for arbitrary bit widths (1..=64).
     out.fill(0);
     let block_bits = bs * v.bit_width as usize;
-    if block_bits % 8 == 0 {
+    if block_bits.is_multiple_of(8) {
         let block_bytes = block_bits / 8;
         out.par_chunks_mut(block_bytes).enumerate().try_for_each(|(b, chunk)| {
             let elem_start = b * bs;
