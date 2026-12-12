@@ -107,7 +107,7 @@ fn main() -> Result<()> {
                     assert_eq!(hgemv2::unpack_anchor(&data, go.len() / 32, i), v);
                 }
                 println!("packed anchors {} bytes", data.len() * 2);
-                let spans: Vec<_> = go.chunks_exact(32).map(|row| row.iter().max().unwrap() - row.iter().min().unwrap()).collect();
+                let spans: Vec<_> = go.as_chunks::<32>().0.iter().map(|row| row.iter().max().unwrap() - row.iter().min().unwrap()).collect();
                 println!("anchor rows {} max span {} wider than u8 {}", spans.len(), spans.iter().max().unwrap(), spans.iter().filter(|&&s| s > 255).count());
             }
             let (bits, separate, opt) = audit(&v2, &w);

@@ -642,6 +642,7 @@ fn hg2_bench(ctx: &std::sync::Arc<CudaContext>, files: &[String]) -> Result<()> 
     let sms = ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
     let nw: usize = std::env::var("HG2_NW").ok().map(|v| v.parse()).transpose()?.unwrap_or(sms * 16);
     let gps: usize = std::env::var("HG2_GPS").ok().map(|v| v.parse()).transpose()?.unwrap_or(16);
+    anyhow::ensure!(gps > 0 && nw > 0, "need positive HG2_GPS and HG2_NW");
     let mods: Vec<_> = variants
         .iter()
         .map(|v| -> Result<_> {
@@ -653,15 +654,27 @@ fn hg2_bench(ctx: &std::sync::Arc<CudaContext>, files: &[String]) -> Result<()> 
     let mut tot_plain = 0.0;
     for path in files {
         let (w, n, k) = read_npy_u16(path)?;
-        if k % 256 != 0 || n % 4 != 0 {
+        if k == 0 || n == 0 || k % 256 != 0 || n % 4 != 0 {
             continue;
         }
         let label = std::path::Path::new(path).file_stem().unwrap().to_string_lossy().replace("model.language_model.", "").replace("model.", "");
         let g = n / 4;
         let slices = (nw * ((g as f64 / (nw * gps) as f64).round() as usize).max(1)).min(g);
         let smem = (k * 4) as u32;
-        let (fh0, _, fp0) = &mods[0];
-        let occ = fh0.occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?.min(fp0.occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?);
+        // Match occupancy across variants, including the larger experimental LUTs.
+        let limit = ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as u32;
+        let mut occ = u32::MAX;
+        for (fh, f2, fp) in &mods {
+            for f in [fh, f2, fp] {
+                use cudarc::driver::sys::CUfunction_attribute as Attr;
+                let fixed = f.get_attribute(Attr::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)? as u32;
+                anyhow::ensure!(fixed + smem <= limit, "K={k}: {fixed} static + {smem} dynamic exceeds {limit} B");
+                f.set_attribute(Attr::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem as i32)?;
+                occ = occ.min(f.occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?);
+            }
+        }
+        anyhow::ensure!(occ > 0, "no resident block at K={k}");
+        let (_, _, fp0) = &mods[0];
         let grid = sms as u32 * occ;
         let lc = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
         let plain = (n * k * 2) as f64;
@@ -687,15 +700,16 @@ fn hg2_bench(ctx: &std::sync::Arc<CudaContext>, files: &[String]) -> Result<()> 
             }
             let gr = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags_enum(0))?.unwrap();
             gr.launch()?;
-            let mut best = f64::MAX;
-            for _ in 0..3 {
+            let mut samples = [0.0; 3];
+            for sample in &mut samples {
                 let e0 = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
                 gr.launch()?;
                 let e1 = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
                 s.synchronize()?;
-                best = best.min(e0.elapsed_ms(&e1)? as f64 * 1e3 / iters as f64);
+                *sample = e0.elapsed_ms(&e1)? as f64 * 1e3 / iters as f64;
             }
-            Ok(best)
+            samples.sort_by(f64::total_cmp);
+            Ok(samples[1])
         };
         print!("{label:<48} {n:>6}x{k:<5} sl {slices:>5} v1 {:5.2}%", 100.0 * h1.bytes() as f64 / plain);
         for (vi, v) in variants.iter().enumerate() {
@@ -708,7 +722,7 @@ fn hg2_bench(ctx: &std::sync::Arc<CudaContext>, files: &[String]) -> Result<()> 
             if std::env::var_os("HG2_CHECK").is_some() {
                 let d = hgemv2::decode(&h2);
                 let bad = d.iter().zip(&w).filter(|(a, b)| a != b).count();
-                print!(" [cpu {v} bad {bad}]");
+                anyhow::ensure!(bad == 0, "{label} {v}: {bad} CPU mismatches");
             }
             let fbn = h2.rot.iter().step_by(2).filter(|&&r| r >> 5 != 0).count();
             let (fh, f2, _) = &mods[vi];
@@ -721,43 +735,74 @@ fn hg2_bench(ctx: &std::sync::Arc<CudaContext>, files: &[String]) -> Result<()> 
             let lut2 = s.clone_htod(&h2.lut)?;
             let run1 = |i: usize| -> Result<()> {
                 unsafe {
-                    s.launch_builder(fh).arg(&s1[i % copies]).arg(&o1).arg(&l1[i % copies]).arg(&lut1).arg(&x).arg(&mut *y.borrow_mut()).arg(&ni).arg(&ki).arg(&si).launch(lc)?;
+                    s.launch_builder(fh)
+                        .arg(&s1[i % copies])
+                        .arg(&o1)
+                        .arg(&l1[i % copies])
+                        .arg(&lut1)
+                        .arg(&x)
+                        .arg(&mut *y.borrow_mut())
+                        .arg(&ni)
+                        .arg(&ki)
+                        .arg(&si)
+                        .launch(lc)?;
                 }
                 Ok(())
             };
             let run2 = |i: usize| -> Result<()> {
                 unsafe {
-                    s.launch_builder(f2).arg(&s2[i % copies]).arg(&o2).arg(&r2).arg(&l2[i % copies]).arg(&lut2).arg(&x).arg(&mut *y.borrow_mut()).arg(&ni).arg(&ki).arg(&si).launch(lc)?;
+                    s.launch_builder(f2)
+                        .arg(&s2[i % copies])
+                        .arg(&o2)
+                        .arg(&r2)
+                        .arg(&l2[i % copies])
+                        .arg(&lut2)
+                        .arg(&x)
+                        .arg(&mut *y.borrow_mut())
+                        .arg(&ni)
+                        .arg(&ki)
+                        .arg(&si)
+                        .launch(lc)?;
                 }
                 Ok(())
             };
+            // A missing store must not inherit the expected output from the previous kernel.
+            let poison: Vec<u16> = yref.iter().map(|v| !v).collect();
+            s.memcpy_htod(&poison, &mut *y.borrow_mut())?;
             run2(0)?;
             let bad2 = s.clone_dtoh(&*y.borrow())?.iter().zip(&yref).filter(|(a, b)| a != b).count();
+            s.memcpy_htod(&poison, &mut *y.borrow_mut())?;
             run1(0)?;
             let bad1 = s.clone_dtoh(&*y.borrow())?.iter().zip(&yref).filter(|(a, b)| a != b).count();
+            anyhow::ensure!(bad1 + bad2 == 0, "{label} {v}: mismatches v1 {bad1}, v2 {bad2}");
             let (mut t1, mut t2) = (0.0, 0.0);
-            for _ in 0..3 {
+            for _ in 0..2 {
                 t1 += time(&run1)?;
                 t2 += time(&run2)?;
+                t2 += time(&run2)?;
+                t1 += time(&run1)?;
             }
             let t = &mut tot[vi];
             t.0 += h1.bytes() as f64;
             t.1 += h2.bytes() as f64;
-            t.2 += t1 / 3.0;
-            t.3 += t2 / 3.0;
-            print!(
-                " | {v}: {:5.2}% x{:.3}{}{}",
-                100.0 * h2.bytes() as f64 / plain,
-                t1 / t2,
-                if fbn > 0 { format!(" fb{fbn}") } else { String::new() },
-                if bad1 + bad2 > 0 { format!(" MISMATCH v1 {bad1} v2 {bad2}") } else { String::new() }
-            );
+            t.2 += t1 / 4.0;
+            t.3 += t2 / 4.0;
+            print!(" | {v}: {:5.2}% x{:.3}{}", 100.0 * h2.bytes() as f64 / plain, t1 / t2, if fbn > 0 { format!(" fb{fbn}") } else { String::new() },);
         }
         println!();
     }
+    anyhow::ensure!(tot_plain > 0.0, "no aligned hg2 matrices");
     for (vi, v) in variants.iter().enumerate() {
         let t = tot[vi];
-        println!("TOTAL {v}: v1 {:6.3}% -> v2 {:6.3}% ({:+.3} pt), time sum v1 {:9.1} us v2 {:9.1} us, speed x{:.3}", 100.0 * t.0 / tot_plain, 100.0 * t.1 / tot_plain, 100.0 * (t.1 - t.0) / tot_plain, t.2, t.3, t.2 / t.3);
+        println!(
+            "TOTAL {v}: v1 {:6.3}% -> v2 {:6.3}% ({:+.3} pt), time sum v1 {:9.1} us v2 {:9.1} us, speed x{:.3}",
+            100.0 * t.0 / tot_plain,
+            100.0 * t.1 / tot_plain,
+            100.0 * (t.1 - t.0) / tot_plain,
+            t.2,
+            t.3,
+            t.2 / t.3
+        );
     }
     Ok(())
 }

@@ -427,10 +427,19 @@ extern "C" __global__ void __launch_bounds__(NT, MINB) hgemv2(const unsigned* __
                     const int ee = e + h;
 #pragma unroll
                     for (int r = 0; r < R; r++) {
+#ifdef H2_ROTATE
+                        // The encoder bounds each quartet to 32 bits (fallback table).
+                        // Wrapped suffix bits cannot change a prefix-code lookup.
+                        const unsigned window = __funnelshift_l(hi[r], hi[r], used[r] + H2LB + H2SH);
+                        const unsigned o = (window & (((1u << H2LB) - 1) << H2SH)) | lbase;
+#else
                         const unsigned o = ((hi[r] >> (32 - H2LB - H2SH)) & (((1u << H2LB) - 1) << H2SH)) | lbase;
+#endif
                         const unsigned en = *reinterpret_cast<const h2ent*>(reinterpret_cast<const char*>(lut) + o);
+#ifndef H2_ROTATE
                         hi[r] = __funnelshift_l(lo_[r], hi[r], en);
                         lo_[r] = __funnelshift_l(0u, lo_[r], en);
+#endif
                         used[r] += en;
                         const unsigned lw = ee < 4 ? cl[r].x : cl[r].y;
 #ifdef H2E8
@@ -443,7 +452,14 @@ extern "C" __global__ void __launch_bounds__(NT, MINB) hgemv2(const unsigned* __
                     }
                 }
 #pragma unroll
-                for (int r = 0; r < R; r++) cnt[r] -= used[r] & 0xff;
+                for (int r = 0; r < R; r++) {
+                    const unsigned len = used[r] & 0xff;
+#ifdef H2_ROTATE
+                    hi[r] = __funnelshift_lc(lo_[r], hi[r], len);
+                    lo_[r] = __funnelshift_lc(0u, lo_[r], len);
+#endif
+                    cnt[r] -= len;
+                }
             }
             if (++u == nu) {
                 u = 0;

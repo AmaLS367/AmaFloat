@@ -130,7 +130,7 @@ pub fn pack_anchors(offsets: &[u16]) -> Option<Vec<u16>> {
     }
     let rows = offsets.len() / 32;
     let mut out = vec![0; rows * 17];
-    for (r, warp) in offsets.chunks_exact(32).enumerate() {
+    for (r, warp) in offsets.as_chunks::<32>().0.iter().enumerate() {
         let base = *warp.iter().min()?;
         if base >= 0x8000 || warp.iter().any(|&v| v - base > 255) {
             let index = (out.len() - rows * 17) / 32;
@@ -141,7 +141,7 @@ pub fn pack_anchors(offsets: &[u16]) -> Option<Vec<u16>> {
             out.extend_from_slice(warp);
         } else {
             out[rows * 16 + r] = base;
-            for (dst, pair) in out[16 * r..16 * r + 16].iter_mut().zip(warp.chunks_exact(2)) {
+            for (dst, pair) in out[16 * r..16 * r + 16].iter_mut().zip(warp.as_chunks::<2>().0.iter()) {
                 *dst = (pair[0] - base) | ((pair[1] - base) << 8);
             }
         }
@@ -304,8 +304,8 @@ fn encode_impl(w: &[u16], n: usize, k: usize, slices: usize, alpha: Alpha, lb: u
         .map(|s| {
             let (g0, g1) = slice_groups(n, slices, s);
             // Four-code boundaries coincide with contiguous groups of four weights.
-            let fb =
-                lb > 8 && w[g0 * ROWS * k..g1 * ROWS * k].chunks_exact(4).any(|c| c.iter().map(|&v| l_main[alpha.sym(v) as usize] as u32).sum::<u32>() > 32);
+            let fb = lb > 8
+                && w[g0 * ROWS * k..g1 * ROWS * k].as_chunks::<4>().0.iter().any(|c| c.iter().map(|&v| l_main[alpha.sym(v) as usize] as u32).sum::<u32>() > 32);
             let tab = if lb > 8 { fb as usize } else { book[s] as usize };
             let cb = &cbs[tab];
             let dummy = crate::hgemv::dummy_sym(&cb.lengths) as usize;
@@ -421,8 +421,17 @@ pub fn decode(h: &Hg2Layout) -> Vec<u16> {
                             next += 1;
                             cnt += 32;
                         }
+                        #[cfg(test)]
+                        let (hi, before) = ((buf >> 32) as u32, cnt);
                         for &e in grp {
                             let ent = lut[(buf >> (64 - h.lb)) as usize];
+                            #[cfg(test)]
+                            {
+                                // Same word rotation as H2_ROTATE, including a wrapped suffix.
+                                let sh = if h.alpha == Alpha::Hi { 1 } else { 2 };
+                                let index = hi.rotate_left(before - cnt + h.lb + sh) >> sh & ((1 << h.lb) - 1);
+                                assert_eq!(ent, lut[index as usize]);
+                            }
                             let len = ent & 0x1f;
                             let sym = match h.alpha {
                                 Alpha::Hi => (ent >> 8) as u8,
@@ -479,6 +488,61 @@ mod tests {
             assert_eq!(unpack_anchor(&data, 8, i), v);
         }
         assert!(pack_anchors(&[u16::MAX; 32]).is_none());
+    }
+
+    #[test]
+    fn packed_windows() {
+        // Traverse the CUDA window boundaries independently of slice_chunks.
+        for (n, k, slices, split) in [(44, 264, 7, false), (52, 504, 9, false), (32, 2048, 31, true), (8, 16384, 2, false)] {
+            let w = weights(n * k, 43);
+            let h = if split { encode_split(&w, n, k, slices).unwrap() } else { encode(&w, n, k, slices, Alpha::Hi, 8, 1).unwrap() };
+            let lut = h.lut_u16_rev();
+            let meta = h.meta();
+            let kc = k / 8;
+            let mut visited = vec![false; w.len()];
+            for s in 0..slices {
+                let start = meta[2 * s] as usize;
+                let m = meta[2 * s + 1] as usize;
+                let height = m & 65535;
+                let boundary = |s: usize| if split { s * (n / 4 * (k / 256)) / slices * 32 } else { s * (n / 4) / slices * kc };
+                let (first, end) = (boundary(s), boundary(s + 1));
+                for r in 0..4 {
+                    let rev = r % 2 == 1;
+                    for lane in 0..32 {
+                        let col = 32 * (r / 2) + if rev { (lane + (m >> (16 + 8 * (r / 2)))) & 31 } else { lane };
+                        let word = |q: usize| {
+                            let idx = if rev { start + col + 64 * (height - 1) - 64 * q } else { start + col + 64 * q };
+                            h.stream[idx] as u64
+                        };
+                        let mut pos = 0;
+                        for window in (first & !31..end).step_by(32) {
+                            let j = window + lane;
+                            if j >= end {
+                                break;
+                            }
+                            for e in 0..8 {
+                                let q = pos / 32;
+                                let shift = pos % 32;
+                                let ent = if rev {
+                                    lut[256 + (((word(q) | (word(q + 1) << 32)) >> shift) & 255) as usize]
+                                } else {
+                                    lut[((((word(q) << 32) | word(q + 1)) << shift) >> 56) as usize]
+                                };
+                                pos += (ent & 255) as usize;
+                                if j >= first {
+                                    let i = ((j / kc) * 4 + r) * k + j % kc * 8 + e;
+                                    assert!(!visited[i]);
+                                    visited[i] = true;
+                                    assert_eq!((ent & 0xff00) | h.lo[i] as u16, w[i]);
+                                }
+                            }
+                        }
+                        assert!(pos <= height * 32);
+                    }
+                }
+            }
+            assert!(visited.iter().all(|&x| x));
+        }
     }
 
     #[test]
