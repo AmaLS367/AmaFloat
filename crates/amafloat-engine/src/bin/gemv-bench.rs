@@ -24,6 +24,9 @@ fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("hg") {
         return hg_bench(&ctx, std::env::args().nth(2).as_deref().unwrap_or("models/qwen3.5-0.8B"));
     }
+    if std::env::args().nth(1).as_deref() == Some("hgc") {
+        return hgc_bench(&ctx, &std::env::args().skip(2).collect::<Vec<_>>());
+    }
     if std::env::args().nth(1).as_deref() == Some("hg8") {
         return hg8_bench(&ctx, std::env::args().nth(2).as_deref());
     }
@@ -245,6 +248,207 @@ fn hg_bench(ctx: &std::sync::Arc<CudaContext>, model: &str) -> Result<()> {
             (n * k) as f64 / th / 1e3,
             tp / th
         );
+    }
+    Ok(())
+}
+
+/// Read a 2-D little-endian uint16 `.npy` (C order).
+fn read_npy_u16(path: &str) -> Result<(Vec<u16>, usize, usize)> {
+    let b = std::fs::read(path)?;
+    let hl = u16::from_le_bytes([b[8], b[9]]) as usize;
+    let h = std::str::from_utf8(&b[10..10 + hl])?;
+    anyhow::ensure!(h.contains("<u2") && h.contains("'fortran_order': False"), "{path}: need <u2 C-order");
+    let sh = &h[h.find("'shape': (").unwrap() + 10..];
+    let dims: Vec<usize> = sh[..sh.find(')').unwrap()].split(',').filter(|x| !x.trim().is_empty()).map(|x| x.trim().parse().unwrap()).collect();
+    let v = b[10 + hl..].as_chunks::<2>().0.iter().map(|x| u16::from_le_bytes(*x)).collect();
+    Ok((v, dims[0], dims[1]))
+}
+
+/// Block-context Huffman (`hgemv_cb`) vs plain Huffman (`hgemv`) vs BF16 on `.npy` matrices.
+/// Env: HGC_PTX_DIR with `cb{CBS}_{NCB}.ptx` (hgemv.cu built with -DCBS -DNCB),
+/// HGC_CFG = `block:books,...` (default 256:4,256:8,256:16,64:8,1024:8).
+fn hgc_bench(ctx: &std::sync::Arc<CudaContext>, files: &[String]) -> Result<()> {
+    use amafloat_core::{hgemv, hgemv_cb};
+    let rows = 4usize;
+    let lb = 8u32;
+    let dir = std::env::var("HGC_PTX_DIR")?;
+    // HGC_ALPHA=e8: code the full exponent (PTX built with -DE8).
+    let alpha = if std::env::var("HGC_ALPHA").as_deref() == Ok("e8") { hgemv_cb::Alpha::Exp8 } else { hgemv_cb::Alpha::Hi };
+    let cfg: Vec<(usize, usize)> = std::env::var("HGC_CFG")
+        .unwrap_or("256:4,256:8,256:16,64:8,1024:8".into())
+        .split(',')
+        .map(|c| {
+            let (a, b) = c.split_once(':').unwrap();
+            (a.parse().unwrap(), b.parse().unwrap())
+        })
+        .collect();
+    let s = ctx.new_stream()?;
+    let m0 = ctx.load_module(Ptx::from_src(HG_PTX))?;
+    let (fh, fp) = (m0.load_function("hgemv")?, m0.load_function("pgemv")?);
+    let sms = ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as u32;
+    for path in files {
+        // A failing tensor or config is reported, the rest still run.
+        let res = (|| -> Result<()> {
+            let (w, n, k) = read_npy_u16(path)?;
+            if k % 256 != 0 || n % rows != 0 || n < 64 {
+                return Ok(());
+            }
+            let label = std::path::Path::new(path).file_stem().unwrap().to_string_lossy().replace("model.language_model.", "").replace("model.", "");
+            let smem = (k * 4) as u32;
+            let occ = fh.occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?.min(fp.occupancy_max_active_blocks_per_multiprocessor(
+                256,
+                smem as usize,
+                None,
+            )?);
+            let grid = sms * occ;
+            let nw = grid as usize * 8;
+            let slices = (nw * ((n / rows) as f64 / (nw * 16) as f64).round().max(1.0) as usize).min(n / rows);
+            let h = hgemv::encode(&w, n, k, rows, slices, lb)?;
+            let plain = (n * k * 2) as f64;
+            let xh: Vec<u16> = (0..k).map(|i| ((((i * 7919) % 2001) as f32 / 1000.0 - 1.0).to_bits() >> 16) as u16).collect();
+            let x = s.clone_htod(&xh)?;
+            let (ni, ki, si) = (n as i32, k as i32, slices as i32);
+            let copies = ((64usize << 20) as f64 / h.bytes() as f64) as usize + 1;
+            let wd: Vec<_> = (0..copies).map(|_| s.clone_htod(&w)).collect::<Result<_, _>>()?;
+            let sd: Vec<_> = (0..copies).map(|_| s.clone_htod(&h.stream)).collect::<Result<_, _>>()?;
+            let ld: Vec<_> = (0..copies).map(|_| s.clone_htod(&h.lo)).collect::<Result<_, _>>()?;
+            let od = s.clone_htod(&h.slice_off)?;
+            let lutd = s.clone_htod(&h.lut)?;
+            let mut yp = s.alloc_zeros::<u16>(n)?;
+            let yh = std::cell::RefCell::new(s.alloc_zeros::<u16>(n)?);
+            let lc = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
+            unsafe { s.launch_builder(&fp).arg(&wd[0]).arg(&x).arg(&mut yp).arg(&ni).arg(&ki).arg(&si).launch(lc)? };
+            let yref = s.clone_dtoh(&yp)?;
+            let iters = 200;
+            // CUDA-graph timing of `iters` launches; best of 3.
+            let time = |run: &dyn Fn(usize) -> Result<()>| -> Result<f64> {
+                s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+                for i in 0..iters {
+                    run(i)?;
+                }
+                let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags_enum(0))?.unwrap();
+                g.launch()?;
+                let mut best = f64::MAX;
+                for _ in 0..3 {
+                    let e0 = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+                    g.launch()?;
+                    let e1 = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+                    s.synchronize()?;
+                    best = best.min(e0.elapsed_ms(&e1)? as f64 * 1e3 / iters as f64);
+                }
+                Ok(best)
+            };
+            let run_p = |i: usize| -> Result<()> {
+                unsafe {
+                    s.launch_builder(&fp).arg(&wd[i % copies]).arg(&x).arg(&mut *yh.borrow_mut()).arg(&ni).arg(&ki).arg(&si).launch(lc)?;
+                }
+                Ok(())
+            };
+            let hc: u64 = w.iter().map(|&v| h.lengths[(v >> 8) as usize] as u64).sum();
+            println!(
+                "{label:<45} {n:>6}x{k:<5} huff ratio {:5.2}% (codes {:5.3} b/w, payload {:5.2}%)",
+                100.0 * h.bytes() as f64 / plain,
+                hc as f64 / (n * k) as f64,
+                100.0 * (hc as f64 / (n * k) as f64 + 8.0) / 16.0
+            );
+            for &(block, books) in &cfg {
+                if block > k || k % block != 0 {
+                    continue;
+                }
+                // NCB tables + x must fit the default 48 KB of shared memory.
+                if (books.next_power_of_two().max(2) << lb) * if alpha == hgemv_cb::Alpha::Exp8 { 4 } else { 2 } + k * 4 > 48 << 10 {
+                    println!("   B={block:<5} books={books:<3} skipped: shared memory");
+                    continue;
+                }
+                let cbs = (block / 8).trailing_zeros();
+                let ncb = books.next_power_of_two().max(2);
+                let ptx = std::fs::read_to_string(format!("{dir}/cb{cbs}_{ncb}.ptx"))?;
+                let m = ctx.load_module(Ptx::from_src(ptx))?;
+                let fc = m.load_function("hgemv_cb")?;
+                // Baseline from the same PTX (same target and flags) for a fair A/B.
+                let fh = m.load_function("hgemv")?;
+                let run_h = |i: usize| -> Result<()> {
+                    unsafe {
+                        s.launch_builder(&fh)
+                            .arg(&sd[i % copies])
+                            .arg(&od)
+                            .arg(&ld[i % copies])
+                            .arg(&lutd)
+                            .arg(&x)
+                            .arg(&mut *yh.borrow_mut())
+                            .arg(&ni)
+                            .arg(&ki)
+                            .arg(&si)
+                            .launch(lc)?;
+                    }
+                    Ok(())
+                };
+                let t0 = std::time::Instant::now();
+                let (lens, ids) = hgemv_cb::cluster(&w, alpha, block, books, lb);
+                let c = hgemv_cb::encode(&w, alpha, n, k, rows, slices, lb, block, lens, ids)?;
+                let enc = t0.elapsed().as_secs_f64();
+                let csd: Vec<_> = (0..copies).map(|_| s.clone_htod(&c.stream)).collect::<Result<_, _>>()?;
+                let cod = s.clone_htod(&c.slice_off)?;
+                // The kernel loads NCB tables: pad with zeros.
+                let clut = if alpha == hgemv_cb::Alpha::Exp8 {
+                    let mut v = c.lut_e8();
+                    v.resize(ncb << lb, 0);
+                    s.clone_htod(bytemuck::cast_slice::<u32, u16>(&v))?
+                } else {
+                    let mut v = c.lut.clone();
+                    v.resize(ncb << lb, 0);
+                    s.clone_htod(&v)?
+                };
+                let cld: Vec<_> = (0..copies).map(|_| s.clone_htod(&c.lo)).collect::<Result<_, _>>()?;
+                let cid = s.clone_htod(&c.gids)?;
+                let nb = c.lengths.len() as i32;
+                let run_c = |i: usize| -> Result<()> {
+                    unsafe {
+                        s.launch_builder(&fc)
+                            .arg(&csd[i % copies])
+                            .arg(&cod)
+                            .arg(&cld[i % copies])
+                            .arg(&clut)
+                            .arg(&cid)
+                            .arg(&x)
+                            .arg(&mut *yh.borrow_mut())
+                            .arg(&ni)
+                            .arg(&ki)
+                            .arg(&si)
+                            .arg(&nb)
+                            .launch(lc)?;
+                    }
+                    Ok(())
+                };
+                run_c(0)?;
+                s.synchronize()?;
+                let bad = s.clone_dtoh(&*yh.borrow())?.iter().zip(&yref).filter(|(a, b)| a != b).count();
+                let (mut tp, mut th, mut tc) = (0.0, 0.0, 0.0);
+                // Rotate the order every round: a power-capped GPU slows down over a round.
+                for round in 0..3 {
+                    for f in 0..3 {
+                        match (f + round) % 3 {
+                            0 => tp += time(&run_p)?,
+                            1 => th += time(&run_h)?,
+                            _ => tc += time(&run_c)?,
+                        }
+                    }
+                }
+                let (tp, th, tc) = (tp / 3.0, th / 3.0, tc / 3.0);
+                println!(
+                    "   B={block:<5} books={books:<3} ratio {:5.2}% (codes {:5.3} b/w, ids {:.3} b/w, payload {:5.2}%)  bf16 {tp:7.2}  huff {th:7.2}  cb {tc:7.2} us  cb/huff x{:.3}  mism {bad}  enc {enc:.1}s",
+                    100.0 * c.bytes() as f64 / plain,
+                    c.code_bits(&w) as f64 / (n * k) as f64,
+                    c.id_bits() as f64 / block as f64,
+                    100.0 * (c.code_bits(&w) as f64 / (n * k) as f64 + c.id_bits() as f64 / block as f64 + 8.0) / 16.0,
+                    th / tc
+                );
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            println!("{path}: error {e}");
+        }
     }
     Ok(())
 }

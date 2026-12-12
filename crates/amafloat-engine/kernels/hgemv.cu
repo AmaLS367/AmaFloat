@@ -178,6 +178,158 @@ extern "C" __global__ void __launch_bounds__(NT, MINB) hgemv(const unsigned* __r
     }
 }
 
+// Experimental block-context variant (amafloat-core hgemv_cb.rs): NCB codebooks in
+// shared memory (book b at b << LB; interleaving books causes bank conflicts). Book ids per
+// (row group, block of 8 << CBS values): one word cid[g][K >> (3 + CBS)], byte r = 2 * id of
+// row r (R == 4), loaded IDD iterations ahead (the first LUT load of an iteration needs it);
+// a PRMT moves byte r to byte 1 = byte offset id << 9.
+#ifndef NCB
+#define NCB 16
+#endif
+// E8: the code is the full exponent, LUT entries u32 len | e << 23, raw byte = s << 7 | m7.
+#ifdef E8
+typedef unsigned cb_ent;
+#define CB_SH 2
+#else
+typedef unsigned short cb_ent;
+#define CB_SH 1
+#endif
+#ifndef IDD
+#define IDD 2       // id words queued ahead (4, 8: no better)
+#endif
+#ifndef CBS
+#define CBS 5       // log2(block / 8): 5 = 256-value blocks
+#endif
+extern "C" __global__ void __launch_bounds__(NT, MINB) hgemv_cb(const unsigned* __restrict__ stream, const unsigned* __restrict__ off,
+                                                          const unsigned char* __restrict__ lo, const cb_ent* __restrict__ lutg,
+                                                          const unsigned* __restrict__ cid, const bf16* __restrict__ x, bf16* __restrict__ y,
+                                                          int N, int K, int S, int nbooks) {
+    extern __shared__ float xs[];
+    __shared__ __align__(16) cb_ent lut[NCB << LB];
+    for (int i = threadIdx.x; i < (NCB << LB) * (int)sizeof(cb_ent) / 4; i += NT) ((unsigned*)lut)[i] = __ldg((const unsigned*)lutg + i);
+    stage_x(x, xs, K);
+    __syncthreads();
+    const int w0 = blockIdx.x * WPB + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    const int nbr = K >> (3 + CBS);  // blocks per row
+    for (int w = w0; w < S; w += gridDim.x * WPB) {
+        int g0, g1;
+        slice_of(N, S, w, g0, g1);
+        const int nu = K >> 8, total = (g1 - g0) * nu;
+        const unsigned* sb = stream + off[w] + lane;
+        unsigned hi[R], lo_[R], nw0[R], nw1[R];
+        int cnt[R], wi[R];
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            const unsigned* p = sb + r * 32;
+            hi[r] = __ldg(p);
+            lo_[r] = __ldg(p + 32 * R);
+            nw0[r] = __ldg(p + 64 * R);
+            nw1[r] = NEXT > 1 ? __ldg(p + 96 * R) : 0;
+            cnt[r] = 64;
+            wi[r] = NEXT + 2;
+        }
+        const unsigned char* pbase = lo + (size_t)g0 * R * K + lane * 8;
+        // Book ids: cursor over (row group, u) like the low bytes.
+        const unsigned* ibase = cid + (size_t)g0 * nbr;
+        int pu = 0;
+        uint2 lb[LOD][R];
+#pragma unroll
+        for (int j = 0; j < LOD; j++) {
+#pragma unroll
+            for (int r = 0; r < R; r++)
+                if (j < total) lb[j][r] = __ldg(reinterpret_cast<const uint2*>(pbase + ((unsigned)r * K + (unsigned)pu * 256u)));
+            if (++pu == nu) { pu = 0; pbase += (size_t)R * K; }
+        }
+        // Id queue: q[d] = word of iteration it + d; cursor (ibase, iu) at iteration it + IDD.
+        unsigned q[IDD];
+        int iu = 0;
+#pragma unroll
+        for (int d = 0; d < IDD; d++) {
+            q[d] = d < total ? __ldg(ibase + (((unsigned)lane + 32u * iu) >> CBS)) : 0u;
+            if (++iu == nu) { iu = 0; ibase += nbr; }
+        }
+        float acc[R];
+#pragma unroll
+        for (int r = 0; r < R; r++) acc[r] = 0.0f;
+        int u = 0, row0 = g0 * R;
+        for (int it0 = 0; it0 < total; it0 += LOD) {
+#pragma unroll
+            for (int j = 0; j < LOD; j++) {
+                const int it = it0 + j;
+                if (it >= total) break;
+                uint2 cl[R];
+                unsigned base[R];
+                const unsigned bw = q[0];
+#pragma unroll
+                for (int d = 0; d + 1 < IDD; d++) q[d] = q[d + 1];
+                q[IDD - 1] = it + IDD < total ? __ldg(ibase + (((unsigned)lane + 32u * iu) >> CBS)) : 0u;
+                if (++iu == nu) { iu = 0; ibase += nbr; }
+#pragma unroll
+                for (int r = 0; r < R; r++) {
+                    cl[r] = lb[j][r];
+                    base[r] = __byte_perm(bw, 0u, 0x4404 | (r << 4)) << (CB_SH - 1);
+                    if (it + LOD < total) lb[j][r] = __ldg(reinterpret_cast<const uint2*>(pbase + ((unsigned)r * K + (unsigned)pu * 256u)));
+                }
+                if (++pu == nu) { pu = 0; pbase += (size_t)R * K; }
+                const float* xp = xs + (lane + 32 * u) * 8;
+                const float4 xa = *reinterpret_cast<const float4*>(xp), xb = *reinterpret_cast<const float4*>(xp + 4);
+                const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+                for (int e = 0; e < 8; e += GS) {
+#pragma unroll
+                    for (int r = 0; r < R; r++) {
+                        if (cnt[r] < GS * LB) {
+                            hi[r] |= nw0[r] >> cnt[r];
+                            lo_[r] |= __funnelshift_r(0u, nw0[r], cnt[r]);
+                            cnt[r] += 32;
+                            const unsigned nx = __ldg(sb + ((unsigned)wi[r] * (32u * R) + r * 32u));
+                            if (NEXT > 1) {
+                                nw0[r] = nw1[r];
+                                nw1[r] = nx;
+                            } else {
+                                nw0[r] = nx;
+                            }
+                            wi[r]++;
+                        }
+                    }
+                    unsigned used[R];
+#pragma unroll
+                    for (int r = 0; r < R; r++) used[r] = 0;
+#pragma unroll
+                    for (int h = 0; h < GS; h++) {
+                        const int ee = e + h;
+#pragma unroll
+                        for (int r = 0; r < R; r++) {
+                            // Byte offset: one SHF + one LOP3 ((x & mask) | base), like the static-table index.
+                            const unsigned en = *reinterpret_cast<const cb_ent*>(reinterpret_cast<const char*>(lut) + (((hi[r] >> (32 - LB - CB_SH)) & (((1u << LB) - 1) << CB_SH)) | base[r]));
+                            hi[r] = __funnelshift_l(lo_[r], hi[r], en);
+                            lo_[r] = __funnelshift_l(0u, lo_[r], en);
+                            used[r] += en;
+                            const unsigned lw = ee < 4 ? cl[r].x : cl[r].y;
+#ifdef E8
+                            // PRMT: byte 2 = raw (s m7), byte 3 = raw's sign replicated; then one LOP3
+                            // mux takes sign + mantissa from it and the exponent (bits 30..23) from the entry.
+                            const unsigned rb = __byte_perm(lw, 0u, 0x0044 | ((ee & 3) << 8) | ((8 | (ee & 3)) << 12));
+                            const float wv = __uint_as_float((rb & 0x807f00ffu) | (en & ~0x807f00ffu));
+#else
+                            const float wv = __uint_as_float(__byte_perm(lw, en, 0x5066 | ((ee & 3) << 8)));
+#endif
+                            acc[r] = fmaf(wv, xv[ee], acc[r]);
+                        }
+                    }
+#pragma unroll
+                    for (int r = 0; r < R; r++) cnt[r] -= used[r] & 0xff;
+                }
+                if (++u == nu) {
+                    u = 0;
+                    store_rows(acc, y, row0);
+                    row0 += R;
+                }
+            }
+        }
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(NT, MINB) pgemv(const bf16* __restrict__ W, const bf16* __restrict__ x, bf16* __restrict__ y,
                                                        int N, int K, int S) {
     extern __shared__ float xs[];
