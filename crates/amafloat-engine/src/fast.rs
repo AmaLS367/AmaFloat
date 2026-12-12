@@ -149,6 +149,10 @@ struct HzMat {
     _lo: CudaSlice<u8>,
     _lut: CudaSlice<u16>,
     _goff: Option<CudaSlice<u16>>,
+    /// Layout v2 only (AMAF_HZ2): B-column rotations per region.
+    _rot: Option<CudaSlice<u8>>,
+    /// Slices (v2: `off` has 2 entries per slice).
+    slices: usize,
     desc: CudaSlice<u64>,
     bytes: usize,
     /// Rows (incl. padding), K and split layout: for the prefill dequant.
@@ -852,8 +856,15 @@ impl FastModel {
         let nw: usize = std::env::var("AMAF_HZ_WARPS").ok().map(|v| v.parse()).transpose()?.unwrap_or(sms as usize * 16);
         // Split-K needs K % 256 == 0 in every GEMV of the model (no padding, no native
         // K % 256 != 0 layout: their builds lack it).
-        let split: usize =
-            if [d.hp, d.ip, d.qp].iter().all(|k| k % 256 == 0) { std::env::var("AMAF_HZ_SPLIT").ok().map(|v| v.parse()).transpose()?.unwrap_or(1) } else { 0 };
+        // AMAF_HZ2=1: experimental stream layout v2 (hgemv2.rs, build mega_hz2): no split-K.
+        let hz2 = hz && std::env::var("AMAF_HZ2").is_ok_and(|v| v == "1");
+        let split: usize = if hz2 {
+            0
+        } else if [d.hp, d.ip, d.qp].iter().all(|k| k % 256 == 0) {
+            std::env::var("AMAF_HZ_SPLIT").ok().map(|v| v.parse()).transpose()?.unwrap_or(1)
+        } else {
+            0
+        };
         let u8_dtype = |dt: &str| -> Option<amafloat_core::hgemv::WeightDtype> {
             use amafloat_core::hgemv::WeightDtype;
             match dt {
@@ -932,6 +943,28 @@ impl FastModel {
             ensure!(kd >= 256, "--hz needs K >= 256 (got {kd})");
             let sp = split_slices(n, kd, nw, split);
             ensure!(!rows || sp == 0, "embedding of {n} rows: too few rows for this GPU's split-K (AMAF_HZ_SPLIT=0)");
+            if hz2 {
+                ensure!(kd.is_multiple_of(256), "AMAF_HZ2 needs K % 256 == 0 (got {kd})");
+                let slices = slices_for(n, kd);
+                let (l, go) = amafloat_core::hgemv2::encode_with_offsets(&v, n, kd, slices, amafloat_core::hgemv2::Alpha::Hi, 8, 1, if rows { HZ_EVERY } else { 0 })?;
+                let (st, off, lo, lut, rot) =
+                    (stream.clone_htod(&l.stream)?, stream.clone_htod(&l.meta())?, stream.clone_htod(&l.lo)?, stream.clone_htod(&l.lut_u16_rev())?, stream.clone_htod(&[0u8; 4])?);
+                let goff = if rows { Some(stream.clone_htod(&go)?) } else { None };
+                let desc = [
+                    st.device_ptr(&stream).0,
+                    off.device_ptr(&stream).0,
+                    lo.device_ptr(&stream).0,
+                    lut.device_ptr(&stream).0,
+                    slices as u64 | (n as u64) << 32,
+                    goff.as_ref().map_or(0, |g| g.device_ptr(&stream).0),
+                    rot.device_ptr(&stream).0,
+                ];
+                let bytes = l.bytes() + goff.as_ref().map_or(0, |g| g.len() * 2);
+                return Ok((
+                    Mat::Hz(HzMat { bytes, desc: stream.clone_htod(&desc)?, _stream: st, _off: off, _lo: lo, _lut: lut, _goff: goff, _rot: Some(rot), slices, n, k: kd, split: false }),
+                    n,
+                ));
+            }
             let (l, go) = if sp > 0 {
                 (amafloat_core::hgemv::encode_split(&v, n, kd, HZ_ROWS, sp, HZ_LB)?, Vec::new())
             } else {
@@ -949,7 +982,7 @@ impl FastModel {
                 goff.as_ref().map_or(0, |g| g.device_ptr(&stream).0),
             ];
             let bytes = l.bytes() + goff.as_ref().map_or(0, |g| g.len() * 2);
-            Ok((Mat::Hz(HzMat { bytes, desc: stream.clone_htod(&desc)?, _stream: st, _off: off, _lo: lo, _lut: lut, _goff: goff, n, k: kd, split: sp > 0 }), n))
+            Ok((Mat::Hz(HzMat { bytes, desc: stream.clone_htod(&desc)?, _stream: st, _off: off, _lo: lo, _lut: lut, _goff: goff, _rot: None, slices, n, k: kd, split: sp > 0 }), n))
         };
         let load_mat = |names: &[String], k_dim: usize, rows: bool, part_rows: Option<usize>| load_mat_k(names, k_dim, k_dim, rows, part_rows);
         // Qwen3.5 zero-centred norm weights (1 + w); Llama-like weights as they are,
@@ -2117,6 +2150,9 @@ impl FastModel {
             (true, false, true) => "mega_hz_sw",
             (true, true, true) => "mega_hz_anyk_sw",
         };
+        let hz2 = self.hz && std::env::var("AMAF_HZ2").is_ok_and(|v| v == "1");
+        ensure!(!hz2 || base == "mega_hz", "AMAF_HZ2: only the plain mega_hz build has layout v2 (this model needs {base})");
+        let base = if hz2 { "mega_hz2" } else { base };
         let name = if self.kvz_on { format!("{base}_kvz") } else { base.to_string() };
         let ptx = mega_ptx(&name).ok_or_else(|| anyhow::anyhow!("no megakernel build {name}"))?;
         let m = load_ptx(&ctx, ctx_ptx.unwrap_or(ptx))?;
@@ -2439,7 +2475,7 @@ impl FastModel {
                     mats.insert(w.device_ptr(&s).0, None);
                 }
                 Mat::Hz(h) => {
-                    let sl = h._off.len() - 1;
+                    let sl = h.slices;
                     mats.insert(h.desc.device_ptr(&s).0, Some((sl, h.n, h.k, h.split)));
                 }
                 _ => ok = false,

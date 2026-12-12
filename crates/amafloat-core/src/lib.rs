@@ -11,6 +11,7 @@ pub mod container;
 pub mod cpu;
 pub mod hgemv;
 pub mod hgemv_cb;
+pub mod hgemv2;
 pub mod huffman;
 pub mod safetensors;
 pub mod stats;

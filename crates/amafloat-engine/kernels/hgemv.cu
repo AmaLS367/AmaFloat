@@ -330,6 +330,130 @@ extern "C" __global__ void __launch_bounds__(NT, MINB) hgemv_cb(const unsigned* 
     }
 }
 
+// Experimental layout v2 (amafloat-core hgemv2.rs): rows 2p (A, forward) and 2p + 1 (B,
+// backward, words bit-reversed, column rotated by rot) share region p of the slice.
+// H2E8: the code is the full exponent (LUT entries len | e << 23, raw = s << 7 | m7).
+// H2LB: code length limit (8..10). H2NT tables (per-slice books, or main + fallback L8 when
+// H2LB > 8); rot bits 5..7 pick the slice's table.
+#ifndef H2LB
+#define H2LB 8
+#endif
+#ifndef H2NT
+#define H2NT (H2LB > 8 ? 2 : 1)
+#endif
+#ifdef H2E8
+typedef unsigned h2ent;
+#define H2SH 2
+#else
+typedef unsigned short h2ent;
+#define H2SH 1
+#endif
+extern "C" __global__ void __launch_bounds__(NT, MINB) hgemv2(const unsigned* __restrict__ stream, const unsigned* __restrict__ off,
+                                                        const unsigned char* __restrict__ rot, const unsigned char* __restrict__ lo,
+                                                        const unsigned* __restrict__ lutg, const bf16* __restrict__ x,
+                                                        bf16* __restrict__ y, int N, int K, int S) {
+    extern __shared__ float xs[];
+    __shared__ __align__(16) h2ent lut[H2NT << H2LB];
+    for (int i = threadIdx.x; i < (H2NT << H2LB); i += NT) lut[i] = (h2ent)__ldg(lutg + i);
+    stage_x(x, xs, K);
+    __syncthreads();
+    const int w0 = blockIdx.x * WPB + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    for (int w = w0; w < S; w += gridDim.x * WPB) {
+        int g0, g1;
+        slice_of(N, S, w, g0, g1);
+        const int nu = K >> 8, total = (g1 - g0) * nu;
+        const unsigned o0 = __ldg(off + w), o1 = __ldg(off + w + 1);
+        const unsigned rw = __ldg(reinterpret_cast<const unsigned short*>(rot) + w);  // rot[2w] | rot[2w+1] << 8
+        // Byte offset of the slice's table (rot bits 5..7).
+        const unsigned lbase = H2NT > 1 ? ((rw >> 5) & 7u) << (H2LB + H2SH) : 0u;
+        // Next word index of each stream; A steps +32, B steps -32.
+        unsigned idx[R], hi[R], lo_[R], nw0[R];
+        int cnt[R];
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            // One region of 64 columns: pair p = r / 2 in columns 32 p ..; A from the top, B from the bottom.
+            const unsigned rt = (rw >> (r < 2 ? 0 : 8)) & 31u;
+            unsigned i0;
+            if (r & 1) i0 = o1 - 64u + (r >> 1) * 32u + ((lane + rt) & 31u);
+            else i0 = o0 + (r >> 1) * 32u + lane;
+            const int st = (r & 1) ? -64 : 64;
+            unsigned a = __ldg(stream + i0), b = __ldg(stream + i0 + st), c = __ldg(stream + i0 + 2 * st);
+            if (r & 1) a = __brev(a), b = __brev(b);  // nw0 stays raw, reversed on use
+            hi[r] = a;
+            lo_[r] = b;
+            nw0[r] = c;
+            idx[r] = i0 + 3 * st;
+            cnt[r] = 64;
+        }
+        const unsigned char* pbase = lo + (size_t)g0 * R * K + lane * 8;
+        int pu = 0;
+        uint2 lb[R];
+#pragma unroll
+        for (int r = 0; r < R; r++) lb[r] = __ldg(reinterpret_cast<const uint2*>(pbase + (unsigned)r * K));
+        if (++pu == nu) { pu = 0; pbase += (size_t)R * K; }
+        float acc[R];
+#pragma unroll
+        for (int r = 0; r < R; r++) acc[r] = 0.0f;
+        int u = 0, row0 = g0 * R;
+        for (int it = 0; it < total; it++) {
+            uint2 cl[R];
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                cl[r] = lb[r];
+                if (it + 1 < total) lb[r] = __ldg(reinterpret_cast<const uint2*>(pbase + ((unsigned)r * K + (unsigned)pu * 256u)));
+            }
+            if (++pu == nu) { pu = 0; pbase += (size_t)R * K; }
+            const float* xp = xs + (lane + 32 * u) * 8;
+            const float4 xa = *reinterpret_cast<const float4*>(xp), xb = *reinterpret_cast<const float4*>(xp + 4);
+            const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+            for (int e = 0; e < 8; e += 4) {
+#pragma unroll
+                for (int r = 0; r < R; r++) {
+                    if (cnt[r] < 32) {
+                        const unsigned n0 = (r & 1) ? __brev(nw0[r]) : nw0[r];
+                        hi[r] |= n0 >> cnt[r];
+                        lo_[r] |= __funnelshift_r(0u, n0, cnt[r]);
+                        cnt[r] += 32;
+                        nw0[r] = __ldg(stream + idx[r]);
+                        idx[r] += (r & 1) ? -64 : 64;
+                    }
+                }
+                unsigned used[R];
+#pragma unroll
+                for (int r = 0; r < R; r++) used[r] = 0;
+#pragma unroll
+                for (int h = 0; h < 4; h++) {
+                    const int ee = e + h;
+#pragma unroll
+                    for (int r = 0; r < R; r++) {
+                        const unsigned o = ((hi[r] >> (32 - H2LB - H2SH)) & (((1u << H2LB) - 1) << H2SH)) | lbase;
+                        const unsigned en = *reinterpret_cast<const h2ent*>(reinterpret_cast<const char*>(lut) + o);
+                        hi[r] = __funnelshift_l(lo_[r], hi[r], en);
+                        lo_[r] = __funnelshift_l(0u, lo_[r], en);
+                        used[r] += en;
+                        const unsigned lw = ee < 4 ? cl[r].x : cl[r].y;
+#ifdef H2E8
+                        const unsigned rb = __byte_perm(lw, 0u, 0x0044 | ((ee & 3) << 8) | ((8 | (ee & 3)) << 12));
+                        const float wv = __uint_as_float((rb & 0x807f00ffu) | (en & ~0x807f00ffu));
+#else
+                        const float wv = __uint_as_float(__byte_perm(lw, en, 0x5066 | ((ee & 3) << 8)));
+#endif
+                        acc[r] = fmaf(wv, xv[ee], acc[r]);
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < R; r++) cnt[r] -= used[r] & 0xff;
+            }
+            if (++u == nu) {
+                u = 0;
+                store_rows(acc, y, row0);
+                row0 += R;
+            }
+        }
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(NT, MINB) pgemv(const bf16* __restrict__ W, const bf16* __restrict__ x, bf16* __restrict__ y,
                                                        int N, int K, int S) {
     extern __shared__ float xs[];

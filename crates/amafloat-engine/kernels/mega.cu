@@ -50,6 +50,12 @@ struct HMat {
     int S, N;
     // Embedding only: bit offsets of every HZ_EVERY-th group, [group / HZ_EVERY][stream].
     const unsigned short* goff;
+#ifdef HZ2
+    // Layout v2 (hgemv2.rs): off = per slice uint2 {start word, H | rot0 << 16 | rot1 << 24};
+    // slice s = 64 word columns of height H; pair p = columns 32 p ..: row 2p forward from the
+    // top, row 2p + 1 backward from the bottom (words bit-reversed, columns rotated by rot_p).
+    const unsigned char* unused_;
+#endif
 };
 #define HZ_EVERY 4
 
@@ -136,7 +142,11 @@ __device__ __forceinline__ void l2_warm(const Op& op) {
         const int G = op.N / 4, g0 = op.sp ? sp_v0(s, G * (op.K >> 8), S) / (op.K >> 8) : hz_g0(s, G, S);
         const unsigned char* lo = (const unsigned char*)__ldg((const unsigned long long*)&mp->lo);
         if (lane < 16) asm volatile("prefetch.global.L2 [%0];" ::"l"(lo + ((size_t)g0 * 4 + (lane >> 2)) * op.K + (lane & 3) * 128));
+#ifdef HZ2
+        const unsigned* st = (const unsigned*)__ldg((const unsigned long long*)&mp->stream) + __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->off) + 2 * s);
+#else
         const unsigned* st = (const unsigned*)__ldg((const unsigned long long*)&mp->stream) + __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->off) + s);
+#endif
         asm volatile("prefetch.global.L2 [%0];" ::"l"(st + lane * 32));
         return;
     }
@@ -187,6 +197,31 @@ __device__ __forceinline__ void hz_init(HzStream& s, const unsigned* col) {
     s.cnt = 64;
 }
 
+#ifdef HZ2
+// v2: wi = absolute word index of the next load; row r odd = backward (step -32, bit-reversed).
+template <int RR>
+__device__ __forceinline__ void hz2_init(HzStream& s, const unsigned* stream, unsigned i0) {
+    constexpr int st = (RR & 1) ? -64 : 64;
+    unsigned a = __ldg(stream + i0), b = __ldg(stream + i0 + st), c = __ldg(stream + i0 + 2 * st);
+    // Backward streams stay as stored: hz_half reads them LSB-first.
+    s.hi = a;
+    s.lo = b;
+    s.n0 = c;
+    s.n1 = 0;
+    s.wi = i0 + 3 * st;
+    s.cnt = 64;
+}
+// First word index of stream r of this lane in slice s (regions from off, rotations from rot).
+__device__ __forceinline__ void hz2_start(const unsigned* off, int s, int lane, unsigned (&i0)[HR]) {
+    const uint2 m = __ldg(reinterpret_cast<const uint2*>(off) + s);
+    const unsigned o0 = m.x, o1 = m.x + ((m.y & 0xffffu) << 6) - 64u;  // o1: B's first word row
+    i0[0] = o0 + lane;
+    i0[1] = o1 + ((lane + (m.y >> 16)) & 31u);
+    i0[2] = o0 + 32u + lane;
+    i0[3] = o1 + 32u + ((lane + (m.y >> 24)) & 31u);
+}
+#endif
+
 // Two bf16 = (sym:lo) pairs packed as dot8 expects: bytes [lo0, sym0, lo1, sym1].
 __device__ __forceinline__ unsigned hz_pair(unsigned lw, unsigned e0, unsigned e1, int p) {
     const unsigned t = __byte_perm(e0, e1, 0x5010);  // byte 1 = sym0, byte 3 = sym1
@@ -209,9 +244,24 @@ __device__ __forceinline__ void hz_half(HzStream (&st)[HR], const unsigned* sb, 
     for (int r = 0; r < HR; r++) {
         HzStream& t = st[r];
         if (t.cnt < HGS * 8) {
+#ifdef HZ2
+            if (r & 1) {
+                // Backward stream, read LSB-first: hi = low word (consumed first), lo = high word.
+                t.lo |= __funnelshift_l(t.n0, 0u, t.cnt);  // n0 >> (32 - cnt), 0 if cnt == 0
+                t.hi |= t.n0 << t.cnt;
+            } else {
+                t.hi |= t.n0 >> t.cnt;
+                t.lo |= __funnelshift_r(0u, t.n0, t.cnt);
+            }
+#else
             t.hi |= t.n0 >> t.cnt;
             t.lo |= __funnelshift_r(0u, t.n0, t.cnt);  // n0 << (32 - cnt), 0 if cnt == 0
+#endif
             t.cnt += 32;
+#ifdef HZ2
+            t.n0 = __ldg(sb + t.wi);  // sb = stream base
+            t.wi += (r & 1) ? -64 : 64;
+#else
             const unsigned nx = __ldg(sb + (t.wi * (32u * HR) + r * 32u));
             if (HNEXT > 1) {
                 t.n0 = t.n1;
@@ -220,6 +270,7 @@ __device__ __forceinline__ void hz_half(HzStream (&st)[HR], const unsigned* sb, 
                 t.n0 = nx;
             }
             t.wi++;
+#endif
         }
     }
     // The 4 codes (<= 32 bits) lie in hi: code h's 8-bit window, times 2 (u16 LUT byte
@@ -232,9 +283,19 @@ __device__ __forceinline__ void hz_half(HzStream (&st)[HR], const unsigned* sb, 
     for (int h = 0; h < 4; h++)
 #pragma unroll
         for (int r = 0; r < HR; r++) {
+#ifdef HZ2
+            // Backward streams (LSB-first): window = hi rotated right by (lengths before - 1),
+            // looked up in the bit-reversed-index table at lut + 256; used starts at 31 (= -1).
+            const bool rev = r & 1;
+            const unsigned o = rev ? (h ? __funnelshift_r(st[r].hi, st[r].hi, used[r]) & 0x1feu : (st[r].hi << 1) & 0x1feu)
+                                   : (h ? __funnelshift_l(st[r].hi, st[r].hi, used[r]) & 0x1feu : (st[r].hi >> 23) & 0x1feu);
+            const unsigned e = *reinterpret_cast<const unsigned short*>(reinterpret_cast<const char*>(lut) + (rev ? 512 : 0) + o);
+            used[r] = h ? used[r] + e : e + (rev ? 31 : 9);
+#else
             const unsigned o = h ? __funnelshift_l(st[r].hi, st[r].hi, used[r]) & 0x1feu : (st[r].hi >> 23) & 0x1feu;
             const unsigned e = *reinterpret_cast<const unsigned short*>(reinterpret_cast<const char*>(lut) + o);
             used[r] = h ? used[r] + e : e + 9;
+#endif
             const float v = hz_val(lw[r], e, h);
             if (!FIRST) f[r] = __fmaf_rn(v, xv[h], f[r]);
             else if (h == 0) e0[r] = e;
@@ -243,6 +304,15 @@ __device__ __forceinline__ void hz_half(HzStream (&st)[HR], const unsigned* sb, 
         }
 #pragma unroll
     for (int r = 0; r < HR; r++) {
+#ifdef HZ2
+        if (r & 1) {
+            const unsigned len = (used[r] & 0xff) - 31;  // <= 32
+            st[r].hi = __funnelshift_rc(st[r].hi, st[r].lo, len);
+            st[r].lo = __funnelshift_rc(st[r].lo, 0u, len);
+            st[r].cnt -= len;
+            continue;
+        }
+#endif
         const unsigned len = (used[r] & 0xff) - 9;  // <= 32
         st[r].hi = __funnelshift_lc(st[r].lo, st[r].hi, len);
         st[r].lo = __funnelshift_lc(0u, st[r].lo, len);
@@ -267,11 +337,25 @@ __device__ void hz_row(const HMat* mp, int K, unsigned t, bf16* ebuf) {
     // Stream words of this lane from the one holding bit bo: <= 2 per chunk it owns
     // (+ 1 dummy chunk), + 3.
     const int nwords = (((g - a + 1) * kc + 31) >> 5) * 2 + 5;
-    const unsigned* col = (const unsigned*)__ldg((const unsigned long long*)&mp->stream) +
-                          __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->off) + s) + (bo >> 5) * (32u * HR) + r * 32 + lane;
     unsigned* wb = (unsigned*)(ebuf + K);
     unsigned short* lut = (unsigned short*)(wb + 32 * (((HZ_EVERY * kc + 31) >> 5) * 2 + 5));
+#ifdef HZ2
+    {
+        const unsigned* stream = (const unsigned*)__ldg((const unsigned long long*)&mp->stream);
+        unsigned i0[HR];
+        hz2_start((const unsigned*)__ldg((const unsigned long long*)&mp->off), s, lane, i0);
+        const int st = (r & 1) ? -64 : 64;
+        const unsigned c0 = (r == 0 ? i0[0] : r == 1 ? i0[1] : r == 2 ? i0[2] : i0[3]) + (int)(bo >> 5) * st;
+        for (int i = w; i < nwords; i += WPB) {
+            const unsigned v = __ldg(stream + c0 + i * st);
+            wb[i * 32 + lane] = (r & 1) ? __brev(v) : v;
+        }
+    }
+#else
+    const unsigned* col = (const unsigned*)__ldg((const unsigned long long*)&mp->stream) +
+                          __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->off) + s) + (bo >> 5) * (32u * HR) + r * 32 + lane;
     for (int i = w; i < nwords; i += WPB) wb[i * 32 + lane] = __ldg(col + i * (32u * HR));
+#endif
     if (threadIdx.x < 128) ((unsigned*)lut)[threadIdx.x] = __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->lut) + threadIdx.x);
     __syncthreads();
     if (w != 0) return;
@@ -752,7 +836,11 @@ __device__ void gemv_op(const Op& op, float* xs, float* red, unsigned* cnt) {
 // Huffman-coded weights: slices from the work queue (the first one per warp is static).
 template <int IN, int OUT>
 __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
+#ifdef HZ2
+    __shared__ __align__(16) unsigned short lut[512];  // + the bit-reversed-index table
+#else
     __shared__ __align__(16) unsigned short lut[256];
+#endif
 #ifdef HZ_ANYK
     __shared__ __align__(16) float xzero[8];
     if (threadIdx.x < 8) xzero[threadIdx.x] = 0.0f;  // visible after stage_x's __syncthreads
@@ -765,7 +853,11 @@ __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
     const unsigned* stream = (const unsigned*)__ldg((const unsigned long long*)&mp->stream);
     const unsigned* off = (const unsigned*)__ldg((const unsigned long long*)&mp->off);
     const unsigned char* lo = (const unsigned char*)__ldg((const unsigned long long*)&mp->lo);
+#ifdef HZ2
+    if (threadIdx.x < 256) ((unsigned*)lut)[threadIdx.x] = __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->lut) + threadIdx.x);
+#else
     if (threadIdx.x < 128) ((unsigned*)lut)[threadIdx.x] = __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->lut) + threadIdx.x);
+#endif
     stage_x<IN>(op, xs, red);  // ends with __syncthreads
 #ifdef HZ_TRACE
     if (tr && threadIdx.x == 0) tr[1] = gtime();
@@ -856,10 +948,23 @@ __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
         const int v0 = op.sp ? sp_v0(s, V, S) : hz_g0(s, G, S) * nu;
         const int total = (op.sp ? sp_v0(s + 1, V, S) : hz_g0(s + 1, G, S) * nu) - v0;
         const int g0 = v0 / nu;
+#ifdef HZ2
+        const unsigned* sb = stream;
+        HzStream st[HR];
+        {
+            unsigned i0[HR];
+            hz2_start(off, s, lane, i0);
+            hz2_init<0>(st[0], stream, i0[0]);
+            hz2_init<1>(st[1], stream, i0[1]);
+            hz2_init<2>(st[2], stream, i0[2]);
+            hz2_init<3>(st[3], stream, i0[3]);
+        }
+#else
         const unsigned* sb = stream + __ldg(off + s) + lane;
         HzStream st[HR];
 #pragma unroll
         for (int r = 0; r < HR; r++) hz_init(st[r], sb + r * 32);
+#endif
         // Low bytes one chunk ahead; cursor (pb, pu) = next chunk to load.
         int u = v0 - g0 * nu, pu = u;
         const unsigned char* pb = lo + (size_t)g0 * HR * K + lane * 8;
@@ -2113,11 +2218,21 @@ __device__ __forceinline__ void dequant_hmat(const HMat* mp, int K, int split, b
     const int s = gid / nc, c = gid % nc;
     const int S = mp->S, N = mp->N;
     if (s >= S) return;
-    const unsigned* st = mp->stream + mp->off[s];
     const unsigned char* lo = mp->lo;
     const unsigned short* lut = mp->lut;
     const int r = c / 32, lane = c % 32, kc = K / 8;
+#ifdef HZ2
+    unsigned i0[HR];
+    hz2_start(mp->off, s, lane, i0);
+    const unsigned* sw = mp->stream;
+    const unsigned ib = r == 0 ? i0[0] : r == 1 ? i0[1] : r == 2 ? i0[2] : i0[3];
+    const int sd = (r & 1) ? -64 : 64;
+    auto wd = [&](int j) { const unsigned v = sw[ib + j * sd]; return (r & 1) ? __brev(v) : v; };
+    unsigned long long buf = (unsigned long long)wd(0) << 32 | wd(1);
+#else
+    const unsigned* st = mp->stream + mp->off[s];
     unsigned long long buf = (unsigned long long)st[c] << 32 | st[nc + c];
+#endif
     int cnt = 64, next = 2;
     // One chunk of 8 values = two refill groups of 4 codes (code length <= 8).
     auto chunk = [&](long long base) {
@@ -2125,7 +2240,11 @@ __device__ __forceinline__ void dequant_hmat(const HMat* mp, int K, int split, b
 #pragma unroll
         for (int h = 0; h < 2; h++) {
             if (cnt < 32) {
+#ifdef HZ2
+                buf |= (unsigned long long)wd(next) << (32 - cnt);
+#else
                 buf |= (unsigned long long)st[(size_t)nc * next + c] << (32 - cnt);
+#endif
                 next++;
                 cnt += 32;
             }

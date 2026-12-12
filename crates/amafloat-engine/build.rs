@@ -39,6 +39,8 @@ fn main() {
         ("mega", "mega", ""),
         ("mega_hz", "mega", "-DHZ"),
         ("mega_hz_anyk", "mega", "-DHZ -DHZ_ANYK"),
+        // _hz2: experimental stream layout v2 (amafloat-core hgemv2.rs), K % 256 == 0, no split-K.
+        ("mega_hz2", "mega", "-DHZ -DHZ2"),
         // _sw: sandwich-norm models (LFM3).
         ("mega_sw", "mega", "-DSW"),
         ("mega_hz_sw", "mega", "-DHZ -DSW"),

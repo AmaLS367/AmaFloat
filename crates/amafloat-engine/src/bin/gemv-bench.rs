@@ -27,6 +27,9 @@ fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("hgc") {
         return hgc_bench(&ctx, &std::env::args().skip(2).collect::<Vec<_>>());
     }
+    if std::env::args().nth(1).as_deref() == Some("hg2") {
+        return hg2_bench(&ctx, &std::env::args().skip(2).collect::<Vec<_>>());
+    }
     if std::env::args().nth(1).as_deref() == Some("hg8") {
         return hg8_bench(&ctx, std::env::args().nth(2).as_deref());
     }
@@ -623,6 +626,138 @@ fn hg8_bench(ctx: &std::sync::Arc<CudaContext>, model: Option<&str>) -> Result<(
             comp / th / 1e3,
             tp / th
         );
+    }
+    Ok(())
+}
+
+/// Layout v2 (`hgemv2`: paired streams, e8 alphabet, longer codes) vs v1 (`hgemv`) vs BF16
+/// on `.npy` matrices. HG2_PTX_DIR holds `{variant}.ptx` (hgemv.cu with -DH2E8 / -DH2LB);
+/// HG2_VARIANTS = comma list of `hi8`, `e8_8`, `hi10`, `e8_10`, ... (alphabet_lb).
+/// HG2_NW = warps for the slice count (default: 16 per SM, as the megakernel).
+fn hg2_bench(ctx: &std::sync::Arc<CudaContext>, files: &[String]) -> Result<()> {
+    use amafloat_core::{hgemv, hgemv2};
+    let dir = std::env::var("HG2_PTX_DIR")?;
+    let variants: Vec<String> = std::env::var("HG2_VARIANTS").unwrap_or("hi8,e8_8,e8_10".into()).split(',').map(String::from).collect();
+    let s = ctx.new_stream()?;
+    let sms = ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
+    let nw: usize = std::env::var("HG2_NW").ok().map(|v| v.parse()).transpose()?.unwrap_or(sms * 16);
+    let gps: usize = std::env::var("HG2_GPS").ok().map(|v| v.parse()).transpose()?.unwrap_or(16);
+    let mods: Vec<_> = variants
+        .iter()
+        .map(|v| -> Result<_> {
+            let m = ctx.load_module(Ptx::from_src(std::fs::read_to_string(format!("{dir}/{v}.ptx"))?))?;
+            Ok((m.load_function("hgemv")?, m.load_function("hgemv2")?, m.load_function("pgemv")?))
+        })
+        .collect::<Result<_>>()?;
+    let mut tot = vec![(0.0f64, 0.0f64, 0.0f64, 0.0f64); variants.len()]; // (v1 bytes, v2 bytes, v1 us, v2 us)
+    let mut tot_plain = 0.0;
+    for path in files {
+        let (w, n, k) = read_npy_u16(path)?;
+        if k % 256 != 0 || n % 4 != 0 {
+            continue;
+        }
+        let label = std::path::Path::new(path).file_stem().unwrap().to_string_lossy().replace("model.language_model.", "").replace("model.", "");
+        let g = n / 4;
+        let slices = (nw * ((g as f64 / (nw * gps) as f64).round() as usize).max(1)).min(g);
+        let smem = (k * 4) as u32;
+        let (fh0, _, fp0) = &mods[0];
+        let occ = fh0.occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?.min(fp0.occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?);
+        let grid = sms as u32 * occ;
+        let lc = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
+        let plain = (n * k * 2) as f64;
+        tot_plain += plain;
+        let h1 = hgemv::encode(&w, n, k, 4, slices, 8)?;
+        let copies = ((64usize << 20) as f64 / h1.bytes() as f64) as usize + 1;
+        let xh: Vec<u16> = (0..k).map(|i| ((((i * 7919) % 2001) as f32 / 1000.0 - 1.0).to_bits() >> 16) as u16).collect();
+        let x = s.clone_htod(&xh)?;
+        let (ni, ki, si) = (n as i32, k as i32, slices as i32);
+        let wd = s.clone_htod(&w)?;
+        let s1: Vec<_> = (0..copies).map(|_| s.clone_htod(&h1.stream)).collect::<Result<_, _>>()?;
+        let l1: Vec<_> = (0..copies).map(|_| s.clone_htod(&h1.lo)).collect::<Result<_, _>>()?;
+        let o1 = s.clone_htod(&h1.slice_off)?;
+        let lut1 = s.clone_htod(&h1.lut)?;
+        let y = std::cell::RefCell::new(s.alloc_zeros::<u16>(n)?);
+        unsafe { s.launch_builder(fp0).arg(&wd).arg(&x).arg(&mut *y.borrow_mut()).arg(&ni).arg(&ki).arg(&si).launch(lc)? };
+        let yref = s.clone_dtoh(&*y.borrow())?;
+        let iters = 200;
+        let time = |run: &dyn Fn(usize) -> Result<()>| -> Result<f64> {
+            s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+            for i in 0..iters {
+                run(i)?;
+            }
+            let gr = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags_enum(0))?.unwrap();
+            gr.launch()?;
+            let mut best = f64::MAX;
+            for _ in 0..3 {
+                let e0 = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+                gr.launch()?;
+                let e1 = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+                s.synchronize()?;
+                best = best.min(e0.elapsed_ms(&e1)? as f64 * 1e3 / iters as f64);
+            }
+            Ok(best)
+        };
+        print!("{label:<48} {n:>6}x{k:<5} sl {slices:>5} v1 {:5.2}%", 100.0 * h1.bytes() as f64 / plain);
+        for (vi, v) in variants.iter().enumerate() {
+            // Variant name: alphabet (hi / e8), lb, optional b<books>: hi8, e8_10, hi8b4.
+            let (vb, books) = v.split_once('b').map(|(a, b)| (a, b.parse().unwrap())).unwrap_or((v.as_str(), 1usize));
+            let (alpha, lb) = vb.split_once('_').unwrap_or((&vb[..2], &vb[2..]));
+            let alpha = if alpha == "e8" { hgemv2::Alpha::Exp8 } else { hgemv2::Alpha::Hi };
+            let lb: u32 = lb.parse()?;
+            let h2 = hgemv2::encode(&w, n, k, slices, alpha, lb, books)?;
+            if std::env::var_os("HG2_CHECK").is_some() {
+                let d = hgemv2::decode(&h2);
+                let bad = d.iter().zip(&w).filter(|(a, b)| a != b).count();
+                print!(" [cpu {v} bad {bad}]");
+            }
+            let fbn = h2.rot.iter().step_by(2).filter(|&&r| r >> 5 != 0).count();
+            let (fh, f2, _) = &mods[vi];
+            let s2: Vec<_> = (0..copies).map(|_| s.clone_htod(&h2.stream)).collect::<Result<_, _>>()?;
+            let l2: Vec<_> = (0..copies).map(|_| s.clone_htod(&h2.lo)).collect::<Result<_, _>>()?;
+            let o2 = s.clone_htod(&h2.off)?;
+            let mut rot = h2.rot.clone();
+            rot.resize(rot.len() + 4, 0);
+            let r2 = s.clone_htod(&rot)?;
+            let lut2 = s.clone_htod(&h2.lut)?;
+            let run1 = |i: usize| -> Result<()> {
+                unsafe {
+                    s.launch_builder(fh).arg(&s1[i % copies]).arg(&o1).arg(&l1[i % copies]).arg(&lut1).arg(&x).arg(&mut *y.borrow_mut()).arg(&ni).arg(&ki).arg(&si).launch(lc)?;
+                }
+                Ok(())
+            };
+            let run2 = |i: usize| -> Result<()> {
+                unsafe {
+                    s.launch_builder(f2).arg(&s2[i % copies]).arg(&o2).arg(&r2).arg(&l2[i % copies]).arg(&lut2).arg(&x).arg(&mut *y.borrow_mut()).arg(&ni).arg(&ki).arg(&si).launch(lc)?;
+                }
+                Ok(())
+            };
+            run2(0)?;
+            let bad2 = s.clone_dtoh(&*y.borrow())?.iter().zip(&yref).filter(|(a, b)| a != b).count();
+            run1(0)?;
+            let bad1 = s.clone_dtoh(&*y.borrow())?.iter().zip(&yref).filter(|(a, b)| a != b).count();
+            let (mut t1, mut t2) = (0.0, 0.0);
+            for _ in 0..3 {
+                t1 += time(&run1)?;
+                t2 += time(&run2)?;
+            }
+            let t = &mut tot[vi];
+            t.0 += h1.bytes() as f64;
+            t.1 += h2.bytes() as f64;
+            t.2 += t1 / 3.0;
+            t.3 += t2 / 3.0;
+            print!(
+                " | {v}: {:5.2}% x{:.3}{}{}",
+                100.0 * h2.bytes() as f64 / plain,
+                t1 / t2,
+                if fbn > 0 { format!(" fb{fbn}") } else { String::new() },
+                if bad1 + bad2 > 0 { format!(" MISMATCH v1 {bad1} v2 {bad2}") } else { String::new() }
+            );
+        }
+        println!();
+    }
+    for (vi, v) in variants.iter().enumerate() {
+        let t = tot[vi];
+        println!("TOTAL {v}: v1 {:6.3}% -> v2 {:6.3}% ({:+.3} pt), time sum v1 {:9.1} us v2 {:9.1} us, speed x{:.3}", 100.0 * t.0 / tot_plain, 100.0 * t.1 / tot_plain, 100.0 * (t.1 - t.0) / tot_plain, t.2, t.3, t.2 / t.3);
     }
     Ok(())
 }

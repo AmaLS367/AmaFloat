@@ -1,0 +1,434 @@
+//! Experimental GPU layout v2 for the Huffman GEMV (see `hgemv.rs` for v1): less padding
+//! and a better code, same decode loop shape.
+//!
+//! Work split as v1 (K % 256 == 0): slices of row groups of 4 rows, lane `l` owns the
+//! 8-value chunks `l + 32 u` of every row and keeps one stream per row `r` of the group.
+//!
+//! * **Paired streams.** Slice `s` is one region of 64 word columns of height `H`, words
+//!   `off[s] .. off[s + 1]`. Pair `p` (columns `32 p .. 32 p + 32`): the stream of row `2p`
+//!   (A) of lane `l` reads column `32 p + l` top-down; the stream of row `2p + 1` (B) of
+//!   lane `l` reads column `32 p + ((l + rot_p) & 31)` bottom-up, its words bit-reversed,
+//!   so the word where A and B meet holds A's last bits in its high bits and B's last bits
+//!   in its low bits. `H` = max over columns of `ceil((bits_A + bits_B) / 32)`; `rot_p` is
+//!   chosen per pair to minimise it. The A streams read one front (rows of 256 bytes), the
+//!   B streams another.
+//! * **Alphabets.** `Hi`: the code is the high byte (sign + 7 exponent bits), raw low
+//!   byte as v1. `Exp8`: the code is the full exponent (bits 14..7), the raw byte is
+//!   `sign << 7 | mantissa`.
+//! * **Code length limit `lb` in 8..=10, groups of 4 codes <= 32 bits.** The decoder refills
+//!   before every group of 4 codes (elements 0..3 and 4..7 of a chunk) when fewer than 32
+//!   bits are buffered. With `lb > 8` a group could need more: a slice where any group
+//!   would is coded with the fallback table instead (limit 8), flag bit 7 of `rot`.
+//!
+//! * **Per-slice codebooks** (`lb == 8`): up to 4 tables; slices are clustered by their
+//!   symbol histograms (Lloyd, exact code costs) and each slice picks one.
+//!
+//! LUT: tables of `1 << lb` u32 entries, indexed by the next `lb` bits: `len | sym << 8`
+//! (`Hi`) or `len | sym << 23` (`Exp8`). `rot` bits 5..7 = the slice's table (with
+//! `lb > 8`: 0 = main, 1 = fallback).
+
+use anyhow::{Result, ensure};
+use rayon::prelude::*;
+
+use crate::huffman::{Codebook, code_lengths};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alpha {
+    Hi,
+    Exp8,
+}
+
+impl Alpha {
+    #[inline]
+    pub fn sym(self, w: u16) -> u8 {
+        match self {
+            Alpha::Hi => (w >> 8) as u8,
+            Alpha::Exp8 => (w >> 7) as u8,
+        }
+    }
+    #[inline]
+    pub fn raw(self, w: u16) -> u8 {
+        match self {
+            Alpha::Hi => w as u8,
+            Alpha::Exp8 => ((w >> 8) as u8 & 0x80) | (w as u8 & 0x7f),
+        }
+    }
+    #[inline]
+    pub fn join(self, sym: u8, raw: u8) -> u16 {
+        match self {
+            Alpha::Hi => (sym as u16) << 8 | raw as u16,
+            Alpha::Exp8 => ((raw as u16 & 0x80) << 8) | (sym as u16) << 7 | (raw as u16 & 0x7f),
+        }
+    }
+}
+
+pub const ROWS: usize = 4;
+/// Zero words before the first region (backward streams read ahead below their start).
+pub const PRE: usize = 256;
+/// Zero words after the last region.
+pub const POST: usize = 512;
+
+pub struct Hg2Layout {
+    pub n: usize,
+    pub k: usize,
+    pub slices: usize,
+    pub alpha: Alpha,
+    pub lb: u32,
+    /// Code lengths of each table.
+    pub lengths: Vec<[u8; 256]>,
+    /// `tables << lb` entries.
+    pub lut: Vec<u32>,
+    /// `slices + 1` region starts (words into `stream`).
+    pub off: Vec<u32>,
+    /// Per pair `rot[2 s + p]`: bits 0..4 rotation of the B columns, bits 5..7 = table (same in both).
+    pub rot: Vec<u8>,
+    pub stream: Vec<u32>,
+    /// Raw bytes, row-major.
+    pub lo: Vec<u8>,
+}
+
+impl Hg2Layout {
+    /// Per slice `[start word, H | rot0 << 16 | rot1 << 24]` (rotations without the table bits).
+    pub fn meta(&self) -> Vec<u32> {
+        (0..self.slices)
+            .flat_map(|s| {
+                let h = (self.off[s + 1] - self.off[s]) / 64;
+                assert!(h < 1 << 16, "slice height {h} >= 65536 words");
+                [self.off[s], h | ((self.rot[2 * s] & 31) as u32) << 16 | ((self.rot[2 * s + 1] & 31) as u32) << 24]
+            })
+            .collect()
+    }
+
+    /// The first table as v1's u16 entries (`len | sym << 8`; `Hi` alphabet).
+    pub fn lut_u16(&self) -> Vec<u16> {
+        self.lut[..1 << self.lb].iter().map(|&e| e as u16).collect()
+    }
+
+    /// [`Self::lut_u16`] followed by the same table indexed by the bit-reversed window, for
+    /// decoders that read the backward streams LSB-first (`lb == 8`).
+    pub fn lut_u16_rev(&self) -> Vec<u16> {
+        let t = self.lut_u16();
+        let rev: Vec<u16> = (0..256usize).map(|i| t[(i as u8).reverse_bits() as usize]).collect();
+        [t, rev].concat()
+    }
+
+    /// Bytes a GEMV reads: stream regions, raw bytes, offsets, rotations, LUTs.
+    pub fn bytes(&self) -> usize {
+        (*self.off.last().unwrap() as usize - PRE) * 4 + self.lo.len() + self.off.len() * 4 + self.rot.len() + self.lut.len() * 4
+    }
+}
+
+/// Row groups `[g0, g1)` of slice `s` (as v1).
+pub fn slice_groups(n: usize, slices: usize, s: usize) -> (usize, usize) {
+    let g = n / ROWS;
+    (s * g / slices, (s + 1) * g / slices)
+}
+
+fn lut_of(cb: &Codebook, lb: u32, alpha: Alpha) -> Vec<u32> {
+    (0..1usize << lb)
+        .map(|i| {
+            let e = cb.lut[i << (12 - lb)];
+            let (sym, len) = ((e & 0xff) as u32, (e >> 8) as u32);
+            match alpha {
+                Alpha::Hi => len | sym << 8,
+                Alpha::Exp8 => len | sym << 23,
+            }
+        })
+        .collect()
+}
+
+/// Element indices of stream (r, lane) of slice groups [g0, g1), in order.
+fn stream_elems(k: usize, g0: usize, g1: usize, r: usize, lane: usize) -> impl Iterator<Item = usize> {
+    let nu = k / 256;
+    (g0..g1).flat_map(move |g| (0..nu).flat_map(move |u| (0..8).map(move |e| (g * ROWS + r) * k + (lane + 32 * u) * 8 + e)))
+}
+
+/// MSB-first bits of a sequence of codes.
+fn put_bits(codes: impl Iterator<Item = (u32, u32)>) -> (Vec<u32>, usize) {
+    let mut bw = crate::bits::BitWriter::default();
+    for (c, l) in codes {
+        bw.put(c, l);
+    }
+    let b = bw.bits();
+    (bw.finish(), b)
+}
+
+fn cost(h: &[u64; 256], l: &[u8; 256]) -> u64 {
+    h.iter().zip(l).map(|(&f, &l)| if f == 0 { 0 } else if l == 0 { u64::MAX / 512 } else { f * l as u64 }).sum()
+}
+
+/// Lloyd clustering of slice histograms into at most `books` L8 codebooks: (lengths, book of
+/// each slice). Every symbol present in the matrix keeps a code in every book.
+pub fn cluster_books(hists: &[[u64; 256]], books: usize) -> (Vec<[u8; 256]>, Vec<u8>) {
+    let mut tot = [0u64; 256];
+    for h in hists {
+        for i in 0..256 {
+            tot[i] += h[i];
+        }
+    }
+    let lengths_of = |idx: &mut dyn Iterator<Item = usize>| {
+        let mut h = [0u64; 256];
+        for i in idx {
+            for j in 0..256 {
+                h[j] += hists[i][j];
+            }
+        }
+        for j in 0..256 {
+            h[j] = h[j] * 2 + (tot[j] > 0) as u64;
+        }
+        code_lengths(&h, 8)
+    };
+    let all = lengths_of(&mut (0..hists.len()));
+    let mut best = (cost_all(hists, std::slice::from_ref(&all), &vec![0; hists.len()]) + 2048, vec![all], vec![0u8; hists.len()]);
+    for b in [2usize, 4] {
+        if b > books || b > hists.len() {
+            break;
+        }
+        let mean = |h: &[u64; 256]| h.iter().enumerate().map(|(i, &f)| i as f64 * f as f64).sum::<f64>() / h.iter().sum::<u64>().max(1) as f64;
+        let mut order: Vec<usize> = (0..hists.len()).collect();
+        order.sort_by(|&a, &c| mean(&hists[a]).total_cmp(&mean(&hists[c])));
+        let mut asg = vec![0u8; hists.len()];
+        for (i, &s) in order.iter().enumerate() {
+            asg[s] = (i * b / hists.len()) as u8;
+        }
+        let mut ls = Vec::new();
+        for _ in 0..8 {
+            ls = (0..b).map(|q| lengths_of(&mut (0..hists.len()).filter(|&i| asg[i] as usize == q))).collect::<Vec<_>>();
+            let new: Vec<u8> = hists.par_iter().map(|h| (0..b).min_by_key(|&q| cost(h, &ls[q])).unwrap() as u8).collect();
+            if new == asg {
+                break;
+            }
+            asg = new;
+        }
+        let c = cost_all(hists, &ls, &asg) + 2048 * b as u64;
+        if c < best.0 {
+            best = (c, ls, asg);
+        }
+    }
+    (best.1, best.2)
+}
+
+fn cost_all(hists: &[[u64; 256]], ls: &[[u8; 256]], asg: &[u8]) -> u64 {
+    hists.iter().zip(asg).map(|(h, &a)| cost(h, &ls[a as usize])).sum()
+}
+
+/// `w`: BF16 bits `[n][k]`. `lb` in 8..=10; `books` (1..=4) only with `lb == 8`.
+pub fn encode(w: &[u16], n: usize, k: usize, slices: usize, alpha: Alpha, lb: u32, books: usize) -> Result<Hg2Layout> {
+    Ok(encode_with_offsets(w, n, k, slices, alpha, lb, books, 0)?.0)
+}
+
+/// [`encode`] plus random row access offsets: for every `every`-th row group `a`, the bit
+/// offset (in the stream's own bit order) at which group `a` starts in each of the 128
+/// streams of its slice, `[a / every][r * 32 + lane]` (0 for a slice's first group).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_with_offsets(w: &[u16], n: usize, k: usize, slices: usize, alpha: Alpha, lb: u32, books: usize, every: usize) -> Result<(Hg2Layout, Vec<u16>)> {
+    ensure!(w.len() == n * k && k.is_multiple_of(256) && n.is_multiple_of(ROWS), "bad shape");
+    ensure!((8..=10).contains(&lb), "lb must be 8..=10");
+    ensure!((1..=4).contains(&books) && (books == 1 || lb == 8), "books: 1..=4, more than 1 only with lb 8");
+    ensure!(slices > 0 && slices <= n / ROWS, "bad slice count");
+    let mut hist = [0u64; 256];
+    for &v in w {
+        hist[alpha.sym(v) as usize] += 1;
+    }
+    let l_main = code_lengths(&hist, lb);
+    let (lengths, book): (Vec<[u8; 256]>, Vec<u8>) = if lb > 8 {
+        (vec![l_main, code_lengths(&hist, 8)], vec![0; slices])
+    } else if books > 1 {
+        let hists: Vec<[u64; 256]> = (0..slices)
+            .into_par_iter()
+            .map(|s| {
+                let (g0, g1) = slice_groups(n, slices, s);
+                let mut h = [0u64; 256];
+                for &v in &w[g0 * ROWS * k..g1 * ROWS * k] {
+                    h[alpha.sym(v) as usize] += 1;
+                }
+                h
+            })
+            .collect();
+        cluster_books(&hists, books)
+    } else {
+        (vec![l_main], vec![0; slices])
+    };
+    let cbs: Vec<Codebook> = lengths.iter().map(Codebook::from_lengths).collect::<Result<_>>()?;
+    let lut: Vec<u32> = cbs.iter().flat_map(|cb| lut_of(cb, lb, alpha)).collect();
+    let l_main = lengths[0];
+
+    // Per slice: (region words, rot bytes, group offsets).
+    type Part = (Vec<u32>, [u8; 2], Vec<(usize, Vec<u16>)>);
+    let parts: Vec<Result<Part>> = (0..slices)
+        .into_par_iter()
+        .map(|s| {
+            let (g0, g1) = slice_groups(n, slices, s);
+            // Fallback when some group of 4 codes would exceed 32 bits under the main code.
+            let fb = lb > 8 && {
+                (0..ROWS).any(|r| {
+                    (0..32).any(|lane| {
+                        let e: Vec<usize> = stream_elems(k, g0, g1, r, lane).collect();
+                        e.chunks(4).any(|c| c.iter().map(|&i| l_main[alpha.sym(w[i]) as usize] as u32).sum::<u32>() > 32)
+                    })
+                })
+            };
+            let tab = if lb > 8 { fb as usize } else { book[s] as usize };
+            let cb = &cbs[tab];
+            let mut rots = [0u8; 2];
+            let mut pairs = Vec::with_capacity(2);
+            for p in 0..2 {
+                let enc = |r: usize, lane: usize| {
+                    put_bits(stream_elems(k, g0, g1, r, lane).map(|i| {
+                        let sy = alpha.sym(w[i]) as usize;
+                        (cb.codes[sy] as u32, cb.lengths[sy] as u32)
+                    }))
+                };
+                let a: Vec<(Vec<u32>, usize)> = (0..32).map(|l| enc(2 * p, l)).collect();
+                let b: Vec<(Vec<u32>, usize)> = (0..32).map(|l| enc(2 * p + 1, l)).collect();
+                // Column c holds A of lane c and B of lane (c - rot) & 31.
+                let height = |rot: usize| (0..32).map(|c| (a[c].1 + b[(c + 32 - rot) & 31].1).div_ceil(32)).max().unwrap();
+                let rot = (0..32).min_by_key(|&r| (height(r), r)).unwrap();
+                pairs.push((height(rot), rot, a, b));
+                rots[p] = rot as u8 | (tab as u8) << 5;
+            }
+            let h = pairs.iter().map(|p| p.0).max().unwrap();
+            let mut reg = vec![0u32; 64 * h];
+            for (p, (_, rot, a, b)) in pairs.iter().enumerate() {
+                for c in 0..32 {
+                    for (i, &x) in a[c].0.iter().enumerate() {
+                        reg[64 * i + 32 * p + c] |= x;
+                    }
+                    for (i, &x) in b[(c + 32 - rot) & 31].0.iter().enumerate() {
+                        reg[64 * (h - 1 - i) + 32 * p + c] |= x.reverse_bits();
+                    }
+                }
+            }
+            let mut goff = Vec::new();
+            if every > 0 {
+                let mut bits = vec![0usize; 128];
+                for g in g0..g1 {
+                    if g % every == 0 {
+                        ensure!(bits.iter().all(|&b| b <= u16::MAX as usize), "slice longer than 65535 bits per stream");
+                        goff.push((g / every, bits.iter().map(|&b| b as u16).collect()));
+                    }
+                    for (c, b) in bits.iter_mut().enumerate() {
+                        *b += stream_elems(k, g, g + 1, c / 32, c % 32).map(|i| cb.lengths[alpha.sym(w[i]) as usize] as usize).sum::<usize>();
+                    }
+                }
+            }
+            Ok((reg, rots, goff))
+        })
+        .collect();
+    let mut goff = if every > 0 { vec![0u16; (n / ROWS).div_ceil(every) * 128] } else { Vec::new() };
+    let parts: Vec<Part> = parts.into_iter().collect::<Result<_>>()?;
+    let total: usize = parts.iter().map(|p| p.0.len()).sum();
+    let mut stream = vec![0u32; PRE];
+    stream.reserve(total + POST);
+    let mut off = Vec::with_capacity(slices + 1);
+    let mut rot = Vec::with_capacity(2 * slices);
+    for (reg, r, go) in parts {
+        for (a, v) in go {
+            goff[a * 128..(a + 1) * 128].copy_from_slice(&v);
+        }
+        off.push(stream.len() as u32);
+        stream.extend_from_slice(&reg);
+        rot.extend_from_slice(&r);
+    }
+    ensure!(stream.len() <= u32::MAX as usize, "stream too large");
+    off.push(stream.len() as u32);
+    stream.resize(stream.len() + POST, 0);
+    let lo = w.par_iter().map(|&v| alpha.raw(v)).collect();
+    Ok((Hg2Layout { n, k, slices, alpha, lb, lengths, lut, off, rot, stream, lo }, goff))
+}
+
+/// CPU replica of the warp decoder (same refill rule, same word order): the BF16 matrix.
+pub fn decode(h: &Hg2Layout) -> Vec<u16> {
+    let k = h.k;
+    let mut out = vec![0u16; h.n * k];
+    let chunks: Vec<(usize, Vec<(usize, u16)>)> = (0..h.slices)
+        .into_par_iter()
+        .map(|s| {
+            let (g0, g1) = slice_groups(h.n, h.slices, s);
+            let mut put = Vec::new();
+            for r in 0..ROWS {
+                let p = r / 2;
+                let (base, end) = (h.off[s] as usize, h.off[s + 1] as usize);
+                let hgt = (end - base) / 64;
+                let rb = h.rot[2 * s + p];
+                let tab = (rb >> 5) as usize;
+                let lut = &h.lut[tab << h.lb..(tab + 1) << h.lb];
+                for lane in 0..32 {
+                    // Word i of this stream.
+                    let word = |i: usize| -> u32 {
+                        if r % 2 == 0 {
+                            h.stream[base + 64 * i + 32 * p + lane]
+                        } else {
+                            let c = 32 * p + ((lane + (rb & 31) as usize) & 31);
+                            // Backward reads may run below the region (read-ahead): plain index math.
+                            let idx = (base + 64 * (hgt.wrapping_sub(1)) + c).wrapping_sub(64 * i);
+                            h.stream[idx].reverse_bits()
+                        }
+                    };
+                    let mut buf = (word(0) as u64) << 32 | word(1) as u64;
+                    let mut cnt = 64u32;
+                    let mut next = 2usize;
+                    let elems: Vec<usize> = stream_elems(k, g0, g1, r, lane).collect();
+                    for grp in elems.chunks(4) {
+                        if cnt < 32 {
+                            buf |= (word(next) as u64) << (32 - cnt);
+                            next += 1;
+                            cnt += 32;
+                        }
+                        for &e in grp {
+                            let ent = lut[(buf >> (64 - h.lb)) as usize];
+                            let len = ent & 0x1f;
+                            let sym = match h.alpha {
+                                Alpha::Hi => (ent >> 8) as u8,
+                                Alpha::Exp8 => (ent >> 23) as u8,
+                            };
+                            buf <<= len;
+                            cnt -= len;
+                            put.push((e, h.alpha.join(sym, h.lo[e])));
+                        }
+                    }
+                }
+            }
+            (s, put)
+        })
+        .collect();
+    for (_, put) in chunks {
+        for (e, v) in put {
+            out[e] = v;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn weights(len: usize, seed: u64) -> Vec<u16> {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                // Roughly normal-ish: sum of uniforms, scaled.
+                let u = ((x & 0xffff) as f32 + ((x >> 16) & 0xffff) as f32 + ((x >> 32) & 0xffff) as f32) / 98304.0 - 1.0;
+                let v = u * 0.05 * if x >> 60 == 0 { 1e-4 } else { 1.0 };
+                (v.to_bits() >> 16) as u16
+            })
+            .collect()
+    }
+
+    #[test]
+    fn roundtrip() {
+        for &(n, k, slices) in &[(64, 256, 16), (128, 512, 5), (64, 1024, 1), (256, 768, 64)] {
+            let w = weights(n * k, n as u64 * 31 + k as u64);
+            for alpha in [Alpha::Hi, Alpha::Exp8] {
+                for (lb, books) in [(8, 1), (9, 1), (10, 1), (8, 2), (8, 4)] {
+                    let h = encode(&w, n, k, slices, alpha, lb, books).unwrap();
+                    assert!(decode(&h) == w, "n {n} k {k} slices {slices} {alpha:?} lb {lb} books {books}");
+                }
+            }
+        }
+    }
+}
