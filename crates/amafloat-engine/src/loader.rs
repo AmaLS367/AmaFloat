@@ -114,8 +114,19 @@ impl RawTensor {
     pub fn read_into(&self, dst: &mut [u8]) -> Result<()> {
         match self.file.as_ref() {
             Some(Lazy::St(path, off)) => {
-                use std::os::unix::fs::FileExt;
-                std::fs::File::open(path)?.read_exact_at(dst, *off)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileExt;
+                    std::fs::File::open(path)?.read_exact_at(dst, *off)?;
+                }
+                // No positioned read in std off Unix (Windows `seek_read` may return short): seek, then read.
+                #[cfg(not(unix))]
+                {
+                    use std::io::{Read, Seek, SeekFrom};
+                    let mut file = std::fs::File::open(path)?;
+                    file.seek(SeekFrom::Start(*off))?;
+                    file.read_exact(dst)?;
+                }
             }
             Some(Lazy::Amaf(path, name)) => {
                 let f = AmafFile::open(path)?;
