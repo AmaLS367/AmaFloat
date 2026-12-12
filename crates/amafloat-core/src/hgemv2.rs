@@ -270,10 +270,23 @@ fn encode_impl(w: &[u16], n: usize, k: usize, slices: usize, alpha: Alpha, lb: u
     ensure!((1..=4).contains(&books) && (books == 1 || lb == 8), "books: 1..=4, more than 1 only with lb 8");
     let limit = if split { n / ROWS * (k / 256) } else { n / ROWS };
     ensure!(slices > 0 && slices <= limit, "bad slice count");
-    let mut hist = [0u64; 256];
-    for &v in w {
-        hist[alpha.sym(v) as usize] += 1;
-    }
+    // Keep the large embedding and LM head off the serial load path.
+    let hist = w
+        .par_chunks(1 << 17)
+        .map(|part| {
+            let mut counts = [0u64; 256];
+            for &v in part {
+                counts[alpha.sym(v) as usize] += 1;
+            }
+            counts
+        })
+        .reduce(
+            || [0; 256],
+            |mut a, b| {
+                a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
+                a
+            },
+        );
     let l_main = code_lengths(&hist, lb);
     let (lengths, book): (Vec<[u8; 256]>, Vec<u8>) = if lb > 8 {
         (vec![l_main, code_lengths(&hist, 8)], vec![0; slices])
@@ -319,9 +332,18 @@ fn encode_impl(w: &[u16], n: usize, k: usize, slices: usize, alpha: Alpha, lb: u
                         if anchors.peek().is_some_and(|(a, _)| a * every == i / k / ROWS) {
                             anchors.next().unwrap().1[c] = u16::try_from(bw.bits()).map_err(|_| anyhow::anyhow!("slice longer than 65535 bits per stream"))?;
                         }
-                        for &v in &w[i..i + 8] {
-                            let sy = alpha.sym(v) as usize;
-                            bw.put(cb.codes[sy] as u32, cb.lengths[sy] as u32);
+                        // The same quartet bound as the GPU decoder (L8 or checked above)
+                        // permits one writer flush test per four symbols.
+                        for group in w[i..i + 8].as_chunks::<4>().0 {
+                            let mut code = 0u32;
+                            let mut bits = 0u32;
+                            for &v in group {
+                                let sy = alpha.sym(v) as usize;
+                                let len = cb.lengths[sy] as u32;
+                                code = (code << len) | cb.codes[sy] as u32;
+                                bits += len;
+                            }
+                            bw.put(code, bits);
                         }
                     } else {
                         for _ in 0..8 {
@@ -338,9 +360,18 @@ fn encode_impl(w: &[u16], n: usize, k: usize, slices: usize, alpha: Alpha, lb: u
                 let a = (0..32).map(|l| enc(64 * p + l)).collect::<Result<Vec<_>>>()?;
                 let b = (0..32).map(|l| enc(64 * p + 32 + l)).collect::<Result<Vec<_>>>()?;
                 // Column c holds A of lane c and B of lane (c - rot) & 31.
-                let height = |rot: usize| (0..32).map(|c| (a[c].1 + b[(c + 32 - rot) & 31].1).div_ceil(32)).max().unwrap();
-                let rot = (0..32).min_by_key(|&r| (height(r), r)).unwrap();
-                pairs.push((height(rot), rot, a, b));
+                // Contiguous length arrays let the compiler vectorize the 32 maxima.
+                // Duplicate B to avoid a wrap check in the inner loop.
+                let left: [usize; 32] = std::array::from_fn(|i| a[i].1);
+                let right: [usize; 64] = std::array::from_fn(|i| b[i & 31].1);
+                let (height, rot) = (0..32)
+                    .map(|r| {
+                        let bits = (0..32).map(|c| left[c] + right[32 - r + c]).max().unwrap();
+                        (bits.div_ceil(32), r)
+                    })
+                    .min()
+                    .unwrap();
+                pairs.push((height, rot, a, b));
                 *rotation = rot as u8 | (tab as u8) << 5;
             }
             let h = pairs.iter().map(|p| p.0).max().unwrap();
@@ -377,7 +408,12 @@ fn encode_impl(w: &[u16], n: usize, k: usize, slices: usize, alpha: Alpha, lb: u
     ensure!(stream.len() <= u32::MAX as usize, "stream too large");
     off.push(stream.len() as u32);
     stream.resize(stream.len() + POST, 0);
-    let lo = w.par_iter().map(|&v| alpha.raw(v)).collect();
+    let mut lo = vec![0; w.len()];
+    lo.par_chunks_mut(1 << 16).zip(w.par_chunks(1 << 16)).for_each(|(dst, src)| {
+        for (out, &v) in dst.iter_mut().zip(src) {
+            *out = alpha.raw(v);
+        }
+    });
     Ok((Hg2Layout { n, k, slices, split, alpha, lb, lengths, lut, off, rot, stream, lo }, goff))
 }
 

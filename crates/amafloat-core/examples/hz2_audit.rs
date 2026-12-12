@@ -11,7 +11,7 @@ use std::{
 };
 
 // Independent LSB/MSB reader of the actual mega_hz2 metadata and LUT.
-fn audit(h: &Hg2Layout, weights: &[u16]) -> (usize, usize, usize) {
+fn audit(h: &Hg2Layout, weights: &[u16]) -> [usize; 6] {
     let lut = h.lut_u16_rev();
     let meta = h.meta();
     (0..h.slices)
@@ -49,20 +49,42 @@ fn audit(h: &Hg2Layout, weights: &[u16]) -> (usize, usize, usize) {
             }
             let mut separate = 0;
             let mut optimal = 0;
+            let mut heights = [0; 2];
+            let mut affine = 0;
+            let mut sorted = 0;
             for p in 0..2 {
                 let rot = (m >> (16 + 8 * p)) & 31;
                 let mut x = bits[2 * p];
                 let mut y = bits[2 * p + 1];
                 let max = (0..32).map(|i| x[i] + y[(i + 32 - rot) & 31]).max().unwrap();
                 assert!(max <= height * 32);
-                separate += max.div_ceil(32) * 128;
+                heights[p] = max.div_ceil(32);
+                separate += heights[p] * 128;
+                // Two spare bits per pair select an odd stride. Each map is a
+                // permutation, so a warp still reads one contiguous cache line.
+                let best = [1, 31, 9, 23]
+                    .into_iter()
+                    .flat_map(|stride| (0..32).map(move |offset| (0..32).map(|i| x[(stride * i + offset) & 31] + y[i]).max().unwrap()))
+                    .min()
+                    .unwrap()
+                    .div_ceil(32);
+                assert!(best <= heights[p]);
+                affine = affine.max(best * 256);
                 x.sort_unstable();
                 y.sort_unstable();
-                optimal += (0..32).map(|i| x[i] + y[31 - i]).max().unwrap().div_ceil(32) * 128;
+                let ideal = (0..32).map(|i| x[i] + y[31 - i]).max().unwrap().div_ceil(32);
+                optimal += ideal * 128;
+                sorted = sorted.max(ideal * 256);
             }
-            (bits.iter().flatten().sum(), separate, optimal)
+            // Five spare metadata bits after reserving the compact anchor flag.
+            // A sign and four magnitude bits shrink the shorter pair by up to
+            // 15 rows. Alternatively store two packed 32 x 5-bit permutations
+            // only when they reduce the common height (before index overhead).
+            let delta = heights[0].abs_diff(heights[1]).min(15) * 128;
+            let common = height * 256;
+            [bits.iter().flatten().sum(), separate, optimal, delta, common - affine, common.saturating_sub(sorted + 40)]
         })
-        .reduce(|| (0, 0, 0), |(a, b, c), (d, e, f)| (a + d, b + e, c + f))
+        .reduce(|| [0; 6], |a, b| std::array::from_fn(|i| a[i] + b[i]))
 }
 
 fn main() -> Result<()> {
@@ -73,7 +95,7 @@ fn main() -> Result<()> {
         let len = u64::from_le_bytes(len);
         let d: serde_json::Value = serde_json::from_reader((&mut file).take(len))?;
         let prefix = if d.get("model.embed_tokens.weight").is_some() { "model" } else { "model.language_model" };
-        let mut sums = [0usize; 9];
+        let mut sums = [0usize; 12];
         let mut count = 0;
         let mut matrix = |prefix: &str, names: &[&str], embed: bool| -> Result<()> {
             let mut w = Vec::<u16>::new();
@@ -110,7 +132,7 @@ fn main() -> Result<()> {
                 let spans: Vec<_> = go.as_chunks::<32>().0.iter().map(|row| row.iter().max().unwrap() - row.iter().min().unwrap()).collect();
                 println!("anchor rows {} max span {} wider than u8 {}", spans.len(), spans.iter().max().unwrap(), spans.iter().filter(|&&s| s > 255).count());
             }
-            let (bits, separate, opt) = audit(&v2, &w);
+            let [bits, separate, opt, delta, affine, sorted] = audit(&v2, &w);
             let regions = (v2.stream.len() - hgemv2::PRE - hgemv2::POST) * 4;
             let alloc = v2.stream.len() * 4 + w.len() + s * 8 + 1024 + go.len() * 2 + 48;
             for (x, y) in sums.iter_mut().zip([
@@ -123,6 +145,9 @@ fn main() -> Result<()> {
                 regions - opt,
                 s * 8,
                 go.len() * 2,
+                delta,
+                affine,
+                sorted,
             ]) {
                 *x += y;
             }
@@ -148,7 +173,9 @@ fn main() -> Result<()> {
             matrix(&a, &["gate_proj", "up_proj"], false)?;
             matrix(&a, &["down_proj"], false)?;
         }
-        println!("{path} {count} matrices, legacy v1/v2, allocated v1/v2, padding, separate savings, optimal savings, metadata, anchors (MiB)");
+        println!(
+            "{path} {count} matrices, legacy v1/v2, allocated v1/v2, padding, separate savings, optimal savings, metadata, anchors, delta/affine/sorted savings (MiB)"
+        );
         for (i, v) in sums.iter().enumerate() {
             print!("{:.4} ", *v as f64 / 1048576.0 / if i == 4 { 8.0 } else { 1.0 });
         }

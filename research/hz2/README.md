@@ -1,9 +1,63 @@
 # HZ2 validation log · 2026-12-12
 
 Experimental branch only. Base `ad2fde5`, preceded by the [context study](../context-coding/README.md).
-Keep HZ v1 as the default. GPU validation is open. The host identified a 3050 Laptop GPU
-in procfs, but the execution environment had no NVIDIA device nodes and the telemetry
-preflight exited with status 9. No new GPU logits, VRAM, latency or throughput samples.
+Keep HZ v1 as the default. The follow-up to `afe04d5` below uses a warmer
+start than the release protocol. It does not qualify a merge.
+
+## RTX 3050 Laptop GPU follow-up
+
+Driver 620.85.02, CUDA 13.5, sm_86, one 4 GiB GPU. The 55 °C preflight
+timed out after five minutes. These runs used `--start 65`, a 78 °C ceiling
+and a maximum 2 °C start gap. Clocks varied. Each full Qwen comparison used
+12 alternating pairs per run with 400 decode steps each. Traces were separate.
+Short and long prompts matched across HZ1 and HZ2 for all 17 token IDs and
+every f32 logit at each step. Compare like configurations only. Switching
+KVZ or split-K changes reduction order and can change tokens in both versions.
+
+The original HZ2 load penalty was 17.65% and 16.56% on the two Qwens.
+The encoder now builds parallel histograms, copies raw bytes in chunks,
+packs four codes per write and tests rotations using contiguous lengths.
+The table shows paired changes after these edits. Positive throughput
+and negative load changes are improvements. VRAM is process memory after
+decode. Weight buffers alone shrink even when allocator usage stays flat.
+
+| Model and path | Load | Prefill | Decode | VRAM MiB | Resident blocks/SM |
+|---|---:|---:|---:|---:|---:|
+| Qwen3 default, 2 runs | −9.33% | −0.15% | +1.28% | 1462 → 1430 | 2 |
+| Qwen3 compact | −8.38% | +4.14% | +2.61% | 1462 → 1430 | 2 |
+| Qwen3 split | −10.34% | +2.08% | +4.29% | 1462 → 1462 | 2 |
+| Qwen3 KVZ | −7.97% | +1.38% | +1.37% | 1366 → 1366 | 2 |
+| Qwen3.5 default | −7.95% | +2.05% | +0.95% | 1334 → 1334 | 2 |
+| Qwen3.5 compact | −9.96% | +0.44% | +3.13% | 1334 → 1334 | 2 |
+| Qwen3.5 split | −8.64% | +4.06% | +4.44% | 1366 → 1334 | 2 |
+| Qwen3.5 KVZ | −10.28% | +3.16% | +2.27% | 1334 → 1334 | 2 |
+| LFM3 sandwich, 4 pairs | −9.39% | −0.12% | +1.02% | 2678 → 2678 | 2 |
+
+Qwen3 default prefill changed by −2.72% then +2.42%. The pooled 95%
+paired bootstrap interval was −3.16% to +2.93%. For Qwen3.5 it was
+−2.79% to +6.57%. Neither rules out a slowdown. Mean default decode
+rose from 127.63 to 129.27 and 111.12 to 112.17 tok/s respectively.
+
+Occupancy comes from the CUDA launch API. The Qwen defaults used 22,784
+dynamic bytes plus 1,296 static bytes for HZ2. LFM3 used 30,720 + 1,328.
+Split comparisons forced 512 logical warps. The absolute split decode
+rates were below default on both models. Timings across separate runs
+do not establish an advantage for compact anchors over ordinary HZ2.
+
+Model SHA-256 prefixes in table order are `f47f71177f32bcd1`,
+`04b1c301231dd422` and `cde91100ff1506f4`. The LFM3 run used
+`--weights out/lfm3/model.amaf --require-sandwich`. Two-layer Qwen3
+fixtures with resized MLPs exercised native K=3064, packed K=16384 and
+native packed K=12312. Across 12 valid pairs each, decode changed by
++0.71%, +1.45% and +1.18%. Prefill changed by +0.02%, −0.33% and
++0.30%. Two runs failed the start-gap check and were discarded.
+The native packed repeat used `--start 63`. An additional native
+hidden size of 1016 exercised unaligned compact embedding lookup.
+These resized models measure kernel behavior only. Memcheck
+found two lookups of absent DeltaNet functions in sandwich builds.
+Skipping those lookups cleared both errors. The five small fixtures
+including aligned and native sandwich passed memcheck with KVZ,
+compact anchors and 512 logical warps.
 
 ## What changed
 
@@ -27,7 +81,7 @@ preflight exited with status 9. No new GPU logits, VRAM, latency or throughput s
   32 byte deltas. A high header bit indexes a full-width exception. Use original
   offsets if packing would grow or exhaust the index. Bit 21 of packed metadata
   selects this representation. The experiment only affects embedding lookup.
-  Leave it off pending latency and GPU bit checks.
+  It remains opt-in.
 
 ## CPU results
 
@@ -60,6 +114,14 @@ so on. These are alternative gross savings before addressing and permutation
 storage. No CUDA layout change was made for these estimates. Even eliminating
 all slice metadata saves less than compressing anchors. Pure byte deltas failed
 on spans of 462 and 390 bits, hence the escape path.
+
+The audit also evaluates three alternatives independently. A sign and
+four bits for the difference between pair heights capture the entire
+1.313 / 1.686 MiB separate-height saving in these models. A choice of
+four odd strides per rotation (1, 31, 9, 23) with a shared height saves
+0.771 / 0.594 MiB. Sorted pairing with a shared height saves 3.168 /
+3.303 MiB after charging 40 bytes per improved slice for two packed
+permutations, before index overhead. None of these changes GPU addressing.
 
 ## Offline CUDA experiments
 
@@ -97,6 +159,28 @@ with 80 registers and zero spill bytes. Shared bytes for Hi L8/9/10 were
 for Hi L9/L10 and 1152 to 1136 for Exp8. The larger tables and exponent
 assembly remain. Keep this out of the inference path until timed.
 
+## Timed hg2 experiments
+
+Checks against plain BF16 passed for both PTX builds and all six variants.
+The table sums timings over ten aligned matrices in engine concatenation
+order. Both models contributed layer 0 MLP and attention projections.
+Qwen3.5 also contributed full attention from layer 3. Each launch used
+three blocks per SM. Sizes are percentages of raw BF16.
+
+| Alphabet | Limit | Size | Base µs | Rotate µs |
+|---|---:|---:|---:|---:|
+| Hi | 8 | 68.953% | 448.1 | 444.6 |
+| Hi | 9 | 68.778% | 454.7 | 453.3 |
+| Hi | 10 | 68.741% | 461.0 | 458.2 |
+| Exp8 | 8 | 68.333% | 492.5 | 488.6 |
+| Exp8 | 9 | 68.210% | 504.6 | 489.8 |
+| Exp8 | 10 | 68.177% | 508.2 | 498.0 |
+
+Hi L8 was fastest in both runs. Exp8 L10 saved another 0.776 percentage
+points of raw size and took 12% longer in the rotate run. The two PTX
+builds ran separately, so small differences between columns may reflect
+clock drift. Keep Hi L8 for inference.
+
 ## Reproduce
 
 From the repo root:
@@ -120,7 +204,7 @@ It checks both outputs against plain BF16, poisons the destination, uses the
 minimum supported occupancy across variants and runs two ABBA blocks of
 median-of-three timings. Microkernel timings alone cannot qualify a release.
 
-## GPU release gate (pending)
+## GPU release gate (pending at 55 °C)
 
 Use a single idle GPU on fixed power, consistent clocks and cooling. Record
 model revision and build commit with the run. Use fresh output directories.

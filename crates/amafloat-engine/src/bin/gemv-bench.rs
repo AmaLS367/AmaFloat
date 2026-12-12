@@ -637,12 +637,12 @@ fn hg8_bench(ctx: &std::sync::Arc<CudaContext>, model: Option<&str>) -> Result<(
 fn hg2_bench(ctx: &std::sync::Arc<CudaContext>, files: &[String]) -> Result<()> {
     use amafloat_core::{hgemv, hgemv2};
     let dir = std::env::var("HG2_PTX_DIR")?;
-    let variants: Vec<String> = std::env::var("HG2_VARIANTS").unwrap_or("hi8,e8_8,e8_10".into()).split(',').map(String::from).collect();
+    let variants: Vec<String> = std::env::var("HG2_VARIANTS").unwrap_or("hi_8,e8_8,e8_10".into()).split(',').map(String::from).collect();
     let s = ctx.new_stream()?;
     let sms = ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
     let nw: usize = std::env::var("HG2_NW").ok().map(|v| v.parse()).transpose()?.unwrap_or(sms * 16);
     let gps: usize = std::env::var("HG2_GPS").ok().map(|v| v.parse()).transpose()?.unwrap_or(16);
-    anyhow::ensure!(gps > 0 && nw > 0, "need positive HG2_GPS and HG2_NW");
+    anyhow::ensure!(gps > 0 && nw > 0 && nw.checked_mul(gps).is_some(), "need valid HG2_GPS and HG2_NW");
     let mods: Vec<_> = variants
         .iter()
         .map(|v| -> Result<_> {
@@ -711,7 +711,7 @@ fn hg2_bench(ctx: &std::sync::Arc<CudaContext>, files: &[String]) -> Result<()> 
             samples.sort_by(f64::total_cmp);
             Ok(samples[1])
         };
-        print!("{label:<48} {n:>6}x{k:<5} sl {slices:>5} v1 {:5.2}%", 100.0 * h1.bytes() as f64 / plain);
+        print!("{label:<48} {n:>6}x{k:<5} sl {slices:>5} blocks/SM {occ} v1 {:5.2}%", 100.0 * h1.bytes() as f64 / plain);
         for (vi, v) in variants.iter().enumerate() {
             // Variant name: alphabet (hi / e8), lb, optional b<books>: hi8, e8_10, hi8b4.
             let (vb, books) = v.split_once('b').map(|(a, b)| (a, b.parse().unwrap())).unwrap_or((v.as_str(), 1usize));

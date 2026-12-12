@@ -561,7 +561,7 @@ fn split_slices(n: usize, k: usize, warps: usize, factor: usize) -> usize {
     let (g, nu) = (n / HZ_ROWS, k / 256);
     let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     let (tol, minv) = (env("AMAF_HZ_SPLIT_TOL", 10), env("AMAF_HZ_SPLIT_MINV", 2));
-    if g >= warps || warps * 100 <= g * (100 + tol) || g > SPLIT_GMAX || nu + 1 > SPLIT_CMAX {
+    if g >= warps || warps.saturating_mul(100) <= g.saturating_mul(100usize.saturating_add(tol)) || g > SPLIT_GMAX || nu + 1 > SPLIT_CMAX {
         return 0;
     }
     warps.saturating_mul(factor).min(g * nu / minv.max(1)).max(g)
@@ -853,6 +853,7 @@ impl FastModel {
         let gps: usize = std::env::var("AMAF_HZ_GPS").ok().map(|v| v.parse()).transpose()?.unwrap_or(16);
         // Warps of the megakernel grid (2 blocks of 8 warps per SM), for the slice count.
         let nw: usize = std::env::var("AMAF_HZ_WARPS").ok().map(|v| v.parse()).transpose()?.unwrap_or(sms as usize * 16);
+        ensure!(nw > 0 && gps > 0 && nw.checked_mul(gps).is_some(), "invalid AMAF_HZ_WARPS or AMAF_HZ_GPS");
         // Split-K needs K % 256 == 0 in every GEMV of the model (no padding, no native
         // K % 256 != 0 layout: their builds lack it).
         // Select the layout once, before uploading any matrices.
@@ -952,7 +953,7 @@ impl FastModel {
                     if std::env::var_os("AMAF_HZ_STATS").is_some() {
                         eprintln!("HZ2 packed anchors: {} bytes", packed.len() * 2);
                     }
-                    for m in meta.chunks_exact_mut(2) {
+                    for m in meta.as_chunks_mut::<2>().0 {
                         m[1] |= hgemv2::PACKED_ANCHORS;
                     }
                     packed
@@ -2232,7 +2233,7 @@ impl FastModel {
                 m.load_function("pf_stage")?,
                 m.load_function("pf_finish")?,
                 m.load_function("pf_dequant")?,
-                m.load_function("pf_delta").ok().zip(m.load_function("pf_delta_ring").ok()),
+                if c.sandwich { None } else { m.load_function("pf_delta").ok().zip(m.load_function("pf_delta_ring").ok()) },
                 m.load_function("pf_attn_kq")?,
                 m.load_function("pf_attn_q")?,
                 m.load_function("pf_conv").ok(),
