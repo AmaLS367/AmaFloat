@@ -50,12 +50,6 @@ struct HMat {
     int S, N;
     // Embedding only: bit offsets of every HZ_EVERY-th group, [group / HZ_EVERY][stream].
     const unsigned short* goff;
-#ifdef HZ2
-    // Layout v2 (hgemv2.rs): off = per slice uint2 {start word, H | rot0 << 16 | rot1 << 24};
-    // slice s = 64 word columns of height H; pair p = columns 32 p ..: row 2p forward from the
-    // top, row 2p + 1 backward from the bottom (words bit-reversed, columns rotated by rot_p).
-    const unsigned char* unused_;
-#endif
 };
 #define HZ_EVERY 4
 
@@ -143,7 +137,9 @@ __device__ __forceinline__ void l2_warm(const Op& op) {
         const unsigned char* lo = (const unsigned char*)__ldg((const unsigned long long*)&mp->lo);
         if (lane < 16) asm volatile("prefetch.global.L2 [%0];" ::"l"(lo + ((size_t)g0 * 4 + (lane >> 2)) * op.K + (lane & 3) * 128));
 #ifdef HZ2
-        const unsigned* st = (const unsigned*)__ldg((const unsigned long long*)&mp->stream) + __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->off) + 2 * s);
+        const uint2 region = __ldg((const uint2*)__ldg((const unsigned long long*)&mp->off) + s);
+        const unsigned* st = (const unsigned*)__ldg((const unsigned long long*)&mp->stream) + region.x;
+        if (lane >= 2u * (region.y & 0xffffu)) return;
 #else
         const unsigned* st = (const unsigned*)__ldg((const unsigned long long*)&mp->stream) + __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->off) + s);
 #endif
@@ -198,7 +194,7 @@ __device__ __forceinline__ void hz_init(HzStream& s, const unsigned* col) {
 }
 
 #ifdef HZ2
-// v2: wi = absolute word index of the next load; row r odd = backward (step -32, bit-reversed).
+// v2: wi = absolute word index of the next load; row r odd = backward (step -64, bit-reversed).
 template <int RR>
 __device__ __forceinline__ void hz2_init(HzStream& s, const unsigned* stream, unsigned i0) {
     constexpr int st = (RR & 1) ? -64 : 64;
@@ -211,14 +207,15 @@ __device__ __forceinline__ void hz2_init(HzStream& s, const unsigned* stream, un
     s.wi = i0 + 3 * st;
     s.cnt = 64;
 }
-// First word index of stream r of this lane in slice s (regions from off, rotations from rot).
-__device__ __forceinline__ void hz2_start(const unsigned* off, int s, int lane, unsigned (&i0)[HR]) {
+// First word index of stream r of this lane in slice s (packed offset, height and rotations).
+__device__ __forceinline__ unsigned hz2_start(const unsigned* off, int s, int lane, unsigned (&i0)[HR]) {
     const uint2 m = __ldg(reinterpret_cast<const uint2*>(off) + s);
     const unsigned o0 = m.x, o1 = m.x + ((m.y & 0xffffu) << 6) - 64u;  // o1: B's first word row
     i0[0] = o0 + lane;
     i0[1] = o1 + ((lane + (m.y >> 16)) & 31u);
     i0[2] = o0 + 32u + lane;
     i0[3] = o1 + 32u + ((lane + (m.y >> 24)) & 31u);
+    return m.y & 0xffffu;
 }
 #endif
 
@@ -343,11 +340,12 @@ __device__ void hz_row(const HMat* mp, int K, unsigned t, bf16* ebuf) {
     {
         const unsigned* stream = (const unsigned*)__ldg((const unsigned long long*)&mp->stream);
         unsigned i0[HR];
-        hz2_start((const unsigned*)__ldg((const unsigned long long*)&mp->off), s, lane, i0);
+        const unsigned height = hz2_start((const unsigned*)__ldg((const unsigned long long*)&mp->off), s, lane, i0);
         const int st = (r & 1) ? -64 : 64;
         const unsigned c0 = (r == 0 ? i0[0] : r == 1 ? i0[1] : r == 2 ? i0[2] : i0[3]) + (int)(bo >> 5) * st;
         for (int i = w; i < nwords; i += WPB) {
-            const unsigned v = __ldg(stream + c0 + i * st);
+            // nwords is a worst-case estimate, potentially much larger than the region.
+            const unsigned v = (bo >> 5) + i < height ? __ldg(stream + c0 + i * st) : 0u;
             wb[i * 32 + lane] = (r & 1) ? __brev(v) : v;
         }
     }
@@ -874,6 +872,23 @@ __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
     for (int s = blockIdx.x * WPB + (threadIdx.x >> 5); s < S;) {
         unsigned nx = 0;
         if (lane == 0) nx = atomicAdd(cnt, 1u);  // result only needed after this slice
+#ifdef HZ2
+        const unsigned* sb = stream;
+        HzStream st[HR];
+        {
+            unsigned i0[HR];
+            hz2_start(off, s, lane, i0);
+            hz2_init<0>(st[0], stream, i0[0]);
+            hz2_init<1>(st[1], stream, i0[1]);
+            hz2_init<2>(st[2], stream, i0[2]);
+            hz2_init<3>(st[3], stream, i0[3]);
+        }
+#else
+        const unsigned* sb = stream + __ldg(off + s) + lane;
+        HzStream st[HR];
+#pragma unroll
+        for (int r = 0; r < HR; r++) hz_init(st[r], sb + r * 32);
+#endif
 #ifdef HZ_ANYK  // any K % 8 == 0, K >= 256 (hgemv.rs); a separate build: it costs registers
         // The slice's chunks j = g * kc + p, g in [g0, g1), in windows of 32 (lane = j % 32)
         // from j0 = g0 * kc rounded down; lanes < skip decode dummy chunks in the first
@@ -881,10 +896,6 @@ __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
         const int g0 = hz_g0(s, G, S), g1 = hz_g0(s + 1, G, S);
         int skip = (g0 * kc) & 31;
         const int nwin = ((g1 - g0) * kc + skip + 31) >> 5;
-        const unsigned* sb = stream + __ldg(off + s) + lane;
-        HzStream st[HR];
-#pragma unroll
-        for (int r = 0; r < HR; r++) hz_init(st[r], sb + r * 32);
         int lg = g0, lp = lane - skip;  // kc >= 32
         if (lp < 0) { lp += kc; lg--; }
         uint2 lb[HR];  // low bytes one window ahead
@@ -948,23 +959,6 @@ __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
         const int v0 = op.sp ? sp_v0(s, V, S) : hz_g0(s, G, S) * nu;
         const int total = (op.sp ? sp_v0(s + 1, V, S) : hz_g0(s + 1, G, S) * nu) - v0;
         const int g0 = v0 / nu;
-#ifdef HZ2
-        const unsigned* sb = stream;
-        HzStream st[HR];
-        {
-            unsigned i0[HR];
-            hz2_start(off, s, lane, i0);
-            hz2_init<0>(st[0], stream, i0[0]);
-            hz2_init<1>(st[1], stream, i0[1]);
-            hz2_init<2>(st[2], stream, i0[2]);
-            hz2_init<3>(st[3], stream, i0[3]);
-        }
-#else
-        const unsigned* sb = stream + __ldg(off + s) + lane;
-        HzStream st[HR];
-#pragma unroll
-        for (int r = 0; r < HR; r++) hz_init(st[r], sb + r * 32);
-#endif
         // Low bytes one chunk ahead; cursor (pb, pu) = next chunk to load.
         int u = v0 - g0 * nu, pu = u;
         const unsigned char* pb = lo + (size_t)g0 * HR * K + lane * 8;
