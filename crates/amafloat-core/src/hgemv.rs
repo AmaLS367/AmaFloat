@@ -221,7 +221,7 @@ pub fn split_range(n: usize, k: usize, rows: usize, slices: usize, s: usize) -> 
 
 /// First element of every chunk of stream `r * 32 + lane` (`c`) of slice `s`, in order
 /// (`None`: dummy chunk), for a plain or a split layout.
-fn slice_chunks(n: usize, k: usize, rows: usize, slices: usize, split: bool, s: usize, c: usize) -> Vec<Option<usize>> {
+pub(crate) fn slice_chunks(n: usize, k: usize, rows: usize, slices: usize, split: bool, s: usize, c: usize) -> Vec<Option<usize>> {
     if split {
         let (r, lane, nu) = (c / 32, c % 32, k / 256);
         let (v0, v1) = split_range(n, k, rows, slices, s);
