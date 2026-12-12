@@ -47,7 +47,7 @@
 Each BF16 weight gets only the bits its exponent actually needs instead of a flat 16 bits. Weights stay compressed in VRAM and are decoded on the fly in registers inside the GEMV kernel — with zero calibration data and zero quantization error.
 
 - 🎯 **Bit-exact lossless BF16.** Compresses weights to **~67%** of their BF16 size with a **SHA-256 bit-identical** roundtrip, zero perplexity loss, and no calibration dataset.
-- 🚀 **Faster decode on memory-bound GPUs.** Beats the BF16 memory roofline by **+17%** in the standalone persistent megakernel (Qwen3.5 and Llama-like models), speeds up `mistral.rs` decode by **+6.8%** on Qwen3.5-0.8B, and achieves **×16.7** faster decode on LFM3-1.7B by keeping all 24 layers inside 4 GB VRAM without CPU offload.
+- 🚀 **Decode speed varies by GPU.** On Qwen3-0.6B, `--hz` saved **320 MiB** on both laptops. Decode throughput rose **13.3%** on the [RTX 3050](docs/model-benchmarks.md#rtx-3050) and fell **34.8%** on the [RTX 2050](docs/community-benchmarks.md#2-nvidia-geforce-rtx-2050). On the RTX 3050, AmaFloat speeds up `mistral.rs` decode by **+6.8%** on Qwen3.5-0.8B, and achieves **×16.7** faster decode on LFM3-1.7B by keeping all 24 layers inside 4 GB VRAM without CPU offload.
 - 💾 **Gemma 4 E2B on a 4 GB GPU.** In BF16 its decoder streams 4384 MiB of weights per token and does not fit in 4 GB at all; with AmaFloat (`--hz`) the same weights take 2959 MiB, the whole model 3174 MiB, and it decodes at **40.8 tok/s** on an RTX 3050 4 GB, losslessly ([details](docs/model-benchmarks.md#gemma-4-e2b-in-4-gb)).
 - 🧩 **Drop-in `mistral.rs` ISQ codec (`--isq amaf`).** Integrated as `QuantMethod` / `IsqType::AmaFloat` so every `mistral.rs` architecture (Qwen, LFM3, Llama, Gemma, etc.) works out of the box with CUDA Graphs, PagedAttention, `M == 1` compressed GEMV, `M > 1` temporary BF16 prefill, and O(1) embedding row gather.
 - 🦀 **Zero-dependency core codec.** `amafloat-core` is pure Rust (no CUDA or candle dependencies) with an independent 4096-weight block container (`.amaf`, CRC-32 on every tensor, validated before decoding) and warp-level GPU layout (`hgemv.rs`).
@@ -67,7 +67,7 @@ Each BF16 weight gets only the bits its exponent actually needs instead of a fla
 
 ## 📊 Benchmarks
 
-All GPU measurements were taken on an **NVIDIA GeForce RTX 3050 Laptop GPU (4 GB, sm_86, ~172 GB/s measured peak, 40 W power cap)**.
+Unless otherwise noted, GPU measurements were taken on an **NVIDIA GeForce RTX 3050 Laptop GPU (4 GB, sm_86, ~172 GB/s measured peak, 40 W power cap)**.
 
 > [!TIP]
 > **Measure it on your machine:** `python3 scripts/benchmark.py` (GPU or CPU only, one command) and share the result. Independent results: [docs/community-benchmarks.md](docs/community-benchmarks.md).
@@ -148,7 +148,8 @@ Measured with `mistralrs bench --cpu --dtype bf16 --prompt-len 64 --gen-len 32` 
 ### Standalone Persistent Megakernel (`amafloat-run --hz`)
 
 <p align="center">
-  <img src="docs/readme/megakernel.webp" width="960" alt="Standalone megakernel decode: Huffman-coded weights reach ~120 tok/s, above the BF16 memory roofline">
+  <img src="docs/readme/megakernel.webp" width="960" alt="Earlier standalone megakernel benchmark with Huffman-coded weights"><br>
+  <em>Earlier run. The table below uses the <a href="docs/model-benchmarks.md#rtx-3050">RTX 3050 benchmark suite</a>.</em>
 </p>
 
 Qwen3.5-0.8B decode, batch 1, BF16, RTX 3050 Laptop 4 GB (~172 GB/s measured peak):
@@ -157,12 +158,12 @@ Qwen3.5-0.8B decode, batch 1, BF16, RTX 3050 Laptop 4 GB (~172 GB/s measured pea
 | :--- | :--- | :--- | :--- |
 | candle reference | `58.6` | `17.1` | 51 % |
 | per-op CUDA kernels + CUDA graph | `94` | `10.6` | 82 % |
-| persistent megakernel (`amafloat-run` default) | `~102.5` | `~9.75` | 90 % |
-| **megakernel, Huffman-coded weights in VRAM (`--hz`)** | **`~120`** | **`~8.3`** | **Above the BF16 roofline** |
+| persistent megakernel (`amafloat-run` default) | `102.0` | `9.80` | 90 % |
+| **megakernel, Huffman-coded weights in VRAM (`--hz`)** | **`117.7`** | **`8.50`** | **Above the BF16 roofline** |
 
-- **Roofline**: 1.505 GB of weights read per token / 172 GB/s = 8.75 ms; DeltaNet states add ~36 MB of `f32` reads and writes per token (8.96 ms, of which the megakernel reaches 92%).
+- **Roofline**: 1.505 GB of weights read per token / 172 GB/s = 8.75 ms; DeltaNet states add ~36 MB of `f32` reads and writes per token (8.96 ms, of which the megakernel reaches 91%).
 - **WikiText-2 perplexity (2048 tokens)**: `9.52` megakernel, `9.52` `--hz`, `9.52` per-op, `9.48` candle.
-- **Bit-exactness & VRAM (`--hz`)**: Logits and 400-token greedy text are bit-identical to BF16; VRAM `1638 -> 1222 MiB` (matrices `1434 -> 1006 MiB`), **+17% decode speed** (interleaved A/B, 3 × 400 tokens: `102.7 vs 120.3 tok/s`).
+- **Bit-exactness & VRAM (`--hz`)**: Logits and 400-token greedy text are bit-identical to BF16; VRAM `1638 -> 1222 MiB` (matrices `1434 -> 1006 MiB`), **+15.4% decode speed** (interleaved A/B, 3 × 400 tokens: `102.0 vs 117.7 tok/s`).
 
 #### Llama-like models (Llama, Mistral, Qwen2/2.5, Qwen3), LFM3, Gemma 4
 
@@ -172,9 +173,9 @@ Decode, batch 1, interleaved A/B, 3 × 400 tokens; perplexity on WikiText-2 (102
 
 | Model | BF16 megakernel | `--hz` | VRAM BF16 → `--hz` | PPL candle / megakernel / `--hz` |
 | :--- | :--- | :--- | :--- | :--- |
-| **Qwen3-0.6B** | `124.2 tok/s` | **`136.8 tok/s` (+10 %)** | `1670 -> 1350 MiB` | `12.25` / `12.24` / `12.24` |
-| **SmolLM2-360M** (Llama) | `194.7 tok/s` | `189.6 tok/s` (−2.6 %) | `934 -> 774 MiB` | `9.26` / `9.27` / `9.27` |
-| **Qwen2.5-0.5B** | `151.5 tok/s` | **`158.2 tok/s` (+4.4 %)** | `1062 -> 806 MiB` | `8.22` / `8.20` / `8.20` |
+| **Qwen3-0.6B** | `124.1 tok/s` | **`140.6 tok/s` (+13.3 %)** | `1670 -> 1350 MiB` | `12.25` / `12.24` / `12.24` |
+| **SmolLM2-360M** (Llama) | `193.9 tok/s` | `193.2 tok/s` (−0.4 %) | `934 -> 774 MiB` | `9.26` / `9.27` / `9.27` |
+| **Qwen2.5-0.5B** | `152.9 tok/s` | **`163.2 tok/s` (+6.7 %)** | `1062 -> 806 MiB` | `8.22` / `8.20` / `8.20` |
 
 - `--hz` logits are bit-identical to the BF16 megakernel on all three models.
 - **K % 256 ≠ 0** (SmolLM2 hidden 960, Qwen2.5 hidden 896): `HgemvLayout` numbers the 8-value chunks of a row group's rows consecutively and lane `j % 32` owns chunk `j`, so no zero padding is stored or decoded; a slice that starts mid-window gives its first lanes 8 dummy symbols (masked). BF16 GEMVs use the same lane rotation, so logits stay bit-identical. This build (`mega_hz_anyk`) costs ~5 % more per decoded window, so the engine estimates decode windows per model and picks native or zero-padded K (`AMAF_HZ_KPAD=0/1` forces it): Qwen2.5 goes native (`147.7 -> 158.2 tok/s`, `870 -> 806 MiB` vs padded); SmolLM2 stays padded (native: `-2 %` speed, `-32 MiB`).

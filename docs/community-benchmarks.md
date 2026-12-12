@@ -1,6 +1,6 @@
 # 🌍 Community benchmarks
 
-Independent AmaFloat measurements on hardware we do not own. Each result below comes from
+Community measurements and maintainer reference runs. Each independent result comes from
 [`scripts/benchmark.py`](../scripts/benchmark.py) and a
 [benchmark issue](https://github.com/AmaLS367/AmaFloat/issues/new?template=benchmark.yml) with the full
 JSON attached, so anyone can check where a number came from. The curated per-model results are in
@@ -74,8 +74,9 @@ Gemma 4, Nanbeige 4.3 (GPU suite); the codec and CPU suites accept any BF16 `.sa
 ## 🔎 Reading the results
 
 - 💻 **GPU**: `--hz` reads ~33 % fewer bytes per token. It wins where decode is memory-bound and the GPU has
-  ALU to spare for the Huffman decoder (RTX 3050: +7–20 %); on GPUs with little compute per byte
-  of bandwidth (T4) it is slower than BF16, and the gain is the VRAM, i.e. models that do not fit otherwise.
+  ALU to spare for the Huffman decoder. On Qwen3-0.6B, decode throughput rose 13.3 % on the
+  [RTX 3050](model-benchmarks.md#rtx-3050) and fell 34.8 % on the [RTX 2050](#2-nvidia-geforce-rtx-2050).
+  Both runs saved 320 MiB of VRAM.
 - 🧮 **CPU**: the Huffman decoder is ALU-bound on CPUs, so the GEMV pass is slower than plain BF16; what
   AmaFloat buys on CPU is RAM (~31 % less for the weights). The pass time is the floor for one decoded
   token's matrix work, not end-to-end tok/s.
@@ -112,6 +113,7 @@ Compare rows only within the same model: Δ is AmaFloat vs BF16 on that model an
 | # | Hardware | Model | Suites | GPU decode Δ | CPU GEMV Δ | Codec compress / verify | Commit | Source |
 | ---: | :--- | :--- | :--- | ---: | ---: | :--- | :--- | :--- |
 | 1 | [Intel Core i7-3770, no GPU](#1-intel-core-i7-3770) | Qwen3-0.6B | cpu, codec | — | −82 % | 1.11 / 2.15 GB/s | `878f45b` | *ref* |
+| 2 | [NVIDIA GeForce RTX 2050 · Intel Core i7-12650H](#2-nvidia-geforce-rtx-2050) | Qwen3-0.6B | gpu, cpu, codec | −34.8 % | −84 % | 0.426 / 1.854 GB/s | `5114e0b010cf-dirty` | [#4](https://github.com/AmaLS367/AmaFloat/issues/4) |
 
 <a id="submissions"></a>
 
@@ -143,3 +145,46 @@ Qwen3-0.6B, 596 M params, weights 1137 → 785 MiB.
 | `.safetensors` → `.amaf` | Ratio | Compress | Verify (decode) | Bit-identical |
 | :--- | ---: | ---: | ---: | :--- |
 | 1503.3 → 1015.0 MB | 67.52 % | 1.11 GB/s | 2.15 GB/s | yes |
+
+<a id="2-nvidia-geforce-rtx-2050"></a>
+
+## 2 · NVIDIA GeForce RTX 2050 · Intel Core i7-12650H
+
+**Submitted by:** @wizardpro417-design in [#4](https://github.com/AmaLS367/AmaFloat/issues/4) · **Date:** 2026-12-10 · **AmaFloat:** `5114e0b010cf-dirty` · **Model:** Qwen3-0.6B
+
+| | |
+| :--- | :--- |
+| **GPU** | NVIDIA GeForce RTX 2050, 4096 MiB, `sm_86`, driver 617.14, CUDA 13.4 |
+| **CPU** | Intel Core i7-12650H, 16 threads |
+| **RAM / OS** | 31.7 GiB, Windows 11 |
+
+### 💻 GPU: decode, BF16 vs `--hz`
+
+Decode was measured over 3 interleaved rounds of 400 tokens. Free VRAM and load time come from
+a separate `amafloat-run.exe --ctx 4096` check that also confirmed bit-identical output.
+
+| Variant | Decode, tok/s | Free VRAM | GEMV weights | Load time | Logits vs BF16 |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| safetensors → BF16 | 43.9 (43.4–45.0) | 2301 MiB | 1136.8 MiB | 3.45 s | baseline |
+| `.amaf` → `--hz` | 28.6 (28.0–29.7) | 2621 MiB | 802.3 MiB | 2.90 s | identical |
+| **Δ** | **−34.8 %** | **+320 MiB** | **−334.5 MiB** | **−0.55 s** | |
+
+The [submission notes](https://github.com/AmaLS367/AmaFloat/issues/4) explain the `-dirty` suffix.
+For Windows compatibility, the contributor replaced Unix-only `read_exact_at` in `loader.rs` with
+portable seek and read operations.
+
+### 🧮 CPU: GEMV pass
+
+Qwen3-0.6B, 596 M params, weights 1137 → 785 MiB, 16 threads, median of 10 passes.
+
+| Variant | Pass, ms | GB/s |
+| :--- | ---: | ---: |
+| BF16 | 24.246 | 49.16 |
+| AmaFloat | 151.419 | 5.44 |
+| **Δ** | **−84 %** | |
+
+### 🗜️ Codec
+
+| `.safetensors` → `.amaf` | Ratio | Compress | Verify (decode) | Bit-identical |
+| :--- | ---: | ---: | ---: | :--- |
+| 1503.3 → 1015.0 MB | 67.52 % | 0.426 GB/s | 1.854 GB/s | yes |
