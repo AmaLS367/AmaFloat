@@ -949,6 +949,9 @@ impl FastModel {
                 };
                 let mut meta = l.meta();
                 let go = if compact && let Some(packed) = hgemv2::pack_anchors(&go) {
+                    if std::env::var_os("AMAF_HZ_STATS").is_some() {
+                        eprintln!("HZ2 packed anchors: {} bytes", packed.len() * 2);
+                    }
                     for m in meta.chunks_exact_mut(2) {
                         m[1] |= hgemv2::PACKED_ANCHORS;
                     }
@@ -2196,7 +2199,8 @@ impl FastModel {
         let per_sm = func.occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?;
         ensure!(per_sm > 0 && per_sm <= 8, "megakernel occupancy {per_sm} blocks per SM");
         if std::env::var_os("AMAF_HZ_STATS").is_some() {
-            eprintln!("{name}: shared bytes dynamic={smem} static={fixed} limit={limit} blocks/SM={per_sm}");
+            let splits = gemvs().filter(|o| o.sp > 0).count();
+            eprintln!("{name}: shared bytes dynamic={smem} static={fixed} limit={limit} blocks/SM={per_sm} split_ops={splits}");
         }
         let grid = self.sms * per_sm;
         let bytes = unsafe { std::slice::from_raw_parts(ops.as_ptr() as *const u8, std::mem::size_of_val(ops.as_slice())) };

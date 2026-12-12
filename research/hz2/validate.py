@@ -50,6 +50,9 @@ def main():
     p.add_argument("--start", type=int, default=55)
     p.add_argument("--ceiling", type=int, default=78)
     p.add_argument("--anchors", action="store_true")
+    p.add_argument("--kvz", action="store_true")
+    p.add_argument("--require-split", action="store_true")
+    p.add_argument("--require-anyk", action="store_true")
     args = p.parse_args()
     if args.pairs < 4 or args.pairs % 2:
         p.error("use an even number of pairs >= 4")
@@ -67,6 +70,8 @@ def main():
         env.pop("AMAF_MEGA_PTX", None)
         cmd = [args.runner, "--model", args.model, "--hz", "--ctx", "4096",
                "--prompt", prompt, "--max-tokens", "17" if trace else "401", "--ignore-eos"]
+        if args.kvz:
+            cmd.append("--kvz")
         binary = args.out / f"{name}.bin"
         if trace:
             cmd.extend(["--dump-trace", str(binary)])
@@ -87,6 +92,12 @@ def main():
         text = log.read_text()
         if not re.search(rf"^mega_hz{'2' if version == 2 else ''}(?:_\w+)?: shared bytes", text, re.M):
             raise RuntimeError(f"unexpected kernel, see {log}")
+        if args.require_split and not re.search(r"split_ops=[1-9]", text):
+            raise RuntimeError("no split operation")
+        if args.require_anyk and not re.search(r"^mega_hz2?_anyk", text, re.M):
+            raise RuntimeError("native K kernel was not exercised")
+        if args.anchors and version == 2 and "HZ2 packed anchors:" not in text:
+            raise RuntimeError("compact anchors were not exercised")
         result = {"samples_C_SM_MHz_MEM_MHz": samples}
         if trace:
             data = binary.read_bytes()
