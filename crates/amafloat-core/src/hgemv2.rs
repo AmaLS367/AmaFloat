@@ -119,6 +119,42 @@ impl Hg2Layout {
     }
 }
 
+/// Reserved bit in the first rotation byte of the packed mega_hz2 metadata.
+pub const PACKED_ANCHORS: u32 = 1 << 21;
+
+/// One byte per lane followed by a u16 base per warp. A high base bit
+/// redirects to an uncompressed row in the tail. Return None if this grows.
+pub fn pack_anchors(offsets: &[u16]) -> Option<Vec<u16>> {
+    if offsets.is_empty() || !offsets.len().is_multiple_of(32) {
+        return None;
+    }
+    let rows = offsets.len() / 32;
+    let mut out = vec![0; rows * 17];
+    for (r, warp) in offsets.chunks_exact(32).enumerate() {
+        let base = *warp.iter().min()?;
+        if base >= 0x8000 || warp.iter().any(|&v| v - base > 255) {
+            let index = (out.len() - rows * 17) / 32;
+            if index >= 0x8000 || out.len() + 32 >= offsets.len() {
+                return None;
+            }
+            out[rows * 16 + r] = 0x8000 | index as u16;
+            out.extend_from_slice(warp);
+        } else {
+            out[rows * 16 + r] = base;
+            for (dst, pair) in out[16 * r..16 * r + 16].iter_mut().zip(warp.chunks_exact(2)) {
+                *dst = (pair[0] - base) | ((pair[1] - base) << 8);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// CPU mirror of hz_row's packed offset lookup.
+pub fn unpack_anchor(data: &[u16], rows: usize, i: usize) -> u16 {
+    let base = data[16 * rows + i / 32];
+    if base & 0x8000 != 0 { data[17 * rows + 32 * (base as usize & 0x7fff) + i % 32] } else { base + ((data[i / 2] >> (8 * (i % 2))) & 255) }
+}
+
 /// Row groups `[g0, g1)` of slice `s` (as v1).
 pub fn slice_groups(n: usize, slices: usize, s: usize) -> (usize, usize) {
     let g = n / ROWS;
@@ -429,6 +465,20 @@ mod tests {
                 (v.to_bits() >> 16) as u16
             })
             .collect()
+    }
+
+    #[test]
+    fn anchor_escapes() {
+        let mut offsets = vec![150; 32 * 8];
+        offsets[0] = 405;
+        offsets[62] = 406;
+        offsets[63] = u16::MAX;
+        offsets[64..96].fill(0x8000);
+        let data = pack_anchors(&offsets).unwrap();
+        for (i, &v) in offsets.iter().enumerate() {
+            assert_eq!(unpack_anchor(&data, 8, i), v);
+        }
+        assert!(pack_anchors(&[u16::MAX; 32]).is_none());
     }
 
     #[test]

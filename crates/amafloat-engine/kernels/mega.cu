@@ -330,7 +330,19 @@ __device__ void hz_row(const HMat* mp, int K, unsigned t, bf16* ebuf) {
     while (s > 0 && hz_g0(s, G, S) > g) s--;
     const int g0 = hz_g0(s, G, S), a = max(g / HZ_EVERY * HZ_EVERY, g0);
     const unsigned short* goff = (const unsigned short*)__ldg((const unsigned long long*)&mp->goff);
-    const unsigned bo = a == g0 ? 0u : __ldg(goff + (size_t)(a / HZ_EVERY) * (32 * HR) + r * 32 + lane);
+    const size_t anchor = (size_t)(a / HZ_EVERY) * HR + r;
+    unsigned bo = 0;
+    if (a != g0) {
+#ifdef HZ2
+        if (__ldg(mp->off + 2 * s + 1) & (1u << 21)) {
+            const size_t rows = (size_t)((G + HZ_EVERY - 1) / HZ_EVERY) * HR;
+            const unsigned base = __ldg(goff + 16 * rows + anchor);
+            bo = (base & 0x8000u) ? __ldg(goff + 17 * rows + (base & 0x7fffu) * 32 + lane)
+                                  : base + __ldg((const unsigned char*)goff + 32 * anchor + lane);
+        } else
+#endif
+        bo = __ldg(goff + 32 * anchor + lane);
+    }
     // Stream words of this lane from the one holding bit bo: <= 2 per chunk it owns
     // (+ 1 dummy chunk), + 3.
     const int nwords = (((g - a + 1) * kc + 31) >> 5) * 2 + 5;
@@ -831,11 +843,21 @@ __device__ void gemv_op(const Op& op, float* xs, float* red, unsigned* cnt) {
     if (OUT == OUT_LOGITS) logits_tail(op, best, bi);
 }
 
+#if defined(HZ2) && !defined(HZ2_LOCAL_LUT)
+// All GEMV specializations use the same block scratch. The grid barrier
+// separates ops, and stage_x publishes the next LUT before use.
+__shared__ __align__(16) unsigned short hz2_lut[512];
+#endif
+
 // Huffman-coded weights: slices from the work queue (the first one per warp is static).
 template <int IN, int OUT>
 __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
 #ifdef HZ2
-    __shared__ __align__(16) unsigned short lut[512];  // + the bit-reversed-index table
+#ifdef HZ2_LOCAL_LUT
+    __shared__ __align__(16) unsigned short lut[512];
+#else
+    unsigned short* const lut = hz2_lut;
+#endif
 #else
     __shared__ __align__(16) unsigned short lut[256];
 #endif

@@ -857,6 +857,7 @@ impl FastModel {
         // K % 256 != 0 layout: their builds lack it).
         // Select the layout once, before uploading any matrices.
         let hz2 = hz && std::env::var("AMAF_HZ2").is_ok_and(|v| v == "1");
+        let compact = hz2 && std::env::var("AMAF_HZ2_ANCHORS").is_ok_and(|v| v == "1");
         let split: usize =
             if [d.hp, d.ip, d.qp].iter().all(|k| k % 256 == 0) { std::env::var("AMAF_HZ_SPLIT").ok().map(|v| v.parse()).transpose()?.unwrap_or(1) } else { 0 };
         let u8_dtype = |dt: &str| -> Option<amafloat_core::hgemv::WeightDtype> {
@@ -946,7 +947,16 @@ impl FastModel {
                 } else {
                     hgemv2::encode_with_offsets(&v, n, kd, slices, hgemv2::Alpha::Hi, 8, 1, every)?
                 };
-                (stream.clone_htod(&l.stream)?, stream.clone_htod(&l.meta())?, stream.clone_htod(&l.lo)?, stream.clone_htod(&l.lut_u16_rev())?, go)
+                let mut meta = l.meta();
+                let go = if compact && let Some(packed) = hgemv2::pack_anchors(&go) {
+                    for m in meta.chunks_exact_mut(2) {
+                        m[1] |= hgemv2::PACKED_ANCHORS;
+                    }
+                    packed
+                } else {
+                    go
+                };
+                (stream.clone_htod(&l.stream)?, stream.clone_htod(&meta)?, stream.clone_htod(&l.lo)?, stream.clone_htod(&l.lut_u16_rev())?, go)
             } else {
                 use amafloat_core::hgemv;
                 let (l, go) = if sp > 0 {

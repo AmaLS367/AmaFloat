@@ -101,6 +101,15 @@ fn main() -> Result<()> {
             drop(v1);
             let (v2, go) = hgemv2::encode_with_offsets(&w, n, k, s, Alpha::Hi, 8, 1, every)?;
             assert_eq!(anchors, go);
+            if embed {
+                let data = hgemv2::pack_anchors(&go).unwrap();
+                for (i, &v) in go.iter().enumerate() {
+                    assert_eq!(hgemv2::unpack_anchor(&data, go.len() / 32, i), v);
+                }
+                println!("packed anchors {} bytes", data.len() * 2);
+                let spans: Vec<_> = go.chunks_exact(32).map(|row| row.iter().max().unwrap() - row.iter().min().unwrap()).collect();
+                println!("anchor rows {} max span {} wider than u8 {}", spans.len(), spans.iter().max().unwrap(), spans.iter().filter(|&&s| s > 255).count());
+            }
             let (bits, separate, opt) = audit(&v2, &w);
             let regions = (v2.stream.len() - hgemv2::PRE - hgemv2::POST) * 4;
             let alloc = v2.stream.len() * 4 + w.len() + s * 8 + 1024 + go.len() * 2 + 48;
