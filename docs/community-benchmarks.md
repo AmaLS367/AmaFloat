@@ -74,9 +74,12 @@ Gemma 4, Nanbeige 4.3 (GPU suite); the codec and CPU suites accept any BF16 `.sa
 ## 🔎 Reading the results
 
 - 💻 **GPU**: `--hz` reads ~33 % fewer bytes per token. It wins where decode is memory-bound and the GPU has
-  ALU to spare for the Huffman decoder. On Qwen3-0.6B, decode throughput rose 13.3 % on the
-  [RTX 3050](model-benchmarks.md#rtx-3050) and fell 34.8 % on the [RTX 2050](#2-nvidia-geforce-rtx-2050).
-  Both runs saved 320 MiB of VRAM.
+  ALU to spare for the Huffman decoder, or when BF16 overflows VRAM. On Qwen3-0.6B, decode throughput rose
+  13.3 % on the [RTX 3050](model-benchmarks.md#rtx-3050), fell 8.3 % on the
+  [RTX 5080](#3-nvidia-geforce-rtx-5080), and fell 34.8 % on the [RTX 2050](#2-nvidia-geforce-rtx-2050).
+  On larger models on the RTX 5080 (16 GB), `--hz` sped up [Gemma 4 E4B](#5-nvidia-geforce-rtx-5080) by
+  16.8 % (both fitting in VRAM) and [Qwen3.5-9B](#4-nvidia-geforce-rtx-5080) by 2238.8 % (3.0 → 71.1 tok/s,
+  keeping weights inside 16 GB instead of spilling to system RAM).
 - 🧮 **CPU**: the Huffman decoder is ALU-bound on CPUs, so the GEMV pass is slower than plain BF16; what
   AmaFloat buys on CPU is RAM (~31 % less for the weights). The pass time is the floor for one decoded
   token's matrix work, not end-to-end tok/s.
@@ -114,6 +117,9 @@ Compare rows only within the same model: Δ is AmaFloat vs BF16 on that model an
 | ---: | :--- | :--- | :--- | ---: | ---: | :--- | :--- | :--- |
 | 1 | [Intel Core i7-3770, no GPU](#1-intel-core-i7-3770) | Qwen3-0.6B | cpu, codec | — | −82 % | 1.11 / 2.15 GB/s | `878f45b` | *ref* |
 | 2 | [NVIDIA GeForce RTX 2050 · Intel Core i7-12650H](#2-nvidia-geforce-rtx-2050) | Qwen3-0.6B | gpu, cpu, codec | −34.8 % | −84 % | 0.426 / 1.854 GB/s | `5114e0b010cf-dirty` | [#4](https://github.com/AmaLS367/AmaFloat/issues/4) |
+| 3 | [NVIDIA GeForce RTX 5080 · AMD Ryzen 7 5700X3D 8-Core Processor](#3-nvidia-geforce-rtx-5080) | Qwen3-0.6B | gpu, cpu, codec | −8.3 % | −80.9 % | 1.052 / 1.82 GB/s | `b4ebbfd719ee-dirty` | [#12](https://github.com/AmaLS367/AmaFloat/issues/12) |
+| 4 | [NVIDIA GeForce RTX 5080 · AMD Ryzen 7 5700X3D 8-Core Processor](#4-nvidia-geforce-rtx-5080) | Qwen3.5-9B | gpu, codec | +2238.8 % | — | 0.636 / 0.744 GB/s | `b4ebbfd719ee-dirty` | [#15](https://github.com/AmaLS367/AmaFloat/issues/15) |
+| 5 | [NVIDIA GeForce RTX 5080 · AMD Ryzen 7 5700X3D 8-Core Processor](#5-nvidia-geforce-rtx-5080) | gemma-4-E4B-it | gpu, codec | +16.8 % | — | 0.644 / 1.0 GB/s | `77b2beaf2bb8` | [#16](https://github.com/AmaLS367/AmaFloat/issues/16) |
 
 <a id="submissions"></a>
 
@@ -188,3 +194,103 @@ Qwen3-0.6B, 596 M params, weights 1137 → 785 MiB, 16 threads, median of 10 pas
 | `.safetensors` → `.amaf` | Ratio | Compress | Verify (decode) | Bit-identical |
 | :--- | ---: | ---: | ---: | :--- |
 | 1503.3 → 1015.0 MB | 67.52 % | 0.426 GB/s | 1.854 GB/s | yes |
+
+<a id="3-nvidia-geforce-rtx-5080"></a>
+
+## 3 · NVIDIA GeForce RTX 5080 · AMD Ryzen 7 5700X3D 8-Core Processor
+
+**Submitted by:** @watchowski in [#12](https://github.com/AmaLS367/AmaFloat/issues/12) · **Date:** 2026-12-12 · **AmaFloat:** `b4ebbfd719ee-dirty` · **Model:** Qwen3-0.6B
+
+| | |
+| :--- | :--- |
+| **GPU** | NVIDIA GeForce RTX 5080, 16303 MiB, `sm_120`, driver 621.47, CUDA 13.5, power limit 360.00 W |
+| **CPU** | AMD Ryzen 7 5700X3D 8-Core Processor, 16 threads |
+| **RAM / OS** | 31.9 GiB, Windows 11 |
+
+### 💻 GPU: decode, BF16 vs `--hz`
+
+400 tokens × 3 interleaved rounds.
+
+| Variant | Decode, tok/s | VRAM | GEMV weights | Load | Logits vs BF16 |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| safetensors → BF16 | 520.6 (507.5–527.3) | 7316 MiB (whole GPU) | 1136.8 MiB | 1.56 s | — |
+| `.amaf` → `--hz` | 477.6 (466.6–483.4) | 7167 MiB (whole GPU) | 840.4 MiB | 2.24 s | identical |
+| **Δ** | **−8.3 %** | **−149 MiB** | | | |
+
+The `-dirty` suffix is the Windows `loader.rs` portability fix documented in [#13](https://github.com/AmaLS367/AmaFloat/issues/13) and merged in [#14](https://github.com/AmaLS367/AmaFloat/pull/14).
+
+### 🧮 CPU: GEMV pass
+
+Qwen3-0.6B, 596 M params, weights 1137 → 785 MiB, 16 threads, median of 10 passes.
+
+| Variant | Pass, ms | GB/s |
+| :--- | ---: | ---: |
+| BF16 | 33.022 | 36.1 |
+| AmaFloat | 172.915 | 4.76 |
+| **Δ** | **−80.9 %** | |
+
+### 🗜️ Codec
+
+| `.safetensors` → `.amaf` | Ratio | Compress | Verify (decode) | Bit-identical |
+| :--- | ---: | ---: | ---: | :--- |
+| 1503.3 → 1015.0 MB | 67.52 % | 1.052 GB/s | 1.82 GB/s | yes |
+
+<a id="4-nvidia-geforce-rtx-5080"></a>
+
+## 4 · NVIDIA GeForce RTX 5080 · AMD Ryzen 7 5700X3D 8-Core Processor
+
+**Submitted by:** @watchowski in [#15](https://github.com/AmaLS367/AmaFloat/issues/15) · **Date:** 2026-12-12 · **AmaFloat:** `b4ebbfd719ee-dirty` · **Model:** Qwen3.5-9B
+
+| | |
+| :--- | :--- |
+| **GPU** | NVIDIA GeForce RTX 5080, 16303 MiB, `sm_120`, driver 621.47, CUDA 13.5, power limit 360.00 W |
+| **CPU** | AMD Ryzen 7 5700X3D 8-Core Processor, 16 threads |
+| **RAM / OS** | 31.9 GiB, Windows 11 |
+
+### 💻 GPU: decode, BF16 vs `--hz`
+
+400 tokens × 3 interleaved rounds.
+
+| Variant | Decode, tok/s | VRAM | GEMV weights | Load | Logits vs BF16 |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| safetensors → BF16 | 3.0 (2.7–3.3) | 16280 MiB (whole GPU) | 17076.0 MiB | 34.23 s | — |
+| `.amaf` → `--hz` | 71.1 (70.9–71.2) | 14120 MiB (whole GPU) | 11750.0 MiB | 30.36 s | max \|diff\| 0.125, argmax same |
+| **Δ** | **+2238.8 %** | **−2160 MiB** | | | |
+
+Same `-dirty` `loader.rs` fix as [#12](https://github.com/AmaLS367/AmaFloat/issues/12) ([#13](https://github.com/AmaLS367/AmaFloat/issues/13) / [#14](https://github.com/AmaLS367/AmaFloat/pull/14)). The BF16 GEMV weights (`17076.0 MiB`) exceed the GPU's `16303 MiB` VRAM and spill into system RAM on Windows WDDM, whereas `--hz` (`11750.0 MiB`) stays inside VRAM.
+
+### 🗜️ Codec
+
+| `.safetensors` → `.amaf` | Ratio | Compress | Verify (decode) | Bit-identical |
+| :--- | ---: | ---: | ---: | :--- |
+| 19306.3 → 12938.2 MB | 67.02 % | 0.636 GB/s | 0.744 GB/s | yes |
+
+<a id="5-nvidia-geforce-rtx-5080"></a>
+
+## 5 · NVIDIA GeForce RTX 5080 · AMD Ryzen 7 5700X3D 8-Core Processor
+
+**Submitted by:** @watchowski in [#16](https://github.com/AmaLS367/AmaFloat/issues/16) · **Date:** 2026-12-12 · **AmaFloat:** `77b2beaf2bb8` · **Model:** gemma-4-E4B-it
+
+| | |
+| :--- | :--- |
+| **GPU** | NVIDIA GeForce RTX 5080, 16303 MiB, `sm_120`, driver 621.47, CUDA 13.5, power limit 360.00 W |
+| **CPU** | AMD Ryzen 7 5700X3D 8-Core Processor, 16 threads |
+| **RAM / OS** | 31.9 GiB, Windows 11 |
+
+### 💻 GPU: decode, BF16 vs `--hz`
+
+400 tokens × 3 interleaved rounds.
+
+| Variant | Decode, tok/s | VRAM | GEMV weights | Load | Logits vs BF16 |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| safetensors → BF16 | 83.7 (82.9–84.6) | 11765 MiB (whole GPU) | 8700.0 MiB | 17.36 s | — |
+| `.amaf` → `--hz` | 97.8 (96.8–98.8) | 9623 MiB (whole GPU) | 6102.0 MiB | 20.18 s | identical |
+| **Δ** | **+16.8 %** | **−2142 MiB** | | | |
+
+`77b2beaf2bb8` is the PR [#14](https://github.com/AmaLS367/AmaFloat/pull/14) commit (merged into `master` as `4c0726c`). In the submitted JSON, `tok_s` aggregates 2 completed rounds (`runs: 2`).
+
+### 🗜️ Codec
+
+| `.safetensors` → `.amaf` | Ratio | Compress | Verify (decode) | Bit-identical |
+| :--- | ---: | ---: | ---: | :--- |
+| 15992.6 → 10732.2 MB | 67.11 % | 0.644 GB/s | 1.0 GB/s | yes |
