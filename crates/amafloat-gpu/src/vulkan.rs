@@ -53,6 +53,10 @@ const SHADERS: &[(&str, [&[u8]; 4])] = &[
     spv!("op_q4_kvz"),
     spv!("op_moe"),
     spv!("op_moe_hz"),
+    spv!("op_gemm"),
+    spv!("op_gemv_pfs"),
+    spv!("op_gemv_pff"),
+    spv!("op_dequant"),
 ];
 
 /// Kernels of shaders/ops.comp: buffer device addresses, push constants [`OpPush`],
@@ -690,7 +694,9 @@ impl Vulkan {
         let mut req = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
         let mut stage =
             vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main").specialization_info(&spec);
-        if self.require_32 {
+        // op_gemm uses no subgroup operations: the driver picks its width (Intel: SIMD8 / 16,
+        // whose wider register file per lane avoids SIMD32's spills).
+        if self.require_32 && kernel != "op_gemm" {
             stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS).push_next(&mut req);
         }
         let layout = if is_op_kernel(kernel) { self.op_layout } else { self.pipe_layout };
@@ -970,6 +976,9 @@ pub enum Step<'a> {
     /// An ops.comp kernel on op `idx` of the table; `spec` = (x staging length in
     /// uvec4, input mode, output mode).
     Op { kernel: &'static str, spec: [u32; 3], idx: i32, groups: u32 },
+    /// As `Op` on a grid of workgroups (x, y): batched prefill, y = token of the chunk (the
+    /// op table holds a copy of the op per token: workgroup y runs op `idx + y`).
+    OpGrid { kernel: &'static str, spec: [u32; 3], idx: i32, groups: [u32; 2] },
     /// A descriptor-bound kernel (amafloat.comp).
     Desc(Dispatch<'a>),
     /// Copy `size` bytes between buffers.
@@ -1033,6 +1042,14 @@ impl Vulkan {
                         let push = OpPush { ops, idx: *idx, pad: 0 };
                         d.cmd_push_constants(cb, self.op_layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&push));
                         d.cmd_dispatch(cb, (*groups).max(1), 1, 1);
+                    }
+                    Step::OpGrid { kernel, spec, idx, groups } => {
+                        ensure!(is_op_kernel(kernel), "{kernel} is not an ops kernel");
+                        let p = self.pipeline_spec(kernel, *spec)?;
+                        d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p);
+                        let push = OpPush { ops, idx: *idx, pad: 0 };
+                        d.cmd_push_constants(cb, self.op_layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&push));
+                        d.cmd_dispatch(cb, groups[0].max(1), groups[1].max(1), 1);
                     }
                     Step::Desc(x) => {
                         for b in x.bufs.iter().flatten() {

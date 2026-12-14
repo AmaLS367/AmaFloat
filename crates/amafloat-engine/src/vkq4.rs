@@ -22,13 +22,8 @@ use crate::vkfast::{
     HZ_LB, HZ_ROWS, IN_GATED, IN_PLAIN, OP_ARGMAX, OP_DELTA, OP_FEED, OP_GEMV, OUT_BF16, OUT_LOGITS, VkKvz, VkOp, WG_PER_CORE, kv_bytes, rope_table,
 };
 
-const OP_HCNORM: i32 = 8;
-const OP_MOE_UP: i32 = 9;
-const OP_MOE_DOWN: i32 = 10;
-const OP_QSA: i32 = 11;
-const OP_QSA_SEL: i32 = 12;
-const OP_QSA_ATTN: i32 = 13;
-const OP_PLE4: i32 = 14;
+use crate::vkprefill::{Act, BodyOp, OP_HCNORM, OP_MOE_DOWN, OP_MOE_UP, OP_PLE4, OP_QSA, OP_QSA_ATTN, OP_QSA_SEL, Prefill, row_stride};
+
 const IN_HCMIX: i32 = 7;
 const IN_HCUP: i32 = 8;
 const NT: usize = 256;
@@ -256,12 +251,15 @@ struct Bufs {
     gu: u64,
     ybuf: u64,
     route: u64,
+    /// Every activation buffer (batched prefill).
+    acts: Vec<Act>,
 }
 
 pub struct VkQ4 {
     // Graphs first: dropped before the buffers they use.
     decode: Option<Graph>,
     prefill: Option<Graph>,
+    pf: Option<Prefill>,
     vk: Vulkan,
     mem: Mem,
     hz: bool,
@@ -384,8 +382,13 @@ impl VkQ4 {
             norm_topk: c.norm_topk_prob,
             vocab: c.vocab_size,
         };
-        let mut z = |n: usize| -> Result<u64> { Ok(mem.zeros(&vk, n)?.0) };
-        let b = Bufs {
+        let mut acts = Vec::new();
+        let mut z = |n: usize| -> Result<u64> {
+            let a = mem.zeros(&vk, n)?.0;
+            acts.push((a, n));
+            Ok(a)
+        };
+        let mut b = Bufs {
             hs: z(nsh * 2)?,
             xn: z(nsh * 2)?,
             hcd: z((lr + ns).next_multiple_of(HZ_ROWS) * 2)?,
@@ -397,9 +400,12 @@ impl VkQ4 {
             gu: z(topk * 2 * im * 2)?,
             ybuf: z((topk + 1) * h * 2)?,
             route: z(32 * 4)?,
+            acts: Vec::new(),
         };
-        let iscore = z(maxt / ratio * 4)?;
-        let isel = z(budget_g.max(1) * 4)?;
+        b.acts = acts.iter().map(|&(addr, size)| Act { addr, size, host: false }).collect();
+        // QSA scratch (prefill: consumed by the same token's QSA ops, token by token).
+        let iscore = mem.zeros(&vk, maxt / ratio * 4)?.0;
+        let isel = mem.zeros(&vk, budget_g.max(1) * 4)?.0;
         let table = rope_table(&vk, &c.inv_freq(), maxt)?;
 
         let bf = |t: RawTensor| t.bf16();
@@ -615,6 +621,7 @@ impl VkQ4 {
         let mut m = Self {
             decode: None,
             prefill: None,
+            pf: None,
             hz,
             d,
             ops: Vec::new(),
@@ -724,6 +731,17 @@ impl VkQ4 {
         let pre = mk(&mut (0..lm).chain([feed]));
         let decode = self.vk.record(table.addr, &dec)?;
         let prefill = self.vk.record(table.addr, &pre)?;
+        self.pf = None;
+        if std::env::var("AMAF_VK_PREFILL").map_or(true, |v| v != "0") {
+            let body: Vec<BodyOp> = (0..lm)
+                .map(|i| BodyOp { op: ops[i], kernel: steps[i].0, spec: steps[i].1, groups: steps[i].2, hz: ops[i].ty == OP_GEMV && hzm(ops[i].w) })
+                .collect();
+            let mut acts: Vec<Act> = b.acts.iter().map(|a| Act { addr: a.addr, size: a.size, host: false }).collect();
+            acts.push(Act { addr: self.ebuf.addr, size: self.ebuf.size as usize, host: false });
+            acts.extend(self.ples.iter().map(|(_, e)| Act { addr: e.addr, size: e.size as usize, host: true }));
+            let ebuf = self.embed_hz.as_ref().map(|_| self.ebuf.addr);
+            self.pf = Some(Prefill::new(&self.vk, &body, &acts, self.state.addr, ebuf, wgs as u32)?);
+        }
         self.mem.keep.push(table);
         self.decode = Some(decode);
         self.prefill = Some(prefill);
@@ -742,15 +760,24 @@ impl VkQ4 {
         (s[0], s[1] as usize)
     }
 
-    /// The n-gram PLE rows of token `t` (after `ple_ctx`) into the mapped row buffers.
-    fn write_ple(&mut self, t: u32) -> Result<()> {
+    /// The n-gram PLE rows of token `t` (after `ple_ctx`) into the mapped row buffers (or,
+    /// `slot` = Some(j), into row j of their prefill copies).
+    fn write_ple_at(&mut self, t: u32, slot: Option<usize>) -> Result<()> {
         for (p, emb) in &mut self.ples {
             let ids = p.ids(self.ple_ctx, t, self.eos, self.hpn);
             let rows: Vec<u16> = ids.par_iter().map(|&r| p.row(r).map(|v| v.into_owned())).collect::<Result<Vec<_>>>()?.concat();
-            emb.host_mut().unwrap()[..rows.len() * 2].copy_from_slice(bytemuck::cast_slice(&rows));
+            let (dst, off) = match slot {
+                Some(j) => (self.pf.as_mut().and_then(|pf| pf.rows(emb.addr)).context("prefill PLE rows")?, j * row_stride(emb.size as usize)),
+                None => (emb, 0),
+            };
+            dst.host_mut().context("PLE rows not mapped")?[off..off + rows.len() * 2].copy_from_slice(bytemuck::cast_slice(&rows));
         }
         self.ple_ctx = [self.ple_ctx[1], t];
         Ok(())
+    }
+
+    fn write_ple(&mut self, t: u32) -> Result<()> {
+        self.write_ple_at(t, None)
     }
 
     /// Feed prompt tokens; returns the greedy next token.
@@ -758,6 +785,39 @@ impl VkQ4 {
         ensure!(!ids.is_empty(), "empty feed");
         let p0 = self.host_pos;
         ensure!(p0 + ids.len() <= self.d.maxt, "context full ({} positions)", self.d.maxt);
+        if self.pf.is_some() {
+            // All but the last token in batched chunks, the last on the decode path.
+            let n = ids.len();
+            let mut i = 0;
+            while i + 1 < n {
+                let c = self.pf.as_ref().unwrap().next(n - 1 - i);
+                for (j, &t) in ids[i..i + c].iter().enumerate() {
+                    self.write_ple_at(t, Some(j))?;
+                }
+                if let Some(k) = self.kvz.as_mut() {
+                    k.reserve(&self.vk, c)?;
+                }
+                self.pf.as_mut().unwrap().run(&self.vk, &ids[i..i + c], p0 + i, self.embed_hz.as_ref())?;
+                self.after_token()?;
+                i += c;
+            }
+            self.vk.write_at(&self.state, 0, &[ids[n - 1], (p0 + n - 1) as u32, (p0 + n) as u32])?;
+            self.write_ple(ids[n - 1])?;
+            self.before_token()?;
+            self.vk.submit(&[(self.decode.as_ref().unwrap(), 1)])?;
+            self.after_token()?;
+        } else {
+            self.feed_tokens(ids, p0)?;
+        }
+        let (tok, pos) = self.read_state();
+        ensure!(pos == p0 + ids.len(), "position {pos} after the prompt, expected {}", p0 + ids.len());
+        self.host_pos = pos;
+        self.last = Some(tok);
+        Ok(tok)
+    }
+
+    /// A token per submission (the decode body with `FEED`).
+    fn feed_tokens(&mut self, ids: &[u32], p0: usize) -> Result<()> {
         self.vk.write_at(&self.ids, p0 * 4, ids)?;
         self.vk.write_at(&self.state, 0, &[ids[0], p0 as u32, (p0 + ids.len()) as u32])?;
         for (i, &t) in ids.iter().enumerate() {
@@ -767,11 +827,7 @@ impl VkQ4 {
             self.vk.submit(&[(g.unwrap(), 1)])?;
             self.after_token()?;
         }
-        let (tok, pos) = self.read_state();
-        ensure!(pos == p0 + ids.len(), "position {pos} after the prompt, expected {}", p0 + ids.len());
-        self.host_pos = pos;
-        self.last = Some(tok);
-        Ok(tok)
+        Ok(())
     }
 
     /// Decode one token (the last one generated); returns the next.

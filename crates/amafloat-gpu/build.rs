@@ -23,6 +23,10 @@ const VARIANTS: &[(&str, &str, &str, &[&str])] = &[
     ("op_q4_kvz", "ops.comp", "K_Q4", &["KVZ"]),
     ("op_moe", "ops.comp", "K_MOE", &[]),
     ("op_moe_hz", "ops.comp", "K_MOE", &["HZ"]),
+    ("op_gemm", "ops.comp", "K_GEMM", &[]),
+    ("op_gemv_pfs", "ops.comp", "K_GEMV", &["PF_STAGE"]),
+    ("op_gemv_pff", "ops.comp", "K_GEMV", &["PF_FINISH"]),
+    ("op_dequant", "ops.comp", "K_GEMV", &["HZ", "PF_DEQUANT"]),
 ];
 
 fn main() {

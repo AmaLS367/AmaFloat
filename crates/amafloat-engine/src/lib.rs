@@ -19,6 +19,8 @@ pub mod tools;
 #[cfg(feature = "vulkan")]
 pub mod vkfast;
 #[cfg(feature = "vulkan")]
+mod vkprefill;
+#[cfg(feature = "vulkan")]
 pub mod vkq4;
 
 use anyhow::Result;

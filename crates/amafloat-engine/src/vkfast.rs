@@ -7,6 +7,9 @@
 //!
 //! The GEMVs sum in the megakernel's order (shaders/ops.comp), so BF16 and Huffman
 //! (`--hz`) weights give identical logits, as on CUDA.
+//!
+//! Prompts are prefilled in chunks of up to 256 tokens (vkprefill.rs); `AMAF_VK_PREFILL=0`:
+//! a token at a time (the decode body with `FEED`).
 
 use std::collections::HashMap;
 
@@ -18,6 +21,7 @@ use crate::Arch;
 use crate::llama::{Family, LayerKind};
 use crate::loader::RawTensor;
 use crate::snapshot::Snapshot;
+use crate::vkprefill::{Act, BodyOp, Prefill};
 
 /// Op table entry (layout of `Op` in ops.comp).
 #[repr(C)]
@@ -272,6 +276,7 @@ pub struct VkModel {
     // Graphs first: dropped before the buffers they use.
     decode: Option<Graph>,
     prefill: Option<Graph>,
+    pf: Option<Prefill>,
     vk: Vulkan,
     hz: bool,
     d: Dims,
@@ -691,6 +696,7 @@ impl VkModel {
         let mut m = Self {
             decode: None,
             prefill: None,
+            pf: None,
             hz,
             layers,
             embed,
@@ -780,7 +786,29 @@ impl VkModel {
         self.labels = labels;
         self.decode = Some(decode);
         self.prefill = Some(prefill);
+        self.pf = None;
+        if std::env::var("AMAF_VK_PREFILL").map_or(true, |v| v != "0") {
+            self.pf = Some(self.build_prefill(&steps[..head_ops])?);
+        }
         Ok(())
+    }
+
+    /// The batched prefill (vkprefill.rs) of the decode body `body`.
+    fn build_prefill(&self, body: &[OpStep]) -> Result<Prefill> {
+        let mut acts: Vec<&Buffer> = vec![&self.h, &self.h2, &self.tmp, &self.proj, &self.act, &self.ebuf];
+        if let Some(g) = &self.gemma {
+            acts.extend([&g.raw, &g.buf, &g.tmp]);
+        }
+        let acts: Vec<Act> = acts.iter().map(|b| Act { addr: b.addr, size: b.size as usize, host: false }).collect();
+        let body: Vec<BodyOp> = body
+            .iter()
+            .map(|s| {
+                let op = self.ops[s.idx];
+                BodyOp { op, kernel: s.kernel, spec: s.spec, groups: s.groups, hz: op.ty == OP_GEMV && self.op_mat_hz(&op) }
+            })
+            .collect();
+        let ebuf = matches!(self.embed, VMat::Hz { .. }).then_some(self.ebuf.addr);
+        Prefill::new(&self.vk, &body, &acts, self.state.addr, ebuf, (self.vk.cores as usize * WG_PER_CORE).max(1) as u32)
     }
 
     fn op_mat_hz(&self, op: &VkOp) -> bool {
@@ -1118,6 +1146,29 @@ impl VkModel {
         ensure!(!ids.is_empty(), "empty feed");
         let p0 = self.host_pos;
         ensure!(p0 + ids.len() <= self.d.ctx, "context full ({} positions)", self.d.ctx);
+        if let Some(pf) = self.pf.as_mut() {
+            let n = ids.len();
+            let embed = match &self.embed {
+                VMat::Hz { g, .. } => Some(g),
+                _ => None,
+            };
+            let mut i = 0;
+            while i + 1 < n {
+                let c = pf.next(n - 1 - i);
+                if let Some(k) = self.kvz.as_mut() {
+                    k.reserve(&self.vk, c)?;
+                }
+                pf.run(&self.vk, &ids[i..i + c], p0 + i, embed)?;
+                i += c;
+            }
+            self.vk.write_at(&self.state, 0, &[ids[n - 1], (p0 + n - 1) as u32, (p0 + n) as u32])?;
+            self.kvz_reserve(1)?;
+            self.vk.submit(&[(self.decode.as_ref().unwrap(), 1)])?;
+            let (tok, pos) = self.read_state();
+            ensure!(pos == p0 + n, "position {pos} after the prompt, expected {}", p0 + n);
+            self.host_pos = pos;
+            return Ok(tok);
+        }
         self.vk.write_at(&self.ids, p0 * 4, ids)?;
         self.vk.write_at(&self.state, 0, &[ids[0], p0 as u32, (p0 + ids.len()) as u32])?;
         // Chunks of prompt tokens per submission (each token is one replay of the graph),

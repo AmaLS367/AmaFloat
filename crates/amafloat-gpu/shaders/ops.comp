@@ -11,6 +11,8 @@
 //   K_DELTA    Gated DeltaNet decode step (Qwen3.5)
 //   K_Q4       Qwen4 hyper-connection norm / inject, n-gram PLE, QSA attention (q4.cuh)
 //   K_MOE      Qwen4 MoE: routing and the selected experts' GEMVs (HZ: Huffman experts)
+//   K_GEMM     batched prefill: Y = X W^T of a chunk's staged inputs (K_GEMV with PF_STAGE
+//              stages them, with PF_FINISH stores the rows as the GEMV would)
 //
 // Summation order is the megakernel's: a chunk of 8 is dot8 (x1 w1 first, then FMAs in
 // element order), a lane adds its chunks (lane = chunk % 32 for K % 256 == 0, else the
@@ -38,6 +40,7 @@ spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [44
 #define K_DELTA 4
 #define K_Q4 5
 #define K_MOE 6
+#define K_GEMM 7
 
 #ifndef KERNEL
 #error "KERNEL not set"
@@ -118,6 +121,10 @@ layout(push_constant) uniform PC {
     int idx;
     int pad;
 } pc;
+
+// The op of this workgroup: idx, plus the workgroup's y (batched prefill: token y of a chunk,
+// the op table holding a copy per token, op-major).
+uint op_index() { return uint(pc.idx) + gl_WorkGroupID.y; }
 
 Op op;
 
@@ -473,6 +480,53 @@ void hz_slice(int s, int N, int K) {
         }
     }
 }
+
+#ifdef PF_DEQUANT
+// Batched prefill: slice s of hm decoded to the dense BF16 matrix at op.y ([N][K]).
+void hz_dequant(int s, int N, int K) {
+    const uint lane = lane_id();
+    const int nu = K >> 8, G = N / R, S = int(hm.sn & 0xffffffffu);
+    RU2 lo2 = RU2(hm.lo);
+    RU32 off = RU32(hm.off);
+    RU4c Y = RU4c(op.y);
+    const int g0 = int((int64_t(s) * G) / S), g1 = int((int64_t(s + 1) * G) / S);
+    const int total = (g1 - g0) * nu;
+    init_streams_at(off.v[s] + lane);
+    uint prow = uint(g0) * R * uint(K), pu = 0u;
+    uvec2 lb[R];
+    [[unroll]] for (int r = 0; r < R; r++)
+        if (total > 0) lb[r] = lo2.v[(prow + uint(r) * uint(K) + lane * 8u) >> 3];
+    if (++pu == uint(nu)) { pu = 0u; prow += R * uint(K); }
+    int u = 0, row0 = g0 * R;
+    for (int it = 0; it < total; it++) {
+        uvec2 cl[R];
+        [[unroll]] for (int r = 0; r < R; r++) {
+            cl[r] = lb[r];
+            if (it + 1 < total) lb[r] = lo2.v[(prow + uint(r) * uint(K) + pu * 256u + lane * 8u) >> 3];
+        }
+        if (++pu == uint(nu)) { pu = 0u; prow += R * uint(K); }
+        uint pk[R][4];
+        [[unroll]] for (int half_ = 0; half_ < 2; half_++) {
+            refill();
+            uint used[R];
+            [[unroll]] for (int r = 0; r < R; r++) used[r] = 0u;
+            [[unroll]] for (int h = 0; h < GS; h++) {
+                const int e = half_ * 4 + h;
+                [[unroll]] for (int r = 0; r < R; r++) {
+                    uint en = next_code(r);
+                    used[r] += en;
+                    const uint v = ((en >> 16) & 0xff00u) | bitfieldExtract(half_ == 0 ? cl[r].x : cl[r].y, h * 8, 8);
+                    if ((e & 1) == 0) pk[r][e >> 1] = v; else pk[r][e >> 1] |= v << 16;
+                }
+            }
+            [[unroll]] for (int r = 0; r < R; r++) cnt[r] -= int(used[r] & 0xffu);
+        }
+        [[unroll]] for (int r = 0; r < R; r++)
+            Y.v[uint(row0 + r) * uint(K >> 3) + lane + 32u * uint(u)] = uvec4(pk[r][0], pk[r][1], pk[r][2], pk[r][3]);
+        if (++u == nu) { u = 0; row0 += R; }
+    }
+}
+#endif
 #endif
 
 // Row group g (4 rows) of the BF16 matrix W [N][K]: lane of chunk c = (g kc + c) % 32
@@ -500,8 +554,44 @@ void bf_group(uint64_t Wp, int N, int K, int g, bool pad) {
 }
 
 #if KERNEL == K_GEMV
+#if defined(PF_STAGE)
+// Batched prefill, a workgroup per token (y): the GEMV's input stage (and its side effects:
+// embedding / sandwich residual stores), the staged row to p5 (bf16 [K]).
 void main() {
-    op = ROps(pc.ops).o[pc.idx];
+    op = ROps(pc.ops).o[op_index()];
+    stage_x();
+    const uint kc = uint(op.K) >> 3;
+    for (uint c = gl_LocalInvocationIndex; c < kc; c += NT) RU4c(op.p[5]).v[c] = xs[c];
+}
+#elif defined(PF_DEQUANT)
+// Batched prefill: the Huffman matrix op.w decoded to dense BF16 at op.y (for the GEMM).
+void main() {
+    op = ROps(pc.ops).o[op_index()];
+    hm = RHMat(op.w).m;
+    for (uint i = gl_LocalInvocationIndex; i < 128u; i += NT) {
+        uint p = RU32(hm.lut).v[i];
+        lut[2u * i] = (p & 0xffu) | ((p << 16) & 0xff000000u);
+        lut[2u * i + 1u] = ((p >> 16) & 0xffu) | (p & 0xff000000u);
+    }
+    barrier();
+    const int S = int(hm.sn & 0xffffffffu), nwarps = int(gl_NumWorkGroups.x) * WPB;
+    for (int s = int(gl_WorkGroupID.x) * WPB + int(warp_in_wg()); s < S; s += nwarps) hz_dequant(s, op.N, op.K);
+}
+#elif defined(PF_FINISH)
+// Batched prefill, token y: the GEMM's f32 rows (p7) stored as store_row would (bias,
+// residual add).
+void main() {
+    op = ROps(pc.ops).o[op_index()];
+    ybase = op.y;
+    for (int row = int(gl_WorkGroupID.x * NT + gl_LocalInvocationIndex); row < op.N; row += int(gl_NumWorkGroups.x) * NT) {
+        const float a = RF32(op.p[7]).v[row];
+        if (OUT == OUT_BF16) stbf(ybase, uint(row), op.p[6] != 0 ? a + RF32(op.p[6]).v[row] : a);
+        else stbf(ybase, uint(row), ldbf(ybase, uint(row)) + bfr(a));
+    }
+}
+#else
+void main() {
+    op = ROps(pc.ops).o[op_index()];
     ybase = op.y;
     const int warp = int(warp_in_wg());
     const int nwarps = int(gl_NumWorkGroups.x) * WPB;
@@ -524,6 +614,7 @@ void main() {
     for (int g = int(gl_WorkGroupID.x) * WPB + warp; g < G; g += nwarps) bf_group(op.w, N, K, g, op.i2 != 0);
 #endif
 }
+#endif
 #endif  // K_GEMV
 
 #if KERNEL == K_MOE
@@ -610,7 +701,7 @@ void multi_gemv(int k, int nm, int N, int K, int xstride) {
 }
 
 void main() {
-    op = ROps(pc.ops).o[pc.idx];
+    op = ROps(pc.ops).o[op_index()];
     const uint t = gl_LocalInvocationIndex;
     const int k = op.i1, N = op.N, K = op.K, kc = K >> 3;
     if (op.ty == OP_MOE_UP) {
@@ -618,7 +709,7 @@ void main() {
         if (gl_WorkGroupID.x == 0u && t < uint(k)) {
             RI32(op.p[1]).v[t] = sel[t];
             RF32(op.p[1]).v[16u + t] = wt[t];
-            if (op.p[2] != 0) RU32(op.p[2]).v[sel[t]] += 1u;
+            if (op.p[2] != 0) atomicAdd(RU32(op.p[2]).v[sel[t]], 1u);  // (prefill: tokens race)
         }
         for (uint c = t; c < uint(kc); c += NT) xs[c] = RU4(op.x).v[c];
         barrier();
@@ -642,6 +733,53 @@ void main() {
 #endif  // K_GEMV || K_MOE
 
 
+
+#if KERNEL == K_GEMM
+// ---------------------------------------------------------------------------
+// Batched prefill GEMM: y = Y [M][N] f32 = X [M][K] bf16 . W [N][K]^T bf16 (x, w), f32
+// FMAs in K order. 64 x 64 tiles (gl_WorkGroupID x: columns, y: rows), K in steps of 32;
+// p0: the chunk's row count (u32): threads whose rows are all past it skip the FMAs (rows
+// past the chunk read stale X rows and are never stored).
+// ---------------------------------------------------------------------------
+shared vec4 tx[32][17], tw[32][17];
+
+void main() {
+    op = ROps(pc.ops).o[pc.idx];
+    const int N = op.N, K = op.K, kc = K >> 3;
+    const int M = int(RU32(op.p[0]).v[0]);
+    const uint t = gl_LocalInvocationIndex;
+    const int m0 = int(gl_WorkGroupID.y) * 64, n0 = int(gl_WorkGroupID.x) * 64;
+    const int tr = int(t >> 4), tc = int(t & 15u);
+    const int lr = int(t >> 2), lk = int(t & 3u) * 8;
+    const bool live = m0 + tr * 4 < M;
+    vec4 acc[4];
+    [[unroll]] for (int i = 0; i < 4; i++) acc[i] = vec4(0.0);
+    RU4 X = RU4(op.x), W = RU4(op.w);
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        const int c = (k0 + lk) >> 3;
+        float f[8];
+        unpack8(c < kc && m0 + lr < M ? X.v[uint(m0 + lr) * uint(kc) + uint(c)] : uvec4(0u), f);
+        [[unroll]] for (int e = 0; e < 8; e++) tx[lk + e][lr >> 2][lr & 3] = f[e];
+        unpack8(c < kc && n0 + lr < N ? W.v[uint(n0 + lr) * uint(kc) + uint(c)] : uvec4(0u), f);
+        [[unroll]] for (int e = 0; e < 8; e++) tw[lk + e][lr >> 2][lr & 3] = f[e];
+        barrier();
+        if (live) {
+            [[unroll]] for (int kk = 0; kk < 32; kk++) {
+                const vec4 a = tx[kk][tr], b = tw[kk][tc];
+                [[unroll]] for (int i = 0; i < 4; i++) acc[i] = fma(vec4(a[i]), b, acc[i]);
+            }
+        }
+        barrier();
+    }
+    RF32 Y = RF32(op.y);
+    [[unroll]] for (int i = 0; i < 4; i++) {
+        const int r = m0 + tr * 4 + i;
+        if (r < M)
+            [[unroll]] for (int j = 0; j < 4; j++)
+                if (n0 + tc * 4 + j < N) Y.v[uint(r) * uint(N) + uint(n0 + tc * 4 + j)] = acc[i][j];
+    }
+}
+#endif  // K_GEMM
 
 #if KERNEL == K_ATTN_STD || KERNEL == K_Q4
 // ---------------------------------------------------------------------------
@@ -846,6 +984,9 @@ void kv_store(uint64_t base, uint n, uint hd, uint row, uint u) {
 // i2 = hd; i4: per-head output gate (LFM3); N = max context; K = window; f0 = eps, f1 = scale.
 // ---------------------------------------------------------------------------
 shared float qs[512], abuf[512], wm[32], wsum[32], wacc[4096];
+// Specialization constant 1: 0 decode (write k / v at pos, then attend); batched prefill in two
+// dispatches over a chunk's tokens: 1 writes the rows (the first q head of each kv head), 2 attends.
+#define MODE IN
 
 float norm_rope(float x, uint64_t w, uint t, int hd, int pos, bool once) {
     float n = x;  // x == 0 for t >= hd
@@ -875,10 +1016,13 @@ void attn_head(int h) {
     const int L = hd >> 3, KPW = 32 / L, sub = int(lane) / L, d0 = (int(lane) % L) * 8;
     const int kh = h / (nh / nkv);
     const uint64_t proj = op.x;
-    {
+    if (MODE == 1 && h % (nh / nkv) != 0) return;
+    if (MODE != 1) {
         const float qx = t < uint(hd) ? ldbf(proj, uint(h * hd) + t) : 0.0;
         const float qn = norm_rope(qx, op.p[0], t, hd, pos, op.i3 != 0);
         if (t < uint(hd)) qs[t] = qn;
+    }
+    if (MODE != 2) {
         const uint kp = uint(nh * hd);
         const float kx = t < uint(hd) ? ldbf(proj, kp + uint(kh * hd) + t) : 0.0;
         const uint vx = t < uint(hd) ? uint(RBF(proj).v[kp + uint(nkv * hd) + uint(kh * hd) + t]) : 0u;
@@ -887,6 +1031,7 @@ void attn_head(int h) {
         kv_store(op.p[4], n, uint(hd), row, f2bf(kr));
         kv_store(op.p[5], n, uint(hd), row, vx);
     }
+    if (MODE == 1) return;
     memoryBarrier();
     barrier();  // our cache writes (and q) are visible to the whole workgroup
 
@@ -969,17 +1114,23 @@ void attn_gated(int h) {
     const int pos = RI32(op.p[3]).v[0], T = pos + 1;
     const uint64_t proj = op.x;
     const int kh = h / (nh / nkv);
-    const float qx = ldbf(proj, uint(h * 2 * hd) + t);
+    if (MODE == 1 && h % (nh / nkv) != 0) return;
     const float gate = ldbf(proj, uint(h * 2 * hd + hd) + t);
-    qs[t] = bfr(rms_rope(qx, op.p[0], t, rd, pos));
-    barrier();
-    const uint kp = uint(nh * 2 * hd);
-    const float kx = ldbf(proj, kp + uint(kh * hd) + t);
-    const uint vx = uint(RBF(proj).v[kp + uint(nkv * hd) + uint(kh * hd) + t]);
-    const float kr = rms_rope(kx, op.p[1], t, rd, pos);
+    if (MODE != 1) {
+        const float qx = ldbf(proj, uint(h * 2 * hd) + t);
+        qs[t] = bfr(rms_rope(qx, op.p[0], t, rd, pos));
+        barrier();
+    }
     const uint n = uint(nkv * maxt);
-    kv_store(op.p[4], n, uint(hd), uint(kh * maxt + pos), f2bf(kr));
-    kv_store(op.p[5], n, uint(hd), uint(kh * maxt + pos), vx);
+    if (MODE != 2) {
+        const uint kp = uint(nh * 2 * hd);
+        const float kx = ldbf(proj, kp + uint(kh * hd) + t);
+        const uint vx = uint(RBF(proj).v[kp + uint(nkv * hd) + uint(kh * hd) + t]);
+        const float kr = rms_rope(kx, op.p[1], t, rd, pos);
+        kv_store(op.p[4], n, uint(hd), uint(kh * maxt + pos), f2bf(kr));
+        kv_store(op.p[5], n, uint(hd), uint(kh * maxt + pos), vx);
+    }
+    if (MODE == 1) return;
     memoryBarrier();
     barrier();
     const int d0 = int(lane) * 8;
@@ -1052,11 +1203,14 @@ void attn_g(int h) {
     const bool shared_kv = (op.i3 & 4) != 0, vnorm = (op.i3 & 2) != 0;
     const uint64_t proj = op.x;
     const int kh = h / (nh / nkv);
-    float q[2];
-    for (int c = 0; c < CH; c++) q[c] = ldbf(proj, uint(h * hd) + t + uint(c) * NT);
-    norm_rope_g(q, CH, op.p[0], true, hd, pos);
-    for (int c = 0; c < CH; c++) qs[t + uint(c) * NT] = q[c];
-    if (!shared_kv) {
+    if (MODE == 1 && (shared_kv || h % (nh / nkv) != 0)) return;
+    if (MODE != 1) {
+        float q[2];
+        for (int c = 0; c < CH; c++) q[c] = ldbf(proj, uint(h * hd) + t + uint(c) * NT);
+        norm_rope_g(q, CH, op.p[0], true, hd, pos);
+        for (int c = 0; c < CH; c++) qs[t + uint(c) * NT] = q[c];
+    }
+    if (!shared_kv && MODE != 2) {
         const uint kp = uint(nh * hd);
         float k[2], v[2];
         for (int c = 0; c < CH; c++) {
@@ -1072,6 +1226,7 @@ void attn_g(int h) {
             kv_store(op.p[5], n, NT, r, f2bf(v[c]));
         }
     }
+    if (MODE == 1) return;
     memoryBarrier();
     barrier();
     float qa[8], qb[8];
@@ -1119,7 +1274,7 @@ void attn_g(int h) {
 }
 
 void main() {
-    op = ROps(pc.ops).o[pc.idx];
+    op = ROps(pc.ops).o[op_index()];
     for (int h = int(gl_WorkGroupID.x); h < op.i0; h += int(gl_NumWorkGroups.x)) {
         if (op.ty == OP_ATTN) attn_gated(h);
         else if (op.ty == OP_ATTN_G) attn_g(h);
@@ -1158,7 +1313,7 @@ float log1p_(float e) {
 }
 
 void main() {
-    op = ROps(pc.ops).o[pc.idx];
+    op = ROps(pc.ops).o[op_index()];
     const int nh = op.i0, rep = nh / op.i1, kd = op.i1 * DH, vd = nh * DH;
     const uint t = gl_LocalInvocationIndex, lane = lane_id();
     const int w = int(warp_in_wg());
@@ -1244,7 +1399,7 @@ shared int si[WPB];
 shared float nbuf[8192];
 
 void main() {
-    op = ROps(pc.ops).o[pc.idx];
+    op = ROps(pc.ops).o[op_index()];
     const uint t = gl_LocalInvocationIndex, lane = lane_id();
     if (op.ty == OP_ARGMAX) {
         RF32 lg = RF32(op.x);
@@ -1649,7 +1804,7 @@ void qsa_attn() {
 }
 
 void main() {
-    op = ROps(pc.ops).o[pc.idx];
+    op = ROps(pc.ops).o[op_index()];
     if (op.ty == OP_HCNORM) hcnorm();
     else if (op.ty == OP_PLE4) ple4();
     else if (op.ty == OP_QSA) qsa();

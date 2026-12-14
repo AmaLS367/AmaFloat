@@ -470,6 +470,10 @@ fn snapshots_nanbeige() {
     snapshot_roundtrip(nanbeige().path());
 }
 
+fn prefill_batched() -> bool {
+    std::env::var("AMAF_VK_PREFILL").map_or(true, |v| v != "0")
+}
+
 fn args_kvz(dir: &Path, kvz: bool) -> EngineArgs {
     EngineArgs { kvz, ..args(dir, Engine::Fast, false) }
 }
@@ -491,11 +495,13 @@ fn kvz_same(dir: &Path, expect_pool: bool) {
     let Runner::Vk(m) = &zr else { unreachable!() };
     let pool = m.kvz_overflow_bytes().unwrap().unwrap();
     eprintln!("KVZ overflow pool {pool} bytes");
-    // 85 tokens x 2 layers x 2 KV heads of 64-value K rows raw (8 uvec4), the pool grown from
-    // its initial 16 tokens' worth.
+    // 2 layers x 2 KV heads of 64-value K rows raw (8 uvec4): written once per KV head by the
+    // batched prefill (all prompt tokens but the last), by every q head (GQA 2) on the decode
+    // path (the last prompt token and 63 more).
     assert_eq!(pool > 0, expect_pool);
     if expect_pool {
-        assert_eq!(pool, (PROMPT.len() + 63) * 2 * 2 * 8 * 16 * 2, "every q head's K row raw (GQA 2)");
+        let rows = if prefill_batched() { PROMPT.len() - 1 + 64 * 2 } else { (PROMPT.len() + 63) * 2 };
+        assert_eq!(pool, rows * 2 * 2 * 8 * 16, "K rows raw");
     }
 }
 
