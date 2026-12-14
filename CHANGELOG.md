@@ -7,6 +7,23 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+### 🌋 2026-12-14 — Vulkan backend for `amafloat-run` / `amafloat-serve`
+- `--backend vulkan` (cargo feature `vulkan`; `--device N`): the fast engine's op list on Vulkan for AMD, Intel and
+  NVIDIA GPUs. One compute dispatch per op (`shaders/ops.comp`), all ops of a token recorded once into a command
+  buffer and replayed per token; the CUDA kernels' summation order is kept, so BF16 and `--hz` logits are
+  bit-identical. CUDA stays the default; the engine builds without CUDA when only `vulkan` is enabled.
+- Models: Llama-like, Qwen3.5, Gemma 4 (dense), Qwen4 MoE. Qwen4 routed experts past `--expert-vram` stay in
+  host-visible memory the GPU reads in place (host-visible device-local on unified memory).
+- RTX 3050 Laptop (Vulkan): Qwen3-0.6B `112 / 120 tok/s`, Qwen3.5-0.8B `93 / 99 tok/s` (BF16 / `--hz`), Gemma 4 E2B
+  `--hz` `34 tok/s` (within 0.94 of the CUDA megakernel's logits);
+  teacher-forced logits within 0.6 of the CPU reference, argmax differing only at near-ties. Same on an Intel UHD
+  (TGL) iGPU. Not yet run on AMD hardware; lavapipe cannot run the kernels (subgroups narrower than 32).
+- `vk-check` (Vulkan vs CPU reference, vs the other weight format, vs the CUDA megakernel), cargo tests on 2-layer
+  synthetic Qwen3 and Qwen4 MoE models, a `vulkan` suite in `scripts/benchmark.py` (picked by `--suite auto`
+  when no NVIDIA GPU is visible but a Vulkan driver is), `scripts/make_tiny_qwen4.py`.
+- Not yet on Vulkan: `--kvz`, batched prefill, snapshots, Qwen4 `--kv-host` / `--expert-cache`, LFM3 / Nanbeige.
+- Fix: the Qwen4 CPU reference shared one PLE conv history between all PLE layers; transformers keeps one per layer.
+
 ### 🔁 2026-12-11 — Nanbeige 4.3 (looped layers)
 - `model_type` `nanbeige`: the Llama layer stack runs `num_loops` times per token, with a KV cache per pass and
   the final norm between passes (megakernel `OP_NORM`; candle reference too). Decode, batched prefill, `--hz`,
