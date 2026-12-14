@@ -18,6 +18,8 @@ pub mod snapshot;
 pub mod tools;
 #[cfg(feature = "vulkan")]
 pub mod vkfast;
+#[cfg(feature = "vulkan")]
+pub mod vkq4;
 
 use anyhow::Result;
 

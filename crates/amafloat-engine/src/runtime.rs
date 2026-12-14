@@ -16,6 +16,8 @@ use crate::mock::MockModel;
 use crate::snapshot::Snapshot;
 #[cfg(feature = "vulkan")]
 use crate::vkfast::VkModel;
+#[cfg(feature = "vulkan")]
+use crate::vkq4::VkQ4;
 use crate::{Arch, llama, loader, qwen4, qwen35};
 
 #[derive(Clone, Copy, ValueEnum, PartialEq)]
@@ -102,6 +104,8 @@ pub enum Runner {
     Mock(Box<MockModel>),
     #[cfg(feature = "vulkan")]
     Vk(Box<VkModel>),
+    #[cfg(feature = "vulkan")]
+    VkQ4(Box<VkQ4>),
 }
 
 pub enum CandleModel {
@@ -147,6 +151,27 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         Arch::Qwen4(_) => "qwen4_moe".to_string(),
     };
     let runner = match a.engine {
+        #[cfg(feature = "vulkan")]
+        Engine::Fast if backend == Backend::Vulkan && matches!(arch, Arch::Qwen4(_)) => {
+            let Arch::Qwen4(cfg) = &arch else { unreachable!() };
+            anyhow::ensure!(!a.kvz && !a.kv_host, "--kvz / --kv-host are not supported by the Vulkan backend yet");
+            anyhow::ensure!(!a.expert_cache, "--expert-cache is not supported by the Vulkan backend yet");
+            let m =
+                VkQ4::new(cfg, a.hz, a.ctx.unwrap_or(4096), a.device, loader::load_raw(&weights, prefix)?, a.expert_vram.map(|m| m << 20), a.reserve << 20)?;
+            let (d, h) = m.mem_bytes();
+            let (nops, nsteps) = m.graph_info();
+            let mib = |b: usize| b as f64 / (1 << 20) as f64;
+            println!(
+                "vulkan qwen4: {}, {:.0} MiB device + {:.0} MiB host-visible memory; experts {:.0} MiB device + {:.0} MiB host; {nops} ops ({nsteps} dispatches per token), context {}",
+                m.device_name(),
+                mib(d),
+                mib(h),
+                mib(m.experts_dev),
+                mib(m.experts_host),
+                m.context()
+            );
+            Runner::VkQ4(Box::new(m))
+        }
         #[cfg(feature = "vulkan")]
         Engine::Fast if backend == Backend::Vulkan => {
             anyhow::ensure!(!a.kvz, "--kvz is not supported by the Vulkan backend yet");
@@ -254,6 +279,8 @@ impl Runner {
             }
             #[cfg(feature = "vulkan")]
             Runner::Vk(m) => m.reset(),
+            #[cfg(feature = "vulkan")]
+            Runner::VkQ4(m) => m.reset(),
         }
     }
 
@@ -267,6 +294,8 @@ impl Runner {
             Runner::Mock(m) => m.feed(ids),
             #[cfg(feature = "vulkan")]
             Runner::Vk(m) => m.feed(ids),
+            #[cfg(feature = "vulkan")]
+            Runner::VkQ4(m) => m.feed(ids),
             Runner::Candle { model, dev, last } => {
                 let x = Tensor::new(ids, dev)?.unsqueeze(0)?;
                 let l = match model {
@@ -297,6 +326,8 @@ impl Runner {
             Runner::Q4(m) => m.step(None),
             #[cfg(feature = "vulkan")]
             Runner::Vk(m) => m.step(),
+            #[cfg(feature = "vulkan")]
+            Runner::VkQ4(m) => m.step(),
             _ => self.feed(&[prev]),
         }
     }
@@ -311,6 +342,8 @@ impl Runner {
             Runner::Mock(m) => Ok(m.logits()),
             #[cfg(feature = "vulkan")]
             Runner::Vk(m) => m.logits(),
+            #[cfg(feature = "vulkan")]
+            Runner::VkQ4(m) => m.logits(),
         }
     }
 
@@ -323,7 +356,7 @@ impl Runner {
             Runner::Candle { dev, .. } => Ok(dev.synchronize()?),
             Runner::Mock(_) => Ok(()),
             #[cfg(feature = "vulkan")]
-            Runner::Vk(_) => Ok(()),
+            Runner::Vk(_) | Runner::VkQ4(_) => Ok(()),
         }
     }
 
@@ -389,6 +422,8 @@ impl Runner {
             Runner::Mock(m) => m.context(),
             #[cfg(feature = "vulkan")]
             Runner::Vk(m) => m.context(),
+            #[cfg(feature = "vulkan")]
+            Runner::VkQ4(m) => m.context(),
         }
     }
 }
