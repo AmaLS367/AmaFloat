@@ -1,5 +1,5 @@
 {
-  "_comment": "Chart inputs for scripts/render_benchmarks.py. The same numbers are written out in the tables of docs/model-benchmarks.md, docs/varbit-and-8bit.md and docs/diffusion.md; update both together (python3 scripts/render_benchmarks.py --check verifies it).",
+  "_comment": "Chart inputs for scripts/render_benchmarks.py. The same numbers are written out in the tables of docs/model-benchmarks.md, docs/community-benchmarks.md, docs/varbit-and-8bit.md and docs/diffusion.md; update both together (python3 scripts/render_benchmarks.py --check verifies it).",
   "rtx3050": [
     {"model": "SmolLM2-360M",   "bf16_vram": 934,  "hz_vram": 774,  "bf16_tps": 193.9, "hz_tps": 193.2},
     {"model": "Qwen2.5-0.5B",   "bf16_vram": 1062, "hz_vram": 806,  "bf16_tps": 152.9, "hz_tps": 163.2},
@@ -30,5 +30,13 @@
   "diffusion": [
     {"model": "SANA 600M · diffusers",  "bf16_weights": 1124, "amaf_weights": 835,  "bf16_peak": 1815, "amaf_peak": 1535},
     {"model": "Wan2.1 1.3B · ComfyUI",  "bf16_weights": 2704, "amaf_weights": 1922, "bf16_peak": 3370, "amaf_peak": 2474}
+  ],
+  "rtx5080": [
+    {"model": "Qwen3-4B",        "bf16_vram": 10041, "hz_vram": 7961,  "bf16_tps": 108.5, "hz_tps": 131.2, "spills": false, "delta": "+21%"},
+    {"model": "Gemma-4-E4B-it",  "bf16_vram": 11765, "hz_vram": 9623,  "bf16_tps": 83.7,  "hz_tps": 97.8,  "spills": false, "delta": "+17%"},
+    {"model": "Mistral-7B-v0.2", "bf16_vram": 16043, "hz_vram": 12235, "bf16_tps": 65.7,  "hz_tps": 83.6,  "spills": false, "delta": "+27%"},
+    {"model": "Llama-3.1-8B",    "bf16_vram": 16171, "hz_vram": 13333, "bf16_tps": 5.3,   "hz_tps": 79.4,  "spills": true,  "delta": "×15"},
+    {"model": "Qwen3-8B",        "bf16_vram": 16166, "hz_vram": 13625, "bf16_tps": 2.6,   "hz_tps": 70.6,  "spills": true,  "delta": "×27"},
+    {"model": "Qwen3.5-9B",      "bf16_vram": 16280, "hz_vram": 14120, "bf16_tps": 3.0,   "hz_tps": 71.1,  "spills": true,  "delta": "×23"}
   ]
 }

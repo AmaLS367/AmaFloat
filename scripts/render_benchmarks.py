@@ -30,7 +30,7 @@ WIDTH = 1440
 # Which doc's tables hold the numbers of each dataset in benchmarks.json.
 DOCS = {"rtx3050": "model-benchmarks.md", "t4": "model-benchmarks.md",
         "qwen4": "model-benchmarks.md", "eightbit": "varbit-and-8bit.md",
-        "diffusion": "diffusion.md"}
+        "diffusion": "diffusion.md", "rtx5080": "community-benchmarks.md"}
 OUTPUT = {}  # file name -> SVG text, filled by Chart.save
 
 
@@ -146,6 +146,19 @@ def render(theme):
     c.panel(750, "Peak VRAM while generating, MiB · lower is better", dpair("bf16_peak", "amaf_peak"),
             4000, [0, 1000, 2000, 3000, 4000], label_w=250, width=380)
     c.save("diffusion-benchmarks" + sfx)
+
+    r50 = data["rtx5080"]
+    c = Chart(theme, "RTX 5080 16 GB (community) · BF16 vs AmaFloat --hz (4B–9B)",
+              "Windows 11 · batch 1 · greedy · 400 tokens · gray: BF16 · teal: --hz · 8B–9B BF16 spills to host RAM", 585)
+    c.panel(30, "Total VRAM, MiB · lower is better",
+            [(r["model"], [(r["bf16_vram"], f"{fmt(r['bf16_vram'], 0)} (spills)" if r["spills"] else fmt(r["bf16_vram"], 0), False),
+                           (r["hz_vram"], fmt(r["hz_vram"], 0), True)]) for r in r50],
+            18000, [0, 4000, 8000, 12000, 16000], label_w=190, width=350)
+    c.panel(750, "Decode, tok/s · higher is better",
+            [(r["model"], [(r["bf16_tps"], fmt(r["bf16_tps"], 1), False),
+                           (r["hz_tps"], f"{fmt(r['hz_tps'], 1)} ({r['delta']})", True)]) for r in r50],
+            160, [0, 40, 80, 120, 160], label_w=190, width=360)
+    c.save("rtx-5080-benchmarks" + sfx)
 
 
 def missing_from_docs(data):

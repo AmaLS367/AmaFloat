@@ -1048,42 +1048,46 @@ def doc_section(res: dict, number: int, issue: int | None = None, by: str | None
     gpu = sysi.get("gpu")
     cpu = _short_cpu(sysi["cpu"])
     others = sysi.get("other_gpus") or []
-    if gpu:
-        hardware = f"{gpu['name']} · {cpu}"
-    elif (vk := s.get("vulkan", {})).get("device"):
-        hardware = f"{vk['device']} (Vulkan) · {cpu}"
-    elif others:  # an AMD / Intel / older NVIDIA adapter: present, but not one the CUDA suite can use
-        hardware = f"{_short_gpu(others[0])} (no CUDA) · {cpu}"
-    else:
-        hardware = f"{cpu}, no GPU"
-    hardware = _cell(hardware)
     anchor = f"{number}-{_slug(gpu['name'] if gpu else cpu)}"
     model = res["model"].split("/")[-1]
     commit = sysi["amafloat_commit"]
     source = f"[#{issue}]({REPO_URL}/issues/{issue})" if issue else "*ref*"
+    run_link = f"[#{number}](#{anchor}) · {source}"
     who = (f"{by} in {source}" if by else source) if issue else "maintainer (*ref*, not a development machine)"
 
     g, c, k = s.get("gpu") or s.get("vulkan", {}), s.get("cpu", {}), s.get("codec", {})
-    gpu_d = "failed" if "error" in g else (_pct(g["speedup_pct"]) if "speedup_pct" in g else "—")
-    cpu_d = "failed" if "error" in c else (_pct(c["speedup_pct"]) if c else "—")
-    codec = "failed" if "error" in k else (f"{k['compress_gbps']} / {k['verify_gbps']} GB/s" if k else "—")
-    row = (f"| {number} | [{hardware}](#{anchor}) | {_cell(model)} | {', '.join(x for x in ('gpu', 'vulkan', 'cpu', 'codec') if x in s)} | "
-           f"{gpu_d} | {cpu_d} | {codec} | `{commit}` | {source} |")
+    if g and "error" not in g and "bf16" in g.get("variants", {}) and "hz" in g.get("variants", {}):
+        bf, hz = g["variants"]["bf16"], g["variants"]["hz"]
+        gpu_tag = gpu["name"].replace("NVIDIA GeForce ", "").replace(" Laptop GPU", "M") if gpu else _short_gpu(g.get("device", "Vulkan"))
+        if gpu and gpu.get("vram_mib"):
+            gpu_tag = f"{gpu_tag} {round(gpu['vram_mib'] / 1024)}G"
+        spd = _pct(g["speedup_pct"]).replace(" %", "%") if "speedup_pct" in g else "—"
+        vram_d = _vram_delta(g) or "—"
+        logits = _cell(hz.get("logits_vs_bf16", "—"))
+        row = f"| {_cell(gpu_tag)} | {_cell(model)} | {bf['tok_s']['mean']:.1f} | **{hz['tok_s']['mean']:.1f}** | {spd} | {vram_d} | {logits} | {run_link} |"
+    elif c and "error" not in c:
+        codec = "failed" if "error" in k else (f"{k['compress_gbps']} / {k['verify_gbps']} GB/s" if k else "—")
+        row = (f"| {_cell(cpu)} ({sysi['logical_cpus']}T) | {_cell(model)} | {c['bf16_pass_ms']:.1f} ms ({c['bf16_gbps']} GB/s) | "
+               f"{c['amaf_pass_ms']:.1f} ms ({c['amaf_gbps']} GB/s) | {_pct(c['speedup_pct']).replace(' %', '%')} | {codec} | {run_link} |")
+    else:
+        row = f"| {_cell(gpu['name'] if gpu else cpu)} | {_cell(model)} | failed / partial | — | — | — | — | {run_link} |"
 
-    out = [f'<a id="{anchor}"></a>', "", f"## {number} · {hardware}", "",
-           f"**Submitted by:** {who} · **Date:** {res['date'][:10]} · **AmaFloat:** `{commit}` · **Model:** {_cell(model)}", "",
-           "| | |", "| :--- | :--- |"]
-    if gpu:
-        out.append(f"| **GPU** | {gpu['name']}, {gpu['vram_mib']} MiB, `sm_{gpu['compute_cap'].replace('.', '')}`, "
-                   f"driver {gpu['driver']}, CUDA {gpu.get('driver_cuda')}"
-                   + (f", power limit {gpu['power_limit_w']} W" if gpu.get("power_limit_w") else "") + " |")
-    out.append(f"| **CPU** | {cpu}, {sysi['logical_cpus']} threads |")
-    out.append(f"| **RAM / OS** | {sysi['ram_gib']} GiB, {_short_os(sysi['os'])} |")
-    if not gpu:
-        out.append(f"| **GPU** | {_cell('; '.join(map(_short_gpu, others)))} (no CUDA `sm_75+` GPU, CUDA suite not run) |" if others
-                   else "| **GPU** | none (GPU suite not run) |")
+    summary_parts = [f"<b>#{number} · {_cell(model)}</b>"]
+    if g and "error" not in g and "bf16" in g.get("variants", {}) and "hz" in g.get("variants", {}):
+        bf, hz = g["variants"]["bf16"], g["variants"]["hz"]
+        spd = _pct(g["speedup_pct"]).replace(" %", "%") if "speedup_pct" in g else ""
+        vram_d = _vram_delta(g)
+        summary_parts.append(f"— {bf['tok_s']['mean']:.1f} → <b>{hz['tok_s']['mean']:.1f} tok/s</b>"
+                             + (f" ({spd})" if spd else "")
+                             + (f", {vram_d} VRAM" if vram_d else ""))
+    elif c and "error" not in c:
+        summary_parts.append(f"— CPU GEMV {_pct(c['speedup_pct']).replace(' %', '%')}")
+    summary_parts.append(f"· <code>{commit}</code> · {f'#{issue}' if issue else '<em>ref</em>'}")
 
-    for key, title in (("gpu", "### 💻 GPU: decode, BF16 vs `--hz`"), ("vulkan", "### 🌋 Vulkan: decode, BF16 vs `--hz`")):
+    out = [f'<a id="{anchor}"></a>', "<details>", f"<summary>{' '.join(summary_parts)}</summary>", "",
+           f"**Submitted by:** {who} · **Date:** {res['date'][:10]} · **AmaFloat:** `{commit}` · **Model:** {_cell(model)}"]
+
+    for key, title in (("gpu", "#### 💻 GPU: decode, BF16 vs `--hz`"), ("vulkan", "#### 🌋 Vulkan: decode, BF16 vs `--hz`")):
         if not (g := s.get(key)):
             continue
         out += ["", title, ""]
@@ -1093,25 +1097,27 @@ def doc_section(res: dict, number: int, issue: int | None = None, by: str | None
             out.append(f)
         else:
             ppl = any("ppl" in v for v in g["variants"].values())
+            prefill = any("prefill_tok_s" in v for v in g["variants"].values())
             out += [f"{g['tokens']} tokens × {g['rounds']} interleaved rounds"
                     + (f", cooled to {g['cool_to_c']:g} °C before each run" if g.get("cool_to_c") else "") + ".", "",
-                    "| Variant | Decode, tok/s | VRAM | GEMV weights | Load | Logits vs BF16 |" + (" PPL |" if ppl else ""),
-                    "| :--- | :--- | ---: | ---: | ---: | :--- |" + (" ---: |" if ppl else "")]
+                    "| Variant | Decode, tok/s | VRAM | GEMV weights | Load |" + (" Prefill |" if prefill else "") + " Logits vs BF16 |" + (" PPL |" if ppl else ""),
+                    "| :--- | :--- | ---: | ---: | ---: |" + (" ---: |" if prefill else "") + " :--- |" + (" ---: |" if ppl else "")]
             for v in g["variants"].values():
                 label = _cell(v["label"]).replace(".amaf -> --hz", "`.amaf` → `--hz`").replace(" -> ", " → ")
                 if "error" in v:
-                    out.append(f"| {label} | **failed**: {_first_line(v['error'])} | | | | |" + (" |" if ppl else ""))
+                    out.append(f"| {label} | **failed**: {_first_line(v['error'])} | | | |" + (" |" if prefill else "") + " |" + (" |" if ppl else ""))
                     continue
                 t = v["tok_s"]
+                pf_str = f" {v['prefill_tok_s']:.1f} tok/s |" if prefill and v.get("prefill_tok_s") is not None else (" — |" if prefill else "")
                 out.append(f"| {label} | {t['mean']:.1f} ({t['min']:.1f}–{t['max']:.1f}) | {_vram(v)} | "
-                           f"{v.get('gemv_weights_mib', '?')} MiB | {v.get('load_s', '?')} s | {_cell(v.get('logits_vs_bf16', '—'))} |"
+                           f"{v.get('gemv_weights_mib', '?')} MiB | {v.get('load_s', '?')} s |{pf_str} {_cell(v.get('logits_vs_bf16', '—'))} |"
                            + (f" {v.get('ppl', '—')} |" if ppl else ""))
             if "speedup_pct" in g:
                 vram = _vram_delta(g)
-                out.append(f"| **Δ** | **{_pct(g['speedup_pct'])}** | {f'**{vram}**' if vram else '—'} | | | |"
-                           + (" |" if ppl else ""))
+                out.append(f"| **Δ** | **{_pct(g['speedup_pct']).replace(' %', '%')}** | {f'**{vram}**' if vram else '—'} | | |"
+                           + (" |" if prefill else "") + " |" + (" |" if ppl else ""))
     if c:
-        out += ["", "### 🧮 CPU: GEMV pass", ""]
+        out += ["", "#### 🧮 CPU: GEMV pass", ""]
         if f := _failed(c):
             out.append(f)
         else:
@@ -1121,9 +1127,9 @@ def doc_section(res: dict, number: int, issue: int | None = None, by: str | None
                     "| Variant | Pass, ms | GB/s |", "| :--- | ---: | ---: |",
                     f"| BF16 | {c['bf16_pass_ms']} | {c['bf16_gbps']} |",
                     f"| AmaFloat | {c['amaf_pass_ms']} | {c['amaf_gbps']} |",
-                    f"| **Δ** | **{_pct(c['speedup_pct'])}** | |"]
+                    f"| **Δ** | **{_pct(c['speedup_pct']).replace(' %', '%')}** | |"]
     if k:
-        out += ["", "### 🗜️ Codec", ""]
+        out += ["", "#### 🗜️ Codec", ""]
         if f := _failed(k):
             out.append(f)
         else:
@@ -1131,6 +1137,7 @@ def doc_section(res: dict, number: int, issue: int | None = None, by: str | None
                     "| :--- | ---: | ---: | ---: | :--- |",
                     f"| {k['safetensors_bytes'] / 1e6:.1f} → {k['amaf_bytes'] / 1e6:.1f} MB | {k['ratio_pct']} % | "
                     f"{k['compress_gbps']} GB/s | {k['verify_gbps']} GB/s | {'yes' if k.get('bit_identical') else '**no**'} |"]
+    out += ["", "</details>"]
     return row, "\n".join(out)
 
 
