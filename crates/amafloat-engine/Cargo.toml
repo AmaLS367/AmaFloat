@@ -58,5 +58,10 @@ name = "qwen4-check"
 path = "src/bin/qwen4-check.rs"
 required-features = ["cuda"]
 
+[[bin]]
+name = "vk-check"
+path = "src/bin/vk-check.rs"
+required-features = ["vulkan"]
+
 [lints]
 workspace = true

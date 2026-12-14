@@ -1,6 +1,6 @@
 //! The Vulkan engines on 2-layer synthetic models (random weights, byte tokenizer) against
 //! the CPU references: teacher-forced logits close, greedy argmax equal up to near-ties,
-//! BF16 and `--hz` bit-identical. Skipped (passes) when no Vulkan device is present.
+//! BF16 and `--hz` bit-identical. Skipped (passes) without a Vulkan device the engine can use.
 #![cfg(feature = "vulkan")]
 
 use std::path::Path;
@@ -234,9 +234,11 @@ fn argmax(v: &[f32]) -> usize {
 }
 
 fn check(dir: &Path, steps: usize, max_diff: f32) {
-    if amafloat_gpu::vulkan::devices().map_or(true, |d| d.is_empty()) {
-        eprintln!("no Vulkan device: skipped");
-        return;
+    // The device the engine would pick (or AMAF_VK_DEVICE) must have what it needs.
+    match amafloat_gpu::vulkan::Vulkan::new(None) {
+        Ok(vk) if vk.ops => {}
+        Ok(vk) => return eprintln!("{}: no Vulkan 1.2 features for the engine: skipped", vk.name),
+        Err(e) => return eprintln!("no usable Vulkan device ({e:#}): skipped"),
     }
     let prompt: Vec<u32> = b"The lighthouse keeper".iter().map(|&b| b as u32).collect();
     // Reference greedy tokens (CPU).

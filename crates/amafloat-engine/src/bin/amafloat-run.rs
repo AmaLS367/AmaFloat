@@ -214,7 +214,7 @@ fn profile(r: &mut Runner, next: u32) -> Result<()> {
         println!("{name:<16} {calls:>5} {ms:>9.3} {:>6.1}% {bw:>10}", ms / total * 100.0);
     }
     println!("{:<16} {:>5} {total:>9.3}", "total", "");
-    return Ok(());
+    Ok(())
 }
 
 fn argmax(v: &[f32]) -> usize {

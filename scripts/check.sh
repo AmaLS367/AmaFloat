@@ -22,6 +22,7 @@ cargo fmt --all --check
 step clippy
 cargo clippy -p amafloat-core -p amafloat-cli -p amafloat-gpu --all-targets -- -D warnings
 cargo clippy -p amafloat-engine --no-default-features --all-targets -- -D warnings
+cargo clippy -p amafloat-engine --no-default-features --features vulkan --all-targets -- -D warnings
 if ((cuda)); then
   # Separate invocations: the engine links cudarc dynamically, the torch extension loads it.
   cargo clippy -p amafloat-engine --all-targets -- -D warnings
@@ -32,6 +33,7 @@ fi
 step tests
 cargo test -p amafloat-core -p amafloat-cli -p amafloat-gpu --release
 cargo test -p amafloat-engine --no-default-features
+cargo test -p amafloat-engine --no-default-features --features vulkan --release   # synthetic models on a Vulkan device, if any
 
 step "amafloat-serve (mock engine) against the OpenAI / Anthropic / Ollama SDKs"
 model=models/qwen3-0.6b

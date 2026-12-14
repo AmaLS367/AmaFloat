@@ -1120,7 +1120,7 @@ impl Vulkan {
     /// Zero the whole buffer.
     pub fn fill_zero(&self, b: &Buffer) -> Result<()> {
         self.owns(b)?;
-        if let Some(_) = b.host() {
+        if b.host().is_some() {
             unsafe { std::ptr::write_bytes(b.map as *mut u8, 0, b.size as usize) };
             return Ok(());
         }
