@@ -321,15 +321,25 @@ fn argmax(v: &[f32]) -> usize {
     (0..v.len()).fold(0, |b, i| if v[i] > v[b] { i } else { b })
 }
 
+fn require_vulkan() -> bool {
+    std::env::var("AMAF_REQUIRE_VULKAN").is_ok_and(|v| v != "0")
+}
+
 /// Whether the device the engine would pick (or AMAF_VK_DEVICE) has what it needs.
 fn have_vulkan() -> bool {
     match amafloat_gpu::vulkan::Vulkan::new(None) {
         Ok(vk) if vk.ops => true,
         Ok(vk) => {
+            if require_vulkan() {
+                panic!("AMAF_REQUIRE_VULKAN is set, but {} lacks Vulkan 1.2 features for the engine", vk.name);
+            }
             eprintln!("{}: no Vulkan 1.2 features for the engine: skipped", vk.name);
             false
         }
         Err(e) => {
+            if require_vulkan() {
+                panic!("AMAF_REQUIRE_VULKAN is set, but no usable Vulkan device was found: {e:#}");
+            }
             eprintln!("no usable Vulkan device ({e:#}): skipped");
             false
         }
@@ -551,4 +561,70 @@ fn qwen4_kvz_kv_host_expert_cache() {
             assert!(slots == 2 && swaps > 0 && hits > 0 && hits < reads);
         }
     }
+}
+
+/// Dynamic prefill allocation (starts at 16, grows on demand), bounded graph cache (<= 16),
+/// and seamless fallback to sequential prefill when the VRAM budget cannot fit a slab.
+#[test]
+fn prefill_dynamic_cache_and_fallback() {
+    if !have_vulkan() || !prefill_batched() {
+        return;
+    }
+    for hz in [false, true] {
+        let d = qwen3();
+        let mut r = runtime::load(&args(d.path(), Engine::Fast, hz)).unwrap().runner;
+        let Runner::Vk(m) = &mut r else { unreachable!() };
+        assert_eq!(m.prefill_stats(), Some((0, 0)), "prefill buffers should be lazy at load");
+
+        // 21-token prompt -> allocates 16-token slab (not 256).
+        let p21: Vec<u32> = PROMPT.iter().map(|&b| b as u32).collect();
+        m.feed(&p21).unwrap();
+        assert_eq!(m.prefill_stats().unwrap().0, 16, "initial slab should fit 16 tokens");
+
+        // 100-token prompt -> grows dynamically beyond 16 tokens and matches sequential fallback.
+        let p100: Vec<u32> = (0..100).map(|i| 32 + (i % 64) as u32).collect();
+        m.reset().unwrap();
+        let tok_batched = m.feed(&p100).unwrap();
+        let logits_batched = m.logits().unwrap();
+        assert!(m.prefill_stats().unwrap().0 >= 32, "slab should grow dynamically (got {:?})", m.prefill_stats());
+
+        // Bounded graph cache: 25 distinct prompt lengths -> cached graphs stay <= 16.
+        for len in 2..=26 {
+            m.reset().unwrap();
+            let p: Vec<u32> = (0..len).map(|i| 32 + (i % 64) as u32).collect();
+            m.feed(&p).unwrap();
+            assert!(m.prefill_stats().unwrap().1 <= 16, "graph cache exceeded 16 entries");
+        }
+
+        // Tight budget (0 bytes) -> cleanly disables batched prefill and falls back to token-by-token.
+        let mut fb = runtime::load(&args(d.path(), Engine::Fast, hz)).unwrap().runner;
+        let Runner::Vk(fm) = &mut fb else { unreachable!() };
+        fm.set_prefill_budget(0);
+        let tok_seq = fm.feed(&p100).unwrap();
+        let logits_seq = fm.logits().unwrap();
+        assert_eq!(fm.prefill_stats(), None, "batched prefill should disable on 0 budget");
+        let worst = logits_batched.iter().zip(&logits_seq).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(worst <= 0.1, "fallback max |logit diff| {worst} (hz={hz})");
+        assert!(
+            tok_batched == tok_seq || (logits_seq[tok_seq as usize] - logits_seq[tok_batched as usize]) <= worst,
+            "fallback token differs: {tok_batched} vs {tok_seq} (diff {worst}, hz={hz})"
+        );
+    }
+
+    // Qwen4 MoE: tight budget fallback matches batched prefill within FP32 GEMM/GEMV rounding.
+    let qd = qwen4();
+    let mut qr = runtime::load(&args(qd.path(), Engine::Fast, false)).unwrap().runner;
+    let p40: Vec<u32> = (0..40).map(|i| 32 + (i % 64) as u32).collect();
+    let qtok = qr.feed(&p40).unwrap();
+    let qlog = qr.logits().unwrap();
+
+    let mut qfb = runtime::load(&args(qd.path(), Engine::Fast, false)).unwrap().runner;
+    let Runner::VkQ4(qm) = &mut qfb else { unreachable!() };
+    qm.set_prefill_budget(0);
+    let qtok_seq = qm.feed(&p40).unwrap();
+    let qlog_seq = qm.logits().unwrap();
+    assert_eq!(qm.prefill_stats(), None);
+    let qworst = qlog.iter().zip(&qlog_seq).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(qworst <= 0.1, "qwen4 fallback max |logit diff| {qworst}");
+    assert!(qtok == qtok_seq || (qlog_seq[qtok_seq as usize] - qlog_seq[qtok as usize]) <= qworst);
 }

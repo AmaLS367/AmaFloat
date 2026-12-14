@@ -1,0 +1,46 @@
+name: vulkan-hw
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "AMAF_VK_DEVICE index (optional)"
+        required: false
+        default: ""
+        type: string
+  pull_request:
+    types: [labeled]
+
+concurrency:
+  group: vulkan-hw-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  AMAF_REQUIRE_VULKAN: "1"
+
+jobs:
+  vulkan-hw:
+    name: Vulkan hardware validation gate
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'vulkan-hw'
+    runs-on: [self-hosted, vulkan]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify Vulkan device availability
+        run: vulkaninfo --summary
+      - name: amafloat-gpu bit-exact Vulkan kernel tests
+        env:
+          AMAF_VK_DEVICE: ${{ inputs.device }}
+        run: cargo test -p amafloat-gpu --test vulkan --release -- --nocapture
+      - name: amafloat-engine Vulkan synthetic suite (batched prefill)
+        env:
+          AMAF_VK_DEVICE: ${{ inputs.device }}
+        run: cargo test -p amafloat-engine --no-default-features --features vulkan --test vulkan_synthetic --release -- --nocapture
+      - name: amafloat-engine Vulkan synthetic suite (sequential prefill fallback)
+        env:
+          AMAF_VK_DEVICE: ${{ inputs.device }}
+          AMAF_VK_PREFILL: "0"
+        run: cargo test -p amafloat-engine --no-default-features --features vulkan --test vulkan_synthetic --release -- --nocapture
