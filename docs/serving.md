@@ -49,7 +49,7 @@ This builds three binaries in `target/release/`:
 | `amafloat-run` | Run one prompt from the command line (speed, VRAM, perplexity) |
 | `amafloat-serve` | The server (OpenAI, Ollama and Anthropic APIs) |
 
-If the CUDA toolkit is not in `/opt/cuda`, edit [`.cargo/config.toml`](../.cargo/config.toml).
+The CUDA toolkit is auto-detected from `CUDA_ROOT`, `CUDA_PATH`, `CUDA_HOME`, `PATH`, or standard paths (`.cargo/config.toml` only sets `CUDA_COMPUTE_CAP` and `CUDARC_CUDA_VERSION`). On Windows with CUDA 13+, build from a Visual Studio x64 Native Tools prompt (`vcvars64.bat`) with `NVCC_APPEND_FLAGS="-Xcompiler /Zc:preprocessor"` (needed by `candle-kernels`), and add `<CUDA>\bin\x64` to `PATH` if running the compiled `.exe` directly outside `cargo run`.
 
 The first build takes a while, mostly to compile candle's CUDA kernels. On a 2-core
 machine it takes about 25 minutes.
@@ -675,4 +675,4 @@ uv run scripts/test_serve.py            # -k <name> for one test, --model <dir> 
 | `503 server busy` | `--max-queue` requests are already waiting (requests run one at a time). Retry later, or raise `--max-queue` |
 | The answer is all thinking, with an empty `content` | The model ran out of `max_tokens` while thinking. Raise `max_tokens`, or turn thinking off with `chat_template_kwargs` |
 | `no chat template ... /v1/chat/completions disabled` | The model has no chat template and no known special tokens (a base model). Use `/v1/completions` |
-| The first build fails in candle's kernels | Check that `nvcc --version` works and that the toolkit path in `.cargo/config.toml` is correct |
+| The first build fails in candle's kernels | Check that `nvcc --version` works, `CUDA_PATH` / `CUDA_ROOT` is set if needed, and on Windows/CUDA 13+ that `vcvars64.bat` and `NVCC_APPEND_FLAGS="-Xcompiler /Zc:preprocessor"` are active |

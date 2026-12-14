@@ -304,7 +304,9 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 
 ### 1. Standalone Codec & Megakernel (`AmaFloat`)
 
-Requires Rust and the CUDA toolkit (see [`.cargo/config.toml`](.cargo/config.toml) for `/opt/cuda` and `sm_86` settings). The engine's own kernels do not depend on `CUDA_COMPUTE_CAP` (it only selects candle's kernels): they are built as PTX for the oldest architecture the toolkit supports, or for `AMAF_PTX_ARCH=<cap>`. The NVIDIA driver must be at least as new as the toolkit (`nvidia-smi` shows the CUDA version it supports).
+Requires Rust and the CUDA toolkit (`nvcc` and toolkit libraries are auto-detected from `CUDA_ROOT`, `CUDA_PATH`, `CUDA_HOME`, `PATH`, or standard paths; see [`.cargo/config.toml`](.cargo/config.toml) for `CUDA_COMPUTE_CAP`). The engine's own kernels do not depend on `CUDA_COMPUTE_CAP` (it only selects candle's kernels): they are built as PTX for the oldest architecture the toolkit supports, or for `AMAF_PTX_ARCH=<cap>`. The NVIDIA driver must be at least as new as the toolkit (`nvidia-smi` shows the CUDA version it supports).
+
+On Windows with CUDA 13+, `scripts/benchmark.py` sets up MSVC and CUDA automatically; when running `cargo build` directly, use a Visual Studio x64 Native Tools prompt (`vcvars64.bat`) with `NVCC_APPEND_FLAGS="-Xcompiler /Zc:preprocessor"` (needed by `candle-kernels`), and add `<CUDA>\bin\x64` to `PATH` if running the compiled `.exe` outside `cargo run`.
 
 ```bash
 cargo build --release

@@ -144,13 +144,166 @@ def sh(cmd: list[str], timeout: float | None = None, env: dict | None = None) ->
         return 124, out + f"\n(timed out after {timeout:.0f}s)"
 
 
-def out_of(cmd: list[str]) -> str:
-    code, out = sh(cmd, timeout=30)
+def out_of(cmd: list[str], env: dict | None = None) -> str:
+    code, out = sh(cmd, timeout=30, env=env)
     return out.strip() if code == 0 else ""
 
 
 def tail(text: str, n: int = 15) -> str:
     return "\n".join(text.strip().splitlines()[-n:])
+
+
+def format_exit_code(code: int) -> str:
+    u = code & 0xFFFFFFFF
+    if u == 0xC0000135:
+        return f"exit code {code} (0x{u:08X}: STATUS_DLL_NOT_FOUND — missing DLL on PATH)"
+    if os.name == "nt" and (code < 0 or code >= 0x80000000):
+        return f"exit code {code} (0x{u:08X})"
+    return f"exit code {code}"
+
+
+def first_line(text: str) -> str:
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if s:
+            return s
+    return "unknown error"
+
+
+def _env_key(env: dict[str, str], name: str) -> str:
+    if os.name == "nt":
+        target = name.casefold()
+        for k in env:
+            if k.casefold() == target:
+                return k
+    return name
+
+
+def _prepend_path(env: dict[str, str], dirs: list[Path]) -> None:
+    key = _env_key(env, "PATH")
+    existing = [p for p in env.get(key, "").split(os.pathsep) if p]
+    seen = {p.casefold() if os.name == "nt" else p for p in existing}
+    add = []
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        s = str(d)
+        norm = s.casefold() if os.name == "nt" else s
+        if norm not in seen:
+            seen.add(norm)
+            add.append(s)
+    if add:
+        env[key] = os.pathsep.join(add + existing)
+
+
+def find_cuda_root() -> Path | None:
+    nvcc_name = "nvcc" + EXE
+    for var in ("CUDA_ROOT", "CUDA_PATH", "CUDA_HOME"):
+        if val := os.environ.get(var):
+            root = Path(val)
+            if (root / "bin" / nvcc_name).is_file():
+                return root
+    if nvcc := shutil.which("nvcc"):
+        return Path(nvcc).resolve().parent.parent
+    if os.name == "nt":
+        base = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "NVIDIA GPU Computing Toolkit" / "CUDA"
+        if base.is_dir():
+            def _ver_key(p: Path) -> tuple[int, ...]:
+                return tuple(int(x) for x in re.findall(r"\d+", p.name))
+
+            candidates = [p for p in base.iterdir() if p.is_dir() and p.name.startswith("v") and (p / "bin" / nvcc_name).is_file()]
+            if candidates:
+                candidates.sort(key=_ver_key, reverse=True)
+                return candidates[0]
+    else:
+        for d in ("/usr/local/cuda", "/opt/cuda"):
+            root = Path(d)
+            if (root / "bin" / nvcc_name).is_file():
+                return root
+    return None
+
+
+def find_vcvars64() -> Path | None:
+    if os.name != "nt":
+        return None
+    for pf_var in ("ProgramFiles(x86)", "ProgramFiles"):
+        if pf := os.environ.get(pf_var):
+            vswhere = Path(pf) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+            if vswhere.is_file():
+                inst = out_of([
+                    str(vswhere),
+                    "-latest",
+                    "-products",
+                    "*",
+                    "-requires",
+                    "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                    "-property",
+                    "installationPath",
+                ])
+                if inst:
+                    vc = Path(inst.splitlines()[0].strip()) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
+                    if vc.is_file():
+                        return vc
+    for pf_var in ("ProgramFiles(x86)", "ProgramFiles"):
+        if not (pf := os.environ.get(pf_var)):
+            continue
+        for year in ("2026", "2022", "2019"):
+            for edition in ("BuildTools", "Community", "Professional", "Enterprise"):
+                vc = Path(pf) / "Microsoft Visual Studio" / year / edition / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
+                if vc.is_file():
+                    return vc
+    return None
+
+
+def _load_vcvars(vcvars: Path, base_env: dict[str, str]) -> dict[str, str] | None:
+    if os.name != "nt":
+        return None
+    try:
+        p = subprocess.run(
+            f'call "{vcvars}" >nul 2>&1 && set',
+            shell=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+            timeout=60,
+            env=base_env,
+        )
+    except Exception:
+        return None
+    if p.returncode != 0:
+        return None
+    env = base_env.copy()
+    for line in p.stdout.splitlines():
+        if "=" not in line or line.startswith("="):
+            continue
+        k, v = line.split("=", 1)
+        env[_env_key(env, k)] = v
+    return env
+
+
+def cuda_env(for_build: bool = False) -> dict[str, str] | None:
+    if os.name != "nt":
+        return None
+    env = os.environ.copy()
+    if for_build:
+        path_val = env.get(_env_key(env, "PATH"), "")
+        if not shutil.which("cl", path=path_val):
+            if vcvars := find_vcvars64():
+                log(f"gpu: loading MSVC environment from {vcvars}")
+                if loaded := _load_vcvars(vcvars, env):
+                    env = loaded
+    if cuda := find_cuda_root():
+        _prepend_path(env, [cuda / "bin" / "x64", cuda / "bin"])
+        cp_key = _env_key(env, "CUDA_PATH")
+        if not env.get(cp_key):
+            env[cp_key] = str(cuda)
+    if for_build:
+        nv_key = _env_key(env, "NVCC_APPEND_FLAGS")
+        cur = env.get(nv_key, "")
+        if "/Zc:preprocessor" not in cur:
+            env[nv_key] = f"{cur} -Xcompiler /Zc:preprocessor".strip()
+    return env
 
 
 def dir_bytes(paths) -> int:
@@ -215,7 +368,7 @@ def gpu_info() -> dict | None:
     f = [x.strip() for x in q.splitlines()[0].split(",")]
     head = out_of(["nvidia-smi"])
     m = re.search(r"CUDA (?:UMD |Driver )?Version:\s*([\d.]+)", head)
-    nv = re.search(r"release ([\d.]+)", out_of(["nvcc", "--version"]))
+    nv = re.search(r"release ([\d.]+)", out_of(["nvcc", "--version"], env=cuda_env()))
     return {
         "name": f[0],
         "vram_mib": int(f[1]) if f[1].isdigit() else f[1],
@@ -532,12 +685,12 @@ def resolve_targets(a, egpu: dict | None, ram_gib_val: float | None) -> tuple[st
 VK_TARGET = ROOT / "target" / "vulkan"
 
 
-def cargo_build(args: list[str], what: str, target_dir: Path | None = None) -> str | None:
+def cargo_build(args: list[str], what: str, target_dir: Path | None = None, env: dict | None = None) -> str | None:
     """Build; return None on success, else the error tail."""
     td = ["--target-dir", str(target_dir)] if target_dir else []
     log(f"building {what} (cargo build --release {' '.join(args + td)}) ...")
-    code, out = sh(["cargo", "build", "--release", *args, *td])
-    return None if code == 0 else tail(out, 25)
+    code, out = sh(["cargo", "build", "--release", *args, *td], env=env)
+    return None if code == 0 else (tail(out, 25) or f"{format_exit_code(code)} (no output)")
 
 
 def binary(name: str, target_dir: Path | None = None) -> Path:
@@ -560,7 +713,7 @@ def suite_codec(model: Path, amaf_dir: Path) -> dict:
     code, out = sh([str(binary("amafloat")), "compress", str(model), str(amaf_dir)])
     comp_s = time.perf_counter() - t
     if code:
-        raise RuntimeError("amafloat compress failed:\n" + tail(out))
+        raise RuntimeError(f"amafloat compress failed ({format_exit_code(code)}):\n" + (tail(out) or "(no output)"))
     amaf = sorted(amaf_dir.glob("*.amaf"))
     verify_s, decoded = 0.0, 0
     for src in st:
@@ -569,7 +722,7 @@ def suite_codec(model: Path, amaf_dir: Path) -> dict:
         code, out = sh([str(binary("amafloat")), "verify", str(src), str(dst)])
         verify_s += time.perf_counter() - t
         if code or "OK:" not in out:
-            raise RuntimeError(f"verify {src.name} failed:\n" + tail(out))
+            raise RuntimeError(f"verify {src.name} failed ({format_exit_code(code)}):\n" + (tail(out) or "(no output)"))
         decoded += src.stat().st_size
     src_b, out_b = dir_bytes(st), dir_bytes(amaf)
     r = {
@@ -594,7 +747,7 @@ def suite_cpu(model: Path, iters: int, threads: int | None) -> dict:
     code, out = sh(cmd)
     m = re.search(r"^BENCH_JSON (.+)$", out, re.M)
     if code or not m:
-        raise RuntimeError("amafloat bench failed:\n" + tail(out))
+        raise RuntimeError(f"amafloat bench failed ({format_exit_code(code)}):\n" + (tail(out) or "(no output)"))
     j = json.loads(m.group(1))
     r = {
         "threads": j["threads"],
@@ -624,12 +777,16 @@ def cool_down(target: float | None, limit: float = 180) -> None:
         time.sleep(2)
 
 
-def run_engine(model: Path, variant: dict, tokens: int, extra: list[str], exe: Path | None = None) -> dict:
+def run_engine(model: Path, variant: dict, tokens: int, extra: list[str], exe: Path | None = None, env: dict | None = None) -> dict:
     cmd = [str(exe or binary("amafloat-run")), "--model", str(model), *variant["args"], *extra]
-    code, out = sh(cmd + ["--max-tokens", str(tokens), "--ignore-eos"], timeout=1800)
+    code, out = sh(cmd + ["--max-tokens", str(tokens), "--ignore-eos"], timeout=1800, env=env)
     if code:
-        oom = OOM_RE.search(out)
-        return {"error": "out of memory (does not fit)" if oom else tail(out, 8), "oom": bool(oom)}
+        if OOM_RE.search(out):
+            return {"error": "out of memory (does not fit)", "exit_code": code, "oom": True}
+        msg = tail(out, 8)
+        ec = format_exit_code(code)
+        err = f"{ec}: {msg}" if msg else f"{ec} (no output)"
+        return {"error": err, "exit_code": code, "oom": False}
     r = {}
     if m := re.search(r"^vulkan: (.+?), GEMV weights", out, re.M):
         r["device"] = m.group(1)
@@ -678,6 +835,7 @@ def suite_gpu(model: Path, amaf_dir: Path | None, a, work: Path, vulkan: bool = 
     ref.unlink(missing_ok=True)
     runs: dict[str, list[dict]] = {v["key"]: [] for v in variants}
     oom_skip: set[str] = set()
+    run_env = None if vulkan else cuda_env(for_build=False)
     for rnd in range(rounds):
         for v in variants:
             if v["key"] in oom_skip:
@@ -688,10 +846,10 @@ def suite_gpu(model: Path, amaf_dir: Path | None, a, work: Path, vulkan: bool = 
             else:
                 extra = ctx + (["--ref-logits", str(ref)] if rnd == 0 and ref.exists() else [])
             log(f"{name}: round {rnd + 1}/{rounds}, {v['label']} ...")
-            r = run_engine(model, v, tokens, extra, exe)
+            r = run_engine(model, v, tokens, extra, exe, env=run_env)
             runs[v["key"]].append(r)
             if "error" in r:
-                log(f"{name}: {v['label']}: {r['error'].splitlines()[0]}")
+                log(f"{name}: {v['label']}: {first_line(r['error'])}")
                 if r.get("oom") and rnd == 0:
                     oom_skip.add(v["key"])
     res = {"tokens": tokens, "rounds": rounds, "cool_to_c": a.cool_to, "ctx": ctx_val, "variants": {}}
@@ -704,7 +862,12 @@ def suite_gpu(model: Path, amaf_dir: Path | None, a, work: Path, vulkan: bool = 
         ok = [r for r in runs[v["key"]] if "error" not in r]
         d = {"label": v["label"]}
         if not ok:
-            d["error"] = runs[v["key"]][0]["error"]
+            first_err = runs[v["key"]][0]
+            d["error"] = first_err["error"]
+            if "exit_code" in first_err:
+                d["exit_code"] = first_err["exit_code"]
+            if "oom" in first_err:
+                d["oom"] = first_err["oom"]
         else:
             d["tok_s"] = stats([r["tok_s"] for r in ok])
             for k in ("load_s", "vram_mib", "gemv_weights_mib", "prefill_tok_s"):
@@ -730,7 +893,7 @@ def suite_gpu(model: Path, amaf_dir: Path | None, a, work: Path, vulkan: bool = 
             log(f"{name}: perplexity, {v['label']} ...")
             cmd = [str(exe or binary("amafloat-run")), "--model", str(model), *v["args"], *ctx,
                    "--ppl", str(Path(a.ppl).resolve()), "--ppl-tokens", str(a.ppl_tokens)]
-            code, out = sh(cmd, timeout=3600)
+            code, out = sh(cmd, timeout=3600, env=run_env)
             if m := re.search(r"perplexity over (\d+) tokens: ([\d.]+)", out):
                 res["variants"][v["key"]]["ppl"] = float(m.group(2))
                 res["ppl_tokens"] = int(m.group(1))
@@ -745,7 +908,7 @@ def _cell(value) -> str:
 
 
 def _first_line(text: str) -> str:
-    return _cell(text.splitlines()[0] if text else text)
+    return _cell(first_line(text))
 
 
 def _vram(v: dict) -> str:
@@ -772,13 +935,13 @@ def markdown(res: dict) -> str:
     lines.append("")
     if c := s.get("codec"):
         if "error" in c:
-            lines.append(f"- codec: **failed** — {c['error'].splitlines()[0]}")
+            lines.append(f"- codec: **failed** — {_first_line(c['error'])}")
         else:
             lines.append(f"- codec: {c['safetensors_bytes'] / 1e6:.1f} MB → {c['amaf_bytes'] / 1e6:.1f} MB "
                          f"(**{c['ratio_pct']} %**), compress {c['compress_gbps']} GB/s, verify {c['verify_gbps']} GB/s, bit-identical")
     if c := s.get("cpu"):
         if "error" in c:
-            lines.append(f"- cpu: **failed** — {c['error'].splitlines()[0]}")
+            lines.append(f"- cpu: **failed** — {_first_line(c['error'])}")
         else:
             lines.append(f"- cpu GEMV pass ({c['threads']} threads): BF16 {c['bf16_pass_ms']} ms ({c['bf16_gbps']} GB/s), "
                          f"AmaFloat {c['amaf_pass_ms']} ms ({c['amaf_gbps']} GB/s), **{c['speedup_pct']:+} %**; "
@@ -788,7 +951,7 @@ def markdown(res: dict) -> str:
         if not (g := s.get(key)):
             continue
         if "error" in g:
-            lines.append(f"- {key}: **skipped** — {g['error'].splitlines()[0]}")
+            lines.append(f"- {key}: **skipped** — {_first_line(g['error'])}")
         else:
             if key == "vulkan":
                 lines += ["", f"Vulkan backend on **{_cell(g.get('device', '?'))}**:"]
@@ -832,8 +995,8 @@ def markdown_group(group_res: dict) -> str:
             bt = f"{b['tok_s']['mean']:.1f}" if "tok_s" in b else _first_line(b.get("error", "—"))
             ht = f"{h['tok_s']['mean']:.1f}" if "tok_s" in h else _first_line(h.get("error", "—"))
             delta = _pct(g["speedup_pct"]) if "speedup_pct" in g else "—"
-            bv = f"{b['vram_mib']} MiB" if "vram_mib" in b else "OOM" if "error" in b else "?"
-            hv = f"{h['vram_mib']} MiB" if "vram_mib" in h else "OOM" if "error" in h else "?"
+            bv = f"{b['vram_mib']} MiB" if "vram_mib" in b else "OOM" if (b.get("oom") or "out of memory" in b.get("error", "").lower()) else "—" if "error" in b else "?"
+            hv = f"{h['vram_mib']} MiB" if "vram_mib" in h else "OOM" if (h.get("oom") or "out of memory" in h.get("error", "").lower()) else "—" if "error" in h else "?"
             lines.append(f"| `{_cell(m['model'])}` | {key} | {bt} | {ht} | {delta} | {bv} → {hv} | {codec} |")
         if not ran_gpu:
             c = s.get("cpu", {})
@@ -1115,7 +1278,7 @@ def main() -> None:
             sys.exit("build failed:\n" + err)
     gpu_build_err = None
     if "gpu" in suites and not a.no_build:
-        gpu_build_err = cargo_build(["-p", "amafloat-engine", "--bin", "amafloat-run"], "amafloat-run (CUDA)")
+        gpu_build_err = cargo_build(["-p", "amafloat-engine", "--bin", "amafloat-run"], "amafloat-run (CUDA)", env=cuda_env(for_build=True))
     vk_build_err = None
     if "vulkan" in suites and not a.no_build:
         if not shutil.which("glslc"):

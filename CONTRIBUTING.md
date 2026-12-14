@@ -47,7 +47,7 @@ Also:
 | Requirement | Notes |
 | :--- | :--- |
 | **Rust** (2024 edition, stable; 1.94+ for the engine, 1.88+ for core / cli / gpu) | `rustup update stable` |
-| **CUDA toolkit** | Needed for `amafloat-engine` (the `cuda` feature is on by default). Paths and `sm_86` live in [`.cargo/config.toml`](.cargo/config.toml): adjust `CUDA_ROOT` / `CUDA_COMPUTE_CAP` (candle's kernels) locally, do not commit machine-specific values. The engine's kernels are portable PTX (oldest arch the toolkit supports, override with `AMAF_PTX_ARCH`). |
+| **CUDA toolkit** | Needed for `amafloat-engine` (the `cuda` feature is on by default). `nvcc` and toolkit libraries are auto-detected from `CUDA_ROOT`, `CUDA_PATH`, `CUDA_HOME`, `PATH`, or standard paths; `CUDA_COMPUTE_CAP` (candle's kernels) lives in [`.cargo/config.toml`](.cargo/config.toml) — adjust locally if needed, do not commit machine-specific values. The engine's kernels are portable PTX (oldest arch the toolkit supports, override with `AMAF_PTX_ARCH`). On Windows with CUDA 13+, build from a VS x64 Native Tools prompt (`vcvars64.bat`) with `NVCC_APPEND_FLAGS="-Xcompiler /Zc:preprocessor"`, and add `<CUDA>\bin\x64` to `PATH` when running `.exe` binaries outside `cargo run`. |
 | **Vulkan SDK / driver** | `glslc` to build `amafloat-gpu`; a Vulkan driver only for its GPU tests and `gpu-bench`. |
 | **[uv](https://docs.astral.sh/uv/)** | Runs `scripts/test_serve.py` (the server against the official OpenAI / Anthropic / Ollama SDKs). |
 | **Test models** | Put Hugging Face BF16 checkpoints in `models/` (git-ignored), e.g. `models/qwen3.5-0.8B`, `models/qwen3-0.6b`. |
