@@ -326,7 +326,8 @@ enum LayerState {
 
 pub struct Cache {
     layers: Vec<LayerState>,
-    ple_conv: Vec<Vec<f32>>,
+    /// Per PLE layer (as transformers' per-layer conv state): the last normed conv inputs.
+    ple_conv: Vec<Vec<Vec<f32>>>,
     ctx: [u32; 2],
     pub pos: usize,
 }
@@ -472,7 +473,9 @@ impl Model {
             .collect();
         let hh = c.hidden_size * c.hc_count;
         let eos = c.eos();
-        Cache { layers, ple_conv: vec![vec![0.0; hh]; (c.ple_conv_kernel_size - 1) * c.ngram_size], ctx: [eos, eos], pos: 0 }
+        let n_ple = self.layers.iter().filter(|l| l.ple.is_some()).count();
+        let ple_conv = vec![vec![vec![0.0; hh]; (c.ple_conv_kernel_size - 1) * c.ngram_size]; n_ple];
+        Cache { layers, ple_conv, ctx: [eos, eos], pos: 0 }
     }
 
     /// Feed one token; returns its next-token logits (bf16 values as f32).
@@ -483,9 +486,11 @@ impl Model {
         let e = &self.embed.data()[tok as usize * h..(tok as usize + 1) * h];
         let mut hs: Vec<f32> = (0..nh).flat_map(|_| e.iter().map(|&b| b2f(b))).collect();
         let pos = cache.pos;
+        let mut pi = 0;
         for (layer, st) in self.layers.iter().zip(cache.layers.iter_mut()) {
             if let Some(p) = &layer.ple {
-                let o = self.ple(p, &hs, tok, cache.ctx, &mut cache.ple_conv)?;
+                let o = self.ple(p, &hs, tok, cache.ctx, &mut cache.ple_conv[pi])?;
+                pi += 1;
                 hs.iter_mut().zip(&o).for_each(|(a, b)| *a = bf(*a + b));
             }
             let (x, inj) = self.hc(&layer.attn_hc, &hs);
