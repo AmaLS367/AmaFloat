@@ -186,6 +186,12 @@ fn lfm3() -> tempfile::TempDir {
 /// Qwen4 MoE: a Gated DeltaNet layer with n-gram PLE, then a QSA layer (budget 2 groups of
 /// 4, so the selection runs after 12 tokens); 2 streams, 8 experts top 2.
 fn qwen4() -> tempfile::TempDir {
+    qwen4_like(false)
+}
+
+/// `zero_kv`: zero K channels 100..104 (past the rotary dims) and V channels 7, 9 (KVZ: K rows
+/// raw in the overflow pool, escapes in V).
+fn qwen4_like(zero_kv: bool) -> tempfile::TempDir {
     let (h, ns, lr, nh, nkv, hd) = (256, 2, 256, 2, 1, 256);
     let (nk, nv, dk, dv, ne, im, ni, di) = (2, 2, 128, 128, 8, 256, 2, 128);
     let nsh = ns * h;
@@ -210,6 +216,14 @@ fn qwen4() -> tempfile::TempDir {
             st.bf(&mut r, &format!("{x}.k_proj.weight"), &[nkv * hd, h], 1.0, 0.0);
             st.bf(&mut r, &format!("{x}.v_proj.weight"), &[nkv * hd, h], 1.0, 0.0);
             st.bf(&mut r, &format!("{x}.o_proj.weight"), &[h, nh * hd], 1.0, 0.0);
+            if zero_kv {
+                let n = st.0.len();
+                for (t, chans) in [(n - 3, [100, 101, 102, 103].as_slice()), (n - 2, [7, 9].as_slice())] {
+                    for &c in chans {
+                        st.0[t].3[c * h * 2..(c + 1) * h * 2].fill(0);
+                    }
+                }
+            }
             st.f32(&mut r, &format!("{x}.q_norm.weight"), &[hd], 0.1, 0.0);
             st.f32(&mut r, &format!("{x}.k_norm.weight"), &[hd], 0.1, 0.0);
             st.bf(&mut r, &format!("{x}.indexer.index_qk_proj.weight"), &[ni * di + di, h], 1.0, 0.0);
@@ -494,4 +508,41 @@ fn kvz_qwen3_escapes_and_pool() {
 fn kvz_lfm3_nanbeige() {
     kvz_same(lfm3().path(), false);
     kvz_same(nanbeige().path(), false);
+}
+
+/// Qwen4: KVZ caches, KV caches in host memory and the expert cache (2 of 16 experts in
+/// device slots) give the logits of the plain run.
+#[test]
+fn qwen4_kvz_kv_host_expert_cache() {
+    if !have_vulkan() {
+        return;
+    }
+    let d = qwen4_like(true);
+    let base = args(d.path(), Engine::Fast, false);
+    let (bt, bl) = greedy(&mut runtime::load(&base).unwrap().runner, 48);
+    let variants = [
+        ("kvz", EngineArgs { kvz: true, ..base.clone() }),
+        ("kv_host", EngineArgs { kv_host: true, ..base.clone() }),
+        ("kvz + kv_host", EngineArgs { kvz: true, kv_host: true, ..base.clone() }),
+        ("expert cache", EngineArgs { expert_cache: true, expert_vram: Some(1), ..base.clone() }),
+        ("expert cache --hz", EngineArgs { expert_cache: true, expert_vram: Some(1), hz: true, ..base.clone() }),
+    ];
+    for (name, a) in variants {
+        let mut r = runtime::load(&a).unwrap().runner;
+        // Twice: state (KVZ pool, cache scores) carried over a reset.
+        for _ in 0..2 {
+            let (t, l) = greedy(&mut r, 48);
+            assert!(t == bt && l == bl, "{name}: logits differ from the plain run");
+        }
+        let Runner::VkQ4(m) = &r else { unreachable!() };
+        if a.kvz {
+            let pool = m.kvz_overflow_bytes().unwrap().unwrap();
+            eprintln!("{name}: KVZ overflow pool {pool} bytes");
+            assert!(pool > 0);
+        }
+        if let Some((slots, swaps, hits, reads)) = m.cache_stats() {
+            eprintln!("{name}: {slots} slots, {swaps} copies, {hits} of {reads} selections from device memory");
+            assert!(slots == 2 && swaps > 0 && hits > 0 && hits < reads);
+        }
+    }
 }

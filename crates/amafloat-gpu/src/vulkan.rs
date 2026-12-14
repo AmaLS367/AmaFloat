@@ -1185,6 +1185,60 @@ impl Vulkan {
         self.one_shot(|d, cb| unsafe { d.cmd_copy_buffer(cb, st.buf, b.buf, &regions) })
     }
 
+    /// Buffer-to-buffer copies `(src, src offset, dst, dst offset, bytes)` in one transfer.
+    pub fn copy_many(&self, copies: &[(&Buffer, usize, &Buffer, usize, usize)]) -> Result<()> {
+        for &(s, so, d, doff, n) in copies {
+            self.owns(s)?;
+            self.owns(d)?;
+            ensure!((so + n) as u64 <= s.size && (doff + n) as u64 <= d.size, "copy past the buffer end");
+        }
+        if copies.iter().all(|c| c.4 == 0) {
+            return Ok(());
+        }
+        self.one_shot(|d, cb| unsafe {
+            for &(s, so, dst, doff, n) in copies.iter().filter(|c| c.4 > 0) {
+                let region = [vk::BufferCopy::default().src_offset(so as u64).dst_offset(doff as u64).size(n as u64)];
+                d.cmd_copy_buffer(cb, s.buf, dst.buf, &region);
+            }
+        })
+    }
+
+    /// Writes `(buffer, byte offset, bytes)` through one staging buffer and one transfer
+    /// (mapped buffers: directly).
+    pub fn write_many(&self, writes: &[(&Buffer, usize, &[u8])]) -> Result<()> {
+        for &(b, off, data) in writes {
+            self.owns(b)?;
+            ensure!((off + data.len()) as u64 <= b.size, "write past the buffer end");
+        }
+        let staged: Vec<_> = writes.iter().filter(|w| w.0.map == 0 && !w.2.is_empty()).collect();
+        for &(b, off, data) in writes.iter().filter(|w| w.0.map != 0) {
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), (b.map as *mut u8).add(off), data.len()) };
+        }
+        if staged.is_empty() {
+            return Ok(());
+        }
+        let total: usize = staged.iter().map(|w| w.2.len()).sum();
+        let st = self.staging(total as u64)?;
+        let d = &self.inner.device;
+        unsafe {
+            let p = d.map_memory(st.mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *mut u8;
+            let mut o = 0;
+            for w in &staged {
+                std::ptr::copy_nonoverlapping(w.2.as_ptr(), p.add(o), w.2.len());
+                o += w.2.len();
+            }
+            d.unmap_memory(st.mem);
+        }
+        self.one_shot(|d, cb| unsafe {
+            let mut o = 0u64;
+            for w in &staged {
+                let region = [vk::BufferCopy::default().src_offset(o).dst_offset(w.1 as u64).size(w.2.len() as u64)];
+                d.cmd_copy_buffer(cb, st.buf, w.0.buf, &region);
+                o += w.2.len() as u64;
+            }
+        })
+    }
+
     /// Copy the first `size` bytes of `src` to the start of `dst`.
     pub fn copy(&self, src: &Buffer, dst: &Buffer, size: usize) -> Result<()> {
         self.owns(src)?;

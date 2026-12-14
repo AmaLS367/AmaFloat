@@ -155,21 +155,32 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         #[cfg(feature = "vulkan")]
         Engine::Fast if backend == Backend::Vulkan && matches!(arch, Arch::Qwen4(_)) => {
             let Arch::Qwen4(cfg) = &arch else { unreachable!() };
-            anyhow::ensure!(!a.kvz && !a.kv_host, "--kvz / --kv-host are not supported by the Vulkan backend yet");
-            anyhow::ensure!(!a.expert_cache, "--expert-cache is not supported by the Vulkan backend yet");
-            let m =
-                VkQ4::new(cfg, a.hz, a.ctx.unwrap_or(4096), a.device, loader::load_raw(&weights, prefix)?, a.expert_vram.map(|m| m << 20), a.reserve << 20)?;
+            let m = VkQ4::new(
+                cfg,
+                a.hz,
+                a.kvz,
+                a.kv_host,
+                a.expert_cache,
+                a.ctx.unwrap_or(4096),
+                a.device,
+                loader::load_raw(&weights, prefix)?,
+                a.expert_vram.map(|m| m << 20),
+                a.reserve << 20,
+            )?;
             let (d, h) = m.mem_bytes();
             let (nops, nsteps) = m.graph_info();
             let mib = |b: usize| b as f64 / (1 << 20) as f64;
             println!(
-                "vulkan qwen4: {}, {:.0} MiB device + {:.0} MiB host-visible memory; experts {:.0} MiB device + {:.0} MiB host; {nops} ops ({nsteps} dispatches per token), context {}",
+                "vulkan qwen4: {}, {:.0} MiB device + {:.0} MiB host-visible memory; experts {:.0} MiB device{} + {:.0} MiB host; {nops} ops ({nsteps} dispatches per token), context {}{}{}",
                 m.device_name(),
                 mib(d),
                 mib(h),
                 mib(m.experts_dev),
+                if a.expert_cache { " (cache)" } else { "" },
                 mib(m.experts_host),
-                m.context()
+                m.context(),
+                if a.kv_host { ", KV cache in host memory" } else { "" },
+                if a.kvz { ", KVZ" } else { "" }
             );
             Runner::VkQ4(Box::new(m))
         }

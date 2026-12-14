@@ -5,7 +5,10 @@
 //! Routed experts: whole MoE layers in device memory while the expert budget lasts
 //! (`--expert-vram`, default all free device memory but `--reserve`), the rest in
 //! host-visible memory that the GPU reads in place (on unified memory: host-visible
-//! device-local). The hyper-connection GEMVs run without split-K (whole row groups).
+//! device-local). With `--expert-cache` every routed expert stays in host-visible memory and
+//! the expert budget holds copies of the most used ones (`ExpertCache`). The hyper-connection
+//! GEMVs run without split-K (whole row groups). `--kv-host`: KV caches in host-visible
+//! memory; `--kvz`: lossless compressed KV caches (vkfast.rs `VkKvz`).
 
 use std::collections::HashMap;
 
@@ -15,7 +18,9 @@ use rayon::prelude::*;
 
 use crate::loader::RawTensor;
 use crate::qwen4::{self, Config};
-use crate::vkfast::{HZ_LB, HZ_ROWS, IN_GATED, IN_PLAIN, OP_ARGMAX, OP_DELTA, OP_FEED, OP_GEMV, OUT_BF16, OUT_LOGITS, VkOp, WG_PER_CORE, rope_table};
+use crate::vkfast::{
+    HZ_LB, HZ_ROWS, IN_GATED, IN_PLAIN, OP_ARGMAX, OP_DELTA, OP_FEED, OP_GEMV, OUT_BF16, OUT_LOGITS, VkKvz, VkOp, WG_PER_CORE, kv_bytes, rope_table,
+};
 
 const OP_HCNORM: i32 = 8;
 const OP_MOE_UP: i32 = 9;
@@ -39,6 +44,11 @@ struct Mem {
 impl Mem {
     /// `b` in device memory, or in host-visible memory (`host`; `dl`: device-local too).
     fn put(&mut self, vk: &Vulkan, b: &[u8], host: bool, dl: bool) -> Result<u64> {
+        Ok(self.put_i(vk, b, host, dl)?.0)
+    }
+
+    /// As `put`; (address, index in `keep`).
+    fn put_i(&mut self, vk: &Vulkan, b: &[u8], host: bool, dl: bool) -> Result<(u64, usize)> {
         let buf = if host {
             let mut x = vk.alloc_host(b.len().max(16), dl)?;
             x.host_mut().context("host buffer not mapped")?[..b.len()].copy_from_slice(b);
@@ -51,7 +61,7 @@ impl Mem {
         };
         let a = buf.addr;
         self.keep.push(buf);
-        Ok(a)
+        Ok((a, self.keep.len() - 1))
     }
 
     fn u16s(&mut self, vk: &Vulkan, v: &[u16]) -> Result<u64> {
@@ -66,6 +76,15 @@ impl Mem {
     fn zeros(&mut self, vk: &Vulkan, bytes: usize) -> Result<(u64, usize)> {
         let b = vk.alloc(bytes.max(16))?;
         self.dev += bytes;
+        let a = b.addr;
+        self.keep.push(b);
+        Ok((a, self.keep.len() - 1))
+    }
+
+    /// Zeroed buffer in host-visible memory; (address, index in `keep`).
+    fn zeros_host(&mut self, vk: &Vulkan, bytes: usize) -> Result<(u64, usize)> {
+        let b = vk.alloc_host(bytes.max(16), false)?;
+        self.host += bytes;
         let a = b.addr;
         self.keep.push(b);
         Ok((a, self.keep.len() - 1))
@@ -269,14 +288,21 @@ pub struct VkQ4 {
     last: Option<u32>,
     pub experts_dev: usize,
     pub experts_host: usize,
+    kvz: Option<VkKvz>,
+    cache: Option<ExpertCache>,
 }
 
 impl VkQ4 {
     /// `expert_budget`: device bytes for routed experts (None: free device memory minus
-    /// `reserve` and the rest of the model).
+    /// `reserve` and the rest of the model); with `expert_cache` the budget holds copies of the
+    /// most used experts. `kv_host`: KV caches in host-visible memory; `kvz`: KVZ caches.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cfg: &Config,
         hz: bool,
+        kvz: bool,
+        kv_host: bool,
+        expert_cache: bool,
         ctx: usize,
         device: Option<usize>,
         mut w: HashMap<String, RawTensor>,
@@ -307,7 +333,7 @@ impl VkQ4 {
         let mut mem = Mem::default();
         let mut zero_on_reset = Vec::new();
         let p = "model.language_model";
-        let kvb = nkv * maxt * hd * 2;
+        let kvb = kv_bytes(nkv, maxt, hd, kvz);
         let n_attn_layers = (0..c.num_hidden_layers).filter(|&l| c.is_attn(l)).count();
         let kv_bytes = n_attn_layers * (2 * kvb + di * maxt * 2);
         let dl_host = vk.unified;
@@ -324,7 +350,7 @@ impl VkQ4 {
                     .filter(|(n, _)| !n.contains(".experts.") && !n.contains("ngram_embedding"))
                     .map(|(_, t)| t.shape.iter().product::<usize>() * 2)
                     .sum();
-                free.saturating_sub(reserve + other + kv_bytes)
+                free.saturating_sub(reserve + other + if kv_host { 0 } else { kv_bytes })
             }
         };
 
@@ -392,6 +418,7 @@ impl VkQ4 {
         };
 
         let mut expert_used = 0usize;
+        let mut xls: Vec<XLayer> = Vec::new();
         let (mut experts_dev, mut experts_host) = (0usize, 0usize);
         let mut ples = Vec::new();
         let mut layers = Vec::with_capacity(c.num_hidden_layers);
@@ -432,12 +459,13 @@ impl VkQ4 {
                     v.extend(bf(rm(w, &format!("{a}.{n}.weight"))?)?);
                 }
                 ensure!(v.len() == n_attn * h, "{a}: projection sizes");
-                let mut st = |n: usize| -> Result<u64> {
-                    let (a, i) = mem.zeros(&vk, n)?;
+                let mut st = |n: usize, host: bool| -> Result<u64> {
+                    let (a, i) = if host { mem.zeros_host(&vk, n)? } else { mem.zeros(&vk, n)? };
                     zero_on_reset.push(i);
                     Ok(a)
                 };
-                let (kc, vc, icomp, itail) = (st(kvb)?, st(kvb)?, st(maxt / ratio * di * 2)?, st(ratio * di * 2)?);
+                let (kc, vc) = (st(kvb, kv_host)?, st(kvb, kv_host)?);
+                let (icomp, itail) = (st(maxt / ratio * di * 2, kv_host)?, st(ratio * di * 2, false)?);
                 Mixer::Attn(Attn {
                     w_in: enc.mat(&mut mem, &vk, v, h, None)?,
                     n_in: n_attn.next_multiple_of(HZ_ROWS) as i32,
@@ -506,27 +534,46 @@ impl VkQ4 {
                         buf.extend_from_slice(part);
                     }
                 }
-                let host = expert_used + buf.len() > expert_budget;
-                let base = mem.put(&vk, &buf, host, dl_host)?;
+                let host = expert_cache || expert_used + buf.len() > expert_budget;
+                let (base, src) = mem.put_i(&vk, &buf, host, dl_host)?;
                 let mut recs = Vec::new();
                 for (j, (l, n)) in all.iter().enumerate() {
-                    recs.extend(Enc::rec(&mut mem, &vk, l, base + offs[2 * j], base + offs[2 * j + 1], *n)?);
+                    recs.push(Enc::rec(&mut mem, &vk, l, base + offs[2 * j], base + offs[2 * j + 1], *n)?);
                 }
-                let gt = mem.put(&vk, bytemuck::cast_slice(&recs[..ne * 6]), false, false)?;
-                let dt = mem.put(&vk, bytemuck::cast_slice(&recs[ne * 6..]), false, false)?;
+                let (gt, gti) = mem.put_i(&vk, bytemuck::cast_slice(&recs[..ne]), false, false)?;
+                let (dt, dti) = mem.put_i(&vk, bytemuck::cast_slice(&recs[ne..]), false, false)?;
+                if expert_cache {
+                    // Expert e: [stream | lo] of its gate_up (matrix e) and down (ne + e) layouts.
+                    let parts = (0..ne)
+                        .map(|e| {
+                            [e, ne + e]
+                                .iter()
+                                .flat_map(|&j| [(offs[2 * j] as usize, all[j].0.stream.len() * 4), (offs[2 * j + 1] as usize, all[j].0.lo.len())])
+                                .collect()
+                        })
+                        .collect();
+                    xls.push(XLayer { src, base, tabs: [gti, dti], parts, recs: (0..ne).map(|e| [recs[e], recs[ne + e]]).collect() });
+                }
                 (gt, dt, buf.len(), host)
             } else {
                 let (gb, db): (&[u8], &[u8]) = (bytemuck::cast_slice(&gu_t), bytemuck::cast_slice(&dn_t));
                 let bytes = gb.len() + db.len();
-                let host = expert_used + bytes > expert_budget;
+                let host = expert_cache || expert_used + bytes > expert_budget;
                 let mut buf = Vec::with_capacity(bytes);
                 buf.extend_from_slice(gb);
                 buf.extend_from_slice(db);
-                let base = mem.put(&vk, &buf, host, dl_host)?;
+                let (base, src) = mem.put_i(&vk, &buf, host, dl_host)?;
                 let (sg, sd) = (gb.len() / ne, db.len() / ne);
                 let gp: Vec<u64> = (0..ne).map(|e| base + (e * sg) as u64).collect();
                 let dp: Vec<u64> = (0..ne).map(|e| base + (gb.len() + e * sd) as u64).collect();
-                (mem.put(&vk, bytemuck::cast_slice(&gp), false, false)?, mem.put(&vk, bytemuck::cast_slice(&dp), false, false)?, bytes, host)
+                let (gt, gti) = mem.put_i(&vk, bytemuck::cast_slice(&gp), false, false)?;
+                let (dt, dti) = mem.put_i(&vk, bytemuck::cast_slice(&dp), false, false)?;
+                if expert_cache {
+                    let parts = (0..ne).map(|e| vec![(e * sg, sg), (gb.len() + e * sd, sd)]).collect();
+                    let r1 = |p: u64| [p, 0, 0, 0, 0, 0];
+                    xls.push(XLayer { src, base, tabs: [gti, dti], parts, recs: (0..ne).map(|e| [r1(gp[e]), r1(dp[e])]).collect() });
+                }
+                (gt, dt, bytes, host)
             };
             if host {
                 experts_host += bytes;
@@ -550,6 +597,16 @@ impl VkQ4 {
         let lm_head = enc.mat(&mut mem, &vk, bf(rm(&mut w, "lm_head.weight")?)?, h, None)?;
         let mix = hc(&mut mem, &mut w, &format!("{p}.hyper_connection_mixer"), false)?;
 
+        // Routing counters (host-visible: read after every token) and the expert slots.
+        let (cache, counts) = if expert_cache {
+            let (counts, ci) = mem.zeros_host(&vk, c.num_hidden_layers * ne * 4)?;
+            let ec = ExpertCache::new(&vk, &mem.keep, hz, ne, xls, expert_budget, ci)?;
+            experts_dev = ec.slot_bytes * ec.nslots;
+            (Some(ec), counts)
+        } else {
+            (None, 0)
+        };
+        let kvz = if kvz { Some(VkKvz::new(&vk, n_attn_layers * nkv * 2 * hd / 8)?) } else { None };
         let ebuf = vk.alloc(h * 2)?;
         let state = vk.alloc(16)?;
         let readback = vk.alloc_host(16, false)?;
@@ -577,11 +634,13 @@ impl VkQ4 {
             last: None,
             experts_dev,
             experts_host,
+            kvz,
+            cache,
             ples,
             mem,
             vk,
         };
-        let net = Net { d, layers, mix, embed, lm_head, iscore, isel };
+        let net = Net { d, layers, mix, embed, lm_head, iscore, isel, counts };
         m.build(&net, &b)?;
         Ok(m)
     }
@@ -592,6 +651,10 @@ impl VkQ4 {
         let embed = if self.hz { self.ebuf.addr } else { net.embed };
         let emb: Vec<u64> = self.ples.iter().map(|(_, e)| e.addr).collect();
         let (mut ops, mut labels) = net.ops(b, if self.hz { 0 } else { tok }, embed, pos, &emb, self.table.addr);
+        if let Some(k) = &self.kvz {
+            ops.iter_mut().filter(|o| matches!(o.ty, OP_QSA | OP_QSA_ATTN)).for_each(|o| o.p[7] = k.ctl.addr);
+        }
+        let q4 = if self.kvz.is_some() { "op_q4_kvz" } else { "op_q4" };
         ops.push(VkOp {
             ty: OP_GEMV,
             in_mode: IN_HCMIX,
@@ -631,12 +694,12 @@ impl VkQ4 {
                     (if self.hz { "op_moe_hz" } else { "op_moe" }, [xs as u32, 0, 0], units.div_ceil(8).clamp(1, wgs) as u32)
                 }
                 OP_DELTA => ("op_delta", [1, 0, 0], (op.i0 * 4) as u32),
-                OP_HCNORM | OP_PLE4 => ("op_q4", [(2 * d.h).div_ceil(4) as u32, 0, 0], op.i1 as u32),
-                OP_QSA => ("op_q4", [(NT + d.ni * d.di).div_ceil(4) as u32, 0, 0], wgs.max(d.nkv + 1) as u32),
-                OP_QSA_SEL => ("op_q4", [1, 0, 0], 1),
+                OP_HCNORM | OP_PLE4 => (q4, [(2 * d.h).div_ceil(4) as u32, 0, 0], op.i1 as u32),
+                OP_QSA => (q4, [(NT + d.ni * d.di).div_ceil(4) as u32, 0, 0], wgs.max(d.nkv + 1) as u32),
+                OP_QSA_SEL => (q4, [1, 0, 0], 1),
                 OP_QSA_ATTN => {
                     let tmax = d.budget_g * d.ratio + d.ratio;
-                    ("op_q4", [(512 + 2 * tmax.min(d.maxt)).div_ceil(4) as u32, 0, 0], op.i0 as u32)
+                    (q4, [(512 + 2 * tmax.min(d.maxt)).div_ceil(4) as u32, 0, 0], op.i0 as u32)
                 }
                 OP_ARGMAX | OP_FEED => ("op_misc", [1, 0, 0], 1),
                 t => bail!("op type {t}"),
@@ -699,8 +762,10 @@ impl VkQ4 {
         self.vk.write_at(&self.state, 0, &[ids[0], p0 as u32, (p0 + ids.len()) as u32])?;
         for (i, &t) in ids.iter().enumerate() {
             self.write_ple(t)?;
+            self.before_token()?;
             let g = if i + 1 < ids.len() { self.prefill.as_ref() } else { self.decode.as_ref() };
             self.vk.submit(&[(g.unwrap(), 1)])?;
+            self.after_token()?;
         }
         let (tok, pos) = self.read_state();
         ensure!(pos == p0 + ids.len(), "position {pos} after the prompt, expected {}", p0 + ids.len());
@@ -714,11 +779,39 @@ impl VkQ4 {
         ensure!(self.host_pos < self.d.maxt, "context full ({} positions)", self.d.maxt);
         let t = self.last.context("step before feed")?;
         self.write_ple(t)?;
+        self.before_token()?;
         self.vk.submit(&[(self.decode.as_ref().unwrap(), 1)])?;
+        self.after_token()?;
         let (tok, pos) = self.read_state();
         self.host_pos = pos;
         self.last = Some(tok);
         Ok(tok)
+    }
+
+    /// KVZ: room in the overflow pool for one token.
+    fn before_token(&mut self) -> Result<()> {
+        match self.kvz.as_mut() {
+            Some(k) => k.reserve(&self.vk, 1),
+            None => Ok(()),
+        }
+    }
+
+    /// Expert cache: swap in the experts used most of late.
+    fn after_token(&mut self) -> Result<()> {
+        match self.cache.as_mut() {
+            Some(c) => c.update(&self.vk, &self.mem.keep),
+            None => Ok(()),
+        }
+    }
+
+    /// KVZ: bytes of rows stored raw in the overflow pool so far (None without --kvz).
+    pub fn kvz_overflow_bytes(&self) -> Result<Option<usize>> {
+        self.kvz.as_ref().map(|k| k.overflow_bytes(&self.vk)).transpose()
+    }
+
+    /// Expert cache: (slots, copies made so far, selections served from device memory, selections).
+    pub fn cache_stats(&self) -> Option<(usize, u64, u64, u64)> {
+        self.cache.as_ref().map(|c| (c.nslots, c.swaps, c.hits, c.reads))
     }
 
     pub fn logits(&self) -> Result<Vec<f32>> {
@@ -731,6 +824,9 @@ impl VkQ4 {
             self.vk.fill_zero(&self.mem.keep[i])?;
         }
         self.vk.write_at(&self.state, 0, &[0u32, 0, 0, 0])?;
+        if let Some(k) = self.kvz.as_mut() {
+            k.reset(&self.vk)?;
+        }
         self.ple_ctx = [self.eos; 2];
         self.host_pos = 0;
         self.last = None;
@@ -768,6 +864,8 @@ struct Net {
     lm_head: u64,
     iscore: u64,
     isel: u64,
+    /// Routing counters u32 [layers][E] (expert cache; 0: none).
+    counts: u64,
 }
 
 impl Net {
@@ -959,7 +1057,7 @@ impl Net {
                 w: m.gate_up,
                 x: b.mixed,
                 y: b.gu,
-                p: [b.proj, b.route, 0, 0, 0, 0, 0, 0],
+                p: [b.proj, b.route, if self.counts != 0 { self.counts + (i * ne * 4) as u64 } else { 0 }, 0, 0, 0, 0, 0],
                 ..Default::default()
             });
             ops.push(VkOp {
@@ -1017,5 +1115,160 @@ impl Net {
         });
         labels.extend(["mixer.down", "mixer.up"]);
         (ops, labels)
+    }
+}
+
+/// One MoE layer's routed experts in host-visible memory (expert cache).
+struct XLayer {
+    /// `Mem::keep` index of the layer's expert buffer, and its address.
+    src: usize,
+    base: u64,
+    /// `Mem::keep` indices of the gate_up / down expert tables.
+    tabs: [usize; 2],
+    /// Per expert: its parts (offset in the buffer, bytes): BF16 [gate_up, down], Huffman
+    /// [gate_up stream, lo, down stream, lo].
+    parts: Vec<Vec<(usize, usize)>>,
+    /// Per expert: its gate_up / down table records (BF16: the pointer in [0]).
+    recs: Vec<[[u64; 6]; 2]>,
+}
+
+/// Expert cache (`--expert-cache`, fast_q4.rs `ExpertCache` without the side stream): device
+/// slots holding copies of the experts used most of late (score = selection counts decayed
+/// per token). After each token the host reads the routing counters, points evicted experts
+/// back at host memory and copies the new ones in (between submissions: the GPU is idle).
+/// Results do not depend on the placement.
+struct ExpertCache {
+    hz: bool,
+    ne: usize,
+    layers: Vec<XLayer>,
+    slots: Buffer,
+    slot_bytes: usize,
+    nslots: usize,
+    /// `Mem::keep` index of the counters u32 [layers][E].
+    counts: usize,
+    prev: Vec<u32>,
+    /// Slot of each (layer, expert).
+    slot: Vec<Option<u32>>,
+    score: Vec<f32>,
+    decay: f32,
+    margin: f32,
+    max_swaps: usize,
+    swaps: u64,
+    hits: u64,
+    reads: u64,
+}
+
+fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+impl ExpertCache {
+    fn new(vk: &Vulkan, keep: &[Buffer], hz: bool, ne: usize, layers: Vec<XLayer>, budget: usize, counts: usize) -> Result<Self> {
+        let slot_size = |p: &[(usize, usize)]| p.iter().fold(0usize, |o, x| o.next_multiple_of(256) + x.1);
+        let slot_bytes = layers.iter().flat_map(|l| l.parts.iter().map(|p| slot_size(p))).max().unwrap_or(0).next_multiple_of(256).max(256);
+        let nslots = (budget / slot_bytes).min(layers.len() * ne);
+        let slots = vk.alloc((nslots * slot_bytes).max(256))?;
+        let n = layers.len() * ne;
+        let mut c = Self {
+            hz,
+            ne,
+            prev: vec![0; n],
+            slot: vec![None; n],
+            score: vec![0.0; n],
+            layers,
+            slots,
+            slot_bytes,
+            nslots,
+            counts,
+            decay: env_or("AMAF_EC_DECAY", 0.95),
+            margin: env_or("AMAF_EC_MARGIN", 0.5),
+            max_swaps: env_or("AMAF_EC_SWAPS", 32),
+            swaps: 0,
+            hits: 0,
+            reads: 0,
+        };
+        // Start with the same number of experts in every layer.
+        let nl = c.layers.len();
+        let moves: Vec<(usize, Option<u32>)> = (0..nslots).map(|s| ((s % nl) * ne + s / nl, Some(s as u32))).collect();
+        c.apply(vk, keep, &moves)?;
+        c.swaps = 0;
+        Ok(c)
+    }
+
+    /// Copy experts into slots (`Some`) and point the tables at their new place (`None`: host).
+    fn apply(&mut self, vk: &Vulkan, keep: &[Buffer], moves: &[(usize, Option<u32>)]) -> Result<()> {
+        let mut copies = Vec::new();
+        let mut recs: Vec<(usize, usize, [u64; 6])> = Vec::new();
+        for &(i, s) in moves {
+            let (l, e) = (&self.layers[i / self.ne], i % self.ne);
+            // Part addresses at the new place.
+            let mut at = Vec::new();
+            let mut o = 0usize;
+            for &(off, len) in &l.parts[e] {
+                match s {
+                    Some(s) => {
+                        o = o.next_multiple_of(256);
+                        let dst = s as usize * self.slot_bytes + o;
+                        copies.push((&keep[l.src], off, &self.slots, dst, len));
+                        at.push(self.slots.addr + dst as u64);
+                        o += len;
+                    }
+                    None => at.push(l.base + off as u64),
+                }
+            }
+            for (t, mut r) in l.recs[e].into_iter().enumerate() {
+                if self.hz {
+                    (r[0], r[2]) = (at[2 * t], at[2 * t + 1]);
+                } else {
+                    r[0] = at[t];
+                }
+                recs.push((l.tabs[t], e, r));
+            }
+            self.slot[i] = s;
+            self.swaps += s.is_some() as u64;
+        }
+        vk.copy_many(&copies)?;
+        let rl = if self.hz { 6 } else { 1 };
+        let writes: Vec<(&Buffer, usize, &[u8])> = recs.iter().map(|(b, e, r)| (&keep[*b], e * rl * 8, bytemuck::cast_slice(&r[..rl]))).collect();
+        vk.write_many(&writes)
+    }
+
+    /// After a token: decay the scores, add the selections, swap the most used experts outside
+    /// the slots for the least used inside (up to max_swaps, each by more than margin).
+    fn update(&mut self, vk: &Vulkan, keep: &[Buffer]) -> Result<()> {
+        let now: Vec<u32> = bytemuck::pod_collect_to_vec(&keep[self.counts].host().context("counters not mapped")?[..self.prev.len() * 4]);
+        for (i, (&n, p)) in now.iter().zip(self.prev.iter_mut()).enumerate() {
+            let u = n.wrapping_sub(*p);
+            *p = n;
+            self.score[i] = self.score[i] * self.decay + u as f32;
+            self.reads += u as u64;
+            if self.slot[i].is_some() {
+                self.hits += u as u64;
+            }
+        }
+        let sc = &self.score;
+        let mut cand: Vec<usize> = (0..sc.len()).filter(|&i| self.slot[i].is_none() && sc[i] > 0.0).collect();
+        let mut vict: Vec<usize> = (0..sc.len()).filter(|&i| self.slot[i].is_some()).collect();
+        let k = self.max_swaps.min(cand.len()).min(vict.len());
+        if k == 0 {
+            return Ok(());
+        }
+        cand.select_nth_unstable_by(k - 1, |a, b| sc[*b].total_cmp(&sc[*a]));
+        cand.truncate(k);
+        cand.sort_by(|a, b| sc[*b].total_cmp(&sc[*a]));
+        vict.select_nth_unstable_by(k - 1, |a, b| sc[*a].total_cmp(&sc[*b]));
+        vict.truncate(k);
+        vict.sort_by(|a, b| sc[*a].total_cmp(&sc[*b]));
+        let mut moves = Vec::new();
+        for (&c, &v) in cand.iter().zip(&vict) {
+            if sc[c] <= sc[v] + self.margin {
+                break;
+            }
+            moves.extend([(v, None), (c, self.slot[v])]);
+        }
+        if moves.is_empty() {
+            return Ok(());
+        }
+        self.apply(vk, keep, &moves)
     }
 }
