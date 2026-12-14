@@ -1119,6 +1119,84 @@ impl Vulkan {
         self.one_shot(|d, cb| unsafe { d.cmd_copy_buffer(cb, st.buf, b.buf, &region) })
     }
 
+    /// Byte ranges `(offset, length)` of `b`, concatenated (one transfer for all of them).
+    pub fn read_ranges(&self, b: &Buffer, ranges: &[(usize, usize)]) -> Result<Vec<u8>> {
+        self.owns(b)?;
+        ensure!(ranges.iter().all(|r| (r.0 + r.1) as u64 <= b.size), "read past the buffer end");
+        let total: usize = ranges.iter().map(|r| r.1).sum();
+        let mut out = vec![0u8; total];
+        if total == 0 {
+            return Ok(out);
+        }
+        let (mut regions, mut o) = (Vec::new(), 0usize);
+        for &(off, len) in ranges {
+            if b.map != 0 {
+                out[o..o + len].copy_from_slice(&b.host().unwrap()[off..off + len]);
+            } else if len > 0 {
+                regions.push(vk::BufferCopy::default().src_offset(off as u64).dst_offset(o as u64).size(len as u64));
+            }
+            o += len;
+        }
+        if b.map != 0 {
+            return Ok(out);
+        }
+        let st = self.staging(total as u64)?;
+        self.one_shot(|d, cb| unsafe { d.cmd_copy_buffer(cb, b.buf, st.buf, &regions) })?;
+        let d = &self.inner.device;
+        unsafe {
+            let p = d.map_memory(st.mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *const u8;
+            std::ptr::copy_nonoverlapping(p, out.as_mut_ptr(), total);
+            d.unmap_memory(st.mem);
+        }
+        Ok(out)
+    }
+
+    /// Write `data` to the byte ranges `(offset, length)` of `b` in order (as [`Self::read_ranges`] read them).
+    pub fn write_ranges(&self, b: &Buffer, ranges: &[(usize, usize)], data: &[u8]) -> Result<()> {
+        self.owns(b)?;
+        ensure!(ranges.iter().all(|r| (r.0 + r.1) as u64 <= b.size), "write past the buffer end");
+        let total: usize = ranges.iter().map(|r| r.1).sum();
+        ensure!(total == data.len(), "write_ranges: {} bytes for {total}", data.len());
+        if total == 0 {
+            return Ok(());
+        }
+        if b.map != 0 {
+            let mut o = 0;
+            for &(off, len) in ranges {
+                unsafe { std::ptr::copy_nonoverlapping(data[o..].as_ptr(), (b.map as *mut u8).add(off), len) };
+                o += len;
+            }
+            return Ok(());
+        }
+        let st = self.staging(total as u64)?;
+        let d = &self.inner.device;
+        unsafe {
+            let p = d.map_memory(st.mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *mut u8;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), p, total);
+            d.unmap_memory(st.mem);
+        }
+        let (mut regions, mut o) = (Vec::new(), 0usize);
+        for &(off, len) in ranges {
+            if len > 0 {
+                regions.push(vk::BufferCopy::default().src_offset(o as u64).dst_offset(off as u64).size(len as u64));
+            }
+            o += len;
+        }
+        self.one_shot(|d, cb| unsafe { d.cmd_copy_buffer(cb, st.buf, b.buf, &regions) })
+    }
+
+    /// Copy the first `size` bytes of `src` to the start of `dst`.
+    pub fn copy(&self, src: &Buffer, dst: &Buffer, size: usize) -> Result<()> {
+        self.owns(src)?;
+        self.owns(dst)?;
+        ensure!(size as u64 <= src.size && size as u64 <= dst.size, "copy past the buffer end");
+        if size == 0 {
+            return Ok(());
+        }
+        let region = [vk::BufferCopy::default().size(size as u64)];
+        self.one_shot(|d, cb| unsafe { d.cmd_copy_buffer(cb, src.buf, dst.buf, &region) })
+    }
+
     /// Zero the whole buffer.
     pub fn fill_zero(&self, b: &Buffer) -> Result<()> {
         self.owns(b)?;

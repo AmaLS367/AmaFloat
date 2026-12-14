@@ -82,8 +82,23 @@ fn model_dir(cfg: serde_json::Value, st: &St) -> tempfile::TempDir {
 
 /// Qwen3-like: 2 layers, H 256, 4 heads x 64 (2 KV heads), FFN 512.
 fn qwen3() -> tempfile::TempDir {
+    qwen3_like(1, "qwen3", &json!({}), false)
+}
+
+/// Qwen3-like with zero channels in the KV rows (KVZ: every K row has four zero values
+/// (raw in the overflow pool), every V row two (escapes)).
+fn qwen3_zero_kv() -> tempfile::TempDir {
+    qwen3_like(5, "qwen3", &json!({}), true)
+}
+
+/// Nanbeige 4.3: the Qwen3-like stack looped 3 times per token.
+fn nanbeige() -> tempfile::TempDir {
+    qwen3_like(3, "nanbeige", &json!({"num_loops": 3}), false)
+}
+
+fn qwen3_like(seed: u64, model_type: &str, extra: &serde_json::Value, zero_kv: bool) -> tempfile::TempDir {
     let (h, f, nh, nkv, hd) = (256, 512, 4, 2, 64);
-    let mut r = Rng(1);
+    let mut r = Rng(seed);
     let mut st = St::default();
     st.bf(&mut r, "model.embed_tokens.weight", &[VOCAB, h], 1.0, 0.0);
     st.bf(&mut r, "model.norm.weight", &[h], 0.1, 1.0);
@@ -95,16 +110,75 @@ fn qwen3() -> tempfile::TempDir {
         st.bf(&mut r, &format!("{p}.self_attn.k_proj.weight"), &[nkv * hd, h], 1.0, 0.0);
         st.bf(&mut r, &format!("{p}.self_attn.v_proj.weight"), &[nkv * hd, h], 1.0, 0.0);
         st.bf(&mut r, &format!("{p}.self_attn.o_proj.weight"), &[h, nh * hd], 1.0, 0.0);
+        if zero_kv {
+            // K: channels 0, 1 and their RoPE partners 32, 33 (stay zero after norm and RoPE); V: 5, 9.
+            let n = st.0.len();
+            for (t, chans) in [(n - 3, [0, 1, 32, 33].as_slice()), (n - 2, [5, 9].as_slice())] {
+                let rows = &mut st.0[t].3;
+                for kh in 0..nkv {
+                    for &c in chans {
+                        let at = (kh * hd + c) * h * 2;
+                        rows[at..at + h * 2].fill(0);
+                    }
+                }
+            }
+        }
         st.bf(&mut r, &format!("{p}.self_attn.q_norm.weight"), &[hd], 0.1, 1.0);
         st.bf(&mut r, &format!("{p}.self_attn.k_norm.weight"), &[hd], 0.1, 1.0);
         st.bf(&mut r, &format!("{p}.mlp.gate_proj.weight"), &[f, h], 1.0, 0.0);
         st.bf(&mut r, &format!("{p}.mlp.up_proj.weight"), &[f, h], 1.0, 0.0);
         st.bf(&mut r, &format!("{p}.mlp.down_proj.weight"), &[h, f], 1.0, 0.0);
     }
-    let cfg = json!({
-        "model_type": "qwen3", "hidden_size": h, "intermediate_size": f, "num_hidden_layers": 2,
+    let mut cfg = json!({
+        "model_type": model_type, "hidden_size": h, "intermediate_size": f, "num_hidden_layers": 2,
         "num_attention_heads": nh, "num_key_value_heads": nkv, "head_dim": hd, "rms_norm_eps": 1e-6,
         "vocab_size": VOCAB, "rope_theta": 1e6, "tie_word_embeddings": true, "max_position_embeddings": 4096,
+    });
+    cfg.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    model_dir(cfg, &st)
+}
+
+/// LFM3: a gated short-conv layer, a full and a sliding (window 8, partial rotary) attention
+/// layer with output gates; sandwich norms; H 256 (FFN 768: K % 256 == 0 for --hz).
+fn lfm3() -> tempfile::TempDir {
+    let (h, f, nh, nkv, hd, wd) = (256, 768, 4, 2, 64, 3);
+    let mut r = Rng(4);
+    let mut st = St::default();
+    st.bf(&mut r, "model.embed_tokens.weight", &[VOCAB, h], 1.0, 0.0);
+    st.bf(&mut r, "model.embedding_norm.weight", &[h], 0.1, 1.0);
+    let types = ["conv", "full_attention", "sliding_attention"];
+    for (l, ty) in types.iter().enumerate() {
+        let p = format!("model.layers.{l}");
+        for n in ["operator_norm", "ffn_norm", "post_operator_norm", "post_ffn_norm"] {
+            st.bf(&mut r, &format!("{p}.{n}.weight"), &[h], 0.1, 1.0);
+        }
+        if *ty == "conv" {
+            st.bf(&mut r, &format!("{p}.conv.in_proj.weight"), &[3 * h, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{p}.conv.out_proj.weight"), &[h, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{p}.conv.conv.weight"), &[h, 1, wd], 0.5, 0.0);
+        } else {
+            let a = format!("{p}.self_attn");
+            st.bf(&mut r, &format!("{a}.q_proj.weight"), &[nh * hd, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{a}.k_proj.weight"), &[nkv * hd, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{a}.v_proj.weight"), &[nkv * hd, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{a}.gate_proj.weight"), &[nh, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{a}.o_proj.weight"), &[h, nh * hd], 1.0, 0.0);
+            st.bf(&mut r, &format!("{a}.q_norm.weight"), &[hd], 0.1, 1.0);
+            st.bf(&mut r, &format!("{a}.k_norm.weight"), &[hd], 0.1, 1.0);
+        }
+        st.bf(&mut r, &format!("{p}.feed_forward.w1.weight"), &[f, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{p}.feed_forward.w3.weight"), &[f, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{p}.feed_forward.w2.weight"), &[h, f], 1.0, 0.0);
+    }
+    let cfg = json!({
+        "model_type": "lfm3", "hidden_size": h, "intermediate_size": f, "num_hidden_layers": 3,
+        "num_attention_heads": nh, "num_key_value_heads": nkv, "head_dim": hd, "norm_eps": 1e-5,
+        "vocab_size": VOCAB, "tie_word_embeddings": true, "use_sandwich_norm": true, "conv_L_cache": wd,
+        "sliding_window": 8, "layer_types": types,
+        "rope_parameters": {
+            "full_attention": {"rope_type": "default", "rope_theta": 1e6},
+            "sliding_attention": {"rope_type": "default", "rope_theta": 1e4, "partial_rotary_factor": 0.5},
+        },
     });
     model_dir(cfg, &st)
 }
@@ -233,31 +307,59 @@ fn argmax(v: &[f32]) -> usize {
     (0..v.len()).fold(0, |b, i| if v[i] > v[b] { i } else { b })
 }
 
-fn check(dir: &Path, steps: usize, max_diff: f32) {
-    // The device the engine would pick (or AMAF_VK_DEVICE) must have what it needs.
+/// Whether the device the engine would pick (or AMAF_VK_DEVICE) has what it needs.
+fn have_vulkan() -> bool {
     match amafloat_gpu::vulkan::Vulkan::new(None) {
-        Ok(vk) if vk.ops => {}
-        Ok(vk) => return eprintln!("{}: no Vulkan 1.2 features for the engine: skipped", vk.name),
-        Err(e) => return eprintln!("no usable Vulkan device ({e:#}): skipped"),
+        Ok(vk) if vk.ops => true,
+        Ok(vk) => {
+            eprintln!("{}: no Vulkan 1.2 features for the engine: skipped", vk.name);
+            false
+        }
+        Err(e) => {
+            eprintln!("no usable Vulkan device ({e:#}): skipped");
+            false
+        }
     }
-    let prompt: Vec<u32> = b"The lighthouse keeper".iter().map(|&b| b as u32).collect();
-    // Reference greedy tokens (CPU).
-    let mut cr = runtime::load(&args(dir, Engine::Candle, false)).unwrap().runner;
-    let mut toks = vec![cr.feed(&prompt).unwrap()];
-    let mut cl = vec![cr.logits().unwrap()];
+}
+
+const PROMPT: &[u8] = b"The lighthouse keeper";
+
+/// Greedy tokens and their logits of `r` from PROMPT.
+fn greedy(r: &mut Runner, steps: usize) -> (Vec<u32>, Vec<Vec<f32>>) {
+    let prompt: Vec<u32> = PROMPT.iter().map(|&b| b as u32).collect();
+    r.reset().unwrap();
+    let mut toks = vec![r.feed(&prompt).unwrap()];
+    let mut l = vec![r.logits().unwrap()];
     while toks.len() < steps {
-        let t = cr.next(*toks.last().unwrap()).unwrap();
-        cl.push(cr.logits().unwrap());
+        let t = r.next(*toks.last().unwrap()).unwrap();
+        l.push(r.logits().unwrap());
         toks.push(t);
     }
+    (toks, l)
+}
+
+fn check(dir: &Path, steps: usize, max_diff: f32) {
+    if !have_vulkan() {
+        return;
+    }
+    let prompt: Vec<u32> = PROMPT.iter().map(|&b| b as u32).collect();
+    // Reference greedy tokens (CPU).
+    let mut cr = runtime::load(&args(dir, Engine::Candle, false)).unwrap().runner;
+    let (toks, cl) = greedy(&mut cr, steps);
+    compare(dir, &prompt, &toks, &cl, max_diff);
+}
+
+/// Vulkan BF16 and --hz teacher-forced on `toks` against the logits `cl`.
+fn compare(dir: &Path, prompt: &[u32], toks: &[u32], cl: &[Vec<f32>], max_diff: f32) {
+    let steps = toks.len();
     let mut vr = runtime::load(&args(dir, Engine::Fast, false)).unwrap().runner;
-    let vl = forced(&mut vr, &prompt, &toks);
+    let vl = forced(&mut vr, prompt, toks);
     // --hz with every routed expert in host-visible memory (Qwen4): the same logits.
     let mut hr = runtime::load(&EngineArgs { expert_vram: Some(0), ..args(dir, Engine::Fast, true) }).unwrap().runner;
-    let hl = forced(&mut hr, &prompt, &toks);
+    let hl = forced(&mut hr, prompt, toks);
     assert!(vl == hl, "BF16 and --hz logits differ");
     let mut worst = 0.0f32;
-    for (i, (v, c)) in vl.iter().zip(&cl).enumerate() {
+    for (i, (v, c)) in vl.iter().zip(cl).enumerate() {
         let d = v.iter().zip(c).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
         worst = worst.max(d);
         let a = argmax(v);
@@ -277,4 +379,119 @@ fn qwen3_2_layers() {
 fn qwen4_moe_2_layers() {
     let d = qwen4();
     check(d.path(), 40, 0.5);
+}
+
+#[test]
+fn nanbeige_looped_2_layers() {
+    let d = nanbeige();
+    check(d.path(), 40, 0.5);
+}
+
+/// LFM3 has no CPU reference: the CUDA megakernel is the reference where it is built.
+#[test]
+fn lfm3_3_layers() {
+    if !have_vulkan() {
+        return;
+    }
+    let d = lfm3();
+    #[cfg(feature = "cuda")]
+    {
+        let mut cr = runtime::load(&EngineArgs { backend: Some(Backend::Cuda), ..args(d.path(), Engine::Fast, false) }).unwrap().runner;
+        let (toks, cl) = greedy(&mut cr, 40);
+        drop(cr);
+        let prompt: Vec<u32> = PROMPT.iter().map(|&b| b as u32).collect();
+        compare(d.path(), &prompt, &toks, &cl, 0.05);
+    }
+    // Without CUDA: BF16 and --hz agree, and the logits are finite and not constant.
+    let mut vr = runtime::load(&args(d.path(), Engine::Fast, false)).unwrap().runner;
+    let (toks, vl) = greedy(&mut vr, 24);
+    let mut hr = runtime::load(&args(d.path(), Engine::Fast, true)).unwrap().runner;
+    let (ht, hl) = greedy(&mut hr, 24);
+    assert!(toks == ht && vl == hl, "BF16 and --hz differ");
+    assert!(vl.iter().flatten().all(|x| x.is_finite()) && vl[0].iter().any(|&x| x != vl[0][0]));
+}
+
+/// save / restore (and rewind where it works) give the logits of an uninterrupted run.
+fn snapshot_roundtrip(dir: &Path) {
+    if !have_vulkan() {
+        return;
+    }
+    let mut r = runtime::load(&args(dir, Engine::Fast, false)).unwrap().runner;
+    assert!(r.can_snapshot());
+    let (toks, want) = greedy(&mut r, 12);
+    let prompt: Vec<u32> = PROMPT.iter().map(|&b| b as u32).collect();
+    // Snapshot after the prompt and the first 4 tokens; then something else; then back.
+    r.reset().unwrap();
+    r.feed(&prompt).unwrap();
+    r.feed(&toks[..4]).unwrap();
+    let snap = r.save().unwrap();
+    r.reset().unwrap();
+    r.feed(b"Something else entirely".map(|b| b as u32).as_slice()).unwrap();
+    r.restore(&snap).unwrap();
+    let mut got = Vec::new();
+    for &t in &toks[4..11] {
+        r.feed(&[t]).unwrap();
+        got.push(r.logits().unwrap());
+    }
+    assert!(got == want[5..12], "logits after restore differ");
+    if r.can_rewind() {
+        r.rewind(prompt.len() + 4).unwrap();
+        r.feed(&toks[4..6]).unwrap();
+        assert!(r.logits().unwrap() == want[6], "logits after rewind differ");
+    }
+}
+
+#[test]
+fn snapshots_qwen3() {
+    snapshot_roundtrip(qwen3().path());
+}
+
+#[test]
+fn snapshots_lfm3() {
+    snapshot_roundtrip(lfm3().path());
+}
+
+#[test]
+fn snapshots_nanbeige() {
+    snapshot_roundtrip(nanbeige().path());
+}
+
+fn args_kvz(dir: &Path, kvz: bool) -> EngineArgs {
+    EngineArgs { kvz, ..args(dir, Engine::Fast, false) }
+}
+
+/// KVZ caches are lossless: the same tokens and logits as the plain ones.
+fn kvz_same(dir: &Path, expect_pool: bool) {
+    if !have_vulkan() {
+        return;
+    }
+    let mut pr = runtime::load(&args_kvz(dir, false)).unwrap().runner;
+    let (pt, pl) = greedy(&mut pr, 64);
+    let mut zr = runtime::load(&args_kvz(dir, true)).unwrap().runner;
+    assert!(!zr.can_snapshot());
+    // Twice: the pool starts over after reset.
+    for _ in 0..2 {
+        let (zt, zl) = greedy(&mut zr, 64);
+        assert!(zt == pt && zl == pl, "KVZ logits differ from the plain cache");
+    }
+    let Runner::Vk(m) = &zr else { unreachable!() };
+    let pool = m.kvz_overflow_bytes().unwrap().unwrap();
+    eprintln!("KVZ overflow pool {pool} bytes");
+    // 85 tokens x 2 layers x 2 KV heads of 64-value K rows raw (8 uvec4), the pool grown from
+    // its initial 16 tokens' worth.
+    assert_eq!(pool > 0, expect_pool);
+    if expect_pool {
+        assert_eq!(pool, (PROMPT.len() + 63) * 2 * 2 * 8 * 16 * 2, "every q head's K row raw (GQA 2)");
+    }
+}
+
+#[test]
+fn kvz_qwen3_escapes_and_pool() {
+    kvz_same(qwen3_zero_kv().path(), true);
+}
+
+#[test]
+fn kvz_lfm3_nanbeige() {
+    kvz_same(lfm3().path(), false);
+    kvz_same(nanbeige().path(), false);
 }

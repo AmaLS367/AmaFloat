@@ -65,7 +65,8 @@ pub struct EngineArgs {
     /// Keep the weights Huffman-coded in VRAM, decoded inside the megakernel's GEMVs.
     #[arg(long)]
     pub hz: bool,
-    /// Lossless compressed KV cache (fast engine megakernel: Llama-like models, LFM3, Qwen3.5, Gemma 4, Qwen4).
+    /// Lossless compressed KV cache (fast engine, CUDA megakernel and Vulkan: Llama-like models, LFM3, Qwen3.5,
+    /// Gemma 4, Qwen4).
     #[arg(long)]
     pub kvz: bool,
     /// KV cache length of Llama-like and Qwen4 models (fast engine; default 4096).
@@ -174,15 +175,16 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         }
         #[cfg(feature = "vulkan")]
         Engine::Fast if backend == Backend::Vulkan => {
-            anyhow::ensure!(!a.kvz, "--kvz is not supported by the Vulkan backend yet");
-            let m = VkModel::new(&arch, a.hz, a.ctx, a.device, &loader::load_raw(&weights, prefix)?)?;
+            let m = VkModel::new(&arch, a.hz, a.kvz, a.ctx, a.device, &loader::load_raw(&weights, prefix)?)?;
             let (nops, nsteps) = m.graph_info();
             println!(
-                "vulkan: {}, GEMV weights {:.1} MiB{}, {nops} ops ({nsteps} dispatches per token), context {}",
+                "vulkan: {}, GEMV weights {:.1} MiB{}, {nops} ops ({nsteps} dispatches per token), context {}, KV cache {:.1} MiB{}",
                 m.device_name(),
                 m.weight_bytes() as f64 / (1 << 20) as f64,
                 if a.hz { " (Huffman)" } else { "" },
-                m.context()
+                m.context(),
+                m.kv_bytes() as f64 / (1 << 20) as f64,
+                if a.kvz { " (KVZ)" } else { "" }
             );
             Runner::Vk(Box::new(m))
         }
@@ -366,6 +368,10 @@ impl Runner {
         if let Runner::Fast(m) = self {
             return m.can_snapshot();
         }
+        #[cfg(feature = "vulkan")]
+        if let Runner::Vk(m) = self {
+            return m.can_snapshot();
+        }
         matches!(self, Runner::Mock(_))
     }
 
@@ -398,6 +404,8 @@ impl Runner {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.save(),
             Runner::Mock(m) => Ok(Snapshot::of_tokens(m.tokens().to_vec())),
+            #[cfg(feature = "vulkan")]
+            Runner::Vk(m) => m.save(),
             _ => anyhow::bail!("snapshots not supported"),
         }
     }
@@ -407,6 +415,8 @@ impl Runner {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.restore(s),
             Runner::Mock(m) => m.restore(s.tokens()),
+            #[cfg(feature = "vulkan")]
+            Runner::Vk(m) => m.restore(s),
             _ => anyhow::bail!("snapshots not supported"),
         }
     }

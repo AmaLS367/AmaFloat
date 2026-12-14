@@ -17,6 +17,7 @@ use bytemuck::{Pod, Zeroable};
 use crate::Arch;
 use crate::llama::{Family, LayerKind};
 use crate::loader::RawTensor;
+use crate::snapshot::Snapshot;
 
 /// Op table entry (layout of `Op` in ops.comp).
 #[repr(C)]
@@ -46,6 +47,7 @@ pub const OP_GEMV: i32 = 0;
 pub const OP_DELTA: i32 = 1;
 pub const OP_ATTN: i32 = 2;
 pub const OP_ATTN_STD: i32 = 3;
+pub const OP_CONV: i32 = 4;
 pub const OP_ATTN_G: i32 = 6;
 pub const OP_PLE: i32 = 7;
 pub const OP_FEED: i32 = 15;
@@ -118,6 +120,18 @@ struct AttnLayer {
     kv: Vec<(Buffer, Buffer)>,
     window: usize,
     rope: usize,
+    /// LFM3: per-head sigmoid output gate (proj = [q | k | v | gate]).
+    gate: bool,
+}
+
+/// LFM3 gated short convolution.
+struct ConvLayer {
+    w_in: VMat,
+    w_out: VMat,
+    /// Taps f32 [hidden][8] (the first conv_width used), ring of the last 8 inputs f32 [hidden][8].
+    conv_w: Buffer,
+    ring: Buffer,
+    width: usize,
 }
 
 /// Qwen3.5 gated attention.
@@ -184,6 +198,7 @@ struct GemmaState {
 
 enum Mixer {
     Std(AttnLayer),
+    Conv(ConvLayer),
     Gemma(GemmaAttn),
     Gated(GatedAttn),
     Delta(DeltaLayer),
@@ -193,6 +208,7 @@ impl Mixer {
     fn mats(&self) -> [&VMat; 2] {
         match self {
             Mixer::Std(a) => [&a.w_in, &a.w_out],
+            Mixer::Conv(a) => [&a.w_in, &a.w_out],
             Mixer::Gemma(a) => [&a.w_in, &a.w_out],
             Mixer::Gated(a) => [&a.w_in, &a.w_out],
             Mixer::Delta(a) => [&a.w_in, &a.w_out],
@@ -204,6 +220,9 @@ struct Layer {
     mixer: Mixer,
     ln1: Buffer,
     ln2: Buffer,
+    /// Sandwich norms (LFM3): post-norms of the mixer and MLP outputs.
+    post1: Option<Buffer>,
+    post2: Option<Buffer>,
     w_gate_up: VMat,
     w_down: VMat,
 }
@@ -232,6 +251,11 @@ struct Dims {
     norm_once: bool,
     norm_groups: usize,
     loops: usize,
+    /// Sandwich norms (LFM3): block outputs go to `tmp`, the next GEMV's input stage adds
+    /// their post-norm to the residual.
+    sandwich: bool,
+    /// KVZ caches.
+    kvz: bool,
 }
 
 /// One op dispatch of a graph.
@@ -259,6 +283,8 @@ pub struct VkModel {
     gemma: Option<GemmaState>,
     h: Buffer,
     h2: Buffer,
+    /// Block output of the sandwich-norm models.
+    tmp: Buffer,
     proj: Buffer,
     act: Buffer,
     ebuf: Buffer,
@@ -273,6 +299,7 @@ pub struct VkModel {
     labels: Vec<&'static str>,
     host_pos: usize,
     weight_bytes: usize,
+    kvz: Option<VkKvz>,
 }
 
 fn bf16_bits(x: f32) -> u16 {
@@ -280,20 +307,23 @@ fn bf16_bits(x: f32) -> u16 {
 }
 
 impl VkModel {
-    pub fn new(arch: &Arch, hz: bool, ctx: Option<usize>, device: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
+    /// `kvz`: lossless compressed KV caches (ops.comp KVZ builds; kvz.cuh format).
+    pub fn new(arch: &Arch, hz: bool, kvz: bool, ctx: Option<usize>, device: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
         let vk = Vulkan::new(device)?;
         ensure!(vk.ops, "{}: the Vulkan engine needs bufferDeviceAddress, scalarBlockLayout and 16-bit storage (Vulkan 1.2)", vk.name);
         match arch {
-            Arch::Llama(c) if c.family == Family::Llama => Self::new_llama(vk, c, hz, ctx, w),
-            Arch::Llama(c) if c.family == Family::Gemma4 => Self::new_gemma(vk, c, hz, ctx, w),
-            Arch::Qwen35 { cfg, tied } => Self::new_q35(vk, cfg, *tied, hz, ctx, w),
+            Arch::Llama(c) if matches!(c.family, Family::Llama | Family::Lfm3) => Self::new_llama(vk, c, hz, kvz, ctx, w),
+            Arch::Llama(c) if c.family == Family::Gemma4 => Self::new_gemma(vk, c, hz, kvz, ctx, w),
+            Arch::Qwen35 { cfg, tied } => Self::new_q35(vk, cfg, *tied, hz, kvz, ctx, w),
             Arch::Llama(c) => bail!("--backend vulkan: {} is not supported yet", c.model_type),
             Arch::Qwen4(_) => bail!("--backend vulkan: qwen4_moe is not supported yet"),
         }
     }
 
-    fn new_llama(vk: Vulkan, c: &crate::llama::Config, hz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
+    /// Llama-like models (Nanbeige loops included) and LFM3.
+    fn new_llama(vk: Vulkan, c: &crate::llama::Config, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
         let (nh, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
+        let lfm = c.family == Family::Lfm3;
         ensure!(matches!(hd, 64 | 128 | 256), "attention needs head_dim 64, 128 or 256 (got {hd})");
         ensure!(nh % nkv == 0, "num_attention_heads must be a multiple of num_key_value_heads");
         ensure!(c.hidden_size.is_multiple_of(8) && c.intermediate_size.is_multiple_of(8), "dims must be multiples of 8");
@@ -321,12 +351,14 @@ impl VkModel {
             norm_once: c.norm_once,
             norm_groups: c.norm_groups,
             loops: c.loops,
+            sandwich: lfm,
+            kvz,
         };
         ensure!(!hz || c.vocab_size.is_multiple_of(HZ_ROWS), "vocab_size must be a multiple of {HZ_ROWS} for --hz");
         ensure!(d.ip * 2 <= 8 * 6144 && d.hp <= 8192, "GEMV input too wide for the shared-memory staging");
         let warps = vk.cores as usize * WG_PER_CORE * 8;
         let g = |n: &str| w.get(n).with_context(|| format!("missing tensor {n}"));
-        let load = |names: &[String], k_dim: usize, kd: usize| load_mat(&vk, w, hz, warps, names, k_dim, kd);
+        let load = |names: &[String], k_dim: usize, kd: usize| load_mat(&vk, w, hz, warps, names, k_dim, kd, None);
         let norm_w = |n: &str, len: usize| -> Result<Buffer> {
             let mut v = g(n)?.f32()?;
             v.resize(len, 0.0);
@@ -336,52 +368,91 @@ impl VkModel {
         for (i, kind) in c.layers.iter().enumerate() {
             let l = format!("model.layers.{i}");
             let a = format!("{l}.self_attn");
-            let LayerKind::Attn { window, rope } = *kind else { bail!("layer {i}: not attention") };
-            let qkv = |s: &str| ["q", "k", "v"].map(|x| format!("{a}.{x}_proj.{s}"));
-            let w_in = load(&qkv("weight"), h, d.hp)?;
-            let bias = if w.contains_key(&qkv("bias")[0]) {
-                let mut b = Vec::new();
-                for n in qkv("bias") {
-                    b.extend(g(&n)?.f32()?);
+            let mixer = match *kind {
+                LayerKind::Attn { window, rope } => {
+                    let qkv = |s: &str| ["q", "k", "v"].map(|x| format!("{a}.{x}_proj.{s}"));
+                    let mut names = qkv("weight").to_vec();
+                    if lfm {
+                        names.push(format!("{a}.gate_proj.weight"));
+                    }
+                    let w_in = load(&names, h, d.hp)?;
+                    let bias = if w.contains_key(&qkv("bias")[0]) {
+                        let mut b = Vec::new();
+                        for n in qkv("bias") {
+                            b.extend(g(&n)?.f32()?);
+                        }
+                        ensure!(b.len() == w_in.n(), "q/k/v bias length");
+                        Some(vk.upload(&b)?)
+                    } else {
+                        None
+                    };
+                    let qk = |x: &str| -> Result<Option<Buffer>> {
+                        let n = format!("{a}.{x}_norm.weight");
+                        if w.contains_key(&n) { Ok(Some(norm_w(&n, hd)?)) } else { Ok(None) }
+                    };
+                    let kv = (0..d.loops)
+                        .map(|_| Ok((vk.alloc(kv_bytes(nkv, ctx, hd, kvz))?, vk.alloc(kv_bytes(nkv, ctx, hd, kvz))?)))
+                        .collect::<Result<Vec<_>>>()?;
+                    Mixer::Std(AttnLayer {
+                        w_in,
+                        w_out: load(&[format!("{a}.o_proj.weight")], q, d.qp)?,
+                        bias,
+                        q_norm: qk("q")?,
+                        k_norm: qk("k")?,
+                        kv,
+                        window,
+                        rope,
+                        gate: lfm,
+                    })
                 }
-                ensure!(b.len() == w_in.n(), "q/k/v bias length");
-                Some(vk.upload(&b)?)
+                LayerKind::Conv => {
+                    let cv = format!("{l}.conv");
+                    let w_in = load(&[format!("{cv}.in_proj.weight")], h, d.hp)?;
+                    ensure!(w_in.n() == 3 * h, "{cv}.in_proj: {} rows", w_in.n());
+                    let wd = c.conv_width;
+                    ensure!((1..=8).contains(&wd), "conv width {wd} > 8");
+                    let cw = g(&format!("{cv}.conv.weight"))?.f32()?;
+                    ensure!(cw.len() == h * wd, "{cv}.conv.weight size");
+                    let mut cw8 = vec![0.0f32; h * 8];
+                    for (ch, taps) in cw.chunks_exact(wd).enumerate() {
+                        cw8[ch * 8..ch * 8 + wd].copy_from_slice(taps);
+                    }
+                    Mixer::Conv(ConvLayer {
+                        w_in,
+                        w_out: load(&[format!("{cv}.out_proj.weight")], h, d.hp)?,
+                        conv_w: vk.upload(&cw8)?,
+                        ring: vk.alloc(h * 8 * 4)?,
+                        width: wd,
+                    })
+                }
+            };
+            let (gate, up, down, ln1, ln2) = if lfm {
+                ("feed_forward.w1", "feed_forward.w3", "feed_forward.w2", "operator_norm", "ffn_norm")
             } else {
-                None
+                ("mlp.gate_proj", "mlp.up_proj", "mlp.down_proj", "input_layernorm", "post_attention_layernorm")
             };
-            let qk = |x: &str| -> Result<Option<Buffer>> {
-                let n = format!("{a}.{x}_norm.weight");
-                if w.contains_key(&n) { Ok(Some(norm_w(&n, hd)?)) } else { Ok(None) }
-            };
-            let kv = (0..d.loops).map(|_| Ok((vk.alloc(nkv * ctx * hd * 2)?, vk.alloc(nkv * ctx * hd * 2)?))).collect::<Result<Vec<_>>>()?;
-            let attn = Mixer::Std(AttnLayer {
-                w_in,
-                w_out: load(&[format!("{a}.o_proj.weight")], q, d.qp)?,
-                bias,
-                q_norm: qk("q")?,
-                k_norm: qk("k")?,
-                kv,
-                window,
-                rope,
-            });
-            let mlp = |x: &str| format!("{l}.mlp.{x}_proj.weight");
+            let post = |n: &str| -> Result<Option<Buffer>> { if lfm { Ok(Some(norm_w(&format!("{l}.{n}.weight"), d.hp)?)) } else { Ok(None) } };
+            // gate and up rows each padded to the down projection's (padded) K.
+            let gu = [format!("{l}.{gate}.weight"), format!("{l}.{up}.weight")];
             layers.push(Layer {
-                mixer: attn,
-                ln1: norm_w(&format!("{l}.input_layernorm.weight"), d.hp)?,
-                ln2: norm_w(&format!("{l}.post_attention_layernorm.weight"), d.hp)?,
-                w_gate_up: load(&[mlp("gate"), mlp("up")], h, d.hp)?,
-                w_down: load(&[mlp("down")], inter, d.ip)?,
+                mixer,
+                ln1: norm_w(&format!("{l}.{ln1}.weight"), d.hp)?,
+                ln2: norm_w(&format!("{l}.{ln2}.weight"), d.hp)?,
+                post1: post("post_operator_norm")?,
+                post2: post("post_ffn_norm")?,
+                w_gate_up: load_mat(&vk, w, hz, warps, &gu, h, d.hp, Some(d.ip))?,
+                w_down: load(&[format!("{l}.{down}.weight")], inter, d.ip)?,
             });
         }
         let embed = load(&["model.embed_tokens.weight".into()], h, d.hp)?;
         let lm_head = if c.tie_word_embeddings { None } else { Some(load(&["lm_head.weight".into()], h, d.hp)?) };
-        let final_norm = norm_w("model.norm.weight", d.hp)?;
+        let final_norm = norm_w(if lfm { "model.embedding_norm.weight" } else { "model.norm.weight" }, d.hp)?;
         let ropes = c.ropes.iter().map(|f| rope_table(&vk, f, ctx)).collect::<Result<Vec<_>>>()?;
-        let act = d.qp.max(d.hidden);
+        let act = d.qp.max(d.hp);
         Self::finish(vk, hz, d, layers, embed, lm_head, final_norm, ropes, act)
     }
 
-    fn new_gemma(vk: Vulkan, c: &crate::llama::Config, hz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
+    fn new_gemma(vk: Vulkan, c: &crate::llama::Config, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
         let gm = c.gemma.as_ref().unwrap();
         let ctx = ctx.unwrap_or(DEFAULT_CONTEXT);
         let (nh, nkv) = (c.num_attention_heads, c.num_key_value_heads);
@@ -412,10 +483,12 @@ impl VkModel {
             norm_once: true,
             norm_groups: 1,
             loops: 1,
+            sandwich: false,
+            kvz,
         };
         let warps = vk.cores as usize * WG_PER_CORE * 8;
         let g = |n: &str| w.get(n).with_context(|| format!("missing tensor {n}"));
-        let load = |names: &[String], k: usize| load_mat(&vk, w, hz, warps, names, k, k);
+        let load = |names: &[String], k: usize| load_mat(&vk, w, hz, warps, names, k, k, None);
         let norm_w = |n: &str| -> Result<Buffer> { vk.upload(&g(n)?.f32()?) };
         let p = "model.language_model";
         let (mut layers, mut post, mut ple, mut inter) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -429,7 +502,7 @@ impl VkModel {
             if donor.is_none() {
                 names.extend([format!("{a}.k_proj.weight"), format!("{a}.v_proj.weight")]);
             }
-            let kv = if donor.is_none() { Some((vk.alloc(nkv * ctx * lhd * 2)?, vk.alloc(nkv * ctx * lhd * 2)?)) } else { None };
+            let kv = if donor.is_none() { Some((vk.alloc(kv_bytes(nkv, ctx, lhd, kvz))?, vk.alloc(kv_bytes(nkv, ctx, lhd, kvz))?)) } else { None };
             let mixer = Mixer::Gemma(GemmaAttn {
                 w_in: load(&names, h)?,
                 w_out: load(&[format!("{a}.o_proj.weight")], nh * lhd)?,
@@ -447,6 +520,8 @@ impl VkModel {
                 mixer,
                 ln1: norm_w(&format!("{l}.input_layernorm.weight"))?,
                 ln2: norm_w(&format!("{l}.pre_feedforward_layernorm.weight"))?,
+                post1: None,
+                post2: None,
                 w_gate_up: load(&[format!("{m}.gate_proj.weight"), format!("{m}.up_proj.weight")], h)?,
                 w_down: load(&[format!("{m}.down_proj.weight")], li)?,
             });
@@ -493,7 +568,7 @@ impl VkModel {
         Self::finish_g(vk, hz, d, layers, embed, None, final_norm, ropes, qmax.max(h), Some(gs))
     }
 
-    fn new_q35(vk: Vulkan, cfg: &crate::qwen35::Config, tied: bool, hz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
+    fn new_q35(vk: Vulkan, cfg: &crate::qwen35::Config, tied: bool, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
         ensure!(cfg.linear_key_head_dim == 128 && cfg.linear_value_head_dim == 128, "delta kernel assumes 128-dim heads");
         ensure!(cfg.linear_num_value_heads.is_multiple_of(cfg.linear_num_key_heads), "value heads not a multiple of key heads");
         ensure!(cfg.head_dim == 256 && cfg.linear_conv_kernel_dim == 4, "unsupported attention/conv shape");
@@ -522,10 +597,12 @@ impl VkModel {
             norm_once: true,
             norm_groups: 1,
             loops: 1,
+            sandwich: false,
+            kvz,
         };
         let warps = vk.cores as usize * WG_PER_CORE * 8;
         let g = |n: &str| w.get(n).with_context(|| format!("missing tensor {n}"));
-        let load = |names: &[String], k: usize| load_mat(&vk, w, hz, warps, names, k, k);
+        let load = |names: &[String], k: usize| load_mat(&vk, w, hz, warps, names, k, k, None);
         let up = |v: &[f32]| vk.upload(v);
         let norm1 = |n: &str| -> Result<Buffer> { up(&g(n)?.f32()?.iter().map(|x| 1.0 + x).collect::<Vec<_>>()) };
         let p = "model.language_model";
@@ -553,14 +630,16 @@ impl VkModel {
                     w_out: load(&[format!("{a}.o_proj.weight")], nh * hd)?,
                     q_w1: norm1(&format!("{a}.q_norm.weight"))?,
                     k_w1: norm1(&format!("{a}.k_norm.weight"))?,
-                    kc: vk.alloc(nkv * ctx * hd * 2)?,
-                    vc: vk.alloc(nkv * ctx * hd * 2)?,
+                    kc: vk.alloc(kv_bytes(nkv, ctx, hd, kvz))?,
+                    vc: vk.alloc(kv_bytes(nkv, ctx, hd, kvz))?,
                 })
             };
             layers.push(Layer {
                 mixer,
                 ln1: norm1(&format!("{l}.input_layernorm.weight"))?,
                 ln2: norm1(&format!("{l}.post_attention_layernorm.weight"))?,
+                post1: None,
+                post2: None,
                 w_gate_up: load(&[format!("{l}.mlp.gate_proj.weight"), format!("{l}.mlp.up_proj.weight")], h)?,
                 w_down: load(&[format!("{l}.mlp.down_proj.weight")], inter)?,
             });
@@ -621,6 +700,7 @@ impl VkModel {
             gemma,
             h: vk.alloc(d.hp * 2)?,
             h2: vk.alloc(d.hp * 2)?,
+            tmp: vk.alloc(d.hp * 2)?,
             proj: vk.alloc(max_in * 2)?,
             act: vk.alloc(act * 2)?,
             ebuf: vk.alloc(d.hp * 2)?,
@@ -633,16 +713,27 @@ impl VkModel {
             labels: Vec::new(),
             host_pos: 0,
             weight_bytes,
+            kvz: None,
             d,
             vk,
         };
+        if m.d.kvz {
+            // Worst case per token: every q-head workgroup writes its kv head's k and v rows raw.
+            let nh = m.d.nh;
+            let step = m.kv_bufs().iter().map(|&(_, _, hd)| nh * hd / 8).sum();
+            m.kvz = Some(VkKvz::new(&m.vk, step)?);
+        }
         m.build()?;
         Ok(m)
     }
 
     /// The op table and both graphs.
     fn build(&mut self) -> Result<()> {
-        let (ops, labels) = self.ops_list();
+        let (mut ops, labels) = self.ops_list();
+        if let Some(k) = &self.kvz {
+            ops.iter_mut().filter(|o| matches!(o.ty, OP_ATTN_STD | OP_ATTN | OP_ATTN_G)).for_each(|o| o.p[6] = k.ctl.addr);
+        }
+        let attn = if self.kvz.is_some() { "op_attn_std_kvz" } else { "op_attn_std" };
         let table = self.vk.upload(&ops)?;
         let wgs = (self.vk.cores as usize * WG_PER_CORE).max(1);
         let mut steps: Vec<OpStep> = Vec::new();
@@ -655,9 +746,10 @@ impl VkModel {
                     let groups = units.div_ceil(8).clamp(1, wgs) as u32;
                     (if hzm { "op_gemv_hz" } else { "op_gemv" }, [(op.k as u32 / 8).max(1), op.in_mode as u32, op.out_mode as u32], groups)
                 }
-                OP_ATTN_STD | OP_ATTN | OP_ATTN_G => ("op_attn_std", [1, 0, 0], op.i0 as u32),
+                OP_ATTN_STD | OP_ATTN | OP_ATTN_G => (attn, [1, 0, 0], op.i0 as u32),
                 OP_DELTA => ("op_delta", [1, 0, 0], (op.i0 * 4) as u32),
                 OP_FEED | OP_NORM | OP_ARGMAX | OP_PLE => ("op_misc", [1, 0, 0], 1),
+                OP_CONV => ("op_misc", [1, 0, 0], (op.i0 as u32).div_ceil(256)),
                 t => bail!("op type {t}"),
             };
             steps.push(OpStep { kernel, spec, idx: i, groups, label });
@@ -727,6 +819,23 @@ impl VkModel {
         let mut ops = Vec::new();
         let mut labels = Vec::new();
         let nl = self.layers.len();
+        // Sandwich norms (LFM3): block outputs go to tmp; the next GEMV's input stage adds their
+        // post-norm to the residual (cur -> other, then swapped) and norms the sum.
+        let sw = d.sandwich;
+        let (mut cur, mut other) = (self.h.addr, self.h2.addr);
+        let tmp = self.tmp.addr;
+        // (in_mode, x, s) of a GEMV that norms the residual stream with post-norm `post`.
+        let mut norm_in = |post: u64| {
+            if sw {
+                let r = (IN_SANDWICH, tmp, [cur, other, post, 0]);
+                std::mem::swap(&mut cur, &mut other);
+                r
+            } else {
+                (IN_RMS, cur, [0; 4])
+            }
+        };
+        let (out_res, res_y) = if sw { (OUT_BF16, tmp) } else { (OUT_RES, self.h.addr) };
+        let mut post2 = 0u64;
         for (gi, l) in self.layers.iter().cycle().take(nl * d.loops).enumerate() {
             let (li, pass) = (gi % nl, gi / nl);
             if li == 0 && pass > 0 {
@@ -772,9 +881,10 @@ impl VkModel {
                     ..Default::default()
                 }
             } else {
+                let (im, x, sv) = norm_in(post2);
                 VkOp {
                     ty: OP_GEMV,
-                    in_mode: IN_RMS,
+                    in_mode: im,
                     out_mode: OUT_BF16,
                     n: w_in.n() as i32,
                     k: hp,
@@ -782,9 +892,10 @@ impl VkModel {
                     i1: rw,
                     f0: d.eps,
                     w: w_in.addr(),
-                    x: self.h.addr,
+                    x,
                     y: self.proj.addr,
                     p: [0, 0, l.ln1.addr, 0, 0, 0, bias, 0],
+                    s: sv,
                     ..Default::default()
                 }
             });
@@ -800,6 +911,7 @@ impl VkModel {
                         i1: d.nkv as i32,
                         i2: d.hd as i32,
                         i3: d.norm_once as i32,
+                        i4: at.gate as i32,
                         f0: d.eps,
                         f1: 1.0 / (d.hd as f32).sqrt(),
                         x: self.proj.addr,
@@ -810,15 +922,38 @@ impl VkModel {
                     ops.push(VkOp {
                         ty: OP_GEMV,
                         in_mode: IN_PLAIN,
-                        out_mode: OUT_RES,
+                        out_mode: out_res,
                         n: hidden,
                         k: d.qp as i32,
                         w: at.w_out.addr(),
                         x: self.act.addr,
-                        y: self.h.addr,
+                        y: res_y,
                         ..Default::default()
                     });
                     labels.extend(["attn", "attn.o_proj"]);
+                }
+                Mixer::Conv(cv) => {
+                    ops.push(VkOp {
+                        ty: OP_CONV,
+                        i0: hidden,
+                        i1: cv.width as i32,
+                        x: self.proj.addr,
+                        y: self.act.addr,
+                        p: [cv.ring.addr, cv.conv_w.addr, 0, 0, pos, 0, 0, 0],
+                        ..Default::default()
+                    });
+                    ops.push(VkOp {
+                        ty: OP_GEMV,
+                        in_mode: IN_PLAIN,
+                        out_mode: out_res,
+                        n: hidden,
+                        k: hp,
+                        w: cv.w_out.addr(),
+                        x: self.act.addr,
+                        y: res_y,
+                        ..Default::default()
+                    });
+                    labels.extend(["conv", "conv.out_proj"]);
                 }
                 Mixer::Gated(at) => {
                     ops.push(VkOp {
@@ -876,9 +1011,10 @@ impl VkModel {
                 }
                 Mixer::Gemma(_) => unreachable!("ops_gemma"),
             }
+            let (im, x, sv) = norm_in(l.post1.as_ref().map_or(0, |b| b.addr));
             ops.push(VkOp {
                 ty: OP_GEMV,
-                in_mode: IN_RMS,
+                in_mode: im,
                 out_mode: OUT_BF16,
                 n: 2 * d.ip as i32,
                 k: hp,
@@ -886,28 +1022,31 @@ impl VkModel {
                 i1: rw,
                 f0: d.eps,
                 w: l.w_gate_up.addr(),
-                x: self.h.addr,
+                x,
                 y: self.proj.addr,
                 p: [0, 0, l.ln2.addr, 0, 0, 0, 0, 0],
+                s: sv,
                 ..Default::default()
             });
             ops.push(VkOp {
                 ty: OP_GEMV,
                 in_mode: IN_SWIGLU,
-                out_mode: OUT_RES,
+                out_mode: out_res,
                 n: hidden,
                 k: d.ip as i32,
                 w: l.w_down.addr(),
                 x: self.proj.addr,
-                y: self.h.addr,
+                y: res_y,
                 ..Default::default()
             });
             labels.extend(["mlp.gate_up", "mlp.down"]);
+            post2 = l.post2.as_ref().map_or(0, |b| b.addr);
         }
         let head = self.lm_head.as_ref().unwrap_or(&self.embed);
+        let (im, x, sv) = norm_in(post2);
         ops.push(VkOp {
             ty: OP_GEMV,
-            in_mode: IN_RMS,
+            in_mode: im,
             out_mode: OUT_LOGITS,
             n: d.vocab as i32,
             k: hp,
@@ -915,9 +1054,10 @@ impl VkModel {
             i1: rw,
             f0: d.eps,
             w: head.addr(),
-            x: self.h.addr,
+            x,
             y: self.logits.addr,
             p: [0, 0, self.final_norm.addr, 0, 0, 0, 0, 0],
+            s: sv,
             ..Default::default()
         });
         labels.push("lm_head");
@@ -937,12 +1077,37 @@ impl VkModel {
         (u32::from_le_bytes(b[0..4].try_into().unwrap()), i32::from_le_bytes(b[4..8].try_into().unwrap()) as usize)
     }
 
+    /// KVZ: room in the overflow pool for `tokens` more token steps.
+    fn kvz_reserve(&mut self, tokens: usize) -> Result<()> {
+        match self.kvz.as_mut() {
+            Some(k) => k.reserve(&self.vk, tokens),
+            None => Ok(()),
+        }
+    }
+
+    /// KVZ: bytes of rows stored raw in the overflow pool so far (None without --kvz).
+    pub fn kvz_overflow_bytes(&self) -> Result<Option<usize>> {
+        self.kvz.as_ref().map(|k| k.overflow_bytes(&self.vk)).transpose()
+    }
+
+    /// Bytes of the K and V caches.
+    pub fn kv_bytes(&self) -> usize {
+        self.kv_bufs().iter().map(|b| b.0.size as usize).sum()
+    }
+
     pub fn reset(&mut self) -> Result<()> {
         self.host_pos = 0;
+        if let Some(k) = self.kvz.as_mut() {
+            k.reset(&self.vk)?;
+        }
         for l in &self.layers {
-            if let Mixer::Delta(dl) = &l.mixer {
-                self.vk.fill_zero(&dl.ring)?;
-                self.vk.fill_zero(&dl.state)?;
+            match &l.mixer {
+                Mixer::Delta(dl) => {
+                    self.vk.fill_zero(&dl.ring)?;
+                    self.vk.fill_zero(&dl.state)?;
+                }
+                Mixer::Conv(cv) => self.vk.fill_zero(&cv.ring)?,
+                _ => {}
             }
         }
         self.vk.write_at(&self.state, 0, &[0u32, 0, 0, 0])
@@ -961,12 +1126,14 @@ impl VkModel {
         let (mut left, mut n) = (ids.len() - 1, 1usize);
         while left > 0 {
             let k = left.min(n);
+            self.kvz_reserve(k)?;
             let t = std::time::Instant::now();
             self.vk.submit(&[(self.prefill.as_ref().unwrap(), k)])?;
             let per = t.elapsed().as_secs_f64() / k as f64;
             n = ((0.1 / per.max(1e-6)) as usize).clamp(1, 64);
             left -= k;
         }
+        self.kvz_reserve(1)?;
         self.vk.submit(&[(self.decode.as_ref().unwrap(), 1)])?;
         let (tok, pos) = self.read_state();
         ensure!(pos == p0 + ids.len(), "position {pos} after the prompt, expected {}", p0 + ids.len());
@@ -977,6 +1144,7 @@ impl VkModel {
     /// Decode one token: the previous step's argmax is the input.
     pub fn step(&mut self) -> Result<u32> {
         ensure!(self.host_pos < self.d.ctx, "context full ({} positions)", self.d.ctx);
+        self.kvz_reserve(1)?;
         self.vk.submit(&[(self.decode.as_ref().unwrap(), 1)])?;
         let (tok, pos) = self.read_state();
         self.host_pos = pos;
@@ -986,6 +1154,7 @@ impl VkModel {
     /// Run `n` decode steps in one submission (benchmarks): returns the last token.
     pub fn step_n(&mut self, n: usize) -> Result<u32> {
         ensure!(self.host_pos + n <= self.d.ctx, "context full");
+        self.kvz_reserve(n)?;
         self.vk.submit(&[(self.decode.as_ref().unwrap(), n)])?;
         let (tok, pos) = self.read_state();
         self.host_pos = pos;
@@ -1201,9 +1370,82 @@ impl VkModel {
         (ops, labels)
     }
 
-    /// Rewind works without recurrent state (Llama-like models).
+    /// KV caches as (buffer, KV heads, head_dim), each [heads][ctx][head_dim] bf16; Gemma's
+    /// KV-shared layers left out.
+    fn kv_bufs(&self) -> Vec<(&Buffer, usize, usize)> {
+        let (nkv, hd) = (self.d.nkv, self.d.hd);
+        let mut v = Vec::new();
+        for l in &self.layers {
+            match &l.mixer {
+                Mixer::Std(a) => a.kv.iter().for_each(|(k, vv)| v.extend([(k, nkv, hd), (vv, nkv, hd)])),
+                Mixer::Gated(a) => v.extend([(&a.kc, nkv, hd), (&a.vc, nkv, hd)]),
+                Mixer::Gemma(a) => {
+                    if let Some((k, vv)) = &a.kv {
+                        v.extend([(k, nkv, a.hd), (vv, nkv, a.hd)]);
+                    }
+                }
+                Mixer::Delta(_) | Mixer::Conv(_) => {}
+            }
+        }
+        v
+    }
+
+    /// Recurrent state (f32): DeltaNet conv rings and states, LFM3 conv rings.
+    fn state_bufs(&self) -> Vec<&Buffer> {
+        let mut v = Vec::new();
+        for l in &self.layers {
+            match &l.mixer {
+                Mixer::Delta(dl) => v.extend([&dl.ring, &dl.state]),
+                Mixer::Conv(cv) => v.push(&cv.ring),
+                _ => {}
+            }
+        }
+        v
+    }
+
+    /// Whether `save` / `restore` work (not on KVZ caches).
+    pub fn can_snapshot(&self) -> bool {
+        self.kvz.is_none()
+    }
+
+    /// The state after the tokens fed so far (KV rows up to the position, recurrent state).
+    pub fn save(&mut self) -> Result<Snapshot> {
+        ensure!(self.can_snapshot(), "snapshots are not supported with --kvz");
+        let (p, ctx) = (self.host_pos, self.d.ctx);
+        let mut kv = Vec::new();
+        for (b, nkv, hd) in self.kv_bufs() {
+            let ranges: Vec<_> = (0..nkv).map(|h| (h * ctx * hd * 2, p * hd * 2)).collect();
+            kv.push(bytemuck::pod_collect_to_vec::<u8, u16>(&self.vk.read_ranges(b, &ranges)?));
+        }
+        let mut state = Vec::new();
+        for b in self.state_bufs() {
+            state.push(self.vk.read::<f32>(b, b.size as usize / 4)?);
+        }
+        Ok(Snapshot { pos: p, kv, state, tokens: Vec::new() })
+    }
+
+    /// Load a state saved by `save` on this model.
+    pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
+        ensure!(self.can_snapshot(), "snapshots are not supported with --kvz");
+        let ctx = self.d.ctx;
+        let kvb = self.kv_bufs();
+        let stb = self.state_bufs();
+        ensure!(s.kv.len() == kvb.len() && s.state.len() == stb.len() && s.pos <= ctx, "snapshot of another model");
+        for ((b, nkv, hd), rows) in kvb.into_iter().zip(&s.kv) {
+            let ranges: Vec<_> = (0..nkv).map(|h| (h * ctx * hd * 2, s.pos * hd * 2)).collect();
+            self.vk.write_ranges(b, &ranges, bytemuck::cast_slice(rows))?;
+        }
+        for (b, v) in stb.into_iter().zip(&s.state) {
+            self.vk.write(b, v)?;
+        }
+        self.host_pos = s.pos;
+        let t = self.vk.read::<u32>(&self.state, 1)?;
+        self.vk.write_at(&self.state, 0, &[t[0], s.pos as u32])
+    }
+
+    /// Rewind works without recurrent state (Llama-like models, Gemma 4).
     pub fn can_rewind(&self) -> bool {
-        !self.d.q35
+        self.layers.iter().all(|l| matches!(l.mixer, Mixer::Std(_) | Mixer::Gemma(_) | Mixer::Gated(_)))
     }
 
     pub fn position(&self) -> usize {
@@ -1230,6 +1472,81 @@ impl VkModel {
     }
 }
 
+/// Bytes of one K or V cache: bf16 [nkv][ctx][hd], or KVZ planes (1.5 hd + 8 bytes per row;
+/// rows wider than 256 as sub-rows of 256).
+pub(crate) fn kv_bytes(nkv: usize, ctx: usize, hd: usize, kvz: bool) -> usize {
+    let sub = if hd > 256 { hd / 256 } else { 1 };
+    if kvz { nkv * sub * ctx * (hd / sub * 3 / 2 + 8) } else { nkv * ctx * hd * 2 }
+}
+
+/// KVZ overflow pool (rows with more than three escapes, stored raw) and its control block
+/// [pool address, capacity, count (uvec4 units), error flag] the kernels read (op.p[6]).
+/// The host keeps an upper bound of the use and grows the pool before a submission could
+/// exceed it: the kernels never run out (they would flag it and drop the row).
+pub(crate) struct VkKvz {
+    pub(crate) ctl: Buffer,
+    pool: Buffer,
+    cap: usize,
+    used: usize,
+    /// Most units one token step can allocate.
+    step: usize,
+}
+
+impl VkKvz {
+    pub(crate) fn new(vk: &Vulkan, step: usize) -> Result<Self> {
+        // AMAF_KVZ_POOL: initial capacity in 16-byte units (tests of the regrow path).
+        let cap = std::env::var("AMAF_KVZ_POOL").ok().and_then(|v| v.parse().ok()).unwrap_or(step * 16).max(1);
+        let k = VkKvz { ctl: vk.alloc(24)?, pool: vk.alloc(cap * 16)?, cap, used: 0, step };
+        k.write_ctl(vk, 0)?;
+        Ok(k)
+    }
+
+    fn write_ctl(&self, vk: &Vulkan, cnt: u32) -> Result<()> {
+        vk.write_at(&self.ctl, 0, &[self.pool.addr])?;
+        vk.write_at(&self.ctl, 8, &[self.cap as u32, cnt, 0u32])
+    }
+
+    /// (units allocated, error flag).
+    fn counters(&self, vk: &Vulkan) -> Result<(usize, u32)> {
+        let c = vk.read::<u32>(&self.ctl, 5)?;
+        Ok((c[3] as usize, c[4]))
+    }
+
+    /// Before a submission of `tokens` token steps.
+    pub(crate) fn reserve(&mut self, vk: &Vulkan, tokens: usize) -> Result<()> {
+        let need = tokens * self.step;
+        if self.used + need <= self.cap {
+            self.used += need;
+            return Ok(());
+        }
+        let (cnt, err) = self.counters(vk)?;
+        ensure!(err == 0, "KVZ overflow pool exhausted (a bug: the host reserves ahead)");
+        let units = cnt + need + self.step * 16;
+        if units > self.cap {
+            let cap = (self.cap * 2).max(units);
+            ensure!(cap <= u32::MAX as usize, "KVZ overflow pool past 64 GiB");
+            let pool = vk.alloc(cap * 16)?;
+            vk.copy(&self.pool, &pool, cnt * 16)?;
+            self.pool = pool;
+            self.cap = cap;
+            self.write_ctl(vk, cnt as u32)?;
+        }
+        self.used = cnt + need;
+        Ok(())
+    }
+
+    pub(crate) fn reset(&mut self, vk: &Vulkan) -> Result<()> {
+        self.used = 0;
+        self.write_ctl(vk, 0)
+    }
+
+    pub(crate) fn overflow_bytes(&self, vk: &Vulkan) -> Result<usize> {
+        let (cnt, err) = self.counters(vk)?;
+        ensure!(err == 0, "KVZ overflow pool exhausted");
+        Ok(cnt * 16)
+    }
+}
+
 /// RoPE table [pos][pairs]: bf16 cos | bf16 sin << 16 of `pos * inv_freq` (f32, as candle).
 pub(crate) fn rope_table(vk: &Vulkan, inv_freq: &[f32], ctx: usize) -> Result<Buffer> {
     let t: Vec<u32> = (0..ctx)
@@ -1243,13 +1560,24 @@ pub(crate) fn rope_table(vk: &Vulkan, inv_freq: &[f32], ctx: usize) -> Result<Bu
     vk.upload(&t)
 }
 
-/// Row-concatenated BF16 matrices, columns zero-padded from `k_dim` to `kd`; Huffman-coded
-/// under `hz` (slices for `warps`).
-fn load_mat(vk: &Vulkan, w: &HashMap<String, RawTensor>, hz: bool, warps: usize, names: &[String], k_dim: usize, kd: usize) -> Result<VMat> {
+/// Row-concatenated BF16 matrices, columns zero-padded from `k_dim` to `kd` (and each part's
+/// rows to `rows` with zero rows); Huffman-coded under `hz` (slices for `warps`).
+#[allow(clippy::too_many_arguments)]
+fn load_mat(
+    vk: &Vulkan,
+    w: &HashMap<String, RawTensor>,
+    hz: bool,
+    warps: usize,
+    names: &[String],
+    k_dim: usize,
+    kd: usize,
+    rows: Option<usize>,
+) -> Result<VMat> {
     let mut v = Vec::new();
     for name in names {
         let part = w.get(name).with_context(|| format!("missing tensor {name}"))?.bf16()?;
         ensure!(part.len() % k_dim == 0, "{name}: {} values, not rows of {k_dim}", part.len());
+        let start = v.len();
         if kd == k_dim {
             v.extend(&part);
         } else {
@@ -1257,6 +1585,10 @@ fn load_mat(vk: &Vulkan, w: &HashMap<String, RawTensor>, hz: bool, warps: usize,
                 v.extend(r);
                 v.resize(v.len() + kd - k_dim, 0);
             }
+        }
+        if let Some(r) = rows {
+            ensure!((v.len() - start) / kd <= r, "{name}: more than {r} rows");
+            v.resize(start + r * kd, 0);
         }
     }
     let n = v.len() / kd;

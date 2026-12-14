@@ -1,8 +1,8 @@
 //! Model state saved to host memory: the fast engine's KV cache and recurrent state, or
 //! the mock engine's tokens. Not tied to CUDA, so the server builds without it.
 
-/// A model state in host memory (`FastModel::save`).
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+/// A model state in host memory (`FastModel::save`, `VkModel::save`).
+#[cfg_attr(not(any(feature = "cuda", feature = "vulkan")), allow(dead_code))]
 pub struct Snapshot {
     pub(crate) pos: usize,
     pub(crate) kv: Vec<Vec<u16>>,

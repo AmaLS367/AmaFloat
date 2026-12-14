@@ -27,6 +27,9 @@ struct Args {
     /// Also run the other weight format (BF16 if --hz, else --hz) and require identical logits.
     #[arg(long)]
     both: bool,
+    /// Also run with the other KV cache (plain if --kvz, else KVZ) and require identical logits.
+    #[arg(long)]
+    both_kv: bool,
     /// Fail when a teacher-forced logit differs from the reference by more than this (a
     /// broken op shows as diffs of several units; bf16 rounding paths stay well below 1).
     #[arg(long, default_value_t = 1.0)]
@@ -132,6 +135,27 @@ fn main() -> Result<()> {
         if !same {
             bail!("BF16 and --hz logits differ");
         }
+    }
+    if a.both_kv {
+        if let Runner::Vk(m) = &vr {
+            println!("KVZ overflow pool: {:?} bytes", m.kvz_overflow_bytes()?);
+        }
+        // One engine at a time (big models).
+        drop(vr);
+        let other = EngineArgs { kvz: !vk_args.kvz, ..vk_args.clone() };
+        let mut r = runtime::load(&other)?.runner;
+        let (ot, ol, _) = run(&mut r, &ids, a.tokens)?;
+        if let Runner::Vk(m) = &r {
+            println!("KVZ overflow pool: {:?} bytes", m.kvz_overflow_bytes()?);
+        }
+        drop(r);
+        let same = ot == vt && ol.iter().zip(&vl).all(|(x, y)| x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits()));
+        let kv = |z: bool| if z { "KVZ" } else { "plain" };
+        println!("vulkan {} vs {} KV cache: {} steps, tokens and logits bit-identical: {same}", kv(other.kvz), kv(vk_args.kvz), ot.len());
+        if !same {
+            bail!("KVZ and plain KV cache logits differ");
+        }
+        vr = runtime::load(&vk_args)?.runner;
     }
     #[cfg(feature = "cuda")]
     if a.cuda {
