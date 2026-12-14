@@ -296,8 +296,8 @@ impl VkModel {
         let (nh, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
         ensure!(matches!(hd, 64 | 128 | 256), "attention needs head_dim 64, 128 or 256 (got {hd})");
         ensure!(nh % nkv == 0, "num_attention_heads must be a multiple of num_key_value_heads");
-        ensure!(c.hidden_size % 8 == 0 && c.intermediate_size % 8 == 0, "dims must be multiples of 8");
-        ensure!((1..=8).contains(&c.norm_groups) && c.hidden_size % (8 * c.norm_groups) == 0, "RMSNorm groups: 1..=8");
+        ensure!(c.hidden_size.is_multiple_of(8) && c.intermediate_size.is_multiple_of(8), "dims must be multiples of 8");
+        ensure!((1..=8).contains(&c.norm_groups) && c.hidden_size.is_multiple_of(8 * c.norm_groups), "RMSNorm groups: 1..=8");
         let ctx = ctx.unwrap_or(DEFAULT_CONTEXT);
         let (h, inter, q) = (c.hidden_size, c.intermediate_size, nh * hd);
         let kpad = [h, inter, q].iter().any(|k| k % 256 != 0);
@@ -322,7 +322,7 @@ impl VkModel {
             norm_groups: c.norm_groups,
             loops: c.loops,
         };
-        ensure!(!hz || c.vocab_size % HZ_ROWS == 0, "vocab_size must be a multiple of {HZ_ROWS} for --hz");
+        ensure!(!hz || c.vocab_size.is_multiple_of(HZ_ROWS), "vocab_size must be a multiple of {HZ_ROWS} for --hz");
         ensure!(d.ip * 2 <= 8 * 6144 && d.hp <= 8192, "GEMV input too wide for the shared-memory staging");
         let warps = vk.cores as usize * WG_PER_CORE * 8;
         let g = |n: &str| w.get(n).with_context(|| format!("missing tensor {n}"));
@@ -468,14 +468,12 @@ impl VkModel {
         ensure!(t.dtype == "BF16" && t.shape == [c.vocab_size, nl * gm.ple_dim], "embed_tokens_per_layer: {} {:?}", t.dtype, t.shape);
         let row = nl * gm.ple_dim * 2;
         let split = c.vocab_size.div_ceil(2);
-        let data = t.data()?;
         let mut tables = Vec::new();
         for (lo, hi) in [(0, split), (split, c.vocab_size)] {
             let mut b = vk.alloc_host((hi - lo) * row, false)?;
-            b.host_mut().unwrap().copy_from_slice(&data[lo * row..hi * row]);
+            t.read_range(lo * row, &mut b.host_mut().unwrap()[..(hi - lo) * row])?;
             tables.push(b);
         }
-        drop(data);
         let he = (h as f32).sqrt().to_bits();
         let gs = GemmaState {
             proj: load(&[format!("{p}.per_layer_model_projection.weight")], h)?,
@@ -497,7 +495,7 @@ impl VkModel {
 
     fn new_q35(vk: Vulkan, cfg: &crate::qwen35::Config, tied: bool, hz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
         ensure!(cfg.linear_key_head_dim == 128 && cfg.linear_value_head_dim == 128, "delta kernel assumes 128-dim heads");
-        ensure!(cfg.linear_num_value_heads % cfg.linear_num_key_heads == 0, "value heads not a multiple of key heads");
+        ensure!(cfg.linear_num_value_heads.is_multiple_of(cfg.linear_num_key_heads), "value heads not a multiple of key heads");
         ensure!(cfg.head_dim == 256 && cfg.linear_conv_kernel_dim == 4, "unsupported attention/conv shape");
         let ctx = ctx.unwrap_or(DEFAULT_CONTEXT);
         let (nh, nkv, hd) = (cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim);
@@ -957,12 +955,17 @@ impl VkModel {
         ensure!(p0 + ids.len() <= self.d.ctx, "context full ({} positions)", self.d.ctx);
         self.vk.write_at(&self.ids, p0 * 4, ids)?;
         self.vk.write_at(&self.state, 0, &[ids[0], p0 as u32, (p0 + ids.len()) as u32])?;
-        // Chunks of prompt tokens per submission (each token is one replay of the graph).
-        let mut left = ids.len() - 1;
+        // Chunks of prompt tokens per submission (each token is one replay of the graph),
+        // sized to ~0.1 s from the measured time per token: drivers kill long submissions
+        // (i915's hangcheck drops them silently).
+        let (mut left, mut n) = (ids.len() - 1, 1usize);
         while left > 0 {
-            let n = left.min(64);
-            self.vk.submit(&[(self.prefill.as_ref().unwrap(), n)])?;
-            left -= n;
+            let k = left.min(n);
+            let t = std::time::Instant::now();
+            self.vk.submit(&[(self.prefill.as_ref().unwrap(), k)])?;
+            let per = t.elapsed().as_secs_f64() / k as f64;
+            n = ((0.1 / per.max(1e-6)) as usize).clamp(1, 64);
+            left -= k;
         }
         self.vk.submit(&[(self.decode.as_ref().unwrap(), 1)])?;
         let (tok, pos) = self.read_state();
@@ -1260,7 +1263,7 @@ fn load_mat(vk: &Vulkan, w: &HashMap<String, RawTensor>, hz: bool, warps: usize,
     if !hz {
         return Ok(VMat::Bf { buf: vk.upload(&v)?, n, k: kd });
     }
-    ensure!(kd % 256 == 0 && n % HZ_ROWS == 0, "--hz: matrix {n} x {kd} needs K % 256 == 0 and N % 4 == 0");
+    ensure!(kd.is_multiple_of(256) && n.is_multiple_of(HZ_ROWS), "--hz: matrix {n} x {kd} needs K % 256 == 0 and N % 4 == 0");
     let slices = amafloat_gpu::suggest_slices(n, warps, 16);
     let l = amafloat_core::hgemv::encode(&v, n, kd, HZ_ROWS, slices, HZ_LB)?;
     let bytes = l.bytes();

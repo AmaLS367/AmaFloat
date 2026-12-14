@@ -6,7 +6,7 @@
 use std::time::Instant;
 
 use amafloat_engine::runtime::{self, Backend, Engine, EngineArgs, Runner, encode};
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use clap::Parser;
 
 #[derive(Parser)]
@@ -35,6 +35,29 @@ struct Args {
     #[cfg(feature = "cuda")]
     #[arg(long)]
     cuda: bool,
+    /// Skip the candle reference (models whose CPU reference does not fit in RAM next to the
+    /// engine; use with --cuda).
+    #[arg(long)]
+    no_ref: bool,
+}
+
+/// Teacher-forced comparison of `fl` (logits on the reference tokens `rt`) with the
+/// reference logits `rl`: (max |diff|, near-tie argmax diffs, other argmax diffs).
+fn compare(fl: &[Vec<f32>], rl: &[Vec<f32>], rt: &[u32], verbose: bool) -> (f32, usize, Vec<usize>) {
+    let (mut worst, mut ties, mut bad) = (0.0f32, 0usize, Vec::new());
+    for i in 0..rt.len() {
+        let d = fl[i].iter().zip(&rl[i]).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        worst = worst.max(d);
+        let (va, m) = (argmax(&fl[i]), margin(&rl[i]));
+        if va as u32 != rt[i] {
+            // Near-tie: the reference's lead is within the logit difference.
+            if m <= d { ties += 1 } else { bad.push(i) }
+        }
+        if verbose && (i < 4 || i % 50 == 0 || va as u32 != rt[i]) {
+            println!("step {i:4}: argmax {va} vs {}  max |diff| {d:.4}  ref margin {m:.4}", rt[i]);
+        }
+    }
+    (worst, ties, bad)
 }
 
 fn run(r: &mut Runner, ids: &[u32], n: usize) -> Result<(Vec<u32>, Vec<Vec<f32>>, f64)> {
@@ -86,8 +109,12 @@ fn main() -> Result<()> {
     let loaded = runtime::load(&vk_args)?;
     let tok = loaded.tok.clone();
     let text = if a.chat {
-        let think = if loaded.model_type.starts_with("qwen3") { "<think>\n\n</think>\n\n" } else { "" };
-        format!("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n{think}", a.prompt)
+        if loaded.model_type.starts_with("gemma") {
+            format!("<|turn>user\n{}<turn|>\n<|turn>model\n", a.prompt)
+        } else {
+            let think = if loaded.model_type.starts_with("qwen3") { "<think>\n\n</think>\n\n" } else { "" };
+            format!("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n{think}", a.prompt)
+        }
     } else {
         a.prompt.clone()
     };
@@ -123,8 +150,21 @@ fn main() -> Result<()> {
             fmt(ca.hz),
             ct.len()
         );
+        drop(r);
         vr = runtime::load(&vk_args)?.runner;
+        let fl = forced(&mut vr, &ids, &ct)?;
+        let (worst, ties, bad) = compare(&fl, &cl, &ct, false);
+        println!(
+            "vulkan teacher-forced on the megakernel's tokens: max |logit diff| {worst:.4}, argmax differs at {ties} near-tie step(s) and {} other step(s)",
+            bad.len()
+        );
+        if a.no_ref {
+            ensure!(bad.is_empty() && worst <= a.max_diff, "vulkan vs cuda megakernel: steps {bad:?}, max |diff| {worst:.4}");
+            println!("PASS (vs the CUDA megakernel)");
+            return Ok(());
+        }
     }
+    ensure!(!a.no_ref, "--no-ref needs --cuda (nothing to compare with)");
     let mut cr = runtime::load(&model_ref)?.runner;
     let (ct, cl, cs) = run(&mut cr, &ids, a.tokens)?;
     println!("candle reference ({}): {} tokens in {cs:.2}s", if model_ref.cpu { "cpu" } else { "cuda" }, ct.len());
@@ -132,19 +172,7 @@ fn main() -> Result<()> {
     println!("free-running greedy: identical for {greedy_same} of {} tokens", ct.len());
     // Teacher-forced on the reference tokens: every step comparable.
     let fl = forced(&mut vr, &ids, &ct)?;
-    let (mut worst, mut ties, mut bad) = (0.0f32, 0usize, Vec::new());
-    for i in 0..ct.len() {
-        let d = fl[i].iter().zip(&cl[i]).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
-        worst = worst.max(d);
-        let (va, m) = (argmax(&fl[i]), margin(&cl[i]));
-        if va as u32 != ct[i] {
-            // Near-tie: the reference's lead is within the logit difference.
-            if m <= d { ties += 1 } else { bad.push(i) }
-        }
-        if i < 4 || i % 50 == 0 || va as u32 != ct[i] {
-            println!("step {i:4}: argmax {va} vs {}  max |diff| {d:.4}  ref margin {m:.4}", ct[i]);
-        }
-    }
+    let (worst, ties, bad) = compare(&fl, &cl, &ct, true);
     println!("--- vulkan (free-running) ---\n{}", tok.decode(&vt, false).map_err(anyhow::Error::msg)?);
     if greedy_same < ct.len() {
         println!("--- candle ---\n{}", tok.decode(&ct, false).map_err(anyhow::Error::msg)?);

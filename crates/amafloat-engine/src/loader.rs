@@ -143,6 +143,38 @@ impl RawTensor {
         Ok(())
     }
 
+    /// Bytes `off..off + dst.len()` of the tensor into `dst`, without reading the rest when it
+    /// is lazily loaded from a .safetensors file (an .amaf tensor is decoded whole).
+    pub fn read_range(&self, off: usize, dst: &mut [u8]) -> Result<()> {
+        if let Some(Lazy::St(path, start)) = self.file.as_ref() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileExt;
+                std::fs::File::open(path)?.read_exact_at(dst, *start + off as u64)?;
+            }
+            #[cfg(not(unix))]
+            {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut file = std::fs::File::open(path)?;
+                file.seek(SeekFrom::Start(*start + off as u64))?;
+                file.read_exact(dst)?;
+            }
+            return Ok(());
+        }
+        let elem = match self.dtype.as_str() {
+            "BF16" | "F16" => 2,
+            "F32" | "I32" => 4,
+            "F64" | "I64" => 8,
+            "U8" | "I8" => 1,
+            d => bail!("read_range: dtype {d}"),
+        };
+        let mut v = vec![0u8; self.shape.iter().product::<usize>() * elem];
+        self.read_into(&mut v)?;
+        anyhow::ensure!(off + dst.len() <= v.len(), "read past the tensor's end");
+        dst.copy_from_slice(&v[off..off + dst.len()]);
+        Ok(())
+    }
+
     /// Values as BF16 bits.
     pub fn bf16(&self) -> Result<Vec<u16>> {
         match self.dtype.as_str() {
