@@ -16,6 +16,12 @@ pub mod runtime;
 pub mod sampling;
 pub mod snapshot;
 pub mod tools;
+#[cfg(feature = "vulkan")]
+pub mod vkfast;
+#[cfg(feature = "vulkan")]
+mod vkprefill;
+#[cfg(feature = "vulkan")]
+pub mod vkq4;
 
 use anyhow::Result;
 

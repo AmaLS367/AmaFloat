@@ -12,6 +12,9 @@ description = "CUDA inference with Huffman-coded weights in VRAM: persistent meg
 [features]
 default = ["cuda"]
 cuda = ["candle-core/cuda", "candle-nn/cuda", "dep:cudarc"]
+# Vulkan decode engine (`--backend vulkan`): AMD / Intel / NVIDIA, Apple via MoltenVK not tested.
+# Builds without CUDA; needs `glslc` at build time.
+vulkan = ["dep:amafloat-gpu"]
 
 [dependencies]
 amafloat-core.workspace = true
@@ -21,6 +24,7 @@ serde.workspace = true
 serde_json.workspace = true
 rayon.workspace = true
 bytemuck.workspace = true
+amafloat-gpu = { path = "../amafloat-gpu", version = "0.1.0", default-features = false, features = ["vulkan"], optional = true }
 cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "cublas", "cuda-version-from-build-system", "dynamic-linking"] }
 candle-core = "0.11.1"
 candle-nn = "0.11.1"
@@ -43,7 +47,6 @@ tempfile = "3"
 [[bin]]
 name = "amafloat-run"
 path = "src/bin/amafloat-run.rs"
-required-features = ["cuda"]
 
 [[bin]]
 name = "gemv-bench"
@@ -54,6 +57,11 @@ required-features = ["cuda"]
 name = "qwen4-check"
 path = "src/bin/qwen4-check.rs"
 required-features = ["cuda"]
+
+[[bin]]
+name = "vk-check"
+path = "src/bin/vk-check.rs"
+required-features = ["vulkan"]
 
 [lints]
 workspace = true

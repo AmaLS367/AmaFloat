@@ -60,6 +60,7 @@ name = "amafloat-engine"
 version = "0.1.0"
 dependencies = [
  "amafloat-core",
+ "amafloat-gpu",
  "anyhow",
  "axum",
  "bytemuck",

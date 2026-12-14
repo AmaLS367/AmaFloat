@@ -5,11 +5,14 @@
     python3 scripts/benchmark.py --model models/qwen3-0.6b
     python3 scripts/benchmark.py --hf Qwen/Qwen2.5-0.5B --suite codec,cpu
 
-Suites (default: codec + cpu everywhere, + gpu when an NVIDIA GPU is visible):
-  codec  .safetensors -> .amaf: size ratio, compress speed, bit-exact verify (pure Rust, any CPU)
-  cpu    GEMV over every linear weight, plain BF16 vs AmaFloat (`amafloat bench`, any CPU)
-  gpu    decode with the CUDA megakernel (`amafloat-run`): BF16 vs `--hz`, tok/s, VRAM,
-         bit-exact logits; needs an NVIDIA GPU (sm_75+) and the CUDA toolkit to build
+Suites (default: codec + cpu everywhere, + gpu when an NVIDIA GPU is visible, else + vulkan
+when a Vulkan driver is installed):
+  codec   .safetensors -> .amaf: size ratio, compress speed, bit-exact verify (pure Rust, any CPU)
+  cpu     GEMV over every linear weight, plain BF16 vs AmaFloat (`amafloat bench`, any CPU)
+  gpu     decode with the CUDA megakernel (`amafloat-run`): BF16 vs `--hz`, tok/s, VRAM,
+          bit-exact logits; needs an NVIDIA GPU (sm_75+) and the CUDA toolkit to build
+  vulkan  the same decode runs on the Vulkan backend (`--backend vulkan`, AMD / Intel / NVIDIA);
+          needs a Vulkan 1.2 driver and `glslc` (shaderc / Vulkan SDK) to build
 
 Only the Python standard library is used. Results go to bench-results/<name>.json and a
 prefilled GitHub issue link is printed at the end.
@@ -152,6 +155,16 @@ def other_gpus() -> list[str]:
     return [l.split(": ", 1)[1] for l in lines if re.search(r"VGA|3D controller|Display", l) and ": " in l]
 
 
+def vulkan_driver() -> bool:
+    """A Vulkan loader with at least one driver (ICD) seems to be installed."""
+    if out_of(["vulkaninfo", "--summary"]):
+        return True
+    if os.name == "nt":
+        return (Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "vulkan-1.dll").exists()
+    dirs = ["/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d", "/usr/local/share/vulkan/icd.d", "/usr/local/etc/vulkan/icd.d"]
+    return any(Path(d).is_dir() and any(Path(d).glob("*.json")) for d in dirs)
+
+
 def gpu_temp() -> float | None:
     t = out_of(["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"])
     try:
@@ -171,6 +184,7 @@ def system_info() -> dict:
         "ram_gib": ram_gib(),
         "gpu": gpu_info(),
         "other_gpus": other_gpus(),
+        "vulkan_driver": vulkan_driver(),
         "rustc": out_of(["rustc", "--version"]),
         "python": platform.python_version(),
         "amafloat_commit": (commit + ("-dirty" if dirty else "")) or None,
@@ -225,15 +239,26 @@ def resolve_model(a) -> tuple[Path, str]:
 
 # ---------------------------------------------------------------- build
 
-def cargo_build(args: list[str], what: str) -> str | None:
+# The Vulkan-only build (no CUDA) goes to its own target dir: it does not replace the CUDA amafloat-run.
+VK_TARGET = ROOT / "target" / "vulkan"
+
+
+def cargo_build(args: list[str], what: str, target_dir: Path | None = None) -> str | None:
     """Build; return None on success, else the error tail."""
-    log(f"building {what} (cargo build --release {' '.join(args)}) ...")
-    code, out = sh(["cargo", "build", "--release", *args])
+    td = ["--target-dir", str(target_dir)] if target_dir else []
+    log(f"building {what} (cargo build --release {' '.join(args + td)}) ...")
+    code, out = sh(["cargo", "build", "--release", *args, *td])
     return None if code == 0 else tail(out, 25)
 
 
-def binary(name: str) -> Path:
-    return ROOT / "target" / "release" / (name + EXE)
+def binary(name: str, target_dir: Path | None = None) -> Path:
+    return (target_dir or ROOT / "target") / "release" / (name + EXE)
+
+
+def vulkan_devices() -> list[str]:
+    """Vulkan devices in the engine's enumeration order (`gpu-bench list`: "index: name")."""
+    out = out_of([str(binary("gpu-bench", VK_TARGET)), "list"])
+    return [m.group(1) for l in out.splitlines() if (m := re.match(r"^\d+: (.+)$", l.strip()))]
 
 
 # ---------------------------------------------------------------- suites
@@ -310,26 +335,30 @@ def cool_down(target: float | None, limit: float = 180) -> None:
         time.sleep(2)
 
 
-def run_engine(model: Path, variant: dict, tokens: int, extra: list[str]) -> dict:
-    cmd = [str(binary("amafloat-run")), "--model", str(model), *variant["args"], *extra]
+def run_engine(model: Path, variant: dict, tokens: int, extra: list[str], exe: Path | None = None) -> dict:
+    cmd = [str(exe or binary("amafloat-run")), "--model", str(model), *variant["args"], *extra]
     code, out = sh(cmd + ["--max-tokens", str(tokens), "--ignore-eos"], timeout=1800)
     if code:
         oom = re.search(r"out of memory|OUT_OF_MEMORY|CUDA_ERROR_OUT_OF_MEMORY", out, re.I)
         return {"error": "out of memory (does not fit)" if oom else tail(out, 8)}
     r = {}
+    if m := re.search(r"^vulkan: (.+?), GEMV weights", out, re.M):
+        r["device"] = m.group(1)
     # On Windows (WDDM) nvidia-smi reports per-process memory as "[N/A]": parse load and VRAM separately,
     # and fall back to the whole GPU's used memory (total - free) so the BF16 vs --hz delta still works.
     if m := re.search(r"^load: ([\d.]+)s", out, re.M):
         r["load_s"] = float(m.group(1))
     if m := re.search(r"^load: .*VRAM: (\d+) MiB", out, re.M):
         r["vram_load_mib"] = int(m.group(1))
-    if m := re.search(r"GEMV weights in VRAM: ([\d.]+) MiB", out):
+    if m := re.search(r"GEMV weights(?: in VRAM:)? ([\d.]+) MiB", out):
         r["gemv_weights_mib"] = float(m.group(1))
     if m := re.search(r"^decode : (\d+) tokens in [\d.]+s \(([\d.]+) tok/s", out, re.M):
         r["tokens"], r["tok_s"] = int(m.group(1)), float(m.group(2))
     if m := re.search(r"^prefill: (\d+) tokens in [\d.]+s \(([\d.]+) tok/s", out, re.M):
         r["prefill_tok_s"] = float(m.group(2))
     if m := re.search(r"^VRAM   : (\d+) MiB", out, re.M):
+        r["vram_mib"] = int(m.group(1))
+    elif m := re.search(r"^Vulkan : (\d+) MiB device-local memory in use", out, re.M):  # VK_EXT_memory_budget
         r["vram_mib"] = int(m.group(1))
     elif m := re.search(r"^VRAM   : .*free (\d+) / (\d+) MiB", out, re.M):
         r["vram_mib"], r["vram_whole_gpu"] = int(m.group(2)) - int(m.group(1)), True
@@ -340,14 +369,18 @@ def run_engine(model: Path, variant: dict, tokens: int, extra: list[str]) -> dic
     return r
 
 
-def suite_gpu(model: Path, amaf_dir: Path | None, a, work: Path) -> dict:
-    hz_args = ["--hz"] + (["--weights", str(amaf_dir)] if amaf_dir else [])
+def suite_gpu(model: Path, amaf_dir: Path | None, a, work: Path, vulkan: bool = False) -> dict:
+    """BF16 vs --hz decode: the CUDA megakernel, or (vulkan) the Vulkan backend."""
+    name = "vulkan" if vulkan else "gpu"
+    exe = binary("amafloat-run", VK_TARGET) if vulkan else None
+    base = (["--backend", "vulkan"] + (["--device", str(a.vk_device)] if a.vk_device is not None else [])) if vulkan else []
+    hz_args = base + ["--hz"] + (["--weights", str(amaf_dir)] if amaf_dir else [])
     variants = [
-        {"key": "bf16", "label": "safetensors -> BF16", "args": []},
+        {"key": "bf16", "label": "safetensors -> BF16", "args": base},
         {"key": "hz", "label": ".amaf -> --hz" if amaf_dir else "safetensors -> --hz", "args": hz_args},
     ]
     ctx = ["--ctx", str(a.ctx)] if a.ctx else []
-    ref = work / "logits_bf16.bin"
+    ref = work / f"logits_bf16_{name}.bin"
     ref.unlink(missing_ok=True)
     runs: dict[str, list[dict]] = {v["key"]: [] for v in variants}
     for rnd in range(a.rounds):
@@ -357,12 +390,17 @@ def suite_gpu(model: Path, amaf_dir: Path | None, a, work: Path) -> dict:
                 extra = ctx + (["--dump-logits", str(ref)] if rnd == 0 else [])
             else:
                 extra = ctx + (["--ref-logits", str(ref)] if rnd == 0 and ref.exists() else [])
-            log(f"gpu: round {rnd + 1}/{a.rounds}, {v['label']} ...")
-            r = run_engine(model, v, a.tokens, extra)
+            log(f"{name}: round {rnd + 1}/{a.rounds}, {v['label']} ...")
+            r = run_engine(model, v, a.tokens, extra, exe)
             runs[v["key"]].append(r)
             if "error" in r:
-                log(f"gpu: {v['label']}: {r['error'].splitlines()[0]}")
+                log(f"{name}: {v['label']}: {r['error'].splitlines()[0]}")
     res = {"tokens": a.tokens, "rounds": a.rounds, "cool_to_c": a.cool_to, "ctx": a.ctx, "variants": {}}
+    if vulkan:
+        devs = vulkan_devices()
+        res["devices"] = devs
+        if dev := next((r["device"] for rs in runs.values() for r in rs if "device" in r), None):
+            res["device"] = dev
     for v in variants:
         ok = [r for r in runs[v["key"]] if "error" not in r]
         d = {"label": v["label"]}
@@ -390,8 +428,8 @@ def suite_gpu(model: Path, amaf_dir: Path | None, a, work: Path) -> dict:
         for v in variants:
             if "error" in res["variants"][v["key"]]:
                 continue
-            log(f"gpu: perplexity, {v['label']} ...")
-            cmd = [str(binary("amafloat-run")), "--model", str(model), *v["args"], *ctx,
+            log(f"{name}: perplexity, {v['label']} ...")
+            cmd = [str(exe or binary("amafloat-run")), "--model", str(model), *v["args"], *ctx,
                    "--ppl", str(Path(a.ppl).resolve()), "--ppl-tokens", str(a.ppl_tokens)]
             code, out = sh(cmd, timeout=3600)
             if m := re.search(r"perplexity over (\d+) tokens: ([\d.]+)", out):
@@ -430,7 +468,8 @@ def markdown(res: dict) -> str:
         lines.append(f"**GPU:** {g['name']}, {g['vram_mib']} MiB, driver {g['driver']}, CUDA {g.get('driver_cuda')}"
                      + (f", power limit {g['power_limit_w']} W" if g.get("power_limit_w") else ""))
     elif sysi.get("other_gpus"):
-        lines.append(f"**GPU:** {'; '.join(sysi['other_gpus'])} (no CUDA sm_75+ GPU: gpu suite not run)")
+        lines.append(f"**GPU:** {'; '.join(sysi['other_gpus'])} (no CUDA sm_75+ GPU: gpu suite not run"
+                     + ("; vulkan suite below)" if "vulkan" in s else ")"))
     lines.append("")
     if c := s.get("codec"):
         if "error" in c:
@@ -446,10 +485,14 @@ def markdown(res: dict) -> str:
                          f"AmaFloat {c['amaf_pass_ms']} ms ({c['amaf_gbps']} GB/s), **{c['speedup_pct']:+} %**; "
                          f"weights {c['bf16_weights_mib']} → {c['amaf_weights_mib']} MiB"
                          + (f" ({c['skipped_params_m']} M params with K % 256 != 0 not covered)" if c.get("skipped_params_m") else ""))
-    if g := s.get("gpu"):
+    for key in ("gpu", "vulkan"):
+        if not (g := s.get(key)):
+            continue
         if "error" in g:
-            lines.append(f"- gpu: **skipped** — {g['error'].splitlines()[0]}")
+            lines.append(f"- {key}: **skipped** — {g['error'].splitlines()[0]}")
         else:
+            if key == "vulkan":
+                lines += ["", f"Vulkan backend on **{_cell(g.get('device', '?'))}**:"]
             lines += ["", "| Variant | Decode, tok/s | VRAM | GEMV weights | Load | Logits vs BF16 |" + (" PPL |" if res["args"].get("ppl") else ""),
                       "| :--- | :--- | ---: | ---: | ---: | :--- |" + (" ---: |" if res["args"].get("ppl") else "")]
             for v in g["variants"].values():
@@ -511,6 +554,8 @@ def doc_section(res: dict, number: int, issue: int | None = None, by: str | None
     others = sysi.get("other_gpus") or []
     if gpu:
         hardware = f"{gpu['name']} · {cpu}"
+    elif (vk := s.get("vulkan", {})).get("device"):
+        hardware = f"{vk['device']} (Vulkan) · {cpu}"
     elif others:  # an AMD / Intel / older NVIDIA adapter: present, but not one the CUDA suite can use
         hardware = f"{_short_gpu(others[0])} (no CUDA) · {cpu}"
     else:
@@ -522,11 +567,11 @@ def doc_section(res: dict, number: int, issue: int | None = None, by: str | None
     source = f"[#{issue}]({REPO_URL}/issues/{issue})" if issue else "*ref*"
     who = (f"{by} in {source}" if by else source) if issue else "maintainer (*ref*, not a development machine)"
 
-    g, c, k = s.get("gpu", {}), s.get("cpu", {}), s.get("codec", {})
+    g, c, k = s.get("gpu") or s.get("vulkan", {}), s.get("cpu", {}), s.get("codec", {})
     gpu_d = "failed" if "error" in g else (_pct(g["speedup_pct"]) if "speedup_pct" in g else "—")
     cpu_d = "failed" if "error" in c else (_pct(c["speedup_pct"]) if c else "—")
     codec = "failed" if "error" in k else (f"{k['compress_gbps']} / {k['verify_gbps']} GB/s" if k else "—")
-    row = (f"| {number} | [{hardware}](#{anchor}) | {_cell(model)} | {', '.join(x for x in ('gpu', 'cpu', 'codec') if x in s)} | "
+    row = (f"| {number} | [{hardware}](#{anchor}) | {_cell(model)} | {', '.join(x for x in ('gpu', 'vulkan', 'cpu', 'codec') if x in s)} | "
            f"{gpu_d} | {cpu_d} | {codec} | `{commit}` | {source} |")
 
     out = [f'<a id="{anchor}"></a>', "", f"## {number} · {hardware}", "",
@@ -539,11 +584,15 @@ def doc_section(res: dict, number: int, issue: int | None = None, by: str | None
     out.append(f"| **CPU** | {cpu}, {sysi['logical_cpus']} threads |")
     out.append(f"| **RAM / OS** | {sysi['ram_gib']} GiB, {_short_os(sysi['os'])} |")
     if not gpu:
-        out.append(f"| **GPU** | {_cell('; '.join(map(_short_gpu, others)))} (no CUDA `sm_75+` GPU, GPU suite not run) |" if others
+        out.append(f"| **GPU** | {_cell('; '.join(map(_short_gpu, others)))} (no CUDA `sm_75+` GPU, CUDA suite not run) |" if others
                    else "| **GPU** | none (GPU suite not run) |")
 
-    if g:
-        out += ["", "### 💻 GPU: decode, BF16 vs `--hz`", ""]
+    for key, title in (("gpu", "### 💻 GPU: decode, BF16 vs `--hz`"), ("vulkan", "### 🌋 Vulkan: decode, BF16 vs `--hz`")):
+        if not (g := s.get(key)):
+            continue
+        out += ["", title, ""]
+        if key == "vulkan" and g.get("device"):
+            out += [f"Device: {_cell(g['device'])} (`--backend vulkan`).", ""]
         if f := _failed(g):
             out.append(f)
         else:
@@ -597,7 +646,8 @@ def print_doc_section(path: str, number: int, issue: int | None, by: str | None)
 
 def issue_url(res: dict, md: str) -> str:
     sysi = res["system"]
-    gpu = sysi["gpu"]["name"] if sysi.get("gpu") else "CPU only"
+    vk = res["suites"].get("vulkan", {}).get("device")
+    gpu = sysi["gpu"]["name"] if sysi.get("gpu") else f"{vk} (Vulkan)" if vk else "CPU only"
     q = {
         "template": "benchmark.yml",
         "title": f"[bench] {res['model']} on {gpu}",
@@ -629,7 +679,8 @@ def main() -> None:
     ap.add_argument("--model", help="local model directory (config.json, tokenizer.json, *.safetensors)")
     ap.add_argument("--hf", default=None, help=f"Hugging Face repo to download (default {DEFAULT_HF})")
     ap.add_argument("--revision", default="main")
-    ap.add_argument("--suite", default="auto", help="comma list of codec,cpu,gpu or 'auto' (default)")
+    ap.add_argument("--suite", default="auto", help="comma list of codec,cpu,gpu,vulkan or 'auto' (default)")
+    ap.add_argument("--vk-device", type=int, help="vulkan: device index (as `gpu-bench list`; default: the first discrete GPU)")
     ap.add_argument("--tokens", type=int, default=400, help="gpu: decoded tokens per run (default 400)")
     ap.add_argument("--rounds", type=int, default=3, help="gpu: interleaved rounds per variant (default 3)")
     ap.add_argument("--ctx", type=int, help="gpu: KV cache length (engine default 4096)")
@@ -653,13 +704,17 @@ def main() -> None:
         a.hf = DEFAULT_HF
 
     sysi = system_info()
-    suites = {"codec", "cpu"} | ({"gpu"} if sysi["gpu"] else set()) if a.suite == "auto" else set(a.suite.split(","))
-    if bad := suites - {"codec", "cpu", "gpu"}:
+    if a.suite == "auto":
+        suites = {"codec", "cpu"} | ({"gpu"} if sysi["gpu"] else {"vulkan"} if sysi["vulkan_driver"] else set())
+    else:
+        suites = set(a.suite.split(","))
+    if bad := suites - {"codec", "cpu", "gpu", "vulkan"}:
         sys.exit(f"unknown suite(s): {', '.join(bad)}")
     gname = sysi["gpu"]["name"] if sysi["gpu"] else "no CUDA GPU" + (f" ({'; '.join(sysi['other_gpus'])})" if sysi["other_gpus"] else "")
     log(f"CPU {sysi['cpu']} · GPU {gname} · suites {', '.join(sorted(suites))}")
     if not sysi["gpu"] and a.suite == "auto":
-        log("gpu suite skipped: needs an NVIDIA GPU sm_75+ (Turing or newer) with the NVIDIA driver")
+        log("gpu suite skipped: needs an NVIDIA GPU sm_75+ (Turing or newer) with the NVIDIA driver"
+            + ("; running the vulkan suite instead" if "vulkan" in suites else ""))
 
     if not a.no_build and not shutil.which("cargo"):
         sys.exit("cargo not found: install Rust from https://rustup.rs (then open a new shell), or pass --no-build")
@@ -676,6 +731,14 @@ def main() -> None:
     gpu_build_err = None
     if "gpu" in suites and not a.no_build:
         gpu_build_err = cargo_build(["-p", "amafloat-engine", "--bin", "amafloat-run"], "amafloat-run (CUDA)")
+    vk_build_err = None
+    if "vulkan" in suites and not a.no_build:
+        if not shutil.which("glslc"):
+            vk_build_err = "glslc not found: install shaderc (Linux: package shaderc / glslc) or the Vulkan SDK"
+        else:
+            vk_build_err = cargo_build(["-p", "amafloat-engine", "--no-default-features", "--features", "vulkan", "--bin", "amafloat-run"],
+                                       "amafloat-run (Vulkan)", VK_TARGET) \
+                or cargo_build(["-p", "amafloat-gpu", "--bin", "gpu-bench"], "gpu-bench (Vulkan device list)", VK_TARGET)
 
     amaf_dir = None
     if "codec" in suites:
@@ -700,7 +763,17 @@ def main() -> None:
             except Exception as e:
                 res["suites"]["gpu"] = {"error": str(e)}
 
-    dev = re.sub(r"[^a-z0-9]+", "-", (sysi["gpu"]["name"] if sysi["gpu"] else sysi["cpu"]).lower()).strip("-")
+    if "vulkan" in suites:
+        if vk_build_err:
+            res["suites"]["vulkan"] = {"error": "the Vulkan amafloat-run did not build:\n" + vk_build_err}
+        else:
+            try:
+                res["suites"]["vulkan"] = suite_gpu(model, amaf_dir, a, work, vulkan=True)
+            except Exception as e:
+                res["suites"]["vulkan"] = {"error": str(e)}
+
+    vk_dev = res["suites"].get("vulkan", {}).get("device")
+    dev = re.sub(r"[^a-z0-9]+", "-", (sysi["gpu"]["name"] if sysi["gpu"] else vk_dev or sysi["cpu"]).lower()).strip("-")
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     out = Path(a.out) if a.out else ROOT / "bench-results" / f"{model.name}-{dev}-{stamp}.json"
     out.parent.mkdir(parents=True, exist_ok=True)

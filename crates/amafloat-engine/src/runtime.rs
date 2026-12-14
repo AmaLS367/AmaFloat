@@ -14,6 +14,10 @@ use crate::fast::FastModel;
 use crate::fast_q4::{ExpertMem, Q4Fast};
 use crate::mock::MockModel;
 use crate::snapshot::Snapshot;
+#[cfg(feature = "vulkan")]
+use crate::vkfast::VkModel;
+#[cfg(feature = "vulkan")]
+use crate::vkq4::VkQ4;
 use crate::{Arch, llama, loader, qwen4, qwen35};
 
 #[derive(Clone, Copy, ValueEnum, PartialEq)]
@@ -27,8 +31,17 @@ pub enum Engine {
     Mock,
 }
 
+/// GPU API of the fast engine.
+#[derive(Clone, Copy, ValueEnum, PartialEq, Debug)]
+pub enum Backend {
+    /// CUDA megakernel (NVIDIA).
+    Cuda,
+    /// Vulkan, one dispatch per op (AMD, Intel, NVIDIA, lavapipe).
+    Vulkan,
+}
+
 /// Engine options common to the binaries.
-#[derive(clap::Args)]
+#[derive(clap::Args, Clone)]
 pub struct EngineArgs {
     /// Model directory (config.json, tokenizer.json, *.safetensors).
     #[arg(long)]
@@ -39,13 +52,21 @@ pub struct EngineArgs {
     pub weights: Vec<PathBuf>,
     #[arg(long, value_enum, default_value_t = Engine::Fast)]
     pub engine: Engine,
+    /// Fast engine GPU API (default: cuda when built with CUDA, else vulkan).
+    #[arg(long, value_enum)]
+    pub backend: Option<Backend>,
+    /// Vulkan device index (enumeration order, as `gpu-bench list`; default: the first
+    /// discrete GPU, or AMAF_VK_DEVICE).
+    #[arg(long)]
+    pub device: Option<usize>,
     /// Fast engine: use the per-op CUDA graph instead of the persistent megakernel.
     #[arg(long)]
     pub no_mega: bool,
     /// Keep the weights Huffman-coded in VRAM, decoded inside the megakernel's GEMVs.
     #[arg(long)]
     pub hz: bool,
-    /// Lossless compressed KV cache (fast engine megakernel: Llama-like models, LFM3, Qwen3.5, Gemma 4, Qwen4).
+    /// Lossless compressed KV cache (fast engine, CUDA megakernel and Vulkan: Llama-like models, LFM3, Qwen3.5,
+    /// Gemma 4, Qwen4).
     #[arg(long)]
     pub kvz: bool,
     /// KV cache length of Llama-like and Qwen4 models (fast engine; default 4096).
@@ -82,6 +103,10 @@ pub enum Runner {
         last: Option<Tensor>,
     },
     Mock(Box<MockModel>),
+    #[cfg(feature = "vulkan")]
+    Vk(Box<VkModel>),
+    #[cfg(feature = "vulkan")]
+    VkQ4(Box<VkQ4>),
 }
 
 pub enum CandleModel {
@@ -103,8 +128,14 @@ pub struct Loaded {
 
 /// Load the model described by `a`, printing what went where.
 pub fn load(a: &EngineArgs) -> Result<Loaded> {
+    let backend = a.backend.unwrap_or(if cfg!(feature = "cuda") { Backend::Cuda } else { Backend::Vulkan });
     #[cfg(not(feature = "cuda"))]
-    anyhow::ensure!(a.engine != Engine::Fast, "this build has no CUDA (built without the `cuda` feature): only --engine mock or candle on --cpu");
+    anyhow::ensure!(
+        a.engine != Engine::Fast || backend == Backend::Vulkan,
+        "this build has no CUDA (built without the `cuda` feature): --backend vulkan, or --engine mock / candle on --cpu"
+    );
+    #[cfg(not(feature = "vulkan"))]
+    anyhow::ensure!(a.engine != Engine::Fast || backend == Backend::Cuda, "this build has no Vulkan engine (built without the `vulkan` feature)");
     let arch = Arch::from_dir(&a.model)?;
     let tok = Tokenizer::from_file(a.model.join("tokenizer.json")).map_err(anyhow::Error::msg)?;
     let weights = if a.engine == Engine::Mock {
@@ -121,6 +152,53 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         Arch::Qwen4(_) => "qwen4_moe".to_string(),
     };
     let runner = match a.engine {
+        #[cfg(feature = "vulkan")]
+        Engine::Fast if backend == Backend::Vulkan && matches!(arch, Arch::Qwen4(_)) => {
+            let Arch::Qwen4(cfg) = &arch else { unreachable!() };
+            let m = VkQ4::new(
+                cfg,
+                a.hz,
+                a.kvz,
+                a.kv_host,
+                a.expert_cache,
+                a.ctx.unwrap_or(4096),
+                a.device,
+                loader::load_raw(&weights, prefix)?,
+                a.expert_vram.map(|m| m << 20),
+                a.reserve << 20,
+            )?;
+            let (d, h) = m.mem_bytes();
+            let (nops, nsteps) = m.graph_info();
+            let mib = |b: usize| b as f64 / (1 << 20) as f64;
+            println!(
+                "vulkan qwen4: {}, {:.0} MiB device + {:.0} MiB host-visible memory; experts {:.0} MiB device{} + {:.0} MiB host; {nops} ops ({nsteps} dispatches per token), context {}{}{}",
+                m.device_name(),
+                mib(d),
+                mib(h),
+                mib(m.experts_dev),
+                if a.expert_cache { " (cache)" } else { "" },
+                mib(m.experts_host),
+                m.context(),
+                if a.kv_host { ", KV cache in host memory" } else { "" },
+                if a.kvz { ", KVZ" } else { "" }
+            );
+            Runner::VkQ4(Box::new(m))
+        }
+        #[cfg(feature = "vulkan")]
+        Engine::Fast if backend == Backend::Vulkan => {
+            let m = VkModel::new(&arch, a.hz, a.kvz, a.ctx, a.device, &loader::load_raw(&weights, prefix)?)?;
+            let (nops, nsteps) = m.graph_info();
+            println!(
+                "vulkan: {}, GEMV weights {:.1} MiB{}, {nops} ops ({nsteps} dispatches per token), context {}, KV cache {:.1} MiB{}",
+                m.device_name(),
+                m.weight_bytes() as f64 / (1 << 20) as f64,
+                if a.hz { " (Huffman)" } else { "" },
+                m.context(),
+                m.kv_bytes() as f64 / (1 << 20) as f64,
+                if a.kvz { " (KVZ)" } else { "" }
+            );
+            Runner::Vk(Box::new(m))
+        }
         #[cfg(feature = "cuda")]
         Engine::Fast if matches!(arch, Arch::Qwen4(_)) => {
             let Arch::Qwen4(cfg) = &arch else { unreachable!() };
@@ -212,6 +290,10 @@ impl Runner {
                 m.reset();
                 Ok(())
             }
+            #[cfg(feature = "vulkan")]
+            Runner::Vk(m) => m.reset(),
+            #[cfg(feature = "vulkan")]
+            Runner::VkQ4(m) => m.reset(),
         }
     }
 
@@ -223,6 +305,10 @@ impl Runner {
             #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.feed(ids),
             Runner::Mock(m) => m.feed(ids),
+            #[cfg(feature = "vulkan")]
+            Runner::Vk(m) => m.feed(ids),
+            #[cfg(feature = "vulkan")]
+            Runner::VkQ4(m) => m.feed(ids),
             Runner::Candle { model, dev, last } => {
                 let x = Tensor::new(ids, dev)?.unsqueeze(0)?;
                 let l = match model {
@@ -251,6 +337,10 @@ impl Runner {
             Runner::Fast(m) => m.step(None),
             #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.step(None),
+            #[cfg(feature = "vulkan")]
+            Runner::Vk(m) => m.step(),
+            #[cfg(feature = "vulkan")]
+            Runner::VkQ4(m) => m.step(),
             _ => self.feed(&[prev]),
         }
     }
@@ -263,6 +353,10 @@ impl Runner {
             Runner::Q4(m) => m.logits(),
             Runner::Candle { last, .. } => Ok(last.as_ref().context("no step yet")?.flatten_all()?.to_vec1::<f32>()?),
             Runner::Mock(m) => Ok(m.logits()),
+            #[cfg(feature = "vulkan")]
+            Runner::Vk(m) => m.logits(),
+            #[cfg(feature = "vulkan")]
+            Runner::VkQ4(m) => m.logits(),
         }
     }
 
@@ -274,6 +368,8 @@ impl Runner {
             Runner::Q4(m) => m.synchronize(),
             Runner::Candle { dev, .. } => Ok(dev.synchronize()?),
             Runner::Mock(_) => Ok(()),
+            #[cfg(feature = "vulkan")]
+            Runner::Vk(_) | Runner::VkQ4(_) => Ok(()),
         }
     }
 
@@ -281,6 +377,10 @@ impl Runner {
     pub fn can_snapshot(&self) -> bool {
         #[cfg(feature = "cuda")]
         if let Runner::Fast(m) = self {
+            return m.can_snapshot();
+        }
+        #[cfg(feature = "vulkan")]
+        if let Runner::Vk(m) = self {
             return m.can_snapshot();
         }
         matches!(self, Runner::Mock(_))
@@ -292,6 +392,10 @@ impl Runner {
         if let Runner::Fast(m) = self {
             return m.can_rewind();
         }
+        #[cfg(feature = "vulkan")]
+        if let Runner::Vk(m) = self {
+            return m.can_rewind();
+        }
         matches!(self, Runner::Mock(_))
     }
 
@@ -300,6 +404,8 @@ impl Runner {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.rewind(p),
             Runner::Mock(m) => m.rewind(p),
+            #[cfg(feature = "vulkan")]
+            Runner::Vk(m) => m.rewind(p),
             _ => anyhow::bail!("rewind not supported"),
         }
     }
@@ -309,6 +415,8 @@ impl Runner {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.save(),
             Runner::Mock(m) => Ok(Snapshot::of_tokens(m.tokens().to_vec())),
+            #[cfg(feature = "vulkan")]
+            Runner::Vk(m) => m.save(),
             _ => anyhow::bail!("snapshots not supported"),
         }
     }
@@ -318,6 +426,8 @@ impl Runner {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.restore(s),
             Runner::Mock(m) => m.restore(s.tokens()),
+            #[cfg(feature = "vulkan")]
+            Runner::Vk(m) => m.restore(s),
             _ => anyhow::bail!("snapshots not supported"),
         }
     }
@@ -331,6 +441,10 @@ impl Runner {
             Runner::Q4(m) => m.context(),
             Runner::Candle { .. } => usize::MAX,
             Runner::Mock(m) => m.context(),
+            #[cfg(feature = "vulkan")]
+            Runner::Vk(m) => m.context(),
+            #[cfg(feature = "vulkan")]
+            Runner::VkQ4(m) => m.context(),
         }
     }
 }
@@ -414,6 +528,8 @@ mod tests {
             model: model.to_path_buf(),
             weights: Vec::new(),
             engine,
+            backend: None,
+            device: None,
             no_mega: false,
             hz: false,
             kvz: false,
@@ -448,7 +564,8 @@ mod tests {
     #[test]
     fn fast_engine_needs_cuda() {
         let d = model_dir("qwen3", None);
-        let e = load(&args(d.path(), Engine::Fast)).err().unwrap();
+        let a = EngineArgs { backend: Some(Backend::Cuda), ..args(d.path(), Engine::Fast) };
+        let e = load(&a).err().unwrap();
         assert!(format!("{e:#}").contains("no CUDA"), "{e:#}");
     }
 

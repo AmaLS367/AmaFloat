@@ -114,43 +114,7 @@ fn main() -> Result<()> {
     }
 
     if a.profile {
-        let Runner::Fast(m) = &mut r else { anyhow::bail!("--profile needs --engine fast") };
-        if m.mega_info().is_some() {
-            // Average over 64 steps after 4 warm-up steps.
-            let (mut rows, mut total) = (Vec::new(), 0.0);
-            for i in 0..68 {
-                let (r, t) = m.profile_mega(next)?;
-                if i < 4 {
-                    continue;
-                }
-                if rows.is_empty() {
-                    rows = r.iter().map(|x| (x.0, x.1, 0.0)).collect();
-                }
-                for x in &r {
-                    rows.iter_mut().find(|y| y.0 == x.0).unwrap().2 += x.2 / 64.0;
-                }
-                total += t / 64.0;
-            }
-            rows.sort_by(|a: &(&str, usize, f64), b| b.2.total_cmp(&a.2));
-            println!("\n{:<16} {:>5} {:>9} {:>7}", "op (megakernel)", "calls", "ms", "share");
-            for (name, calls, ms) in rows {
-                println!("{name:<16} {calls:>5} {ms:>9.3} {:>6.1}%", ms / total * 100.0);
-            }
-            println!("{:<16} {:>5} {total:>9.3}", "total", "");
-            return Ok(());
-        }
-        let mut res = None;
-        for _ in 0..5 {
-            res = Some(m.profile_step(next)?); // later runs are warm
-        }
-        let (rows, total) = res.unwrap();
-        println!("\n{:<16} {:>5} {:>9} {:>7} {:>10}", "kernel", "calls", "ms", "share", "GB/s");
-        for (name, calls, ms, bytes) in rows {
-            let bw = if bytes > 0 { format!("{:.1}", bytes as f64 / ms / 1e6) } else { "-".into() };
-            println!("{name:<16} {calls:>5} {ms:>9.3} {:>6.1}% {bw:>10}", ms / total * 100.0);
-        }
-        println!("{:<16} {:>5} {total:>9.3}", "total", "");
-        return Ok(());
+        return profile(&mut r, next);
     }
 
     let mut out = vec![next];
@@ -167,12 +131,36 @@ fn main() -> Result<()> {
     println!("prefill: {} tokens in {:.3}s ({:.1} tok/s)", ids.len(), prefill_s, ids.len() as f64 / prefill_s);
     println!("decode : {n_dec} tokens in {decode_s:.3}s ({:.2} tok/s, {:.3} ms/token)", n_dec as f64 / decode_s, decode_s * 1e3 / n_dec.max(1) as f64);
     println!("VRAM   : {}", vram_mib());
-    if let Runner::Fast(m) = &r
+    stats(&r)?;
+    Ok(())
+}
+
+#[cfg(not(feature = "cuda"))]
+fn stats(r: &Runner) -> Result<()> {
+    #[cfg(feature = "vulkan")]
+    if let Runner::Vk(m) = r
+        && let Some(b) = m.device_usage()
+    {
+        println!("Vulkan : {:.0} MiB device-local memory in use ({})", b as f64 / (1 << 20) as f64, m.device_name());
+    }
+    let _ = r;
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn stats(r: &Runner) -> Result<()> {
+    #[cfg(feature = "vulkan")]
+    if let Runner::Vk(m) = r
+        && let Some(b) = m.device_usage()
+    {
+        println!("Vulkan : {:.0} MiB device-local memory in use ({})", b as f64 / (1 << 20) as f64, m.device_name());
+    }
+    if let Runner::Fast(m) = r
         && let Some(b) = m.kvz_overflow_bytes()?
     {
         println!("KVZ    : {:.2} MiB of raw rows in the overflow pool", b as f64 / (1 << 20) as f64);
     }
-    if let Runner::Q4(m) = &r {
+    if let Runner::Q4(m) = r {
         if let Some((hit, all, swaps)) = m.expert_stats() {
             println!("experts: {:.1} % of {all} selections from VRAM, {swaps} copied into the cache", 100.0 * hit as f64 / all.max(1) as f64);
         }
@@ -180,6 +168,52 @@ fn main() -> Result<()> {
             println!("profile {l:16} {ms:8.3} ms/token");
         }
     }
+    Ok(())
+}
+
+#[cfg(not(feature = "cuda"))]
+fn profile(_r: &mut Runner, _next: u32) -> Result<()> {
+    anyhow::bail!("--profile needs the CUDA fast engine")
+}
+
+#[cfg(feature = "cuda")]
+fn profile(r: &mut Runner, next: u32) -> Result<()> {
+    let Runner::Fast(m) = r else { anyhow::bail!("--profile needs --engine fast") };
+    if m.mega_info().is_some() {
+        // Average over 64 steps after 4 warm-up steps.
+        let (mut rows, mut total) = (Vec::new(), 0.0);
+        for i in 0..68 {
+            let (r, t) = m.profile_mega(next)?;
+            if i < 4 {
+                continue;
+            }
+            if rows.is_empty() {
+                rows = r.iter().map(|x| (x.0, x.1, 0.0)).collect();
+            }
+            for x in &r {
+                rows.iter_mut().find(|y| y.0 == x.0).unwrap().2 += x.2 / 64.0;
+            }
+            total += t / 64.0;
+        }
+        rows.sort_by(|a: &(&str, usize, f64), b| b.2.total_cmp(&a.2));
+        println!("\n{:<16} {:>5} {:>9} {:>7}", "op (megakernel)", "calls", "ms", "share");
+        for (name, calls, ms) in rows {
+            println!("{name:<16} {calls:>5} {ms:>9.3} {:>6.1}%", ms / total * 100.0);
+        }
+        println!("{:<16} {:>5} {total:>9.3}", "total", "");
+        return Ok(());
+    }
+    let mut res = None;
+    for _ in 0..5 {
+        res = Some(m.profile_step(next)?); // later runs are warm
+    }
+    let (rows, total) = res.unwrap();
+    println!("\n{:<16} {:>5} {:>9} {:>7} {:>10}", "kernel", "calls", "ms", "share", "GB/s");
+    for (name, calls, ms, bytes) in rows {
+        let bw = if bytes > 0 { format!("{:.1}", bytes as f64 / ms / 1e6) } else { "-".into() };
+        println!("{name:<16} {calls:>5} {ms:>9.3} {:>6.1}% {bw:>10}", ms / total * 100.0);
+    }
+    println!("{:<16} {:>5} {total:>9.3}", "total", "");
     Ok(())
 }
 

@@ -82,17 +82,29 @@ fn check_device(v: &Vulkan) {
 
 #[test]
 fn kernels_bit_exact_on_every_device() {
-    let Ok(devs) = amafloat_gpu::vulkan::devices() else {
-        eprintln!("no Vulkan loader: skipped");
-        return;
+    let require = std::env::var("AMAF_REQUIRE_VULKAN").is_ok_and(|v| v != "0");
+    let devs = match amafloat_gpu::vulkan::devices() {
+        Ok(d) => d,
+        Err(e) => {
+            if require {
+                panic!("AMAF_REQUIRE_VULKAN is set, but loading Vulkan failed: {e:#}");
+            }
+            eprintln!("no Vulkan loader: skipped");
+            return;
+        }
     };
+    let mut ran = 0usize;
     for (i, name) in devs.iter().enumerate() {
         match Vulkan::new(Some(i)) {
             Ok(v) => {
                 check_device(&v);
                 eprintln!("{name}: ok");
+                ran += 1;
             }
             Err(e) => eprintln!("{name}: skipped ({e:#})"),
         }
+    }
+    if require && ran == 0 {
+        panic!("AMAF_REQUIRE_VULKAN is set, but no usable Vulkan device ran (devices: {devs:?})");
     }
 }

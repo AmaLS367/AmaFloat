@@ -43,10 +43,12 @@ jobs:
         run: |
           cargo clippy -p amafloat-core -p amafloat-cli -p amafloat-gpu --all-targets -- -D warnings
           cargo clippy -p amafloat-engine --no-default-features --all-targets -- -D warnings
-      - name: tests (codec, container, CPU decoder, kernels' CPU replica, engine without CUDA)
+          cargo clippy -p amafloat-engine --no-default-features --features vulkan --all-targets -- -D warnings
+      - name: tests (codec, container, CPU decoder, kernels' CPU replica, engine without CUDA; GPU tests skip without Vulkan HW — see vulkan-hw.yml)
         run: |
           cargo test -p amafloat-core -p amafloat-cli -p amafloat-gpu --release
           cargo test -p amafloat-engine --no-default-features
+          cargo test -p amafloat-engine --no-default-features --features vulkan --release
       - name: build amafloat-serve without CUDA
         run: cargo build -p amafloat-engine --no-default-features --bin amafloat-serve
       - name: tokenizer and config of Qwen3-0.6B (no weights)
