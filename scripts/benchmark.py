@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """AmaFloat community benchmark: one command, one JSON file, one issue to paste it into.
 
-    python3 scripts/benchmark.py                      # default model, every suite this machine can run
-    python3 scripts/benchmark.py --model models/qwen3-0.6b
-    python3 scripts/benchmark.py --hf Qwen/Qwen2.5-0.5B --suite codec,cpu
+    python3 scripts/benchmark.py                      # default model (Qwen3.5-0.8B), every suite this machine can run
+    python3 scripts/benchmark.py --group auto         # auto-pick a model group sized for this GPU's VRAM & RAM
+    python3 scripts/benchmark.py --list-groups        # show detected hardware, auto-picked group & parameters
+    python3 scripts/benchmark.py --model models/qwen3.5-0.8B
+    python3 scripts/benchmark.py --hf Qwen/Qwen3.5-4B --suite vulkan,codec
 
 Suites (default: codec + cpu everywhere, + gpu when an NVIDIA GPU is visible, else + vulkan
 when a Vulkan driver is installed):
@@ -37,11 +39,90 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 REPO_URL = "https://github.com/AmaLS367/AmaFloat"
-DEFAULT_HF = "Qwen/Qwen3-0.6B"
+DEFAULT_HF = "Qwen/Qwen3.5-0.8B"
 SCHEMA = 1
+SCHEMA_GROUP = 2
 EXE = ".exe" if os.name == "nt" else ""
 MODEL_FILES = re.compile(r"^(config\.json|generation_config\.json|tokenizer\.json|tokenizer_config\.json|"
                          r"chat_template\.jinja|special_tokens_map\.json|[^/]*\.safetensors(\.index\.json)?)$")
+
+# Verified non-gated BF16 checkpoints compatible with AmaFloat (hidden_size <= 4096, K % 256 == 0).
+CATALOG: dict[str, dict] = {
+    "qwen3.5-0.8b": {
+        "hf": "Qwen/Qwen3.5-0.8B",
+        "bf16_vram_mib": 1700,
+        "hz_vram_mib": 1300,
+        "host_ram_gib": 4,
+        "disk_gb": 1.7,
+        "note": "default baseline (DeltaNet + Gated Attn)",
+    },
+    "lfm3-1.7b": {
+        "hf": "LiquidAI/LFM3-1.7B",
+        "bf16_vram_mib": 3500,
+        "hz_vram_mib": 2500,
+        "host_ram_gib": 6,
+        "disk_gb": 3.5,
+        "note": "4 GB BF16 vs --hz speedup",
+    },
+    "gemma-4-e2b": {
+        "hf": "google/gemma-4-E2B-it",
+        "bf16_vram_mib": 4700,
+        "hz_vram_mib": 3300,
+        "host_ram_gib": 12,
+        "disk_gb": 10.2,
+        "note": "4 GB --hz-only fit showcase",
+    },
+    "qwen3.5-4b": {
+        "hf": "Qwen/Qwen3.5-4B",
+        "bf16_vram_mib": 8800,
+        "hz_vram_mib": 6200,
+        "host_ram_gib": 12,
+        "disk_gb": 8.5,
+        "note": "8 GB --hz fit showcase",
+    },
+    "nanbeige4.3-3b": {
+        "hf": "Nanbeige/Nanbeige4.3-3B",
+        "bf16_vram_mib": 9000,
+        "hz_vram_mib": 6800,
+        "host_ram_gib": 12,
+        "disk_gb": 8.3,
+        "note": "looped layers (2x passes per token)",
+    },
+    "gemma-4-e4b": {
+        "hf": "google/gemma-4-E4B-it",
+        "bf16_vram_mib": 12500,
+        "hz_vram_mib": 9800,
+        "host_ram_gib": 16,
+        "disk_gb": 15.0,
+        "note": "12-16 GB BF16 vs --hz",
+    },
+    "qwen3-8b": {
+        "hf": "Qwen/Qwen3-8B",
+        "bf16_vram_mib": 16600,
+        "hz_vram_mib": 11800,
+        "host_ram_gib": 16,
+        "disk_gb": 16.4,
+        "note": "16 GB --hz-only fit showcase",
+    },
+    "qwen3.5-9b": {
+        "hf": "Qwen/Qwen3.5-9B",
+        "bf16_vram_mib": 19000,
+        "hz_vram_mib": 12500,
+        "host_ram_gib": 16,
+        "disk_gb": 19.3,
+        "note": "16 GB --hz-only showcase",
+    },
+}
+
+GROUPS: dict[str, list[str]] = {
+    "quick": ["qwen3.5-0.8b"],
+    "4gb": ["qwen3.5-0.8b", "lfm3-1.7b", "gemma-4-e2b"],
+    "8gb": ["qwen3.5-0.8b", "lfm3-1.7b", "qwen3.5-4b"],
+    "12gb": ["qwen3.5-0.8b", "qwen3.5-4b", "gemma-4-e4b"],
+    "16gb": ["qwen3.5-0.8b", "gemma-4-e4b", "qwen3.5-9b"],
+}
+
+OOM_RE = re.compile(r"out of memory|OUT_OF_(?:DEVICE_|HOST_)?MEMORY|CUDA_ERROR_OUT_OF_MEMORY", re.I)
 
 
 # ---------------------------------------------------------------- helpers
@@ -165,6 +246,84 @@ def vulkan_driver() -> bool:
     return any(Path(d).is_dir() and any(Path(d).glob("*.json")) for d in dirs)
 
 
+def parse_vulkaninfo(text: str) -> list[dict]:
+    """Parse `vulkaninfo` device blocks into [{index, name, type, vram_mib, budget_mib}]."""
+    if not text:
+        return []
+    gpus: list[dict] = []
+    cur: dict | None = None
+    in_heaps = False
+    heap_size: int | None = None
+    heap_budget: int | None = None
+    heap_dl = False
+
+    def flush_heap() -> None:
+        nonlocal heap_size, heap_budget, heap_dl
+        if cur is not None and heap_dl and heap_size:
+            mib = heap_size // (1 << 20)
+            if mib > (cur["vram_mib"] or 0):
+                cur["vram_mib"] = mib
+                cur["budget_mib"] = (heap_budget // (1 << 20)) if heap_budget else None
+        heap_size = None
+        heap_budget = None
+        heap_dl = False
+
+    for raw in text.splitlines():
+        line = raw.strip()
+        if m := re.match(r"^GPU(\d+):$", line):
+            flush_heap()
+            in_heaps = False
+            cur = {"index": int(m.group(1)), "name": None, "type": "other", "vram_mib": None, "budget_mib": None}
+            gpus.append(cur)
+            continue
+        if cur is None:
+            continue
+        if m := re.match(r"^deviceName\s*=\s*(.+)$", line):
+            cur["name"] = m.group(1).strip()
+        elif m := re.match(r"^deviceType\s*=\s*(.+)$", line):
+            dt_raw = m.group(1).strip()
+            if "DISCRETE_GPU" in dt_raw:
+                cur["type"] = "discrete"
+            elif "INTEGRATED_GPU" in dt_raw:
+                cur["type"] = "integrated"
+            elif "CPU" in dt_raw:
+                cur["type"] = "cpu"
+        elif line.startswith("memoryHeaps:"):
+            flush_heap()
+            in_heaps = True
+        elif in_heaps:
+            if line.startswith("memoryTypes:") or line.startswith("VkPhysicalDevice"):
+                flush_heap()
+                in_heaps = False
+            elif re.match(r"^memoryHeaps\[\d+\]:$", line):
+                flush_heap()
+            elif m := re.match(r"^size\s*=\s*(\d+)", line):
+                heap_size = int(m.group(1))
+            elif m := re.match(r"^budget\s*=\s*(\d+)", line):
+                heap_budget = int(m.group(1))
+            elif "MEMORY_HEAP_DEVICE_LOCAL_BIT" in line:
+                heap_dl = True
+    flush_heap()
+    return [g for g in gpus if g["name"]]
+
+
+def vulkan_gpus() -> list[dict]:
+    return parse_vulkaninfo(out_of(["vulkaninfo"]))
+
+
+def pick_vulkan_gpu(gpus: list[dict], index: int | None) -> dict | None:
+    """Match Vulkan::new() device selection: explicit index, else first discrete, else non-CPU, else 0."""
+    if not gpus:
+        return None
+    if index is not None:
+        return next((g for g in gpus if g["index"] == index), None)
+    return (
+        next((g for g in gpus if g["type"] == "discrete"), None)
+        or next((g for g in gpus if g["type"] != "cpu"), None)
+        or gpus[0]
+    )
+
+
 def gpu_temp() -> float | None:
     t = out_of(["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"])
     try:
@@ -176,6 +335,7 @@ def gpu_temp() -> float | None:
 def system_info() -> dict:
     commit = out_of(["git", "-C", str(ROOT), "rev-parse", "--short=12", "HEAD"])
     dirty = bool(out_of(["git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=no"]))
+    vkgpus = vulkan_gpus()
     return {
         "os": platform.platform(terse=True),
         "arch": platform.machine(),
@@ -184,11 +344,83 @@ def system_info() -> dict:
         "ram_gib": ram_gib(),
         "gpu": gpu_info(),
         "other_gpus": other_gpus(),
-        "vulkan_driver": vulkan_driver(),
+        "vulkan_driver": vulkan_driver() or bool(vkgpus),
+        "vulkan_gpus": vkgpus,
         "rustc": out_of(["rustc", "--version"]),
         "python": platform.python_version(),
         "amafloat_commit": (commit + ("-dirty" if dirty else "")) or None,
     }
+
+
+def effective_gpu(sysi: dict, suites: set[str], vk_device: int | None) -> dict | None:
+    """Active GPU descriptor for auto-tuning & group selection."""
+    if "gpu" in suites and sysi.get("gpu"):
+        g = sysi["gpu"]
+        vram = g["vram_mib"] if isinstance(g.get("vram_mib"), int) else None
+        try:
+            plim = float(g["power_limit_w"]) if g.get("power_limit_w") else None
+        except (ValueError, TypeError):
+            plim = None
+        laptop = "laptop" in g["name"].lower() or (plim is not None and plim <= 65.0)
+        return {"backend": "cuda", "name": g["name"], "vram_mib": vram, "integrated": False, "laptop": laptop}
+    if "vulkan" in suites:
+        vg = pick_vulkan_gpu(sysi.get("vulkan_gpus") or [], vk_device)
+        if vg:
+            vram = vg["vram_mib"]
+            integrated = vg["type"] == "integrated"
+            ram = sysi.get("ram_gib")
+            if integrated and vram and ram:
+                vram = min(vram, int(ram * 1024 * 0.70))
+            return {
+                "backend": "vulkan",
+                "name": vg["name"],
+                "vram_mib": vram,
+                "integrated": integrated,
+                "laptop": integrated or "laptop" in vg["name"].lower(),
+            }
+    return None
+
+
+def select_auto_group(vram_mib: int | None, ram_gib_val: float | None) -> tuple[str, list[str]]:
+    """Select an appropriate model tier based on GPU VRAM and host RAM."""
+    if vram_mib is None or vram_mib < 3500:
+        tier, keys = "quick", list(GROUPS["quick"])
+    elif vram_mib < 7500:
+        tier, keys = "4gb", list(GROUPS["4gb"])
+    elif vram_mib < 11500:
+        tier, keys = "8gb", list(GROUPS["8gb"])
+    elif vram_mib < 15000:
+        tier, keys = "12gb", list(GROUPS["12gb"])
+    else:
+        tier, keys = "16gb", list(GROUPS["16gb"])
+
+    if ram_gib_val is not None:
+        keys = [k for k in keys if CATALOG[k]["host_ram_gib"] <= ram_gib_val]
+    if not keys:
+        keys = ["qwen3.5-0.8b"]
+    return tier, keys
+
+
+def select_all_fit(vram_mib: int | None, ram_gib_val: float | None) -> list[str]:
+    """Select every catalog model whose `--hz` footprint fits in VRAM and host RAM."""
+    keys = [
+        k for k, m in CATALOG.items()
+        if (vram_mib is None or m["hz_vram_mib"] <= int(vram_mib * 0.92))
+        and (ram_gib_val is None or m["host_ram_gib"] <= ram_gib_val)
+    ]
+    return keys or ["qwen3.5-0.8b"]
+
+
+def auto_params(egpu: dict | None, ram_gib_val: float | None, spec: dict | None, a) -> dict:
+    """Compute per-model tokens, rounds, and ctx while respecting explicit CLI flags."""
+    slow_igpu = bool(egpu and egpu.get("integrated") and (ram_gib_val is None or ram_gib_val <= 16.0))
+    tokens = a.tokens if a.tokens is not None else (128 if slow_igpu else 400)
+    rounds = a.rounds if a.rounds is not None else (2 if slow_igpu else 3)
+    ctx = a.ctx
+    if ctx is None and egpu and egpu.get("vram_mib") and spec and spec.get("hz_vram_mib"):
+        if egpu["vram_mib"] - spec["hz_vram_mib"] < 600:
+            ctx = 2048
+    return {"tokens": tokens, "rounds": rounds, "ctx": ctx}
 
 
 # ---------------------------------------------------------------- model
@@ -226,15 +458,72 @@ def download(repo: str, dest: Path, revision: str = "main") -> None:
         tmp.replace(p)
 
 
-def resolve_model(a) -> tuple[Path, str]:
+def find_existing_model_dir(hf_repo: str) -> Path | None:
+    """Reuse an existing case-insensitive directory match under `models/` if present."""
+    models_root = ROOT / "models"
+    if not models_root.is_dir():
+        return None
+    target = hf_repo.split("/")[-1].lower()
+    for d in models_root.iterdir():
+        if d.is_dir() and d.name.lower() == target and any(d.glob("*.safetensors")):
+            return d
+    return None
+
+
+def resolve_hf_model(repo: str, revision: str = "main") -> tuple[Path, str]:
+    if existing := find_existing_model_dir(repo):
+        return existing, repo
+    dest = ROOT / "models" / repo.split("/")[-1].lower()
+    download(repo, dest, revision)
+    return dest, repo
+
+
+def resolve_targets(a, egpu: dict | None, ram_gib_val: float | None) -> tuple[str | None, list[dict]]:
+    """Return `(group_name, [{"kind": "local"|"hf", "path"|"repo": ..., "spec": ...}])`."""
     if a.model:
-        p = Path(a.model).expanduser().resolve()
-        if not p.is_dir():
-            sys.exit(f"--model {p}: not a directory")
-        return p, a.hf or p.name
-    dest = ROOT / "models" / a.hf.split("/")[-1].lower()
-    download(a.hf, dest, a.revision)
-    return dest, a.hf
+        targets = []
+        for raw in a.model.split(","):
+            p = Path(raw.strip()).expanduser().resolve()
+            if not p.is_dir():
+                sys.exit(f"--model {p}: not a directory")
+            spec = CATALOG.get(p.name.lower())
+            targets.append({"kind": "local", "path": p, "name": a.hf or p.name, "spec": spec})
+        return (None if len(targets) == 1 else "custom"), targets
+
+    if a.group:
+        g = a.group.strip()
+        vram = egpu["vram_mib"] if egpu else None
+        if g == "auto":
+            tier, keys = select_auto_group(vram, ram_gib_val)
+            gname = f"auto:{tier}"
+        elif g == "all-fit":
+            keys = select_all_fit(vram, ram_gib_val)
+            gname = "all-fit"
+        elif g in GROUPS:
+            keys = list(GROUPS[g])
+            gname = g
+        else:
+            keys = [x.strip() for x in g.split(",") if x.strip()]
+            gname = g if len(keys) > 1 else None
+        targets = []
+        for k in keys:
+            kl = k.lower()
+            if kl in CATALOG:
+                spec = CATALOG[kl]
+                targets.append({"kind": "hf", "repo": spec["hf"], "name": spec["hf"], "spec": spec})
+            elif "/" in k:
+                spec = next((m for m in CATALOG.values() if m["hf"].lower() == kl), None)
+                targets.append({"kind": "hf", "repo": k, "name": k, "spec": spec})
+            else:
+                sys.exit(f"unknown model or group '{k}'. Run --list-groups to see valid names.")
+        return gname, targets
+
+    repos = [x.strip() for x in (a.hf or DEFAULT_HF).split(",") if x.strip()]
+    targets = []
+    for repo in repos:
+        spec = next((m for m in CATALOG.values() if m["hf"].lower() == repo.lower()), None)
+        targets.append({"kind": "hf", "repo": repo, "name": repo, "spec": spec})
+    return (None if len(targets) == 1 else "custom"), targets
 
 
 # ---------------------------------------------------------------- build
@@ -339,8 +628,8 @@ def run_engine(model: Path, variant: dict, tokens: int, extra: list[str], exe: P
     cmd = [str(exe or binary("amafloat-run")), "--model", str(model), *variant["args"], *extra]
     code, out = sh(cmd + ["--max-tokens", str(tokens), "--ignore-eos"], timeout=1800)
     if code:
-        oom = re.search(r"out of memory|OUT_OF_MEMORY|CUDA_ERROR_OUT_OF_MEMORY", out, re.I)
-        return {"error": "out of memory (does not fit)" if oom else tail(out, 8)}
+        oom = OOM_RE.search(out)
+        return {"error": "out of memory (does not fit)" if oom else tail(out, 8), "oom": bool(oom)}
     r = {}
     if m := re.search(r"^vulkan: (.+?), GEMV weights", out, re.M):
         r["device"] = m.group(1)
@@ -369,33 +658,43 @@ def run_engine(model: Path, variant: dict, tokens: int, extra: list[str], exe: P
     return r
 
 
-def suite_gpu(model: Path, amaf_dir: Path | None, a, work: Path, vulkan: bool = False) -> dict:
+def suite_gpu(model: Path, amaf_dir: Path | None, a, work: Path, vulkan: bool = False, params: dict | None = None) -> dict:
     """BF16 vs --hz decode: the CUDA megakernel, or (vulkan) the Vulkan backend."""
     name = "vulkan" if vulkan else "gpu"
     exe = binary("amafloat-run", VK_TARGET) if vulkan else None
+    tokens = (params or {}).get("tokens") or a.tokens or 400
+    rounds = (params or {}).get("rounds") or a.rounds or 3
+    ctx_val = (params or {}).get("ctx") if params is not None else a.ctx
     base = (["--backend", "vulkan"] + (["--device", str(a.vk_device)] if a.vk_device is not None else [])) if vulkan else []
+    if a.kvz:
+        base.append("--kvz")
     hz_args = base + ["--hz"] + (["--weights", str(amaf_dir)] if amaf_dir else [])
     variants = [
         {"key": "bf16", "label": "safetensors -> BF16", "args": base},
         {"key": "hz", "label": ".amaf -> --hz" if amaf_dir else "safetensors -> --hz", "args": hz_args},
     ]
-    ctx = ["--ctx", str(a.ctx)] if a.ctx else []
+    ctx = ["--ctx", str(ctx_val)] if ctx_val else []
     ref = work / f"logits_bf16_{name}.bin"
     ref.unlink(missing_ok=True)
     runs: dict[str, list[dict]] = {v["key"]: [] for v in variants}
-    for rnd in range(a.rounds):
+    oom_skip: set[str] = set()
+    for rnd in range(rounds):
         for v in variants:
+            if v["key"] in oom_skip:
+                continue
             cool_down(a.cool_to)
             if v["key"] == "bf16":
                 extra = ctx + (["--dump-logits", str(ref)] if rnd == 0 else [])
             else:
                 extra = ctx + (["--ref-logits", str(ref)] if rnd == 0 and ref.exists() else [])
-            log(f"{name}: round {rnd + 1}/{a.rounds}, {v['label']} ...")
-            r = run_engine(model, v, a.tokens, extra, exe)
+            log(f"{name}: round {rnd + 1}/{rounds}, {v['label']} ...")
+            r = run_engine(model, v, tokens, extra, exe)
             runs[v["key"]].append(r)
             if "error" in r:
                 log(f"{name}: {v['label']}: {r['error'].splitlines()[0]}")
-    res = {"tokens": a.tokens, "rounds": a.rounds, "cool_to_c": a.cool_to, "ctx": a.ctx, "variants": {}}
+                if r.get("oom") and rnd == 0:
+                    oom_skip.add(v["key"])
+    res = {"tokens": tokens, "rounds": rounds, "cool_to_c": a.cool_to, "ctx": ctx_val, "variants": {}}
     if vulkan:
         devs = vulkan_devices()
         res["devices"] = devs
@@ -508,6 +807,40 @@ def markdown(res: dict) -> str:
                 lines.append(f"\n`--hz` vs BF16: **{g['speedup_pct']:+} %** decode, "
                              + (f"**{vram}** VRAM" if vram else "VRAM not measured")
                              + f" ({g['tokens']} tokens × {g['rounds']} rounds)")
+    return "\n".join(lines)
+
+
+def markdown_group(group_res: dict) -> str:
+    sysi = group_res["system"]
+    lines = [
+        f"**Group:** `{group_res['group']}` ({len(group_res['models'])} models) · **AmaFloat:** `{sysi['amafloat_commit']}`",
+        f"**CPU:** {sysi['cpu']} ({sysi['logical_cpus']} threads, {sysi['ram_gib']} GiB) · **OS:** {sysi['os']}",
+        "",
+        "| Model | Backend | BF16, tok/s | `--hz`, tok/s | Decode Δ | VRAM BF16 → `--hz` | Codec |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for m in group_res["models"]:
+        s = m["suites"]
+        codec = f"{s['codec']['ratio_pct']} %" if "codec" in s and "ratio_pct" in s["codec"] else "—"
+        ran_gpu = False
+        for key in ("gpu", "vulkan"):
+            g = s.get(key)
+            if not g or "error" in g:
+                continue
+            ran_gpu = True
+            b, h = g["variants"].get("bf16", {}), g["variants"].get("hz", {})
+            bt = f"{b['tok_s']['mean']:.1f}" if "tok_s" in b else _first_line(b.get("error", "—"))
+            ht = f"{h['tok_s']['mean']:.1f}" if "tok_s" in h else _first_line(h.get("error", "—"))
+            delta = _pct(g["speedup_pct"]) if "speedup_pct" in g else "—"
+            bv = f"{b['vram_mib']} MiB" if "vram_mib" in b else "OOM" if "error" in b else "?"
+            hv = f"{h['vram_mib']} MiB" if "vram_mib" in h else "OOM" if "error" in h else "?"
+            lines.append(f"| `{_cell(m['model'])}` | {key} | {bt} | {ht} | {delta} | {bv} → {hv} | {codec} |")
+        if not ran_gpu:
+            c = s.get("cpu", {})
+            cpu_info = f"CPU {_pct(c['speedup_pct'])}" if "speedup_pct" in c else "—"
+            lines.append(f"| `{_cell(m['model'])}` | {cpu_info} | — | — | — | — | {codec} |")
+    for m in group_res["models"]:
+        lines += ["", "---", "", markdown(m)]
     return "\n".join(lines)
 
 
@@ -640,18 +973,29 @@ def doc_section(res: dict, number: int, issue: int | None = None, by: str | None
 
 def print_doc_section(path: str, number: int, issue: int | None, by: str | None) -> None:
     text = sys.stdin.read() if path == "-" else Path(path).read_text()
-    row, section = doc_section(json.loads(text), number, issue, by)
-    print("<!-- overview row (Part 2 · Results) -->\n" + row + "\n\n<!-- section (append under Submissions) -->\n" + section)
+    data = json.loads(text)
+    items = data["models"] if data.get("schema") == SCHEMA_GROUP and "models" in data else [data]
+    rows, sections = [], []
+    for i, item in enumerate(items):
+        row, section = doc_section(item, number + i, issue, by)
+        rows.append(row)
+        sections.append(section)
+    print("<!-- overview row (Part 2 · Results) -->\n" + "\n".join(rows) + "\n\n<!-- section (append under Submissions) -->\n" + "\n\n".join(sections))
 
 
 def issue_url(res: dict, md: str) -> str:
     sysi = res["system"]
-    vk = res["suites"].get("vulkan", {}).get("device")
+    if res.get("schema") == SCHEMA_GROUP:
+        vk = next((m["suites"].get("vulkan", {}).get("device") for m in res["models"] if m["suites"].get("vulkan", {}).get("device")), None)
+        model_label = f"group:{res['group']} ({len(res['models'])} models)"
+    else:
+        vk = res["suites"].get("vulkan", {}).get("device")
+        model_label = res["model"]
     gpu = sysi["gpu"]["name"] if sysi.get("gpu") else f"{vk} (Vulkan)" if vk else "CPU only"
     q = {
         "template": "benchmark.yml",
-        "title": f"[bench] {res['model']} on {gpu}",
-        "model": res["model"],
+        "title": f"[bench] {model_label} on {gpu}",
+        "model": model_label,
         "hardware": f"CPU: {sysi['cpu']}\nGPU: {gpu}\nOS: {sysi['os']}",
         "summary": md,
         "results": json.dumps(res, separators=(",", ":")),
@@ -670,20 +1014,49 @@ def public_args(a) -> dict:
     d = {k: v for k, v in vars(a).items() if v not in (None, False)}
     for k in ("model", "ppl", "out"):
         if k in d:
-            d[k] = Path(d[k]).name
+            d[k] = ",".join(Path(x.strip()).name for x in str(d[k]).split(",")) if k == "model" else Path(d[k]).name
     return d
+
+
+def print_groups_info(sysi: dict, egpu: dict | None, suites: set[str], a) -> None:
+    vram = egpu["vram_mib"] if egpu else None
+    tier, auto_keys = select_auto_group(vram, sysi.get("ram_gib"))
+    fit_keys = select_all_fit(vram, sysi.get("ram_gib"))
+    print(f"CPU:     {sysi['cpu']} ({sysi['logical_cpus']} threads, {sysi['ram_gib']} GiB RAM)")
+    if egpu:
+        kind = "integrated" if egpu.get("integrated") else "discrete"
+        print(f"GPU:     {egpu['name']} [{egpu['backend']}, {kind}, ~{vram or '?'} MiB usable VRAM]")
+    else:
+        print("GPU:     none (CPU/codec only)")
+    print(f"Suites:  {', '.join(sorted(suites))}")
+    print(f"Auto:    --group auto -> {tier}: {', '.join(auto_keys)}")
+    print(f"All-fit: --group all-fit -> {', '.join(fit_keys)}")
+    print("\nNamed groups:")
+    for gname, keys in GROUPS.items():
+        disk = sum(CATALOG[k]["disk_gb"] for k in keys)
+        print(f"  {gname:<7s} ({disk:4.1f} GB disk): {', '.join(keys)}")
+    print("\nCatalog models:")
+    for k, m in CATALOG.items():
+        p = auto_params(egpu, sysi.get("ram_gib"), m, a)
+        ctx_str = f"ctx={p['ctx']}" if p["ctx"] else "ctx=4096"
+        print(f"  {k:<15s} {m['hf']:<28s} BF16 ~{m['bf16_vram_mib']:5d} MiB | --hz ~{m['hz_vram_mib']:5d} MiB | "
+              f"auto({p['tokens']} tok x {p['rounds']}, {ctx_str}) | {m['note']}")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", help="local model directory (config.json, tokenizer.json, *.safetensors)")
-    ap.add_argument("--hf", default=None, help=f"Hugging Face repo to download (default {DEFAULT_HF})")
+    ap.add_argument("--model", help="local model directory (or comma-separated directories)")
+    ap.add_argument("--hf", default=None, help=f"Hugging Face repo to download (default {DEFAULT_HF}, or comma-separated)")
+    ap.add_argument("--group", help="model group: auto, quick, 4gb, 8gb, 12gb, 16gb, all-fit, or comma-separated catalog keys/repos")
+    ap.add_argument("--list-groups", action="store_true", help="show detected hardware, auto-picked group, and catalog models, then exit")
+    ap.add_argument("--dry-run", action="store_true", help="print the planned models and auto-tuned parameters without downloading/running")
     ap.add_argument("--revision", default="main")
     ap.add_argument("--suite", default="auto", help="comma list of codec,cpu,gpu,vulkan or 'auto' (default)")
     ap.add_argument("--vk-device", type=int, help="vulkan: device index (as `gpu-bench list`; default: the first discrete GPU)")
-    ap.add_argument("--tokens", type=int, default=400, help="gpu: decoded tokens per run (default 400)")
-    ap.add_argument("--rounds", type=int, default=3, help="gpu: interleaved rounds per variant (default 3)")
-    ap.add_argument("--ctx", type=int, help="gpu: KV cache length (engine default 4096)")
+    ap.add_argument("--kvz", action="store_true", help="gpu/vulkan: also pass --kvz (lossless compressed KV cache)")
+    ap.add_argument("--tokens", type=int, default=None, help="gpu: decoded tokens per run (default 400, or 128 on slow iGPUs)")
+    ap.add_argument("--rounds", type=int, default=None, help="gpu: interleaved rounds per variant (default 3, or 2 on slow iGPUs)")
+    ap.add_argument("--ctx", type=int, help="gpu: KV cache length (default 4096, auto-reduced to 2048 when VRAM is tight)")
     ap.add_argument("--cool-to", type=float, help="gpu: wait until the GPU is at most this hot (°C) before each run")
     ap.add_argument("--ppl", help="gpu: also measure perplexity on this text file (e.g. WikiText-2 test)")
     ap.add_argument("--ppl-tokens", type=int, default=1024)
@@ -700,8 +1073,6 @@ def main() -> None:
     if a.section:
         print_doc_section(a.section, a.number, a.issue, a.by)
         return
-    if not a.model and not a.hf:
-        a.hf = DEFAULT_HF
 
     sysi = system_info()
     if a.suite == "auto":
@@ -710,20 +1081,34 @@ def main() -> None:
         suites = set(a.suite.split(","))
     if bad := suites - {"codec", "cpu", "gpu", "vulkan"}:
         sys.exit(f"unknown suite(s): {', '.join(bad)}")
+
+    egpu = effective_gpu(sysi, suites, a.vk_device)
+    if a.list_groups:
+        print_groups_info(sysi, egpu, suites, a)
+        return
+
+    group_name, targets = resolve_targets(a, egpu, sysi.get("ram_gib"))
     gname = sysi["gpu"]["name"] if sysi["gpu"] else "no CUDA GPU" + (f" ({'; '.join(sysi['other_gpus'])})" if sysi["other_gpus"] else "")
     log(f"CPU {sysi['cpu']} · GPU {gname} · suites {', '.join(sorted(suites))}")
     if not sysi["gpu"] and a.suite == "auto":
         log("gpu suite skipped: needs an NVIDIA GPU sm_75+ (Turing or newer) with the NVIDIA driver"
             + ("; running the vulkan suite instead" if "vulkan" in suites else ""))
+    if egpu and egpu.get("backend") == "cuda" and egpu.get("laptop") and a.cool_to is None and (suites & {"gpu"}):
+        log("tip: laptop NVIDIA GPU detected; consider `--cool-to 55` to avoid thermal throttling across rounds")
+
+    if a.dry_run:
+        print(f"Group:   {group_name or 'single'}")
+        print(f"Suites:  {', '.join(sorted(suites))}")
+        for t in targets:
+            p = auto_params(egpu, sysi.get("ram_gib"), t["spec"], a)
+            src = str(t["path"]) if t["kind"] == "local" else t["repo"]
+            disk = f" (~{t['spec']['disk_gb']} GB)" if t["spec"] and t["kind"] == "hf" else ""
+            ctx_str = str(p["ctx"] or 4096)
+            print(f"  - {t['name']}{disk}: {src} | tokens={p['tokens']} rounds={p['rounds']} ctx={ctx_str}")
+        return
 
     if not a.no_build and not shutil.which("cargo"):
         sys.exit("cargo not found: install Rust from https://rustup.rs (then open a new shell), or pass --no-build")
-    model, model_name = resolve_model(a)
-    work = ROOT / "bench-results" / "work" / model.name
-    work.mkdir(parents=True, exist_ok=True)
-    res = {"schema": SCHEMA, "date": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-           "model": model_name, "args": public_args(a),
-           "system": sysi, "suites": {}}
 
     if not a.no_build and suites & {"codec", "cpu"}:
         if err := cargo_build(["-p", "amafloat-cli"], "amafloat"):
@@ -740,50 +1125,85 @@ def main() -> None:
                                        "amafloat-run (Vulkan)", VK_TARGET) \
                 or cargo_build(["-p", "amafloat-gpu", "--bin", "gpu-bench"], "gpu-bench (Vulkan device list)", VK_TARGET)
 
-    amaf_dir = None
-    if "codec" in suites:
-        try:
-            res["suites"]["codec"] = suite_codec(model, work / "amaf")
-            amaf_dir = work / "amaf"
-        except Exception as e:
-            res["suites"]["codec"] = {"error": str(e)}
-    if "cpu" in suites:
-        try:
-            res["suites"]["cpu"] = suite_cpu(model, a.cpu_iters, a.threads)
-        except Exception as e:
-            res["suites"]["cpu"] = {"error": str(e)}
-    if "gpu" in suites:
-        if gpu_build_err:
-            res["suites"]["gpu"] = {"error": "amafloat-run did not build (CUDA toolkit missing?):\n" + gpu_build_err}
-        elif not sysi["gpu"]:
-            res["suites"]["gpu"] = {"error": "no NVIDIA GPU visible (nvidia-smi)"}
-        else:
-            try:
-                res["suites"]["gpu"] = suite_gpu(model, amaf_dir, a, work)
-            except Exception as e:
-                res["suites"]["gpu"] = {"error": str(e)}
-
-    if "vulkan" in suites:
-        if vk_build_err:
-            res["suites"]["vulkan"] = {"error": "the Vulkan amafloat-run did not build:\n" + vk_build_err}
-        else:
-            try:
-                res["suites"]["vulkan"] = suite_gpu(model, amaf_dir, a, work, vulkan=True)
-            except Exception as e:
-                res["suites"]["vulkan"] = {"error": str(e)}
-
-    vk_dev = res["suites"].get("vulkan", {}).get("device")
-    dev = re.sub(r"[^a-z0-9]+", "-", (sysi["gpu"]["name"] if sysi["gpu"] else vk_dev or sysi["cpu"]).lower()).strip("-")
+    model_results: list[dict] = []
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    out = Path(a.out) if a.out else ROOT / "bench-results" / f"{model.name}-{dev}-{stamp}.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    for idx, t in enumerate(targets):
+        model, model_name = (t["path"], t["name"]) if t["kind"] == "local" else resolve_hf_model(t["repo"], a.revision)
+        params = auto_params(egpu, sysi.get("ram_gib"), t["spec"], a)
+        if len(targets) > 1:
+            log(f"=== [{idx + 1}/{len(targets)}] {model_name} (tokens={params['tokens']}, rounds={params['rounds']}, ctx={params['ctx'] or 4096}) ===")
+        work = ROOT / "bench-results" / "work" / model.name
+        work.mkdir(parents=True, exist_ok=True)
+        res = {"schema": SCHEMA, "date": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+               "model": model_name, "args": public_args(a),
+               "system": sysi, "suites": {}}
 
-    md = markdown(res)
+        amaf_dir = None
+        if "codec" in suites:
+            try:
+                res["suites"]["codec"] = suite_codec(model, work / "amaf")
+                amaf_dir = work / "amaf"
+            except Exception as e:
+                res["suites"]["codec"] = {"error": str(e)}
+        if "cpu" in suites:
+            try:
+                res["suites"]["cpu"] = suite_cpu(model, a.cpu_iters, a.threads)
+            except Exception as e:
+                res["suites"]["cpu"] = {"error": str(e)}
+        if "gpu" in suites:
+            if gpu_build_err:
+                res["suites"]["gpu"] = {"error": "amafloat-run did not build (CUDA toolkit missing?):\n" + gpu_build_err}
+            elif not sysi["gpu"]:
+                res["suites"]["gpu"] = {"error": "no NVIDIA GPU visible (nvidia-smi)"}
+            else:
+                try:
+                    res["suites"]["gpu"] = suite_gpu(model, amaf_dir, a, work, params=params)
+                except Exception as e:
+                    res["suites"]["gpu"] = {"error": str(e)}
+        if "vulkan" in suites:
+            if vk_build_err:
+                res["suites"]["vulkan"] = {"error": "the Vulkan amafloat-run did not build:\n" + vk_build_err}
+            else:
+                try:
+                    res["suites"]["vulkan"] = suite_gpu(model, amaf_dir, a, work, vulkan=True, params=params)
+                except Exception as e:
+                    res["suites"]["vulkan"] = {"error": str(e)}
+        model_results.append(res)
+
+    first = model_results[0]
+    vk_dev = next((m["suites"].get("vulkan", {}).get("device") for m in model_results if m["suites"].get("vulkan", {}).get("device")), None)
+    dev = re.sub(r"[^a-z0-9]+", "-", (sysi["gpu"]["name"] if sysi["gpu"] else vk_dev or sysi["cpu"]).lower()).strip("-")
+
+    if len(model_results) == 1:
+        out_data = first
+        out = Path(a.out) if a.out else ROOT / "bench-results" / f"{Path(first['model']).name.lower()}-{dev}-{stamp}.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(out_data, indent=2, ensure_ascii=False) + "\n")
+        md = markdown(out_data)
+    else:
+        for res in model_results:
+            m_slug = re.sub(r"[^a-z0-9._-]+", "-", res["model"].split("/")[-1].lower()).strip("-")
+            per_out = ROOT / "bench-results" / f"{m_slug}-{dev}-{stamp}.json"
+            per_out.parent.mkdir(parents=True, exist_ok=True)
+            per_out.write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+        g_slug = re.sub(r"[^a-z0-9._-]+", "-", (group_name or "group").lower()).strip("-")
+        out_data = {
+            "schema": SCHEMA_GROUP,
+            "date": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+            "group": group_name or "custom",
+            "args": public_args(a),
+            "system": sysi,
+            "models": model_results,
+        }
+        out = Path(a.out) if a.out else ROOT / "bench-results" / f"group-{g_slug}-{dev}-{stamp}.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(out_data, indent=2, ensure_ascii=False) + "\n")
+        md = markdown_group(out_data)
+
     print("\n" + "=" * 72 + "\n" + md + "\n" + "=" * 72)
     print(f"\nResults: {out}")
-    print(f"Share them (prefilled issue form):\n{issue_url(res, md)}\n")
-    if any("error" in v for v in res["suites"].values()):
+    print(f"Share them (prefilled issue form):\n{issue_url(out_data, md)}\n")
+    if any("error" in v for m in model_results for v in m["suites"].values()):
         sys.exit(1)
 
 

@@ -32,7 +32,7 @@ cd AmaFloat
 python3 scripts/benchmark.py
 ```
 
-That downloads [Qwen/Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B) (1.5 GB) into `models/`, builds
+That downloads [Qwen/Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B) (1.75 GB) into `models/`, builds
 the binaries, runs every suite the machine supports (5–10 min on a laptop, most of it the build) and prints:
 
 - a summary block and a link that opens the issue form already filled in;
@@ -45,13 +45,18 @@ the binaries, runs every suite the machine supports (5–10 min on a laptop, mos
 
 | Option | What it does |
 | :--- | :--- |
-| `--model DIR` | Use a local model directory (`config.json`, `tokenizer.json`, `*.safetensors`) instead of downloading. |
-| `--hf REPO` | Download another Hugging Face model (`HF_TOKEN` for gated repos, `HF_ENDPOINT` for a mirror). |
-| `--suite codec,cpu,gpu` | Run only these suites (default: `codec` + `cpu`, plus `gpu` when `nvidia-smi` sees a GPU). |
+| `--model DIR` | Use a local model directory or comma-separated directories (`config.json`, `tokenizer.json`, `*.safetensors`). |
+| `--hf REPO` | Download another Hugging Face model or comma-separated repos (`HF_TOKEN` for gated repos, `HF_ENDPOINT` for a mirror). |
+| `--group NAME` | Run a model group: `auto` (picks a tier for your GPU VRAM & RAM), `quick`, `4gb`, `8gb`, `12gb`, `16gb`, `all-fit`, or comma-separated catalog keys/repos. |
+| `--list-groups` | Print detected hardware, auto-selected group, tuned parameters, and catalog models without running. |
+| `--dry-run` | Print the planned models and parameters without downloading, building, or running. |
+| `--suite codec,cpu,gpu,vulkan` | Run only these suites (default: `codec` + `cpu`, plus `gpu` when `nvidia-smi` sees a GPU, else `vulkan` when a Vulkan driver is present). |
+| `--vk-device N` | Vulkan: device index (as `gpu-bench list`; default: first discrete GPU). |
+| `--kvz` | GPU / Vulkan: pass `--kvz` (lossless compressed KV cache). |
 | `--cool-to 55` | GPU: wait until the GPU cools to 55 °C before every run. Recommended on laptops. |
 | `--ppl FILE --ppl-tokens 1024` | GPU: also compute perplexity of a text file (e.g. WikiText-2 test) with both variants. |
-| `--tokens 400 --rounds 3` | GPU: tokens decoded per run, interleaved rounds per variant (defaults). |
-| `--ctx N` | GPU: KV cache length (engine default 4096). |
+| `--tokens 400 --rounds 3` | GPU: tokens decoded per run, interleaved rounds per variant (auto-lowered to `128` × `2` on slow iGPUs when unset). |
+| `--ctx N` | GPU: KV cache length (engine default 4096, auto-reduced to 2048 when VRAM headroom is tight). |
 | `--threads N`, `--cpu-iters 10` | CPU: worker threads (default all), timed passes. |
 | `--no-build` | Reuse the binaries already in `target/release`. |
 

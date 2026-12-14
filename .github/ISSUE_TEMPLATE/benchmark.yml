@@ -9,7 +9,8 @@ body:
         Thanks for measuring AmaFloat! Results land in the public table: [docs/community-benchmarks.md](https://github.com/AmaLS367/AmaFloat/blob/master/docs/community-benchmarks.md).
 
         ```bash
-        python3 scripts/benchmark.py            # default model, every suite your machine supports
+        python3 scripts/benchmark.py            # default model (Qwen3.5-0.8B), every suite your machine supports
+        python3 scripts/benchmark.py --group auto   # auto-pick a model group for your GPU's VRAM
         ```
 
         The script prints a link that opens this form **already filled in**. If you open the form by hand,
@@ -19,7 +20,7 @@ body:
     attributes:
       label: Model
       description: Hugging Face repo id or local directory name.
-      placeholder: Qwen/Qwen3-0.6B
+      placeholder: Qwen/Qwen3.5-0.8B
     validations:
       required: true
   - type: textarea
@@ -57,6 +58,7 @@ body:
         - codec (compress + verify)
         - cpu (GEMV BF16 vs AmaFloat)
         - gpu (amafloat-run decode, BF16 vs --hz)
+        - vulkan (amafloat-run --backend vulkan, BF16 vs --hz)
     validations:
       required: false
   - type: textarea
