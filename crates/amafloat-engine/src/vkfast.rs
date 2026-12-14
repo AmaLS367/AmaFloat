@@ -808,7 +808,7 @@ impl VkModel {
             })
             .collect();
         let ebuf = matches!(self.embed, VMat::Hz { .. }).then_some(self.ebuf.addr);
-        Prefill::new(&self.vk, &body, &acts, self.state.addr, ebuf, (self.vk.cores as usize * WG_PER_CORE).max(1) as u32)
+        Prefill::new(body, acts, self.state.addr, ebuf, (self.vk.cores as usize * WG_PER_CORE).max(1) as u32)
     }
 
     fn op_mat_hz(&self, op: &VkOp) -> bool {
@@ -1146,35 +1146,42 @@ impl VkModel {
         ensure!(!ids.is_empty(), "empty feed");
         let p0 = self.host_pos;
         ensure!(p0 + ids.len() <= self.d.ctx, "context full ({} positions)", self.d.ctx);
-        if let Some(pf) = self.pf.as_mut() {
+        let mut i = 0;
+        if self.pf.is_some() {
             let n = ids.len();
             let embed = match &self.embed {
                 VMat::Hz { g, .. } => Some(g),
                 _ => None,
             };
-            let mut i = 0;
             while i + 1 < n {
-                let c = pf.next(n - 1 - i);
+                let Some(c) = self.pf.as_mut().unwrap().prepare(&self.vk, n - 1 - i) else {
+                    self.pf = None;
+                    break;
+                };
                 if let Some(k) = self.kvz.as_mut() {
                     k.reserve(&self.vk, c)?;
                 }
-                pf.run(&self.vk, &ids[i..i + c], p0 + i, embed)?;
+                self.pf.as_mut().unwrap().run(&self.vk, &ids[i..i + c], p0 + i, embed)?;
                 i += c;
             }
-            self.vk.write_at(&self.state, 0, &[ids[n - 1], (p0 + n - 1) as u32, (p0 + n) as u32])?;
-            self.kvz_reserve(1)?;
-            self.vk.submit(&[(self.decode.as_ref().unwrap(), 1)])?;
-            let (tok, pos) = self.read_state();
-            ensure!(pos == p0 + n, "position {pos} after the prompt, expected {}", p0 + n);
-            self.host_pos = pos;
-            return Ok(tok);
+            if self.pf.is_some() {
+                self.vk.write_at(&self.state, 0, &[ids[n - 1], (p0 + n - 1) as u32, (p0 + n) as u32])?;
+                self.kvz_reserve(1)?;
+                self.vk.submit(&[(self.decode.as_ref().unwrap(), 1)])?;
+                let (tok, pos) = self.read_state();
+                ensure!(pos == p0 + n, "position {pos} after the prompt, expected {}", p0 + n);
+                self.host_pos = pos;
+                return Ok(tok);
+            }
         }
-        self.vk.write_at(&self.ids, p0 * 4, ids)?;
-        self.vk.write_at(&self.state, 0, &[ids[0], p0 as u32, (p0 + ids.len()) as u32])?;
+        let rest = &ids[i..];
+        let p_start = p0 + i;
+        self.vk.write_at(&self.ids, p_start * 4, rest)?;
+        self.vk.write_at(&self.state, 0, &[rest[0], p_start as u32, (p0 + ids.len()) as u32])?;
         // Chunks of prompt tokens per submission (each token is one replay of the graph),
         // sized to ~0.1 s from the measured time per token: drivers kill long submissions
         // (i915's hangcheck drops them silently).
-        let (mut left, mut n) = (ids.len() - 1, 1usize);
+        let (mut left, mut n) = (rest.len() - 1, 1usize);
         while left > 0 {
             let k = left.min(n);
             self.kvz_reserve(k)?;
@@ -1520,6 +1527,16 @@ impl VkModel {
     /// Device-local heap usage (VK_EXT_memory_budget).
     pub fn device_usage(&self) -> Option<u64> {
         self.vk.device_budget().map(|b| b.0)
+    }
+    /// Override the prefill device-memory budget in bytes (used by tests).
+    pub fn set_prefill_budget(&mut self, bytes: usize) {
+        if let Some(pf) = self.pf.as_mut() {
+            pf.set_mem_limit(bytes);
+        }
+    }
+    /// `(allocated_slab_tokens, cached_graphs)` if batched prefill is enabled.
+    pub fn prefill_stats(&self) -> Option<(usize, usize)> {
+        self.pf.as_ref().map(Prefill::stats)
     }
 }
 

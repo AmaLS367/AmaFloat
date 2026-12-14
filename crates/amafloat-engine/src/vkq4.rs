@@ -740,7 +740,7 @@ impl VkQ4 {
             acts.push(Act { addr: self.ebuf.addr, size: self.ebuf.size as usize, host: false });
             acts.extend(self.ples.iter().map(|(_, e)| Act { addr: e.addr, size: e.size as usize, host: true }));
             let ebuf = self.embed_hz.as_ref().map(|_| self.ebuf.addr);
-            self.pf = Some(Prefill::new(&self.vk, &body, &acts, self.state.addr, ebuf, wgs as u32)?);
+            self.pf = Some(Prefill::new(body, acts, self.state.addr, ebuf, wgs as u32)?);
         }
         self.mem.keep.push(table);
         self.decode = Some(decode);
@@ -785,12 +785,15 @@ impl VkQ4 {
         ensure!(!ids.is_empty(), "empty feed");
         let p0 = self.host_pos;
         ensure!(p0 + ids.len() <= self.d.maxt, "context full ({} positions)", self.d.maxt);
+        let mut i = 0;
         if self.pf.is_some() {
             // All but the last token in batched chunks, the last on the decode path.
             let n = ids.len();
-            let mut i = 0;
             while i + 1 < n {
-                let c = self.pf.as_ref().unwrap().next(n - 1 - i);
+                let Some(c) = self.pf.as_mut().unwrap().prepare(&self.vk, n - 1 - i) else {
+                    self.pf = None;
+                    break;
+                };
                 for (j, &t) in ids[i..i + c].iter().enumerate() {
                     self.write_ple_at(t, Some(j))?;
                 }
@@ -801,11 +804,15 @@ impl VkQ4 {
                 self.after_token()?;
                 i += c;
             }
-            self.vk.write_at(&self.state, 0, &[ids[n - 1], (p0 + n - 1) as u32, (p0 + n) as u32])?;
-            self.write_ple(ids[n - 1])?;
-            self.before_token()?;
-            self.vk.submit(&[(self.decode.as_ref().unwrap(), 1)])?;
-            self.after_token()?;
+            if self.pf.is_some() {
+                self.vk.write_at(&self.state, 0, &[ids[n - 1], (p0 + n - 1) as u32, (p0 + n) as u32])?;
+                self.write_ple(ids[n - 1])?;
+                self.before_token()?;
+                self.vk.submit(&[(self.decode.as_ref().unwrap(), 1)])?;
+                self.after_token()?;
+            } else {
+                self.feed_tokens(&ids[i..], p0 + i)?;
+            }
         } else {
             self.feed_tokens(ids, p0)?;
         }
@@ -908,6 +915,18 @@ impl VkQ4 {
 
     pub fn labels(&self) -> &[&'static str] {
         &self.labels
+    }
+
+    /// Override the prefill device-memory budget in bytes (used by tests).
+    pub fn set_prefill_budget(&mut self, bytes: usize) {
+        if let Some(pf) = self.pf.as_mut() {
+            pf.set_mem_limit(bytes);
+        }
+    }
+
+    /// `(allocated_slab_tokens, cached_graphs)` if batched prefill is enabled.
+    pub fn prefill_stats(&self) -> Option<(usize, usize)> {
+        self.pf.as_ref().map(Prefill::stats)
     }
 }
 
