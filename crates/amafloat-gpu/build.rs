@@ -16,9 +16,11 @@ const VARIANTS: &[(&str, &str, &str, &[&str])] = &[
     ("op_gemv", "ops.comp", "K_GEMV", &[]),
     ("op_gemv_hz", "ops.comp", "K_GEMV", &["HZ"]),
     ("op_attn_std", "ops.comp", "K_ATTN_STD", &[]),
+    ("op_attn_std_kvz", "ops.comp", "K_ATTN_STD", &["KVZ"]),
     ("op_misc", "ops.comp", "K_MISC", &[]),
     ("op_delta", "ops.comp", "K_DELTA", &[]),
     ("op_q4", "ops.comp", "K_Q4", &[]),
+    ("op_q4_kvz", "ops.comp", "K_Q4", &["KVZ"]),
     ("op_moe", "ops.comp", "K_MOE", &[]),
     ("op_moe_hz", "ops.comp", "K_MOE", &["HZ"]),
 ];
