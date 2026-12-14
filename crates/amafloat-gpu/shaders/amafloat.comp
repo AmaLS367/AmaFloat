@@ -25,6 +25,7 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
 #ifdef DENORM_PRESERVE
 // Keep f32 denormals (as CUDA without -ftz); built only for devices that support it.
 #extension GL_EXT_spirv_intrinsics : require
@@ -208,64 +209,9 @@ void store_rows_mode(inout float acc[R], int row0) {
 // ---- Huffman stream state (R streams per lane) ----
 #if KERNEL == K_HGEMV || KERNEL == K_HGEMV8 || KERNEL == K_DEQUANT
 #define STREAMS
-#ifdef U64
-// A stream: 64-bit left-aligned buffer with cnt valid bits.
-uint64_t buf[R];
-#else
-uint hi[R], lw_[R];
-#endif
-uint nw0[R], nw1[R];
-int cnt[R], wi[R];
-uint sbase;
-
-void init_streams(int w) {
-    sbase = off[w] + lane_id();
-    [[unroll]] for (int r = 0; r < R; r++) {
-        uint p = sbase + uint(r) * 32u;
-#ifdef U64
-        buf[r] = packUint2x32(uvec2(stream[p + 32u * R], stream[p]));
-#else
-        hi[r] = stream[p];
-        lw_[r] = stream[p + 32u * R];
-#endif
-        nw0[r] = stream[p + 64u * R];
-        nw1[r] = stream[p + 96u * R];
-        cnt[r] = 64;
-        wi[r] = NEXT + 2;
-    }
-}
-
-void refill() {
-    [[unroll]] for (int r = 0; r < R; r++) {
-        if (cnt[r] < GS * LB) {
-#ifdef U64
-            buf[r] |= uint64_t(nw0[r]) << uint(32 - cnt[r]);
-#else
-            hi[r] |= nw0[r] >> uint(cnt[r]);
-            lw_[r] |= cnt[r] == 0 ? 0u : nw0[r] << uint(32 - cnt[r]);
-#endif
-            cnt[r] += 32;
-            uint nx = stream[sbase + uint(wi[r]) * (32u * R) + uint(r) * 32u];
-            nw0[r] = nw1[r];
-            nw1[r] = nx;
-            wi[r]++;
-        }
-    }
-}
-
-// Next LUT entry of stream r (len in bits 0..7).
-uint next_code(int r) {
-#ifdef U64
-    uint en = lut[uint(buf[r] >> (64 - LB))];
-    buf[r] <<= (en & 31u);
-#else
-    uint en = lut[hi[r] >> (32 - LB)];
-    uint s = en & 31u;
-    hi[r] = (hi[r] << s) | (lw_[r] >> (32u - s));
-    lw_[r] <<= s;
-#endif
-    return en;
-}
+#define STREAM_AT(i) stream[i]
+#include "hz_stream.glsl"
+void init_streams(int w) { init_streams_at(off[w] + lane_id()); }
 #endif
 
 void main() {

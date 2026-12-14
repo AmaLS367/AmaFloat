@@ -43,7 +43,21 @@ const SHADERS: &[(&str, [&[u8]; 4])] = &[
     spv!("pgemv8"),
     spv!("dequant"),
     spv!("gather"),
+    spv!("op_gemv"),
+    spv!("op_gemv_hz"),
+    spv!("op_attn_std"),
+    spv!("op_misc"),
+    spv!("op_delta"),
+    spv!("op_q4"),
+    spv!("op_moe"),
+    spv!("op_moe_hz"),
 ];
+
+/// Kernels of shaders/ops.comp: buffer device addresses, push constants [`OpPush`],
+/// no descriptor sets.
+fn is_op_kernel(k: &str) -> bool {
+    k.starts_with("op_")
+}
 
 /// Bindings of every kernel (see shaders/amafloat.comp).
 const BINDINGS: u32 = 8;
@@ -69,7 +83,21 @@ pub struct Buffer {
     pub buf: vk::Buffer,
     mem: vk::DeviceMemory,
     pub size: u64,
+    /// Device address (0 without bufferDeviceAddress).
+    pub addr: u64,
+    /// Host mapping of a host-visible buffer (0: none), persistent.
+    map: usize,
     inner: Arc<Inner>,
+}
+
+impl Buffer {
+    /// The host mapping of a buffer from [`Vulkan::alloc_host`].
+    pub fn host(&self) -> Option<&[u8]> {
+        (self.map != 0).then(|| unsafe { std::slice::from_raw_parts(self.map as *const u8, self.size as usize) })
+    }
+    pub fn host_mut(&mut self) -> Option<&mut [u8]> {
+        (self.map != 0).then(|| unsafe { std::slice::from_raw_parts_mut(self.map as *mut u8, self.size as usize) })
+    }
 }
 
 impl Drop for Buffer {
@@ -157,8 +185,18 @@ pub struct Vulkan {
     set_layout: vk::DescriptorSetLayout,
     pipe_layout: vk::PipelineLayout,
     modules: HashMap<&'static str, vk::ShaderModule>,
-    pipelines: RefCell<HashMap<(&'static str, u32), vk::Pipeline>>,
+    pipelines: RefCell<HashMap<(&'static str, [u32; 3]), vk::Pipeline>>,
     dummy: Buffer,
+    /// bufferDeviceAddress, scalar layout and 16-bit storage: the ops.comp kernels run.
+    pub ops: bool,
+    op_layout: vk::PipelineLayout,
+    /// Memory heaps: (size, device local) and memory types (flags, heap).
+    pub heaps: Vec<(u64, bool)>,
+    /// Host-visible memory that is also device local covers most of RAM (unified memory,
+    /// resizable BAR): prefer it for host-visible allocations.
+    pub unified: bool,
+    pub vendor_id: u32,
+    dpools: RefCell<Vec<vk::DescriptorPool>>,
 }
 
 /// Names of the Vulkan devices, in enumeration order.
@@ -243,15 +281,27 @@ impl Vulkan {
 
         // Features.
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut fsgc = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
         let mut f2 = vk::PhysicalDeviceFeatures2::default();
+        let core12 = api >= vk::API_VERSION_1_2;
         if core13 {
             f2 = f2.push_next(&mut f13);
         } else if has_sgc_ext {
             f2 = f2.push_next(&mut fsgc);
         }
+        if core12 {
+            f2 = f2.push_next(&mut f12).push_next(&mut f11);
+        }
         unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
+        let int16 = f2.features.shader_int16 == vk::TRUE;
         let int64 = f2.features.shader_int64 == vk::TRUE;
+        let ops = core12
+            && f12.buffer_device_address == vk::TRUE
+            && f12.scalar_block_layout == vk::TRUE
+            && f11.storage_buffer16_bit_access == vk::TRUE
+            && std::env::var_os("AMAF_VK_NO_OPS").is_none();
         let (ctrl, full) = if core13 {
             (f13.subgroup_size_control == vk::TRUE, f13.compute_full_subgroups == vk::TRUE)
         } else {
@@ -301,7 +351,14 @@ impl Vulkan {
         }
         let mut en13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut ensgc = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
-        let mut en_f2 = vk::PhysicalDeviceFeatures2::default().features(vk::PhysicalDeviceFeatures::default().shader_int64(true));
+        let mut en12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut en11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut en_f2 = vk::PhysicalDeviceFeatures2::default().features(vk::PhysicalDeviceFeatures::default().shader_int64(true).shader_int16(int16));
+        if ops {
+            en12 = en12.buffer_device_address(true).scalar_block_layout(true);
+            en11 = en11.storage_buffer16_bit_access(true);
+            en_f2 = en_f2.push_next(&mut en12).push_next(&mut en11);
+        }
         if require_32 {
             if core13 {
                 en13 = en13.subgroup_size_control(true).compute_full_subgroups(true);
@@ -341,6 +398,8 @@ impl Vulkan {
         let pcr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(size_of::<Push>() as u32)];
         let sls = [set_layout];
         let pipe_layout = unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sls).push_constant_ranges(&pcr), None)? };
+        let opr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(size_of::<OpPush>() as u32)];
+        let op_layout = unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&opr), None)? };
         let mut modules = HashMap::new();
         // 64-bit stream buffers: one funnel shift per code on NVIDIA (+10 % GEMV),
         // but emulated on Intel (-30 %). AMAF_VK_U64=0/1 overrides.
@@ -350,13 +409,33 @@ impl Vulkan {
             None => props.vendor_id != 0x8086,
         };
         for &(n, builds) in SHADERS {
+            if is_op_kernel(n) && !ops {
+                continue;
+            }
             let spv = builds[u64_streams as usize * 2 + denorm_preserve as usize];
             let code = ash::util::read_spv(&mut std::io::Cursor::new(spv))?;
             modules.insert(n, unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)? });
         }
 
+        let heaps: Vec<(u64, bool)> = mem_props.memory_heaps[..mem_props.memory_heap_count as usize]
+            .iter()
+            .map(|h| (h.size, h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)))
+            .collect();
+        // Unified memory (iGPU, APU such as Strix Halo): a host-visible, device-local type in
+        // a heap of at least half of the largest heap.
+        let max_heap = heaps.iter().map(|h| h.0).max().unwrap_or(0);
+        let unified = mem_props.memory_types[..mem_props.memory_type_count as usize].iter().any(|t| {
+            t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE)
+                && heaps[t.heap_index as usize].0 * 2 >= max_heap
+        });
         let mut me = Self {
-            dummy: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), size: 0, inner: inner.clone() },
+            dummy: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), size: 0, addr: 0, map: 0, inner: inner.clone() },
+            ops,
+            op_layout,
+            heaps,
+            unified,
+            vendor_id: props.vendor_id,
+            dpools: RefCell::new(Vec::new()),
             inner,
             pdev,
             queue,
@@ -398,16 +477,68 @@ impl Vulkan {
     }
 
     fn buffer(&self, size: u64, usage: vk::BufferUsageFlags, flags: vk::MemoryPropertyFlags) -> Result<Buffer> {
+        self.buffer_typed(size, usage, |bits| self.mem_type(bits, flags))
+    }
+
+    fn buffer_typed(&self, size: u64, mut usage: vk::BufferUsageFlags, ty: impl FnOnce(u32) -> Result<u32>) -> Result<Buffer> {
         let d = &self.inner.device;
         let size = size.max(16).next_multiple_of(16);
+        let bda = self.ops && usage.contains(vk::BufferUsageFlags::STORAGE_BUFFER);
+        if bda {
+            usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        }
         unsafe {
             let buf = d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None)?;
             let req = d.get_buffer_memory_requirements(buf);
-            let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(self.mem_type(req.memory_type_bits, flags)?);
-            let mem = d.allocate_memory(&ai, None).with_context(|| format!("allocating {size} bytes"))?;
+            let ti = ty(req.memory_type_bits)?;
+            let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let mut ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ti);
+            if bda {
+                ai = ai.push_next(&mut fl);
+            }
+            let mem = match d.allocate_memory(&ai, None) {
+                Ok(m) => m,
+                Err(e) => {
+                    d.destroy_buffer(buf, None);
+                    return Err(e).with_context(|| format!("allocating {size} bytes"));
+                }
+            };
             d.bind_buffer_memory(buf, mem, 0)?;
-            Ok(Buffer { buf, mem, size, inner: self.inner.clone() })
+            let addr = if bda { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) } else { 0 };
+            // Storage buffers in host-visible memory stay mapped (staging buffers are mapped per use).
+            let host = usage.contains(vk::BufferUsageFlags::STORAGE_BUFFER)
+                && self.mem_props.memory_types[ti as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
+            let map = if host { d.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as usize } else { 0 };
+            Ok(Buffer { buf, mem, size, addr, map, inner: self.inner.clone() })
         }
+    }
+
+    /// Zeroed storage buffer in host-visible, coherent memory, mapped. `device_local`:
+    /// prefer a type that is also device local (unified memory, resizable BAR).
+    pub fn alloc_host(&self, bytes: usize, device_local: bool) -> Result<Buffer> {
+        let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let mut b = self.buffer_typed(
+            bytes as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC,
+            |bits| {
+                let pick = |f: vk::MemoryPropertyFlags, not: vk::MemoryPropertyFlags| {
+                    (0..self.mem_props.memory_type_count).find(|&i| {
+                        let p = self.mem_props.memory_types[i as usize].property_flags;
+                        bits & (1 << i) != 0 && p.contains(f) && !p.intersects(not)
+                    })
+                };
+                let dl = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+                let t = if device_local { pick(hv | dl, vk::MemoryPropertyFlags::empty()).or_else(|| pick(hv, dl)) } else { pick(hv, dl) };
+                t.or_else(|| pick(hv, vk::MemoryPropertyFlags::empty())).context("no host-visible memory type")
+            },
+        )?;
+        b.host_mut().unwrap().fill(0);
+        Ok(b)
+    }
+
+    /// Whether `b` is in device-local memory.
+    pub fn is_device_local(&self, b: &Buffer) -> bool {
+        b.map == 0 || self.unified
     }
 
     fn staging(&self, size: u64) -> Result<Buffer> {
@@ -542,13 +673,17 @@ impl Vulkan {
     }
 
     fn pipeline(&self, kernel: &'static str, xs_len: u32) -> Result<vk::Pipeline> {
-        let key = (kernel, xs_len.max(8));
+        self.pipeline_spec(kernel, [xs_len.max(8), 0, 0])
+    }
+
+    fn pipeline_spec(&self, kernel: &'static str, spec_v: [u32; 3]) -> Result<vk::Pipeline> {
+        let key = (kernel, spec_v);
         if let Some(&p) = self.pipelines.borrow().get(&key) {
             return Ok(p);
         }
-        let module = *self.modules.get(kernel).with_context(|| format!("unknown kernel {kernel}"))?;
-        let spec_data = key.1.to_le_bytes();
-        let spec_map = [vk::SpecializationMapEntry::default().constant_id(0).offset(0).size(4)];
+        let module = *self.modules.get(kernel).with_context(|| format!("unknown kernel {kernel} (ops kernels need bufferDeviceAddress)"))?;
+        let spec_data: Vec<u8> = spec_v.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let spec_map: Vec<_> = (0..3).map(|i| vk::SpecializationMapEntry::default().constant_id(i).offset(4 * i).size(4)).collect();
         let spec = vk::SpecializationInfo::default().map_entries(&spec_map).data(&spec_data);
         let mut req = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
         let mut stage =
@@ -556,7 +691,8 @@ impl Vulkan {
         if self.require_32 {
             stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS).push_next(&mut req);
         }
-        let mut ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.pipe_layout);
+        let layout = if is_op_kernel(kernel) { self.op_layout } else { self.pipe_layout };
+        let mut ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
         if self.stats {
             ci = ci.flags(vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR);
         }
@@ -818,6 +954,206 @@ impl Vulkan {
     }
 }
 
+/// Push constants of the ops.comp kernels: op table address and op index.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, Pod, Zeroable)]
+pub struct OpPush {
+    pub ops: u64,
+    pub idx: i32,
+    pub pad: i32,
+}
+
+/// One step of a [`Graph`].
+pub enum Step<'a> {
+    /// An ops.comp kernel on op `idx` of the table; `spec` = (x staging length in
+    /// uvec4, input mode, output mode).
+    Op { kernel: &'static str, spec: [u32; 3], idx: i32, groups: u32 },
+    /// A descriptor-bound kernel (amafloat.comp).
+    Desc(Dispatch<'a>),
+    /// Copy `size` bytes between buffers.
+    Copy { src: &'a Buffer, src_off: u64, dst: &'a Buffer, dst_off: u64, size: u64 },
+}
+
+/// A recorded command buffer (a barrier after every step), submitted as often as
+/// needed with [`Vulkan::submit`]. The buffers it uses must outlive it.
+pub struct Graph {
+    cb: vk::CommandBuffer,
+    pool: vk::DescriptorPool,
+    inner: Arc<Inner>,
+    cmd_pool: vk::CommandPool,
+    /// Steps (dispatches and copies).
+    pub len: usize,
+}
+
+impl Drop for Graph {
+    fn drop(&mut self) {
+        unsafe {
+            let d = &self.inner.device;
+            let _ = d.device_wait_idle();
+            d.free_command_buffers(self.cmd_pool, &[self.cb]);
+            if self.pool != vk::DescriptorPool::null() {
+                d.destroy_descriptor_pool(self.pool, None);
+            }
+        }
+    }
+}
+
+impl Vulkan {
+    /// Record `steps` (ops of the table at `ops`) into a reusable command buffer.
+    pub fn record(&self, ops: u64, steps: &[Step]) -> Result<Graph> {
+        ensure!(self.ops, "{}: the decode ops need bufferDeviceAddress, scalarBlockLayout and 16-bit storage", self.name);
+        let d = &self.inner.device;
+        let ndesc = steps.iter().filter(|s| matches!(s, Step::Desc(_))).count() as u32;
+        unsafe {
+            let pool = if ndesc > 0 {
+                let sizes = [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(BINDINGS * ndesc)];
+                d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(ndesc).pool_sizes(&sizes), None)?
+            } else {
+                vk::DescriptorPool::null()
+            };
+            let cb = d.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1),
+            )?[0];
+            let g = Graph { cb, pool, inner: self.inner.clone(), cmd_pool: self.pool, len: steps.len() };
+            d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE))?;
+            // Everything before (earlier submissions, transfers, host writes) -> this graph.
+            let all = vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE;
+            let mb0 = [vk::MemoryBarrier::default().src_access_mask(all | vk::AccessFlags::HOST_WRITE).dst_access_mask(all)];
+            let stages = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
+            d.cmd_pipeline_barrier(cb, stages | vk::PipelineStageFlags::HOST, stages, vk::DependencyFlags::empty(), &mb0, &[], &[]);
+            let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(all)];
+            for st in steps {
+                match st {
+                    Step::Op { kernel, spec, idx, groups } => {
+                        ensure!(is_op_kernel(kernel), "{kernel} is not an ops kernel");
+                        let p = self.pipeline_spec(kernel, *spec)?;
+                        d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p);
+                        let push = OpPush { ops, idx: *idx, pad: 0 };
+                        d.cmd_push_constants(cb, self.op_layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&push));
+                        d.cmd_dispatch(cb, (*groups).max(1), 1, 1);
+                    }
+                    Step::Desc(x) => {
+                        for b in x.bufs.iter().flatten() {
+                            self.owns(b)?;
+                        }
+                        let p = self.pipeline(x.kernel, x.xs_len)?;
+                        let set =
+                            d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[self.set_layout]))?[0];
+                        let infos: [vk::DescriptorBufferInfo; BINDINGS as usize] = std::array::from_fn(|i| {
+                            let b = x.bufs[i].unwrap_or(&self.dummy);
+                            vk::DescriptorBufferInfo::default().buffer(b.buf).offset(0).range(vk::WHOLE_SIZE)
+                        });
+                        let writes: Vec<_> = (0..BINDINGS)
+                            .map(|b| {
+                                vk::WriteDescriptorSet::default()
+                                    .dst_set(set)
+                                    .dst_binding(b)
+                                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                                    .buffer_info(std::slice::from_ref(&infos[b as usize]))
+                            })
+                            .collect();
+                        d.update_descriptor_sets(&writes, &[]);
+                        d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p);
+                        d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.pipe_layout, 0, &[set], &[]);
+                        d.cmd_push_constants(cb, self.pipe_layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&x.push));
+                        d.cmd_dispatch(cb, x.groups.max(1), 1, 1);
+                    }
+                    Step::Copy { src, src_off, dst, dst_off, size } => {
+                        self.owns(src)?;
+                        self.owns(dst)?;
+                        let region = [vk::BufferCopy::default().src_offset(*src_off).dst_offset(*dst_off).size(*size)];
+                        d.cmd_copy_buffer(cb, src.buf, dst.buf, &region);
+                    }
+                }
+                d.cmd_pipeline_barrier(cb, stages, stages, vk::DependencyFlags::empty(), &mb, &[], &[]);
+            }
+            // -> host reads of mapped buffers.
+            let mh = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)];
+            d.cmd_pipeline_barrier(cb, stages, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &mh, &[], &[]);
+            d.end_command_buffer(cb)?;
+            Ok(g)
+        }
+    }
+
+    /// Submit graphs in order (`count` times each) as one batch and wait.
+    pub fn submit(&self, graphs: &[(&Graph, usize)]) -> Result<()> {
+        let cbs: Vec<vk::CommandBuffer> = graphs.iter().flat_map(|(g, n)| std::iter::repeat_n(g.cb, *n)).collect();
+        if cbs.is_empty() {
+            return Ok(());
+        }
+        let d = &self.inner.device;
+        unsafe {
+            let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            let r =
+                d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence).and_then(|_| d.wait_for_fences(&[fence], true, u64::MAX));
+            d.destroy_fence(fence, None);
+            r.context("queue submit")?;
+        }
+        Ok(())
+    }
+
+    /// Copy `data` to byte offset `off` of `b` (mapped buffers: directly).
+    pub fn write_at<T: Pod>(&self, b: &Buffer, off: usize, data: &[T]) -> Result<()> {
+        self.owns(b)?;
+        let bytes: &[u8] = bytemuck::cast_slice(data);
+        ensure!((off + bytes.len()) as u64 <= b.size, "write past the buffer end");
+        if b.map != 0 {
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (b.map as *mut u8).add(off), bytes.len()) };
+            return Ok(());
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let st = self.staging(bytes.len() as u64)?;
+        let d = &self.inner.device;
+        unsafe {
+            let p = d.map_memory(st.mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *mut u8;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+            d.unmap_memory(st.mem);
+        }
+        let region = [vk::BufferCopy::default().dst_offset(off as u64).size(bytes.len() as u64)];
+        self.one_shot(|d, cb| unsafe { d.cmd_copy_buffer(cb, st.buf, b.buf, &region) })
+    }
+
+    /// Zero the whole buffer.
+    pub fn fill_zero(&self, b: &Buffer) -> Result<()> {
+        self.owns(b)?;
+        if let Some(_) = b.host() {
+            unsafe { std::ptr::write_bytes(b.map as *mut u8, 0, b.size as usize) };
+            return Ok(());
+        }
+        self.one_shot(|d, cb| unsafe { d.cmd_fill_buffer(cb, b.buf, 0, vk::WHOLE_SIZE, 0) })
+    }
+
+    /// Largest device-local heap and the host-visible memory (bytes).
+    pub fn memory(&self) -> (u64, u64) {
+        let dl = self.heaps.iter().filter(|h| h.1).map(|h| h.0).max().unwrap_or(0);
+        let host = self.heaps.iter().filter(|h| !h.1).map(|h| h.0).sum();
+        (dl, host)
+    }
+
+    /// Current usage and budget of the device-local heaps (VK_EXT_memory_budget), if known.
+    pub fn device_budget(&self) -> Option<(u64, u64)> {
+        let exts = unsafe { self.inner.instance.enumerate_device_extension_properties(self.pdev).ok()? };
+        if !has_ext(&exts, ash::ext::memory_budget::NAME) {
+            return None;
+        }
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        unsafe { self.inner.instance.get_physical_device_memory_properties2(self.pdev, &mut p2) };
+        let (mut used, mut budget) = (0, 0);
+        for (i, h) in self.heaps.iter().enumerate() {
+            if h.1 {
+                used += b.heap_usage[i];
+                budget += b.heap_budget[i];
+            }
+        }
+        Some((used, budget))
+    }
+}
+
 impl Drop for Vulkan {
     fn drop(&mut self) {
         let d = &self.inner.device;
@@ -830,6 +1166,10 @@ impl Drop for Vulkan {
                 d.destroy_shader_module(m, None);
             }
             d.destroy_pipeline_layout(self.pipe_layout, None);
+            d.destroy_pipeline_layout(self.op_layout, None);
+            for p in self.dpools.borrow_mut().drain(..) {
+                d.destroy_descriptor_pool(p, None);
+            }
             d.destroy_descriptor_set_layout(self.set_layout, None);
             d.destroy_command_pool(self.pool, None);
         }
