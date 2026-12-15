@@ -331,7 +331,9 @@ extern "C" __global__ void __launch_bounds__(NT, MINB) hgemv_cb(const unsigned* 
 }
 
 // Experimental layout v2 (amafloat-core hgemv2.rs): rows 2p (A, forward) and 2p + 1 (B,
-// backward, words bit-reversed, column rotated by rot) share region p of the slice.
+// backward, words bit-reversed, column rotated by rot) share region p of the slice (32
+// columns, its own height). meta: Hg2Layout::meta() (start, H0 | rot0 << 16 |
+// (H1 - H0) << 22 | rot1 << 27).
 // H2E8: the code is the full exponent (LUT entries len | e << 23, raw = s << 7 | m7).
 // H2LB: code length limit (8..10). H2NT tables (per-slice books, or main + fallback L8 when
 // H2LB > 8); rot bits 5..7 pick the slice's table.
@@ -348,7 +350,7 @@ typedef unsigned h2ent;
 typedef unsigned short h2ent;
 #define H2SH 1
 #endif
-extern "C" __global__ void __launch_bounds__(NT, MINB) hgemv2(const unsigned* __restrict__ stream, const unsigned* __restrict__ off,
+extern "C" __global__ void __launch_bounds__(NT, MINB) hgemv2(const unsigned* __restrict__ stream, const uint2* __restrict__ meta,
                                                         const unsigned char* __restrict__ rot, const unsigned char* __restrict__ lo,
                                                         const unsigned* __restrict__ lutg, const bf16* __restrict__ x,
                                                         bf16* __restrict__ y, int N, int K, int S) {
@@ -362,7 +364,8 @@ extern "C" __global__ void __launch_bounds__(NT, MINB) hgemv2(const unsigned* __
         int g0, g1;
         slice_of(N, S, w, g0, g1);
         const int nu = K >> 8, total = (g1 - g0) * nu;
-        const unsigned o0 = __ldg(off + w), o1 = __ldg(off + w + 1);
+        const uint2 m = __ldg(meta + w);
+        const unsigned h0 = m.y & 0xffffu, h1 = h0 + (unsigned)((int)(m.y << 5) >> 27);
         const unsigned rw = __ldg(reinterpret_cast<const unsigned short*>(rot) + w);  // rot[2w] | rot[2w+1] << 8
         // Byte offset of the slice's table (rot bits 5..7).
         const unsigned lbase = H2NT > 1 ? ((rw >> 5) & 7u) << (H2LB + H2SH) : 0u;
@@ -371,12 +374,13 @@ extern "C" __global__ void __launch_bounds__(NT, MINB) hgemv2(const unsigned* __
         int cnt[R];
 #pragma unroll
         for (int r = 0; r < R; r++) {
-            // One region of 64 columns: pair p = r / 2 in columns 32 p ..; A from the top, B from the bottom.
+            // Pair p = r / 2: region of 32 columns, H_p rows; A from the top, B from the bottom.
             const unsigned rt = (rw >> (r < 2 ? 0 : 8)) & 31u;
+            const unsigned base = r < 2 ? m.x : m.x + (h0 << 5), hp = r < 2 ? h0 : h1;
             unsigned i0;
-            if (r & 1) i0 = o1 - 64u + (r >> 1) * 32u + ((lane + rt) & 31u);
-            else i0 = o0 + (r >> 1) * 32u + lane;
-            const int st = (r & 1) ? -64 : 64;
+            if (r & 1) i0 = base + ((hp - 1) << 5) + ((lane + rt) & 31u);
+            else i0 = base + lane;
+            const int st = (r & 1) ? -32 : 32;
             unsigned a = __ldg(stream + i0), b = __ldg(stream + i0 + st), c = __ldg(stream + i0 + 2 * st);
             if (r & 1) a = __brev(a), b = __brev(b);  // nw0 stays raw, reversed on use
             hi[r] = a;
@@ -416,7 +420,7 @@ extern "C" __global__ void __launch_bounds__(NT, MINB) hgemv2(const unsigned* __
                         lo_[r] |= __funnelshift_r(0u, n0, cnt[r]);
                         cnt[r] += 32;
                         nw0[r] = __ldg(stream + idx[r]);
-                        idx[r] += (r & 1) ? -64 : 64;
+                        idx[r] += (r & 1) ? -32 : 32;
                     }
                 }
                 unsigned used[R];

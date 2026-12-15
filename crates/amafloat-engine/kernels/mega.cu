@@ -139,7 +139,8 @@ __device__ __forceinline__ void l2_warm(const Op& op) {
 #ifdef HZ2
         const uint2 region = __ldg((const uint2*)__ldg((const unsigned long long*)&mp->off) + s);
         const unsigned* st = (const unsigned*)__ldg((const unsigned long long*)&mp->stream) + region.x;
-        if (lane >= 2u * (region.y & 0xffffu)) return;
+        // Rows of 32 words (one line each) of both pairs: H0 + H1.
+        if (lane >= 2u * (region.y & 0xffffu) + (unsigned)((int)(region.y << 5) >> 27)) return;
 #else
         const unsigned* st = (const unsigned*)__ldg((const unsigned long long*)&mp->stream) + __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->off) + s);
 #endif
@@ -194,10 +195,10 @@ __device__ __forceinline__ void hz_init(HzStream& s, const unsigned* col) {
 }
 
 #ifdef HZ2
-// v2: wi = absolute word index of the next load; row r odd = backward (step -64, bit-reversed).
+// v2: wi = absolute word index of the next load; row r odd = backward (step -32, bit-reversed).
 template <int RR>
 __device__ __forceinline__ void hz2_init(HzStream& s, const unsigned* stream, unsigned i0) {
-    constexpr int st = (RR & 1) ? -64 : 64;
+    constexpr int st = (RR & 1) ? -32 : 32;
     unsigned a = __ldg(stream + i0), b = __ldg(stream + i0 + st), c = __ldg(stream + i0 + 2 * st);
     // Backward streams stay as stored: hz_half reads them LSB-first.
     s.hi = a;
@@ -207,15 +208,18 @@ __device__ __forceinline__ void hz2_init(HzStream& s, const unsigned* stream, un
     s.wi = i0 + 3 * st;
     s.cnt = 64;
 }
-// First word index of stream r of this lane in slice s (packed offset, height and rotations).
+// First word index of stream r of this lane in slice s (packed offset, heights and
+// rotations: H0 | rot0 << 16 | (H1 - H0) << 22 | rot1 << 27). Pair p is a region of 32
+// columns, H_p rows; returns H0 | H1 << 16.
 __device__ __forceinline__ unsigned hz2_start(const unsigned* off, int s, int lane, unsigned (&i0)[HR]) {
     const uint2 m = __ldg(reinterpret_cast<const uint2*>(off) + s);
-    const unsigned o0 = m.x, o1 = m.x + ((m.y & 0xffffu) << 6) - 64u;  // o1: B's first word row
-    i0[0] = o0 + lane;
-    i0[1] = o1 + ((lane + (m.y >> 16)) & 31u);
-    i0[2] = o0 + 32u + lane;
-    i0[3] = o1 + 32u + ((lane + (m.y >> 24)) & 31u);
-    return m.y & 0xffffu;
+    const unsigned h0 = m.y & 0xffffu, h1 = h0 + (unsigned)((int)(m.y << 5) >> 27);
+    const unsigned p1 = m.x + (h0 << 5);  // pair 1's region
+    i0[0] = m.x + lane;
+    i0[1] = p1 - 32u + ((lane + (m.y >> 16)) & 31u);  // B: last row of the pair
+    i0[2] = p1 + lane;
+    i0[3] = p1 + (h1 << 5) - 32u + ((lane + (m.y >> 27)) & 31u);
+    return h0 | h1 << 16;
 }
 #endif
 
@@ -257,7 +261,7 @@ __device__ __forceinline__ void hz_half(HzStream (&st)[HR], const unsigned* sb, 
             t.cnt += 32;
 #ifdef HZ2
             t.n0 = __ldg(sb + t.wi);  // sb = stream base
-            t.wi += (r & 1) ? -64 : 64;
+            t.wi += (r & 1) ? -32 : 32;
 #else
             const unsigned nx = __ldg(sb + (t.wi * (32u * HR) + r * 32u));
             if (HNEXT > 1) {
@@ -352,8 +356,9 @@ __device__ void hz_row(const HMat* mp, int K, unsigned t, bf16* ebuf) {
     {
         const unsigned* stream = (const unsigned*)__ldg((const unsigned long long*)&mp->stream);
         unsigned i0[HR];
-        const unsigned height = hz2_start((const unsigned*)__ldg((const unsigned long long*)&mp->off), s, lane, i0);
-        const int st = (r & 1) ? -64 : 64;
+        const unsigned hs = hz2_start((const unsigned*)__ldg((const unsigned long long*)&mp->off), s, lane, i0);
+        const unsigned height = r < 2 ? hs & 0xffffu : hs >> 16;
+        const int st = (r & 1) ? -32 : 32;
         const unsigned c0 = (r == 0 ? i0[0] : r == 1 ? i0[1] : r == 2 ? i0[2] : i0[3]) + (int)(bo >> 5) * st;
         for (int i = w; i < nwords; i += WPB) {
             // nwords is a worst-case estimate, potentially much larger than the region.
@@ -2242,7 +2247,7 @@ __device__ __forceinline__ void dequant_hmat(const HMat* mp, int K, int split, b
     hz2_start(mp->off, s, lane, i0);
     const unsigned* sw = mp->stream;
     const unsigned ib = r == 0 ? i0[0] : r == 1 ? i0[1] : r == 2 ? i0[2] : i0[3];
-    const int sd = (r & 1) ? -64 : 64;
+    const int sd = (r & 1) ? -32 : 32;
     auto wd = [&](int j) { const unsigned v = sw[ib + j * sd]; return (r & 1) ? __brev(v) : v; };
     unsigned long long buf = (unsigned long long)wd(0) << 32 | wd(1);
 #else

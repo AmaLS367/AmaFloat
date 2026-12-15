@@ -4,14 +4,15 @@
 //! Work split as v1 (including native K and split-K, see hgemv.rs). For aligned K: slices of row groups of 4 rows, lane `l` owns the
 //! 8-value chunks `l + 32 u` of every row and keeps one stream per row `r` of the group.
 //!
-//! * **Paired streams.** Slice `s` is one region of 64 word columns of height `H`, words
-//!   `off[s] .. off[s + 1]`. Pair `p` (columns `32 p .. 32 p + 32`): the stream of row `2p`
-//!   (A) of lane `l` reads column `32 p + l` top-down; the stream of row `2p + 1` (B) of
-//!   lane `l` reads column `32 p + ((l + rot_p) & 31)` bottom-up, its words bit-reversed,
-//!   so the word where A and B meet holds A's last bits in its high bits and B's last bits
-//!   in its low bits. `H` = max over columns of `ceil((bits_A + bits_B) / 32)`; `rot_p` is
-//!   chosen per pair to minimise it. The A streams read one front (rows of 256 bytes), the
-//!   B streams another.
+//! * **Paired streams.** Slice `s` is two regions of 32 word columns, words
+//!   `off[s] .. off[s + 1]`: pair 0 (height `H0`) then pair 1 (height `H1`). In pair `p`
+//!   the stream of row `2p` (A) of lane `l` reads column `l` top-down; the stream of row
+//!   `2p + 1` (B) of lane `l` reads column `(l + rot_p) & 31` bottom-up, its words
+//!   bit-reversed, so the word where A and B meet holds A's last bits in its high bits and
+//!   B's last bits in its low bits. `H_p` = max over columns of `ceil((bits_A + bits_B) /
+//!   32)`; `rot_p` is chosen per pair to minimise it. `H1 - H0` is stored in 5 bits
+//!   (-16..=15): the lower height is raised when the gap is larger. Each pair reads rows of
+//!   128 bytes from two fronts.
 //! * **Alphabets.** `Hi`: the code is the high byte (sign + 7 exponent bits), raw low
 //!   byte as v1. `Exp8`: the code is the full exponent (bits 14..7), the raw byte is
 //!   `sign << 7 | mantissa`.
@@ -81,6 +82,8 @@ pub struct Hg2Layout {
     pub lut: Vec<u32>,
     /// `slices + 1` region starts (words into `stream`).
     pub off: Vec<u32>,
+    /// Per pair `hgt[2 s + p]`: its height in words (32 columns).
+    pub hgt: Vec<u32>,
     /// Per pair `rot[2 s + p]`: bits 0..4 rotation of the B columns, bits 5..7 = table (same in both).
     pub rot: Vec<u8>,
     pub stream: Vec<u32>,
@@ -89,13 +92,16 @@ pub struct Hg2Layout {
 }
 
 impl Hg2Layout {
-    /// Per slice `[start word, H | rot0 << 16 | rot1 << 24]` (rotations without the table bits).
+    /// Per slice `[start word, H0 | rot0 << 16 | (H1 - H0) << 22 | rot1 << 27]` (rotations
+    /// without the table bits, height difference as 5-bit two's complement, bit 21 free
+    /// for [`PACKED_ANCHORS`]).
     pub fn meta(&self) -> Vec<u32> {
         (0..self.slices)
             .flat_map(|s| {
-                let h = (self.off[s + 1] - self.off[s]) / 64;
-                assert!(h < 1 << 16, "slice height {h} >= 65536 words");
-                [self.off[s], h | ((self.rot[2 * s] & 31) as u32) << 16 | ((self.rot[2 * s + 1] & 31) as u32) << 24]
+                let (h0, h1) = (self.hgt[2 * s], self.hgt[2 * s + 1]);
+                let d = h1 as i64 - h0 as i64;
+                assert!(h0 < 1 << 16 && (-16..16).contains(&d), "slice heights {h0} / {h1} do not fit");
+                [self.off[s], h0 | ((self.rot[2 * s] & 31) as u32) << 16 | ((d as u32) & 31) << 22 | ((self.rot[2 * s + 1] & 31) as u32) << 27]
             })
             .collect()
     }
@@ -117,6 +123,12 @@ impl Hg2Layout {
     pub fn bytes(&self) -> usize {
         (*self.off.last().unwrap() as usize - PRE) * 4 + self.lo.len() + self.off.len() * 4 + self.rot.len() + self.lut.len() * 4
     }
+}
+
+/// Heights `(H0, H1)` of slice metadata word `m` (`meta()[2 s + 1]`).
+pub fn meta_heights(m: u32) -> (u32, u32) {
+    let h0 = m & 0xffff;
+    (h0, h0.wrapping_add((((m << 5) as i32) >> 27) as u32))
 }
 
 /// Reserved bit in the first rotation byte of the packed mega_hz2 metadata.
@@ -310,8 +322,8 @@ fn encode_impl(w: &[u16], n: usize, k: usize, slices: usize, alpha: Alpha, lb: u
     let lut: Vec<u32> = cbs.iter().flat_map(|cb| lut_of(cb, lb, alpha)).collect();
     let l_main = lengths[0];
 
-    // Per slice: (region words, rot bytes, group offsets).
-    type Part = (Vec<u32>, [u8; 2], Vec<(usize, Vec<u16>)>);
+    // Per slice: (region words, rot bytes, pair heights, group offsets).
+    type Part = (Vec<u32>, [u8; 2], [u32; 2], Vec<(usize, Vec<u16>)>);
     let parts: Vec<Result<Part>> = (0..slices)
         .into_par_iter()
         .map(|s| {
@@ -374,20 +386,24 @@ fn encode_impl(w: &[u16], n: usize, k: usize, slices: usize, alpha: Alpha, lb: u
                 pairs.push((height, rot, a, b));
                 *rotation = rot as u8 | (tab as u8) << 5;
             }
-            let h = pairs.iter().map(|p| p.0).max().unwrap();
-            ensure!(h < 1 << 16, "slice height exceeds packed metadata");
-            let mut reg = vec![0u32; 64 * h];
+            // The packed metadata stores H1 - H0 in -16..=15: raise the lower height.
+            let mut hs = [pairs[0].0, pairs[1].0];
+            hs[0] = hs[0].max(hs[1].saturating_sub(15));
+            hs[1] = hs[1].max(hs[0].saturating_sub(16));
+            ensure!(hs[0] < 1 << 16, "slice height exceeds packed metadata");
+            let mut reg = vec![0u32; 32 * (hs[0] + hs[1])];
             for (p, (_, rot, a, b)) in pairs.iter().enumerate() {
+                let (base, h) = (32 * hs[0] * p, hs[p]);
                 for c in 0..32 {
                     for (i, &x) in a[c].0.iter().enumerate() {
-                        reg[64 * i + 32 * p + c] |= x;
+                        reg[base + 32 * i + c] |= x;
                     }
                     for (i, &x) in b[(c + 32 - rot) & 31].0.iter().enumerate() {
-                        reg[64 * (h - 1 - i) + 32 * p + c] |= x.reverse_bits();
+                        reg[base + 32 * (h - 1 - i) + c] |= x.reverse_bits();
                     }
                 }
             }
-            Ok((reg, rots, goff))
+            Ok((reg, rots, [hs[0] as u32, hs[1] as u32], goff))
         })
         .collect();
     let mut goff = if every > 0 { vec![0u16; (n / ROWS).div_ceil(every) * 128] } else { Vec::new() };
@@ -397,7 +413,9 @@ fn encode_impl(w: &[u16], n: usize, k: usize, slices: usize, alpha: Alpha, lb: u
     stream.reserve(total + POST);
     let mut off = Vec::with_capacity(slices + 1);
     let mut rot = Vec::with_capacity(2 * slices);
-    for (reg, r, go) in parts {
+    let mut hgt = Vec::with_capacity(2 * slices);
+    for (reg, r, hs, go) in parts {
+        hgt.extend_from_slice(&hs);
         for (a, v) in go {
             goff[a * 128..(a + 1) * 128].copy_from_slice(&v);
         }
@@ -414,7 +432,7 @@ fn encode_impl(w: &[u16], n: usize, k: usize, slices: usize, alpha: Alpha, lb: u
             *out = alpha.raw(v);
         }
     });
-    Ok((Hg2Layout { n, k, slices, split, alpha, lb, lengths, lut, off, rot, stream, lo }, goff))
+    Ok((Hg2Layout { n, k, slices, split, alpha, lb, lengths, lut, off, hgt, rot, stream, lo }, goff))
 }
 
 /// CPU replica of the warp decoder (same refill rule, same word order): the BF16 matrix.
@@ -427,8 +445,8 @@ pub fn decode(h: &Hg2Layout) -> Vec<u16> {
             let mut put = Vec::new();
             for r in 0..ROWS {
                 let p = r / 2;
-                let (base, end) = (h.off[s] as usize, h.off[s + 1] as usize);
-                let hgt = (end - base) / 64;
+                let base = h.off[s] as usize + 32 * p * h.hgt[2 * s] as usize;
+                let hgt = h.hgt[2 * s + p] as usize;
                 let rb = h.rot[2 * s + p];
                 let tab = (rb >> 5) as usize;
                 let lut = &h.lut[tab << h.lb..(tab + 1) << h.lb];
@@ -436,11 +454,11 @@ pub fn decode(h: &Hg2Layout) -> Vec<u16> {
                     // Word i of this stream.
                     let word = |i: usize| -> u32 {
                         if r % 2 == 0 {
-                            h.stream[base + 64 * i + 32 * p + lane]
+                            h.stream[base + 32 * i + lane]
                         } else {
-                            let c = 32 * p + ((lane + (rb & 31) as usize) & 31);
+                            let c = (lane + (rb & 31) as usize) & 31;
                             // Backward reads may run below the region (read-ahead): plain index math.
-                            let idx = (base + 64 * (hgt.wrapping_sub(1)) + c).wrapping_sub(64 * i);
+                            let idx = (base + 32 * (hgt.wrapping_sub(1)) + c).wrapping_sub(32 * i);
                             h.stream[idx].reverse_bits()
                         }
                     };
@@ -538,16 +556,18 @@ mod tests {
             let mut visited = vec![false; w.len()];
             for s in 0..slices {
                 let start = meta[2 * s] as usize;
-                let m = meta[2 * s + 1] as usize;
-                let height = m & 65535;
+                let m = meta[2 * s + 1];
+                let (h0, h1) = meta_heights(m);
+                let m = m as usize;
                 let boundary = |s: usize| if split { s * (n / 4 * (k / 256)) / slices * 32 } else { s * (n / 4) / slices * kc };
                 let (first, end) = (boundary(s), boundary(s + 1));
                 for r in 0..4 {
                     let rev = r % 2 == 1;
+                    let (base, height) = if r < 2 { (start, h0 as usize) } else { (start + 32 * h0 as usize, h1 as usize) };
                     for lane in 0..32 {
-                        let col = 32 * (r / 2) + if rev { (lane + (m >> (16 + 8 * (r / 2)))) & 31 } else { lane };
+                        let col = if rev { (lane + (m >> (16 + 11 * (r / 2)))) & 31 } else { lane };
                         let word = |q: usize| {
-                            let idx = if rev { start + col + 64 * (height - 1) - 64 * q } else { start + col + 64 * q };
+                            let idx = if rev { base + col + 32 * (height - 1) - 32 * q } else { base + col + 32 * q };
                             h.stream[idx] as u64
                         };
                         let mut pos = 0;
@@ -598,6 +618,28 @@ mod tests {
         assert!(encode_split(&w, 32, 2048, 65).is_err());
         assert!(encode_split(&[0; 1056], 4, 264, 1).is_err());
         assert!(encode(&[], 4, 0, 1, Alpha::Hi, 8, 1).is_err());
+    }
+
+    #[test]
+    fn height_gap() {
+        // Constant rows in one pair, noisy rows in the other: the gap exceeds the 5-bit range
+        // in both directions and the lower pair is raised.
+        let (n, k) = (64, 4096);
+        for noisy in [0, 1] {
+            let mut w = weights(n * k, 5);
+            for (i, row) in w.chunks_mut(k).enumerate() {
+                if (i % 4) / 2 != noisy {
+                    row.fill(0x3c00);
+                }
+            }
+            let h = encode(&w, n, k, 4, Alpha::Hi, 8, 1).unwrap();
+            for s in 0..4 {
+                let (h0, h1) = meta_heights(h.meta()[2 * s + 1]);
+                assert_eq!((h0, h1), (h.hgt[2 * s], h.hgt[2 * s + 1]));
+                assert!(h0.abs_diff(h1) >= 15, "{h0} {h1}");
+            }
+            assert_eq!(decode(&h), w);
+        }
     }
 
     #[test]

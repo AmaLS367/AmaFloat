@@ -11,7 +11,7 @@ use std::{
 };
 
 // Independent LSB/MSB reader of the actual mega_hz2 metadata and LUT.
-fn audit(h: &Hg2Layout, weights: &[u16]) -> [usize; 6] {
+fn audit(h: &Hg2Layout, weights: &[u16]) -> [usize; 4] {
     let lut = h.lut_u16_rev();
     let meta = h.meta();
     (0..h.slices)
@@ -19,25 +19,28 @@ fn audit(h: &Hg2Layout, weights: &[u16]) -> [usize; 6] {
         .map(|s| {
             let (a, b) = hgemv2::slice_groups(h.n, h.slices, s);
             let start = meta[s * 2] as usize;
+            let (h0, h1) = hgemv2::meta_heights(meta[s * 2 + 1]);
+            let hs = [h0 as usize, h1 as usize];
+            assert_eq!(start + 32 * (hs[0] + hs[1]), h.off[s + 1] as usize);
             let m = meta[s * 2 + 1] as usize;
-            let height = m & 65535;
             let mut bits = [[0usize; 32]; 4];
             for (r, row) in bits.iter_mut().enumerate() {
                 let rev = r % 2 == 1;
+                let (base, height) = (start + 32 * hs[0] * (r / 2), hs[r / 2]);
                 for (l, pos) in row.iter_mut().enumerate() {
-                    let col = 32 * (r / 2) + if rev { (l + (m >> (16 + 8 * (r / 2)))) & 31 } else { l };
+                    let col = base + if rev { (l + (m >> (16 + 11 * (r / 2)))) & 31 } else { l };
                     for g in a..b {
                         for j in (l * 8..h.k).step_by(256) {
                             let base = (g * 4 + r) * h.k + j;
                             for i in base..base + 8 {
                                 let q = *pos / 32;
                                 let shift = *pos % 32;
-                                let idx = start + col + 64 * if rev { height - 1 - q } else { q };
+                                let idx = col + 32 * if rev { height - 1 - q } else { q };
                                 let x = h.stream[idx] as u64;
                                 let entry = if rev {
-                                    lut[256 + (((x | (h.stream[idx - 64] as u64) << 32) >> shift) & 255) as usize]
+                                    lut[256 + (((x | (h.stream[idx - 32] as u64) << 32) >> shift) & 255) as usize]
                                 } else {
-                                    lut[((((x << 32) | h.stream[idx + 64] as u64) << shift) >> 56) as usize]
+                                    lut[((((x << 32) | h.stream[idx + 32] as u64) << shift) >> 56) as usize]
                                 };
                                 assert_ne!(entry & 255, 0);
                                 assert_eq!((entry & 0xff00) | h.lo[i] as u16, weights[i]);
@@ -47,44 +50,33 @@ fn audit(h: &Hg2Layout, weights: &[u16]) -> [usize; 6] {
                     }
                 }
             }
-            let mut separate = 0;
-            let mut optimal = 0;
-            let mut heights = [0; 2];
-            let mut affine = 0;
-            let mut sorted = 0;
+            // Potential savings beyond the stored layout (bytes): an odd stride per pair
+            // (two spare bits) and an arbitrary B permutation (sorted pairing, charged 20
+            // bytes per improved pair for a packed 32 x 5-bit permutation).
+            let (mut optimal, mut affine, mut sorted) = (0, 0, 0);
             for p in 0..2 {
-                let rot = (m >> (16 + 8 * p)) & 31;
+                let rot = (m >> (16 + 11 * p)) & 31;
                 let mut x = bits[2 * p];
                 let mut y = bits[2 * p + 1];
-                let max = (0..32).map(|i| x[i] + y[(i + 32 - rot) & 31]).max().unwrap();
-                assert!(max <= height * 32);
-                heights[p] = max.div_ceil(32);
-                separate += heights[p] * 128;
-                // Two spare bits per pair select an odd stride. Each map is a
-                // permutation, so a warp still reads one contiguous cache line.
+                let tight = (0..32).map(|i| x[i] + y[(i + 32 - rot) & 31]).max().unwrap().div_ceil(32);
+                assert!(tight <= hs[p]);
                 let best = [1, 31, 9, 23]
                     .into_iter()
                     .flat_map(|stride| (0..32).map(move |offset| (0..32).map(|i| x[(stride * i + offset) & 31] + y[i]).max().unwrap()))
                     .min()
                     .unwrap()
                     .div_ceil(32);
-                assert!(best <= heights[p]);
-                affine = affine.max(best * 256);
+                assert!(best <= tight);
+                affine += (hs[p] - best) * 128;
                 x.sort_unstable();
                 y.sort_unstable();
                 let ideal = (0..32).map(|i| x[i] + y[31 - i]).max().unwrap().div_ceil(32);
-                optimal += ideal * 128;
-                sorted = sorted.max(ideal * 256);
+                optimal += (hs[p] - ideal) * 128;
+                sorted += ((hs[p] - ideal) * 128).saturating_sub(20);
             }
-            // Five spare metadata bits after reserving the compact anchor flag.
-            // A sign and four magnitude bits shrink the shorter pair by up to
-            // 15 rows. Alternatively store two packed 32 x 5-bit permutations
-            // only when they reduce the common height (before index overhead).
-            let delta = heights[0].abs_diff(heights[1]).min(15) * 128;
-            let common = height * 256;
-            [bits.iter().flatten().sum(), separate, optimal, delta, common - affine, common.saturating_sub(sorted + 40)]
+            [bits.iter().flatten().sum(), optimal, affine, sorted]
         })
-        .reduce(|| [0; 6], |a, b| std::array::from_fn(|i| a[i] + b[i]))
+        .reduce(|| [0; 4], |a, b| std::array::from_fn(|i| a[i] + b[i]))
 }
 
 fn main() -> Result<()> {
@@ -95,7 +87,7 @@ fn main() -> Result<()> {
         let len = u64::from_le_bytes(len);
         let d: serde_json::Value = serde_json::from_reader((&mut file).take(len))?;
         let prefix = if d.get("model.embed_tokens.weight").is_some() { "model" } else { "model.language_model" };
-        let mut sums = [0usize; 12];
+        let mut sums = [0usize; 10];
         let mut count = 0;
         let mut matrix = |prefix: &str, names: &[&str], embed: bool| -> Result<()> {
             let mut w = Vec::<u16>::new();
@@ -132,7 +124,7 @@ fn main() -> Result<()> {
                 let spans: Vec<_> = go.as_chunks::<32>().0.iter().map(|row| row.iter().max().unwrap() - row.iter().min().unwrap()).collect();
                 println!("anchor rows {} max span {} wider than u8 {}", spans.len(), spans.iter().max().unwrap(), spans.iter().filter(|&&s| s > 255).count());
             }
-            let [bits, separate, opt, delta, affine, sorted] = audit(&v2, &w);
+            let [bits, opt, affine, sorted] = audit(&v2, &w);
             let regions = (v2.stream.len() - hgemv2::PRE - hgemv2::POST) * 4;
             let alloc = v2.stream.len() * 4 + w.len() + s * 8 + 1024 + go.len() * 2 + 48;
             for (x, y) in sums.iter_mut().zip([
@@ -141,11 +133,9 @@ fn main() -> Result<()> {
                 old_alloc,
                 alloc,
                 regions * 8 - bits,
-                regions - separate,
-                regions - opt,
+                opt,
                 s * 8,
                 go.len() * 2,
-                delta,
                 affine,
                 sorted,
             ]) {
@@ -174,7 +164,7 @@ fn main() -> Result<()> {
             matrix(&a, &["down_proj"], false)?;
         }
         println!(
-            "{path} {count} matrices, legacy v1/v2, allocated v1/v2, padding, separate savings, optimal savings, metadata, anchors, delta/affine/sorted savings (MiB)"
+            "{path} {count} matrices, legacy v1/v2, allocated v1/v2, padding, sorted-pairing potential, metadata, anchors, stride/permutation potential (MiB)"
         );
         for (i, v) in sums.iter().enumerate() {
             print!("{:.4} ", *v as f64 / 1048576.0 / if i == 4 { 8.0 } else { 1.0 });

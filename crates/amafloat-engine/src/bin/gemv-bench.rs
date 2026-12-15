@@ -728,7 +728,7 @@ fn hg2_bench(ctx: &std::sync::Arc<CudaContext>, files: &[String]) -> Result<()> 
             let (fh, f2, _) = &mods[vi];
             let s2: Vec<_> = (0..copies).map(|_| s.clone_htod(&h2.stream)).collect::<Result<_, _>>()?;
             let l2: Vec<_> = (0..copies).map(|_| s.clone_htod(&h2.lo)).collect::<Result<_, _>>()?;
-            let o2 = s.clone_htod(&h2.off)?;
+            let o2 = s.clone_htod(&h2.meta())?;
             let mut rot = h2.rot.clone();
             rot.resize(rot.len() + 4, 0);
             let r2 = s.clone_htod(&rot)?;
