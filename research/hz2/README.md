@@ -59,6 +59,53 @@ Skipping those lookups cleared both errors. The five small fixtures
 including aligned and native sandwich passed memcheck with KVZ,
 compact anchors and 512 logical warps.
 
+## Per-pair heights · 2026-12-15 (`0a4e2a8`)
+
+Each stream pair now owns a 32-column region of its own height. The
+second metadata word is `h0 | rot0<<16 | (h1-h0)<<22 | rot1<<27` with a
+signed 5-bit gap; the encoder pads the shorter pair to keep the gap in
+−16..15. Rows advance by 32 words instead of 64. The CPU audit after
+the change matches its earlier estimate:
+
+| Model | Matrices | v2 MiB | Padding MiB | Sorted pairing MiB | Stride MiB |
+|---|---:|---:|---:|---:|---:|
+| Qwen3-0.6B | 113 | 785.800 | 10.03 | 2.98 | 0.68 |
+| Qwen3.5-0.8B | 97 | 988.576 | 10.35 | 3.46 | 0.57 |
+
+The last two columns are remaining potential. Sorted pairing (net of
+20 B per pair for the permutation) needs a side table and a dependent
+load per slice, and the metadata has no free bits for a stride either.
+Both stay unimplemented.
+
+Traces were bit-identical between HZ1 and HZ2 over 17 tokens on short
+and long prompts for every path below. GEMV weights:
+
+| Model | Kernel | HZ1 MiB | HZ2 MiB |
+|---|---|---:|---:|
+| Qwen3-0.6B | `mega_hz2` | 802.5 | 785.8 |
+| Qwen3.5-0.8B | `mega_hz2` | 1006.4 | 988.6 |
+| Qwen2.5-0.5B, hidden 896, native K | `mega_hz2_anyk` | 663.0 | 648.9 |
+| LFM3 1.7B | `mega_hz2_sw` | 2273.3 | 2250.0 |
+| Qwen2.5-7B, first 2 layers, K=18944 | `mega_hz2_pk` | 2068.6 | 2050.4 |
+
+Qwen2.5-0.5B is the real unaligned model and the truncated Qwen2.5-7B
+the real packed large-K model. The 7B load fell from 8.31 to 6.98 s.
+Compute-sanitizer memcheck found 0 errors on anyk (plain, compact
+anchors, KVZ), Qwen3 compact+KVZ, Qwen3 split-K, LFM3 sandwich and 7B
+packed (plain, KVZ+compact). hg2 with `HG2_CHECK` stayed bit-exact.
+
+ANYK no longer spills in `mega_hz2_anyk` (0 bytes, was 48/100 B stores
+and loads). `hz2_anyk_pk` still spills 48/100, `hz2_anyk_sw` 8/8; v1
+spills the same or more. SASS puts the spill slots at op dispatch and
+entry points, outside the `gemv_hz` decode loop. KVZ builds spill about
+420/370 B in both versions as before.
+
+The release gate at 55 °C passed only the first series. Qwen3 default:
+load −8.68% (−12.88..−5.14), prefill +1.31% (−3.86..+6.50), decode
++0.91% (+0.45..+1.76), VRAM 1462 → 1430 MiB. The idle GPU then stayed
+near 58 °C and every later series hit the five-minute cooling timeout.
+The gate must be repeated in a cooler room.
+
 ## What changed
 
 * `--hz` with `AMAF_HZ2=1` selects the BF16 FastModel paired-stream layout once at upload.
