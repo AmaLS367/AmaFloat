@@ -24,6 +24,12 @@ fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("hg") {
         return hg_bench(&ctx, std::env::args().nth(2).as_deref().unwrap_or("models/qwen3.5-0.8B"));
     }
+    if std::env::args().nth(1).as_deref() == Some("hgc") {
+        return hgc_bench(&ctx, &std::env::args().skip(2).collect::<Vec<_>>());
+    }
+    if std::env::args().nth(1).as_deref() == Some("hg2") {
+        return hg2_bench(&ctx, &std::env::args().skip(2).collect::<Vec<_>>());
+    }
     if std::env::args().nth(1).as_deref() == Some("hg8") {
         return hg8_bench(&ctx, std::env::args().nth(2).as_deref());
     }
@@ -249,6 +255,207 @@ fn hg_bench(ctx: &std::sync::Arc<CudaContext>, model: &str) -> Result<()> {
     Ok(())
 }
 
+/// Read a 2-D little-endian uint16 `.npy` (C order).
+fn read_npy_u16(path: &str) -> Result<(Vec<u16>, usize, usize)> {
+    let b = std::fs::read(path)?;
+    let hl = u16::from_le_bytes([b[8], b[9]]) as usize;
+    let h = std::str::from_utf8(&b[10..10 + hl])?;
+    anyhow::ensure!(h.contains("<u2") && h.contains("'fortran_order': False"), "{path}: need <u2 C-order");
+    let sh = &h[h.find("'shape': (").unwrap() + 10..];
+    let dims: Vec<usize> = sh[..sh.find(')').unwrap()].split(',').filter(|x| !x.trim().is_empty()).map(|x| x.trim().parse().unwrap()).collect();
+    let v = b[10 + hl..].as_chunks::<2>().0.iter().map(|x| u16::from_le_bytes(*x)).collect();
+    Ok((v, dims[0], dims[1]))
+}
+
+/// Block-context Huffman (`hgemv_cb`) vs plain Huffman (`hgemv`) vs BF16 on `.npy` matrices.
+/// Env: HGC_PTX_DIR with `cb{CBS}_{NCB}.ptx` (hgemv.cu built with -DCBS -DNCB),
+/// HGC_CFG = `block:books,...` (default 256:4,256:8,256:16,64:8,1024:8).
+fn hgc_bench(ctx: &std::sync::Arc<CudaContext>, files: &[String]) -> Result<()> {
+    use amafloat_core::{hgemv, hgemv_cb};
+    let rows = 4usize;
+    let lb = 8u32;
+    let dir = std::env::var("HGC_PTX_DIR")?;
+    // HGC_ALPHA=e8: code the full exponent (PTX built with -DE8).
+    let alpha = if std::env::var("HGC_ALPHA").as_deref() == Ok("e8") { hgemv_cb::Alpha::Exp8 } else { hgemv_cb::Alpha::Hi };
+    let cfg: Vec<(usize, usize)> = std::env::var("HGC_CFG")
+        .unwrap_or("256:4,256:8,256:16,64:8,1024:8".into())
+        .split(',')
+        .map(|c| {
+            let (a, b) = c.split_once(':').unwrap();
+            (a.parse().unwrap(), b.parse().unwrap())
+        })
+        .collect();
+    let s = ctx.new_stream()?;
+    let m0 = ctx.load_module(Ptx::from_src(HG_PTX))?;
+    let (fh, fp) = (m0.load_function("hgemv")?, m0.load_function("pgemv")?);
+    let sms = ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as u32;
+    for path in files {
+        // A failing tensor or config is reported, the rest still run.
+        let res = (|| -> Result<()> {
+            let (w, n, k) = read_npy_u16(path)?;
+            if k % 256 != 0 || n % rows != 0 || n < 64 {
+                return Ok(());
+            }
+            let label = std::path::Path::new(path).file_stem().unwrap().to_string_lossy().replace("model.language_model.", "").replace("model.", "");
+            let smem = (k * 4) as u32;
+            let occ = fh.occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?.min(fp.occupancy_max_active_blocks_per_multiprocessor(
+                256,
+                smem as usize,
+                None,
+            )?);
+            let grid = sms * occ;
+            let nw = grid as usize * 8;
+            let slices = (nw * ((n / rows) as f64 / (nw * 16) as f64).round().max(1.0) as usize).min(n / rows);
+            let h = hgemv::encode(&w, n, k, rows, slices, lb)?;
+            let plain = (n * k * 2) as f64;
+            let xh: Vec<u16> = (0..k).map(|i| ((((i * 7919) % 2001) as f32 / 1000.0 - 1.0).to_bits() >> 16) as u16).collect();
+            let x = s.clone_htod(&xh)?;
+            let (ni, ki, si) = (n as i32, k as i32, slices as i32);
+            let copies = ((64usize << 20) as f64 / h.bytes() as f64) as usize + 1;
+            let wd: Vec<_> = (0..copies).map(|_| s.clone_htod(&w)).collect::<Result<_, _>>()?;
+            let sd: Vec<_> = (0..copies).map(|_| s.clone_htod(&h.stream)).collect::<Result<_, _>>()?;
+            let ld: Vec<_> = (0..copies).map(|_| s.clone_htod(&h.lo)).collect::<Result<_, _>>()?;
+            let od = s.clone_htod(&h.slice_off)?;
+            let lutd = s.clone_htod(&h.lut)?;
+            let mut yp = s.alloc_zeros::<u16>(n)?;
+            let yh = std::cell::RefCell::new(s.alloc_zeros::<u16>(n)?);
+            let lc = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
+            unsafe { s.launch_builder(&fp).arg(&wd[0]).arg(&x).arg(&mut yp).arg(&ni).arg(&ki).arg(&si).launch(lc)? };
+            let yref = s.clone_dtoh(&yp)?;
+            let iters = 200;
+            // CUDA-graph timing of `iters` launches; best of 3.
+            let time = |run: &dyn Fn(usize) -> Result<()>| -> Result<f64> {
+                s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+                for i in 0..iters {
+                    run(i)?;
+                }
+                let g = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags_enum(0))?.unwrap();
+                g.launch()?;
+                let mut best = f64::MAX;
+                for _ in 0..3 {
+                    let e0 = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+                    g.launch()?;
+                    let e1 = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+                    s.synchronize()?;
+                    best = best.min(e0.elapsed_ms(&e1)? as f64 * 1e3 / iters as f64);
+                }
+                Ok(best)
+            };
+            let run_p = |i: usize| -> Result<()> {
+                unsafe {
+                    s.launch_builder(&fp).arg(&wd[i % copies]).arg(&x).arg(&mut *yh.borrow_mut()).arg(&ni).arg(&ki).arg(&si).launch(lc)?;
+                }
+                Ok(())
+            };
+            let hc: u64 = w.iter().map(|&v| h.lengths[(v >> 8) as usize] as u64).sum();
+            println!(
+                "{label:<45} {n:>6}x{k:<5} huff ratio {:5.2}% (codes {:5.3} b/w, payload {:5.2}%)",
+                100.0 * h.bytes() as f64 / plain,
+                hc as f64 / (n * k) as f64,
+                100.0 * (hc as f64 / (n * k) as f64 + 8.0) / 16.0
+            );
+            for &(block, books) in &cfg {
+                if block > k || k % block != 0 {
+                    continue;
+                }
+                // NCB tables + x must fit the default 48 KB of shared memory.
+                if (books.next_power_of_two().max(2) << lb) * if alpha == hgemv_cb::Alpha::Exp8 { 4 } else { 2 } + k * 4 > 48 << 10 {
+                    println!("   B={block:<5} books={books:<3} skipped: shared memory");
+                    continue;
+                }
+                let cbs = (block / 8).trailing_zeros();
+                let ncb = books.next_power_of_two().max(2);
+                let ptx = std::fs::read_to_string(format!("{dir}/cb{cbs}_{ncb}.ptx"))?;
+                let m = ctx.load_module(Ptx::from_src(ptx))?;
+                let fc = m.load_function("hgemv_cb")?;
+                // Baseline from the same PTX (same target and flags) for a fair A/B.
+                let fh = m.load_function("hgemv")?;
+                let run_h = |i: usize| -> Result<()> {
+                    unsafe {
+                        s.launch_builder(&fh)
+                            .arg(&sd[i % copies])
+                            .arg(&od)
+                            .arg(&ld[i % copies])
+                            .arg(&lutd)
+                            .arg(&x)
+                            .arg(&mut *yh.borrow_mut())
+                            .arg(&ni)
+                            .arg(&ki)
+                            .arg(&si)
+                            .launch(lc)?;
+                    }
+                    Ok(())
+                };
+                let t0 = std::time::Instant::now();
+                let (lens, ids) = hgemv_cb::cluster(&w, alpha, block, books, lb);
+                let c = hgemv_cb::encode(&w, alpha, n, k, rows, slices, lb, block, lens, ids)?;
+                let enc = t0.elapsed().as_secs_f64();
+                let csd: Vec<_> = (0..copies).map(|_| s.clone_htod(&c.stream)).collect::<Result<_, _>>()?;
+                let cod = s.clone_htod(&c.slice_off)?;
+                // The kernel loads NCB tables: pad with zeros.
+                let clut = if alpha == hgemv_cb::Alpha::Exp8 {
+                    let mut v = c.lut_e8();
+                    v.resize(ncb << lb, 0);
+                    s.clone_htod(bytemuck::cast_slice::<u32, u16>(&v))?
+                } else {
+                    let mut v = c.lut.clone();
+                    v.resize(ncb << lb, 0);
+                    s.clone_htod(&v)?
+                };
+                let cld: Vec<_> = (0..copies).map(|_| s.clone_htod(&c.lo)).collect::<Result<_, _>>()?;
+                let cid = s.clone_htod(&c.gids)?;
+                let nb = c.lengths.len() as i32;
+                let run_c = |i: usize| -> Result<()> {
+                    unsafe {
+                        s.launch_builder(&fc)
+                            .arg(&csd[i % copies])
+                            .arg(&cod)
+                            .arg(&cld[i % copies])
+                            .arg(&clut)
+                            .arg(&cid)
+                            .arg(&x)
+                            .arg(&mut *yh.borrow_mut())
+                            .arg(&ni)
+                            .arg(&ki)
+                            .arg(&si)
+                            .arg(&nb)
+                            .launch(lc)?;
+                    }
+                    Ok(())
+                };
+                run_c(0)?;
+                s.synchronize()?;
+                let bad = s.clone_dtoh(&*yh.borrow())?.iter().zip(&yref).filter(|(a, b)| a != b).count();
+                let (mut tp, mut th, mut tc) = (0.0, 0.0, 0.0);
+                // Rotate the order every round: a power-capped GPU slows down over a round.
+                for round in 0..3 {
+                    for f in 0..3 {
+                        match (f + round) % 3 {
+                            0 => tp += time(&run_p)?,
+                            1 => th += time(&run_h)?,
+                            _ => tc += time(&run_c)?,
+                        }
+                    }
+                }
+                let (tp, th, tc) = (tp / 3.0, th / 3.0, tc / 3.0);
+                println!(
+                    "   B={block:<5} books={books:<3} ratio {:5.2}% (codes {:5.3} b/w, ids {:.3} b/w, payload {:5.2}%)  bf16 {tp:7.2}  huff {th:7.2}  cb {tc:7.2} us  cb/huff x{:.3}  mism {bad}  enc {enc:.1}s",
+                    100.0 * c.bytes() as f64 / plain,
+                    c.code_bits(&w) as f64 / (n * k) as f64,
+                    c.id_bits() as f64 / block as f64,
+                    100.0 * (c.code_bits(&w) as f64 / (n * k) as f64 + c.id_bits() as f64 / block as f64 + 8.0) / 16.0,
+                    th / tc
+                );
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            println!("{path}: error {e}");
+        }
+    }
+    Ok(())
+}
+
 /// 8-bit Huffman GEMV (`hgemv8`) vs plain 8-bit (`pgemv8`).
 /// `gemv-bench hg8 [8bit.safetensors]`: benchmarks real 8-bit tensors if a path is given,
 /// or synthetic Gaussian INT8 matrices otherwise.
@@ -418,6 +625,183 @@ fn hg8_bench(ctx: &std::sync::Arc<CudaContext>, model: Option<&str>) -> Result<(
             plain / tp / 1e3,
             comp / th / 1e3,
             tp / th
+        );
+    }
+    Ok(())
+}
+
+/// Layout v2 (`hgemv2`: paired streams, e8 alphabet, longer codes) vs v1 (`hgemv`) vs BF16
+/// on `.npy` matrices. HG2_PTX_DIR holds `{variant}.ptx` (hgemv.cu with -DH2E8 / -DH2LB);
+/// HG2_VARIANTS = comma list of `hi8`, `e8_8`, `hi10`, `e8_10`, ... (alphabet_lb).
+/// HG2_NW = warps for the slice count (default: 16 per SM, as the megakernel).
+fn hg2_bench(ctx: &std::sync::Arc<CudaContext>, files: &[String]) -> Result<()> {
+    use amafloat_core::{hgemv, hgemv2};
+    let dir = std::env::var("HG2_PTX_DIR")?;
+    let variants: Vec<String> = std::env::var("HG2_VARIANTS").unwrap_or("hi_8,e8_8,e8_10".into()).split(',').map(String::from).collect();
+    let s = ctx.new_stream()?;
+    let sms = ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
+    let nw: usize = std::env::var("HG2_NW").ok().map(|v| v.parse()).transpose()?.unwrap_or(sms * 16);
+    let gps: usize = std::env::var("HG2_GPS").ok().map(|v| v.parse()).transpose()?.unwrap_or(16);
+    anyhow::ensure!(gps > 0 && nw > 0 && nw.checked_mul(gps).is_some(), "need valid HG2_GPS and HG2_NW");
+    let mods: Vec<_> = variants
+        .iter()
+        .map(|v| -> Result<_> {
+            let m = ctx.load_module(Ptx::from_src(std::fs::read_to_string(format!("{dir}/{v}.ptx"))?))?;
+            Ok((m.load_function("hgemv")?, m.load_function("hgemv2")?, m.load_function("pgemv")?))
+        })
+        .collect::<Result<_>>()?;
+    let mut tot = vec![(0.0f64, 0.0f64, 0.0f64, 0.0f64); variants.len()]; // (v1 bytes, v2 bytes, v1 us, v2 us)
+    let mut tot_plain = 0.0;
+    for path in files {
+        let (w, n, k) = read_npy_u16(path)?;
+        if k == 0 || n == 0 || k % 256 != 0 || n % 4 != 0 {
+            continue;
+        }
+        let label = std::path::Path::new(path).file_stem().unwrap().to_string_lossy().replace("model.language_model.", "").replace("model.", "");
+        let g = n / 4;
+        let slices = (nw * ((g as f64 / (nw * gps) as f64).round() as usize).max(1)).min(g);
+        let smem = (k * 4) as u32;
+        // Match occupancy across variants, including the larger experimental LUTs.
+        let limit = ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as u32;
+        let mut occ = u32::MAX;
+        for (fh, f2, fp) in &mods {
+            for f in [fh, f2, fp] {
+                use cudarc::driver::sys::CUfunction_attribute as Attr;
+                let fixed = f.get_attribute(Attr::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)? as u32;
+                anyhow::ensure!(fixed + smem <= limit, "K={k}: {fixed} static + {smem} dynamic exceeds {limit} B");
+                f.set_attribute(Attr::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem as i32)?;
+                occ = occ.min(f.occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?);
+            }
+        }
+        anyhow::ensure!(occ > 0, "no resident block at K={k}");
+        let (_, _, fp0) = &mods[0];
+        let grid = sms as u32 * occ;
+        let lc = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
+        let plain = (n * k * 2) as f64;
+        tot_plain += plain;
+        let h1 = hgemv::encode(&w, n, k, 4, slices, 8)?;
+        let copies = ((64usize << 20) as f64 / h1.bytes() as f64) as usize + 1;
+        let xh: Vec<u16> = (0..k).map(|i| ((((i * 7919) % 2001) as f32 / 1000.0 - 1.0).to_bits() >> 16) as u16).collect();
+        let x = s.clone_htod(&xh)?;
+        let (ni, ki, si) = (n as i32, k as i32, slices as i32);
+        let wd = s.clone_htod(&w)?;
+        let s1: Vec<_> = (0..copies).map(|_| s.clone_htod(&h1.stream)).collect::<Result<_, _>>()?;
+        let l1: Vec<_> = (0..copies).map(|_| s.clone_htod(&h1.lo)).collect::<Result<_, _>>()?;
+        let o1 = s.clone_htod(&h1.slice_off)?;
+        let lut1 = s.clone_htod(&h1.lut)?;
+        let y = std::cell::RefCell::new(s.alloc_zeros::<u16>(n)?);
+        unsafe { s.launch_builder(fp0).arg(&wd).arg(&x).arg(&mut *y.borrow_mut()).arg(&ni).arg(&ki).arg(&si).launch(lc)? };
+        let yref = s.clone_dtoh(&*y.borrow())?;
+        let iters = 200;
+        let time = |run: &dyn Fn(usize) -> Result<()>| -> Result<f64> {
+            s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+            for i in 0..iters {
+                run(i)?;
+            }
+            let gr = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags_enum(0))?.unwrap();
+            gr.launch()?;
+            let mut samples = [0.0; 3];
+            for sample in &mut samples {
+                let e0 = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+                gr.launch()?;
+                let e1 = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+                s.synchronize()?;
+                *sample = e0.elapsed_ms(&e1)? as f64 * 1e3 / iters as f64;
+            }
+            samples.sort_by(f64::total_cmp);
+            Ok(samples[1])
+        };
+        print!("{label:<48} {n:>6}x{k:<5} sl {slices:>5} blocks/SM {occ} v1 {:5.2}%", 100.0 * h1.bytes() as f64 / plain);
+        for (vi, v) in variants.iter().enumerate() {
+            // Variant name: alphabet (hi / e8), lb, optional b<books>: hi8, e8_10, hi8b4.
+            let (vb, books) = v.split_once('b').map(|(a, b)| (a, b.parse().unwrap())).unwrap_or((v.as_str(), 1usize));
+            let (alpha, lb) = vb.split_once('_').unwrap_or((&vb[..2], &vb[2..]));
+            let alpha = if alpha == "e8" { hgemv2::Alpha::Exp8 } else { hgemv2::Alpha::Hi };
+            let lb: u32 = lb.parse()?;
+            let h2 = hgemv2::encode(&w, n, k, slices, alpha, lb, books)?;
+            if std::env::var_os("HG2_CHECK").is_some() {
+                let d = hgemv2::decode(&h2);
+                let bad = d.iter().zip(&w).filter(|(a, b)| a != b).count();
+                anyhow::ensure!(bad == 0, "{label} {v}: {bad} CPU mismatches");
+            }
+            let fbn = h2.rot.iter().step_by(2).filter(|&&r| r >> 5 != 0).count();
+            let (fh, f2, _) = &mods[vi];
+            let s2: Vec<_> = (0..copies).map(|_| s.clone_htod(&h2.stream)).collect::<Result<_, _>>()?;
+            let l2: Vec<_> = (0..copies).map(|_| s.clone_htod(&h2.lo)).collect::<Result<_, _>>()?;
+            let o2 = s.clone_htod(&h2.meta())?;
+            let mut rot = h2.rot.clone();
+            rot.resize(rot.len() + 4, 0);
+            let r2 = s.clone_htod(&rot)?;
+            let lut2 = s.clone_htod(&h2.lut)?;
+            let run1 = |i: usize| -> Result<()> {
+                unsafe {
+                    s.launch_builder(fh)
+                        .arg(&s1[i % copies])
+                        .arg(&o1)
+                        .arg(&l1[i % copies])
+                        .arg(&lut1)
+                        .arg(&x)
+                        .arg(&mut *y.borrow_mut())
+                        .arg(&ni)
+                        .arg(&ki)
+                        .arg(&si)
+                        .launch(lc)?;
+                }
+                Ok(())
+            };
+            let run2 = |i: usize| -> Result<()> {
+                unsafe {
+                    s.launch_builder(f2)
+                        .arg(&s2[i % copies])
+                        .arg(&o2)
+                        .arg(&r2)
+                        .arg(&l2[i % copies])
+                        .arg(&lut2)
+                        .arg(&x)
+                        .arg(&mut *y.borrow_mut())
+                        .arg(&ni)
+                        .arg(&ki)
+                        .arg(&si)
+                        .launch(lc)?;
+                }
+                Ok(())
+            };
+            // A missing store must not inherit the expected output from the previous kernel.
+            let poison: Vec<u16> = yref.iter().map(|v| !v).collect();
+            s.memcpy_htod(&poison, &mut *y.borrow_mut())?;
+            run2(0)?;
+            let bad2 = s.clone_dtoh(&*y.borrow())?.iter().zip(&yref).filter(|(a, b)| a != b).count();
+            s.memcpy_htod(&poison, &mut *y.borrow_mut())?;
+            run1(0)?;
+            let bad1 = s.clone_dtoh(&*y.borrow())?.iter().zip(&yref).filter(|(a, b)| a != b).count();
+            anyhow::ensure!(bad1 + bad2 == 0, "{label} {v}: mismatches v1 {bad1}, v2 {bad2}");
+            let (mut t1, mut t2) = (0.0, 0.0);
+            for _ in 0..2 {
+                t1 += time(&run1)?;
+                t2 += time(&run2)?;
+                t2 += time(&run2)?;
+                t1 += time(&run1)?;
+            }
+            let t = &mut tot[vi];
+            t.0 += h1.bytes() as f64;
+            t.1 += h2.bytes() as f64;
+            t.2 += t1 / 4.0;
+            t.3 += t2 / 4.0;
+            print!(" | {v}: {:5.2}% x{:.3}{}", 100.0 * h2.bytes() as f64 / plain, t1 / t2, if fbn > 0 { format!(" fb{fbn}") } else { String::new() },);
+        }
+        println!();
+    }
+    anyhow::ensure!(tot_plain > 0.0, "no aligned hg2 matrices");
+    for (vi, v) in variants.iter().enumerate() {
+        let t = tot[vi];
+        println!(
+            "TOTAL {v}: v1 {:6.3}% -> v2 {:6.3}% ({:+.3} pt), time sum v1 {:9.1} us v2 {:9.1} us, speed x{:.3}",
+            100.0 * t.0 / tot_plain,
+            100.0 * t.1 / tot_plain,
+            100.0 * (t.1 - t.0) / tot_plain,
+            t.2,
+            t.3,
+            t.2 / t.3
         );
     }
     Ok(())

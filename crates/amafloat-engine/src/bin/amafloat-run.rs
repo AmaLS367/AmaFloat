@@ -35,6 +35,9 @@ struct Args {
     /// Write the logits of the prompt's last position to this file (f32 LE).
     #[arg(long)]
     dump_logits: Option<PathBuf>,
+    /// Write every generated token id (u32 LE) and its logits (f32 LE). Invalidates timing.
+    #[arg(long)]
+    dump_trace: Option<PathBuf>,
     /// Compare the prompt's last-position logits with a file written by --dump-logits.
     #[arg(long)]
     ref_logits: Option<PathBuf>,
@@ -117,10 +120,21 @@ fn main() -> Result<()> {
         return profile(&mut r, next);
     }
 
+    let mut trace = a.dump_trace.map(std::fs::File::create).transpose()?;
+    let mut record = |r: &Runner, token: u32| -> Result<()> {
+        use std::io::Write;
+        if let Some(f) = trace.as_mut() {
+            f.write_all(&token.to_le_bytes())?;
+            f.write_all(&r.logits()?.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>())?;
+        }
+        Ok(())
+    };
+    record(&r, next)?;
     let mut out = vec![next];
     let t2 = Instant::now();
     while out.len() < a.max_tokens && (a.ignore_eos || !eos.contains(&next)) {
         next = r.next(next)?;
+        record(&r, next)?;
         out.push(next);
     }
     let decode_s = t2.elapsed().as_secs_f64();

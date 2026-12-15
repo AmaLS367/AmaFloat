@@ -1,0 +1,8 @@
+packed anchors 1294656 bytes
+anchor rows 37984 max span 462 wider than u8 50
+models/qwen3-0.6b/model.safetensors 113 matrices, legacy v1/v2, allocated v1/v2, padding, separate savings, optimal savings, metadata, anchors, delta/affine/sorted savings (MiB)
+802.2993 786.7180 802.5251 787.1128 11.3405 1.3127 4.8215 0.2363 2.3184 1.3127 0.7705 3.1675
+packed anchors 2112512 bytes
+anchor rows 62080 max span 390 wider than u8 28
+models/qwen3.5-0.8B/model.safetensors-00001-of-00001.safetensors 97 matrices, legacy v1/v2, allocated v1/v2, padding, separate savings, optimal savings, metadata, anchors, delta/affine/sorted savings (MiB)
+1006.1859 989.9191 1006.3798 990.2615 12.0359 1.6858 5.7419 0.2168 3.7891 1.6858 0.5940 3.3031

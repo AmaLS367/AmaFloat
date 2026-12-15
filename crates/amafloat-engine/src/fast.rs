@@ -149,6 +149,8 @@ struct HzMat {
     _lo: CudaSlice<u8>,
     _lut: CudaSlice<u16>,
     _goff: Option<CudaSlice<u16>>,
+    /// Slices (v2: `off` has 2 entries per slice).
+    slices: usize,
     desc: CudaSlice<u64>,
     bytes: usize,
     /// Rows (incl. padding), K and split layout: for the prefill dequant.
@@ -396,6 +398,7 @@ pub struct FastModel {
     lm_head: Option<Mat>,
     /// GEMV weights (and the embedding) are Huffman-coded: megakernel only.
     hz: bool,
+    hz2: bool,
     final_norm: CudaSlice<f32>,
     inv_freq: CudaSlice<f32>,
     /// Llama-like: RoPE tables of the attention layers.
@@ -558,10 +561,10 @@ fn split_slices(n: usize, k: usize, warps: usize, factor: usize) -> usize {
     let (g, nu) = (n / HZ_ROWS, k / 256);
     let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     let (tol, minv) = (env("AMAF_HZ_SPLIT_TOL", 10), env("AMAF_HZ_SPLIT_MINV", 2));
-    if g >= warps || warps * 100 <= g * (100 + tol) || g > SPLIT_GMAX || nu + 1 > SPLIT_CMAX {
+    if g >= warps || warps.saturating_mul(100) <= g.saturating_mul(100usize.saturating_add(tol)) || g > SPLIT_GMAX || nu + 1 > SPLIT_CMAX {
         return 0;
     }
-    (warps * factor).min(g * nu / minv).max(g)
+    warps.saturating_mul(factor).min(g * nu / minv.max(1)).max(g)
 }
 
 /// fa_* (fattn.cu): dynamic shared memory of 64 query rows + K and V tiles of `kt` keys.
@@ -850,8 +853,12 @@ impl FastModel {
         let gps: usize = std::env::var("AMAF_HZ_GPS").ok().map(|v| v.parse()).transpose()?.unwrap_or(16);
         // Warps of the megakernel grid (2 blocks of 8 warps per SM), for the slice count.
         let nw: usize = std::env::var("AMAF_HZ_WARPS").ok().map(|v| v.parse()).transpose()?.unwrap_or(sms as usize * 16);
+        ensure!(nw > 0 && gps > 0 && nw.checked_mul(gps).is_some(), "invalid AMAF_HZ_WARPS or AMAF_HZ_GPS");
         // Split-K needs K % 256 == 0 in every GEMV of the model (no padding, no native
         // K % 256 != 0 layout: their builds lack it).
+        // Select the layout once, before uploading any matrices.
+        let hz2 = hz && std::env::var("AMAF_HZ2").is_ok_and(|v| v == "1");
+        let compact = hz2 && std::env::var("AMAF_HZ2_ANCHORS").is_ok_and(|v| v == "1");
         let split: usize =
             if [d.hp, d.ip, d.qp].iter().all(|k| k % 256 == 0) { std::env::var("AMAF_HZ_SPLIT").ok().map(|v| v.parse()).transpose()?.unwrap_or(1) } else { 0 };
         let u8_dtype = |dt: &str| -> Option<amafloat_core::hgemv::WeightDtype> {
@@ -932,13 +939,37 @@ impl FastModel {
             ensure!(kd >= 256, "--hz needs K >= 256 (got {kd})");
             let sp = split_slices(n, kd, nw, split);
             ensure!(!rows || sp == 0, "embedding of {n} rows: too few rows for this GPU's split-K (AMAF_HZ_SPLIT=0)");
-            let (l, go) = if sp > 0 {
-                (amafloat_core::hgemv::encode_split(&v, n, kd, HZ_ROWS, sp, HZ_LB)?, Vec::new())
+            let slices = if sp > 0 { sp } else { slices_for(n, kd) };
+            let every = if rows { HZ_EVERY } else { 0 };
+            let (st, off, lo, lut, go) = if hz2 {
+                use amafloat_core::hgemv2;
+                let (l, go) = if sp > 0 {
+                    (hgemv2::encode_split(&v, n, kd, sp)?, Vec::new())
+                } else {
+                    hgemv2::encode_with_offsets(&v, n, kd, slices, hgemv2::Alpha::Hi, 8, 1, every)?
+                };
+                let mut meta = l.meta();
+                let go = if compact && let Some(packed) = hgemv2::pack_anchors(&go) {
+                    if std::env::var_os("AMAF_HZ_STATS").is_some() {
+                        eprintln!("HZ2 packed anchors: {} bytes", packed.len() * 2);
+                    }
+                    for m in meta.as_chunks_mut::<2>().0 {
+                        m[1] |= hgemv2::PACKED_ANCHORS;
+                    }
+                    packed
+                } else {
+                    go
+                };
+                (stream.clone_htod(&l.stream)?, stream.clone_htod(&meta)?, stream.clone_htod(&l.lo)?, stream.clone_htod(&l.lut_u16_rev())?, go)
             } else {
-                amafloat_core::hgemv::encode_with_offsets(&v, n, kd, HZ_ROWS, slices_for(n, kd), HZ_LB, if rows { HZ_EVERY } else { 0 })?
+                use amafloat_core::hgemv;
+                let (l, go) = if sp > 0 {
+                    (hgemv::encode_split(&v, n, kd, HZ_ROWS, sp, HZ_LB)?, Vec::new())
+                } else {
+                    hgemv::encode_with_offsets(&v, n, kd, HZ_ROWS, slices, HZ_LB, every)?
+                };
+                (stream.clone_htod(&l.stream)?, stream.clone_htod(&l.slice_off)?, stream.clone_htod(&l.lo)?, stream.clone_htod(&l.lut)?, go)
             };
-            let slices = l.slices;
-            let (st, off, lo, lut) = (stream.clone_htod(&l.stream)?, stream.clone_htod(&l.slice_off)?, stream.clone_htod(&l.lo)?, stream.clone_htod(&l.lut)?);
             let goff = if rows { Some(stream.clone_htod(&go)?) } else { None };
             let desc = [
                 st.device_ptr(&stream).0,
@@ -948,8 +979,24 @@ impl FastModel {
                 slices as u64 | (n as u64) << 32,
                 goff.as_ref().map_or(0, |g| g.device_ptr(&stream).0),
             ];
-            let bytes = l.bytes() + goff.as_ref().map_or(0, |g| g.len() * 2);
-            Ok((Mat::Hz(HzMat { bytes, desc: stream.clone_htod(&desc)?, _stream: st, _off: off, _lo: lo, _lut: lut, _goff: goff, n, k: kd, split: sp > 0 }), n))
+            // Count device payload including guard words, packed metadata and descriptor.
+            let bytes = (st.len() + off.len()) * 4 + lo.len() + (lut.len() + go.len()) * 2 + std::mem::size_of_val(&desc);
+            Ok((
+                Mat::Hz(HzMat {
+                    bytes,
+                    desc: stream.clone_htod(&desc)?,
+                    _stream: st,
+                    _off: off,
+                    _lo: lo,
+                    _lut: lut,
+                    _goff: goff,
+                    slices,
+                    n,
+                    k: kd,
+                    split: sp > 0,
+                }),
+                n,
+            ))
         };
         let load_mat = |names: &[String], k_dim: usize, rows: bool, part_rows: Option<usize>| load_mat_k(names, k_dim, k_dim, rows, part_rows);
         // Qwen3.5 zero-centred norm weights (1 + w); Llama-like weights as they are,
@@ -1255,6 +1302,7 @@ impl FastModel {
             embed,
             lm_head,
             hz,
+            hz2,
             final_norm,
             inv_freq,
             ropes,
@@ -2117,7 +2165,10 @@ impl FastModel {
             (true, false, true) => "mega_hz_sw",
             (true, true, true) => "mega_hz_anyk_sw",
         };
-        let name = if self.kvz_on { format!("{base}_kvz") } else { base.to_string() };
+        let mut name = if self.hz2 { base.replacen("mega_hz", "mega_hz2", 1) } else { base.to_string() };
+        if self.kvz_on {
+            name.push_str("_kvz");
+        }
         let ptx = mega_ptx(&name).ok_or_else(|| anyhow::anyhow!("no megakernel build {name}"))?;
         let m = load_ptx(&ctx, ctx_ptx.unwrap_or(ptx))?;
         if self.kvz_on {
@@ -2137,9 +2188,21 @@ impl FastModel {
         }
         let func = m.load_function("mega_step")?;
         // Above 48 KB (Gemma 4 double-wide MLP: 12288 staged floats) dynamic shared memory needs an opt-in.
+        let fixed = func.get_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)? as u32;
+        let limit = ctx.attribute(cu::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as u32;
+        ensure!(
+            smem + fixed <= limit,
+            "{name}: need {smem} dynamic + {fixed} static shared bytes per block, device limit {limit} (K={}, hidden={})",
+            c.ip,
+            c.hp
+        );
         func.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem as i32)?;
         let per_sm = func.occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?;
         ensure!(per_sm > 0 && per_sm <= 8, "megakernel occupancy {per_sm} blocks per SM");
+        if std::env::var_os("AMAF_HZ_STATS").is_some() {
+            let splits = gemvs().filter(|o| o.sp > 0).count();
+            eprintln!("{name}: shared bytes dynamic={smem} static={fixed} limit={limit} blocks/SM={per_sm} split_ops={splits}");
+        }
         let grid = self.sms * per_sm;
         let bytes = unsafe { std::slice::from_raw_parts(ops.as_ptr() as *const u8, std::mem::size_of_val(ops.as_slice())) };
         let feed = s.alloc_zeros::<u32>(self.d.ctx + 1)?;
@@ -2170,7 +2233,7 @@ impl FastModel {
                 m.load_function("pf_stage")?,
                 m.load_function("pf_finish")?,
                 m.load_function("pf_dequant")?,
-                m.load_function("pf_delta").ok().zip(m.load_function("pf_delta_ring").ok()),
+                if c.sandwich { None } else { m.load_function("pf_delta").ok().zip(m.load_function("pf_delta_ring").ok()) },
                 m.load_function("pf_attn_kq")?,
                 m.load_function("pf_attn_q")?,
                 m.load_function("pf_conv").ok(),
@@ -2439,7 +2502,7 @@ impl FastModel {
                     mats.insert(w.device_ptr(&s).0, None);
                 }
                 Mat::Hz(h) => {
-                    let sl = h._off.len() - 1;
+                    let sl = h.slices;
                     mats.insert(h.desc.device_ptr(&s).0, Some((sl, h.n, h.k, h.split)));
                 }
                 _ => ok = false,
