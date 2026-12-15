@@ -1,0 +1,16 @@
+real (589824, 148) (638976, 148) 20.965314149856567
+{'epoch': 0, 'train': np.float64(6.925675308907373), 'test': np.float64(6.932983195707835)}
+{'epoch': 1, 'train': np.float64(6.919274802572862), 'test': np.float64(6.934033665739305)}
+{'epoch': 2, 'train': np.float64(6.913775485328873), 'test': np.float64(6.936623036530696)}
+{'epoch': 3, 'train': np.float64(6.908390364565057), 'test': np.float64(6.939237860754414)}
+{'epoch': 4, 'train': np.float64(6.903401491828829), 'test': np.float64(6.942548182818221)}
+{'epoch': 5, 'train': np.float64(6.8991954841193275), 'test': np.float64(6.945524858539354)}
+{"model": "Qwen3.5-0.8B", "variant": "real", "n_train": 589824, "n_test": 638976, "params": 35584, "uniform": 7.0, "count_E_rowrel(train layers)": 6.940490272042031, "formula(test tensor exps)": 6.936180957332131, "mlp_test": 6.945524858539354, "mlp_train": 6.8991954841193275, "mlp_param_cost_bpw": 0.0009489066666666667}
+shufSE (589824, 148) (638976, 148) 487.0567419528961
+{'epoch': 0, 'train': np.float64(6.933389762694475), 'test': np.float64(6.937536608372079)}
+{'epoch': 1, 'train': np.float64(6.92766205249014), 'test': np.float64(6.939152557359586)}
+{'epoch': 2, 'train': np.float64(6.922117331826323), 'test': np.float64(6.941153747485026)}
+{'epoch': 3, 'train': np.float64(6.916986745385784), 'test': np.float64(6.943926107816933)}
+{'epoch': 4, 'train': np.float64(6.912479424071971), 'test': np.float64(6.946653752659618)}
+{'epoch': 5, 'train': np.float64(6.908336705977987), 'test': np.float64(6.94977558173808)}
+{"model": "Qwen3.5-0.8B", "variant": "shufSE", "n_train": 589824, "n_test": 638976, "params": 35584, "uniform": 7.0, "count_E_rowrel(train layers)": 6.945441307527499, "formula(test tensor exps)": 6.934777147814177, "mlp_test": 6.94977558173808, "mlp_train": 6.908336705977987, "mlp_param_cost_bpw": 0.0009489066666666667}
