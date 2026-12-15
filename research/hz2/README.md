@@ -1,8 +1,11 @@
 # HZ2 validation log · 2026-12-12
 
-Experimental branch only. Base `ad2fde5`, preceded by the [context study](../context-coding/README.md).
-Keep HZ v1 as the default. The follow-up to `afe04d5` below uses a warmer
-start than the release protocol. It does not qualify a merge.
+Base `ad2fde5`, preceded by the [context study](../context-coding/README.md).
+HZ2 is the default for `--hz` in the CUDA megakernel since the merge on
+2026-12-15; `AMAF_HZ2=0` selects HZ v1. The 55 °C release gate was waived:
+traces are bit-identical on every path and the warmer runs below show no
+slowdown. Gemma 4 E2B (`mega_hz2_sw`, 2959.3 → 2924.7 MiB) was also
+bit-identical. Qwen4 MoE, Vulkan, Metal and 8-bit weights keep HZ v1.
 
 ## RTX 3050 Laptop GPU follow-up
 

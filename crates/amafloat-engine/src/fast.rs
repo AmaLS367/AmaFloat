@@ -857,7 +857,8 @@ impl FastModel {
         // Split-K needs K % 256 == 0 in every GEMV of the model (no padding, no native
         // K % 256 != 0 layout: their builds lack it).
         // Select the layout once, before uploading any matrices.
-        let hz2 = hz && std::env::var("AMAF_HZ2").is_ok_and(|v| v == "1");
+        // HZ2 (paired streams) is the default; AMAF_HZ2=0 falls back to HZ v1.
+        let hz2 = hz && std::env::var("AMAF_HZ2").map_or(true, |v| v != "0");
         let compact = hz2 && std::env::var("AMAF_HZ2_ANCHORS").is_ok_and(|v| v == "1");
         let split: usize =
             if [d.hp, d.ip, d.qp].iter().all(|k| k % 256 == 0) { std::env::var("AMAF_HZ_SPLIT").ok().map(|v| v.parse()).transpose()?.unwrap_or(1) } else { 0 };

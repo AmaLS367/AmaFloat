@@ -56,7 +56,7 @@ fn main() {
         ("mega", "mega", ""),
         ("mega_hz", "mega", "-DHZ"),
         ("mega_hz_anyk", "mega", "-DHZ -DHZ_ANYK"),
-        // _hz2: experimental stream layout v2 (amafloat-core hgemv2.rs).
+        // _hz2: stream layout v2, the --hz default (amafloat-core hgemv2.rs; AMAF_HZ2=0 for v1).
         ("mega_hz2", "mega", "-DHZ -DHZ2"),
         ("mega_hz2_anyk", "mega", "-DHZ -DHZ2 -DHZ_ANYK"),
         ("mega_hz2_sw", "mega", "-DHZ -DHZ2 -DSW"),
