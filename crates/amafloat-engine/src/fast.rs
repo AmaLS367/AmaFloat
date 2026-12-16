@@ -72,7 +72,7 @@ const ARGMAX_PARTS: u32 = 256;
 /// Must match MAXT in decode.cu (Qwen3.5 per-op path).
 pub const MAX_CONTEXT: usize = 8192;
 /// Default KV cache length of Llama-like models.
-pub const DEFAULT_CONTEXT: usize = 4096;
+pub use crate::DEFAULT_CONTEXT;
 
 /// Model dimensions the kernels need. `hp`, `ip`, `qp`: GEMV input lengths (no padding:
 /// the Huffman layout takes any K % 8 == 0, K >= 256).
@@ -111,6 +111,8 @@ struct Dims {
     conv_width: usize,
     /// Passes over the layer stack per token (Nanbeige 4.3 loops; else 1).
     loops: usize,
+    /// OP_ATTN_STD RoPE bits (Phi-3: rotary dims << 16; llama::Config::rope_mode).
+    rope_mode: i32,
 }
 
 struct Kernels {
@@ -769,11 +771,12 @@ impl FastModel {
                     norm_groups: 1,
                     conv_width: 0,
                     loops: 1,
+                    rope_mode: 0,
                 }
             }
             Arch::Llama(c) => {
                 let (nh, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
-                ensure!(matches!(hd, 64 | 128 | 256), "attention needs head_dim 64, 128 or 256 (got {hd})");
+                ensure!(matches!(hd, 64 | 96 | 128 | 256), "attention needs head_dim 64, 96, 128 or 256 (got {hd})");
                 // Gemma 4: widest layer (global head_dim, double-wide MLP).
                 let (hd_max, inter_max) =
                     c.gemma.as_ref().map_or((hd, c.intermediate_size), |g| (*g.layer_hd.iter().max().unwrap(), *g.layer_inter.iter().max().unwrap()));
@@ -813,6 +816,7 @@ impl FastModel {
                     norm_groups: c.norm_groups,
                     conv_width: c.conv_width,
                     loops: c.loops,
+                    rope_mode: c.rope_mode(),
                 }
             }
         };
@@ -1210,7 +1214,7 @@ impl FastModel {
                     let mixer = match *kind {
                         LayerKind::Attn { window, rope } => {
                             let qkv = |s: &str| ["q", "k", "v"].map(|x| format!("{a}.{x}_proj.{s}"));
-                            let mut names = qkv("weight").to_vec();
+                            let mut names = if c.fused { vec![format!("{a}.qkv_proj.weight")] } else { qkv("weight").to_vec() };
                             if lfm {
                                 names.push(format!("{a}.gate_proj.weight"));
                             }
@@ -1271,7 +1275,10 @@ impl FastModel {
                     } else {
                         ("mlp.gate_proj", "mlp.up_proj", "mlp.down_proj", "input_layernorm", "post_attention_layernorm")
                     };
-                    let (w_gate_up, _) = load_mat_k(&[format!("{l}.{gate}.weight"), format!("{l}.{up}.weight")], d.hidden, hp, false, gu_rows)?;
+                    let gu_names =
+                        if c.fused { vec![format!("{l}.mlp.gate_up_proj.weight")] } else { vec![format!("{l}.{gate}.weight"), format!("{l}.{up}.weight")] };
+                    ensure!(!c.fused || gu_rows.is_none(), "fused gate_up_proj with padded rows");
+                    let (w_gate_up, _) = load_mat_k(&gu_names, d.hidden, hp, false, gu_rows)?;
                     let (w_down, _) = load_mat_k(&[format!("{l}.{down}.weight")], d.inter, d.ip, false, None)?;
                     let post =
                         |n: &str| -> Result<Option<CudaSlice<f32>>> { if d.sandwich { Ok(Some(norm_w(&format!("{l}.{n}.weight"), hp)?)) } else { Ok(None) } };
@@ -1288,8 +1295,8 @@ impl FastModel {
                     });
                 }
                 inv_freq = up32(&c.inv_freq)?;
-                for r in &c.ropes {
-                    ropes.push(up32(r)?);
+                for i in 0..c.ropes.len() {
+                    ropes.push(up32(&c.kernel_rope(i, hd))?);
                 }
                 act_len = d.qp.max(d.hidden);
                 embed = load_mat_k(&["model.embed_tokens.weight".into()], d.hidden, hp, true, None)?.0;
@@ -1989,7 +1996,7 @@ impl FastModel {
                             f1: 1.0 / (hd as f32).sqrt(),
                             x: ab.proj,
                             y: ab.act,
-                            i3: c.norm_once as i32,
+                            i3: c.norm_once as i32 | c.rope_mode,
                             i4: at.gate as i32,
                             p: {
                                 let (kc, vc) = if pass == 0 { (&at.kc, &at.vc) } else { (&at.kv_loops[pass - 1].0, &at.kv_loops[pass - 1].1) };
@@ -2620,7 +2627,7 @@ impl FastModel {
             let qws: &[u32] = match hd {
                 512 => &[2],
                 256 => &[4, 2],
-                64 | 128 => &[4],
+                64 | 96 | 128 => &[4],
                 _ => &[],
             };
             qws.iter().copied().find(|&q| pf_attn_smem(hd, q) + smem_static <= smem_max)
@@ -2648,6 +2655,7 @@ impl FastModel {
                     let var = match (o.ty, hd) {
                         (OP_ATTN, 256) => Some(("fa_gated_256", 32)),
                         (OP_ATTN_STD, 64) => Some(if kt == 32 { ("fa_std_64s", 32) } else { ("fa_std_64", 64) }),
+                        (OP_ATTN_STD, 96) => Some(if kt == 32 { ("fa_std_96s", 32) } else { ("fa_std_96", 64) }),
                         (OP_ATTN_STD, 128) => Some(if kt == 32 { ("fa_std_128s", 32) } else { ("fa_std_128", 64) }),
                         (OP_ATTN_STD, 256) => Some(("fa_std_256", 32)),
                         _ => None,

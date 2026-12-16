@@ -7,6 +7,19 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+### 🔷 2026-12-16 — Phi-3 / Phi-3.5 / Phi-4-mini
+- `model_type` `phi3` in the megakernel (CUDA) and the Vulkan / Metal engine: fused `qkv_proj` / `gate_up_proj`,
+  RoPE on the first `head_dim × partial_rotary_factor` dims of a head (rotate-half within them; `OP_ATTN_STD`
+  `i3 >> 16`), `longrope` (short factors up to the original context, long ones when `--ctx` exceeds it, cos / sin
+  times the attention factor), and head_dim 96 (decode attention puts a key on 16 lanes, 12 used; prefill on
+  `pf_flash` and new `fa_std_96` tensor-core kernels). The candle reference does the same.
+- Tesla T4, Phi-4-mini-instruct: BF16 `33.7 tok/s` / `8050 MiB` → `--hz` `29.1 tok/s` / `5938 MiB`; Phi-3.5-mini-instruct:
+  `34.5 tok/s` / `9042 MiB` → `29.8 tok/s` / `6930 MiB`. Logits bit-identical across safetensors, `.amaf` and `--hz`;
+  PPL `6.3268` / `4.6669` vs `transformers` `6.3303` / `4.6634`. Both published on Hugging Face.
+- Tests: synthetic Phi-4-mini-like (partial rotary, short factors) and Phi-3.5-mini-like (head_dim 96, long factors)
+  models against the CPU reference on Vulkan, CUDA (BF16, `--hz`, `--kvz`) and the Metal emulator.
+- `amafloat-run --chat` renders Phi prompts with the model's own template; `<|end|>` ends generation.
+
 ### 🍎 2026-12-16 — Metal backend for `amafloat-run` / `amafloat-serve` (Apple silicon)
 - `--backend metal` (cargo feature `metal`, macOS, Metal 3; the default without CUDA on Apple): the Vulkan engine on
   Metal. The engine code is shared through a backend-neutral device API (`amafloat-gpu` `device.rs`); the kernels

@@ -235,6 +235,8 @@ __device__ void fa(const Op* ops, const float* qbuf, int T, bf16* sm) {
     }
 FA_KERNEL(fa_std_64, 0, 64, 64)
 FA_KERNEL(fa_std_64s, 0, 64, 32)
+FA_KERNEL(fa_std_96, 0, 96, 64)
+FA_KERNEL(fa_std_96s, 0, 96, 32)
 FA_KERNEL(fa_std_128, 0, 128, 64)
 FA_KERNEL(fa_std_128s, 0, 128, 32)
 FA_KERNEL(fa_std_256, 0, 256, 32)

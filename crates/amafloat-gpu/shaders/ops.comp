@@ -975,20 +975,25 @@ void kv_store(uint64_t base, uint n, uint hd, uint row, uint u) {
 #if KERNEL == K_ATTN_STD
 // ---------------------------------------------------------------------------
 // Standard attention (mega.cu attn_std_head, decode), a workgroup per q head; hd in
-// {64, 128, 256}, invocation t < hd holds one channel. Optional per-head RMSNorm of q
+// {64, 96, 128, 256}, invocation t < hd holds one channel. Optional per-head RMSNorm of q
 // and k (i3: rounds once), rotate-half RoPE from a table, k / v of kv head h / (nh / nkv)
 // at pos written to the cache; online-softmax attention over max(0, pos + 1 - window)
 // .. pos, a key on hd / 8 lanes. x = proj [q | k | v (| gate: nh)]; y = out;
 // p0 / p1 = q / k norm weight (f32, or 0); p2 = RoPE table [pos][hd / 2] (bf16 cos |
 // sin << 16); p3 = pos; p4 / p5 = K / V cache [nkv][N][hd]; i0 = nh, i1 = nkv,
-// i2 = hd; i4: per-head output gate (LFM3); N = max context; K = window; f0 = eps, f1 = scale.
+// i2 = hd; i3: rounds once (bit 0), Phi-3 rotary dims (>> 16); i4: per-head output gate (LFM3);
+// N = max context; K = window; f0 = eps, f1 = scale. hd 96: a key on 16 lanes (12 used).
 // ---------------------------------------------------------------------------
 shared float qs[512], abuf[512], wm[32], wsum[32], wacc[4096];
 // Specialization constant 1: 0 decode (write k / v at pos, then attend); batched prefill in two
 // dispatches over a chunk's tokens: 1 writes the rows (the first q head of each kv head), 2 attends.
 #define MODE IN
 
-float norm_rope(float x, uint64_t w, uint t, int hd, int pos, bool once) {
+// mode bit 0: the norm rounds once; mode >> 16 = rd != 0: Phi-3 RoPE on the first rd dims
+// (table [pos][rd / 2], longrope's cos / sin scale folded in).
+float norm_rope(float x, uint64_t w, uint t, int hd, int pos, int mode) {
+    const bool once = (mode & 1) != 0;
+    const int rd = (mode >> 16) != 0 ? (mode >> 16) : hd;
     float n = x;  // x == 0 for t >= hd
     if (w != 0) {
         float inv = inversesqrt(block_sum(x * x) / float(hd) + op.f0);
@@ -996,8 +1001,8 @@ float norm_rope(float x, uint64_t w, uint t, int hd, int pos, bool once) {
     }
     if (t < uint(hd)) abuf[t] = n;
     barrier();
-    if (t < uint(hd)) {
-        uint half_ = uint(hd) / 2u, f = t % half_;
+    if (t < uint(rd)) {
+        uint half_ = uint(rd) / 2u, f = t % half_;
         uint cs = RU32(op.p[2]).v[uint(pos) * half_ + f];
         float c = bf2f(cs & 0xffffu), s = bf2f(cs >> 16);
         float other = t < half_ ? -abuf[t + half_] : abuf[t - half_];
@@ -1013,20 +1018,22 @@ void attn_head(int h) {
     const int w = int(warp_in_wg());
     const int pos = RI32(op.p[3]).v[0];
     const int j0 = op.K > 0 ? max(0, pos + 1 - op.K) : 0, T = pos + 1;
-    const int L = hd >> 3, KPW = 32 / L, sub = int(lane) / L, d0 = (int(lane) % L) * 8;
+    // A key on hd / 8 lanes, rounded up to a power of two (hd 96: 16 lanes, 12 used).
+    const int L = hd == 96 ? 16 : hd >> 3, KPW = 32 / L, sub = int(lane) / L, d0 = (int(lane) % L) * 8;
+    const bool dl = d0 < hd;
     const int kh = h / (nh / nkv);
     const uint64_t proj = op.x;
     if (MODE == 1 && h % (nh / nkv) != 0) return;
     if (MODE != 1) {
         const float qx = t < uint(hd) ? ldbf(proj, uint(h * hd) + t) : 0.0;
-        const float qn = norm_rope(qx, op.p[0], t, hd, pos, op.i3 != 0);
+        const float qn = norm_rope(qx, op.p[0], t, hd, pos, op.i3);
         if (t < uint(hd)) qs[t] = qn;
     }
     if (MODE != 2) {
         const uint kp = uint(nh * hd);
         const float kx = t < uint(hd) ? ldbf(proj, kp + uint(kh * hd) + t) : 0.0;
         const uint vx = t < uint(hd) ? uint(RBF(proj).v[kp + uint(nkv * hd) + uint(kh * hd) + t]) : 0u;
-        const float kr = norm_rope(kx, op.p[1], t, hd, pos, op.i3 != 0);
+        const float kr = norm_rope(kx, op.p[1], t, hd, pos, op.i3);
         const uint row = uint(kh * maxt + pos), n = uint(nkv * maxt);
         kv_store(op.p[4], n, uint(hd), row, f2bf(kr));
         kv_store(op.p[5], n, uint(hd), row, vx);
@@ -1036,13 +1043,13 @@ void attn_head(int h) {
     barrier();  // our cache writes (and q) are visible to the whole workgroup
 
     float qf[8];
-    [[unroll]] for (int j = 0; j < 8; j++) qf[j] = qs[d0 + j];
+    [[unroll]] for (int j = 0; j < 8; j++) qf[j] = dl ? qs[d0 + j] : 0.0;
     float m = NEG_INF, s = 0.0;
     float acc[8];
     [[unroll]] for (int j = 0; j < 8; j++) acc[j] = 0.0;
     for (int jb = j0 + w * KPW; jb < T; jb += WPB * KPW) {
         const int j = jb + sub;
-        const bool ok = j < T;
+        const bool ok = j < T && dl;
         float sc = 0.0;
         uvec4 vv = uvec4(0u);
         if (ok) {
@@ -1064,7 +1071,9 @@ void attn_head(int h) {
     }
     const int slot = w * KPW + sub, ns = WPB * KPW;
     if (int(lane) % L == 0) { wm[slot] = m; wsum[slot] = s; }
-    [[unroll]] for (int j = 0; j < 8; j++) wacc[slot * hd + d0 + j] = acc[j];
+    if (dl) {
+        [[unroll]] for (int j = 0; j < 8; j++) wacc[slot * hd + d0 + j] = acc[j];
+    }
     barrier();
     if (t < uint(hd)) {
         float M = NEG_INF, Ssum = 0.0, ov = 0.0;

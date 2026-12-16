@@ -9,12 +9,13 @@ use candle_nn::{Embedding, Linear, VarBuilder, linear_b, linear_no_bias};
 use serde::Deserialize;
 
 /// Model types this module (and the megakernel) accept; `lfm3` runs only in the megakernel.
-pub const MODEL_TYPES: &[&str] = &["llama", "mistral", "qwen2", "qwen3", "lfm3", "gemma4", "k2_horizon", "nanbeige"];
+pub const MODEL_TYPES: &[&str] = &["llama", "mistral", "qwen2", "qwen3", "lfm3", "gemma4", "k2_horizon", "nanbeige", "phi3"];
 
 /// Decoder family: tensor names, norm placement and rounding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
-    /// Llama, Mistral, Qwen2/2.5, Qwen3: pre-norm, `transformers` RMSNorm rounding.
+    /// Llama, Mistral, Qwen2/2.5, Qwen3, Phi-3 / Phi-3.5 / Phi-4-mini: pre-norm, `transformers`
+    /// RMSNorm rounding.
     Llama,
     /// LFM3: gated short-conv and gated attention layers, sandwich norms (a norm on each
     /// block's output before the residual add), RMSNorm rounded once (`mistral.rs`).
@@ -100,6 +101,34 @@ pub struct Config {
     /// Nanbeige 4.3: the layer stack runs this many times per token (shared weights, a KV
     /// cache per pass, the final norm applied to the residual after each pass); else 1.
     pub loops: usize,
+    /// Phi-3: RoPE rotates the first `rope_dim` dims of a head (rotate-half within them;
+    /// `ropes[0]` holds `rope_dim / 2` frequencies), cos and sin scaled by `rope_mscale`
+    /// (longrope's attention factor). 0: the whole head (zeros in `ropes` = partial rotary).
+    pub rope_dim: usize,
+    pub rope_mscale: f32,
+    /// Phi-3 longrope factors (`set_ctx` picks short or long).
+    pub longrope: Option<LongRope>,
+    /// Phi-3: fused `qkv_proj` and `gate_up_proj` (rows q | k | v and gate | up).
+    pub fused: bool,
+}
+
+/// Phi-3 longrope (`transformers` `_compute_longrope_parameters`): per-pair frequency divisors
+/// for contexts up to `orig` (short) and beyond (long).
+#[derive(Debug, Clone)]
+pub struct LongRope {
+    pub short: Vec<f32>,
+    pub long: Vec<f32>,
+    pub orig: usize,
+    pub theta: f32,
+}
+
+impl LongRope {
+    /// `1 / (factor_i * theta^(2i / dim))` in f32, as `transformers` computes it.
+    fn freqs(&self, long: bool) -> Vec<f32> {
+        let f = if long { &self.long } else { &self.short };
+        let dim = 2 * f.len();
+        f.iter().enumerate().map(|(i, &x)| 1.0 / (x * self.theta.powf((2 * i) as f32 / dim as f32))).collect()
+    }
 }
 
 impl Config {
@@ -133,6 +162,13 @@ impl Config {
         };
         ensure!(loops >= 1, "num_loops = 0");
         let mut r: RawConfig = serde_json::from_slice(&std::fs::read(path)?).context("parse config.json")?;
+        let phi = r.model_type == "phi3";
+        if phi {
+            // The Phi-3 RoPE is set up below (partial rotary in its own layout, longrope).
+            ensure!(!v["attention_bias"].as_bool().unwrap_or(false), "Phi-3 attention bias is not supported");
+            ensure!(!v["lm_head_bias"].as_bool().unwrap_or(false), "Phi-3 lm_head bias is not supported");
+            r.rope_scaling = None;
+        }
         if r.model_type == "k2_horizon" {
             r.rope_theta = v["rope_parameters"]["rope_theta"].as_f64();
             r.sliding_window = None;
@@ -149,7 +185,8 @@ impl Config {
         };
         let inv_freq = inv_freq(hd, r.rope_theta.unwrap_or(10000.0), r.rope_scaling.as_ref())?;
         let norm_once = r.model_type == "k2_horizon";
-        Ok(Self {
+        let theta = r.rope_theta.unwrap_or(10000.0);
+        let mut cfg = Self {
             model_type: r.model_type,
             hidden_size: r.hidden_size,
             intermediate_size: r.intermediate_size,
@@ -170,7 +207,84 @@ impl Config {
             norm_groups: r.layernorm_num_groups.unwrap_or(1),
             norm_once,
             loops,
-        })
+            rope_dim: 0,
+            rope_mscale: 1.0,
+            longrope: None,
+            fused: false,
+        };
+        if phi {
+            cfg.phi3(&v, hd, theta)?;
+        }
+        Ok(cfg)
+    }
+
+    /// Phi-3 (`modeling_phi3`): fused projections; RoPE on the first
+    /// `head_dim * partial_rotary_factor` dims; `longrope` scaling (short / long factors,
+    /// cos and sin times the attention factor) or plain RoPE.
+    fn phi3(&mut self, v: &serde_json::Value, hd: usize, theta: f64) -> Result<()> {
+        let rd = (hd as f64 * v["partial_rotary_factor"].as_f64().unwrap_or(1.0)) as usize;
+        ensure!(rd >= 2 && rd.is_multiple_of(2) && rd <= hd, "Phi-3: rotary dims {rd} of head_dim {hd}");
+        self.fused = true;
+        self.rope_dim = rd;
+        let s = &v["rope_scaling"];
+        let ty = s.get("rope_type").or_else(|| s.get("type")).and_then(|t| t.as_str()).unwrap_or("default");
+        let freqs = match ty {
+            "longrope" | "su" => {
+                let fac = |k: &str| -> Result<Vec<f32>> {
+                    let f: Vec<f32> =
+                        s[k].as_array().with_context(|| format!("rope_scaling.{k}"))?.iter().map(|x| x.as_f64().unwrap_or(f64::NAN) as f32).collect();
+                    ensure!(f.len() == rd / 2 && f.iter().all(|x| x.is_finite() && *x > 0.0), "rope_scaling.{k}: {} factors, need {}", f.len(), rd / 2);
+                    Ok(f)
+                };
+                let orig = s["original_max_position_embeddings"]
+                    .as_u64()
+                    .or(v["original_max_position_embeddings"].as_u64())
+                    .context("longrope: original_max_position_embeddings")? as f64;
+                let maxp = v["max_position_embeddings"].as_u64().context("longrope: max_position_embeddings")? as f64;
+                let factor = s["factor"].as_f64().unwrap_or(maxp / orig);
+                self.rope_mscale = match s["attention_factor"].as_f64() {
+                    Some(a) => a as f32,
+                    None if factor <= 1.0 => 1.0,
+                    None => (1.0 + factor.ln() / orig.ln()).sqrt() as f32,
+                };
+                let lr = LongRope { short: fac("short_factor")?, long: fac("long_factor")?, orig: orig as usize, theta: theta as f32 };
+                let f = lr.freqs(false);
+                self.longrope = Some(lr);
+                f
+            }
+            "default" => inv_freq(rd, theta, None)?,
+            other => bail!("Phi-3 rope_scaling {other:?} is not supported"),
+        };
+        self.inv_freq = freqs.clone();
+        self.ropes = vec![freqs];
+        Ok(())
+    }
+
+    /// The KV cache holds `ctx` positions: Phi-3 longrope uses the long factors beyond the
+    /// original context (as llama.cpp does; `transformers` switches when the sequence grows
+    /// past it, keeping the keys already cached).
+    pub fn set_ctx(&mut self, ctx: usize) {
+        if let Some(lr) = &self.longrope {
+            let f = lr.freqs(ctx > lr.orig);
+            self.inv_freq = f.clone();
+            self.ropes[0] = f;
+        }
+    }
+
+    /// RoPE table `i` as the CUDA kernels read it: `head_dim / 2` frequencies; Phi-3 RoPE
+    /// (`rope_dim`) adds the cos / sin scale at index `head_dim / 2`.
+    pub fn kernel_rope(&self, i: usize, hd: usize) -> Vec<f32> {
+        let mut f = self.ropes[i].clone();
+        if self.rope_dim > 0 {
+            f.resize(hd / 2, 0.0);
+            f.push(self.rope_mscale);
+        }
+        f
+    }
+
+    /// The attention op's RoPE bits (OR into i3): `rope_dim << 16`.
+    pub fn rope_mode(&self) -> i32 {
+        (self.rope_dim as i32) << 16
     }
 
     /// LFM3 (`modeling_lfm3`, as in `mistral.rs`): `layer_types` of `conv`,
@@ -224,6 +338,10 @@ impl Config {
             norm_groups: 1,
             norm_once: true,
             loops: 1,
+            rope_dim: 0,
+            rope_mscale: 1.0,
+            longrope: None,
+            fused: false,
         })
     }
 
@@ -301,6 +419,10 @@ impl Config {
             norm_groups: 1,
             norm_once: true,
             loops: 1,
+            rope_dim: 0,
+            rope_mscale: 1.0,
+            longrope: None,
+            fused: false,
         })
     }
 }
@@ -379,11 +501,35 @@ struct Attention {
     nkv: usize,
     hd: usize,
     window: Option<usize>,
+    /// Phi-3 RoPE: rotary dims (0: whole head) and cos / sin scale.
+    rope_dim: usize,
+    mscale: f64,
+}
+
+/// Rows `start .. start + n` of a fused projection as a bias-free Linear.
+fn rows(w: &Tensor, start: usize, n: usize) -> Result<Linear> {
+    Ok(Linear::new(w.narrow(0, start, n)?.contiguous()?, None))
 }
 
 impl Attention {
     fn new(c: &Config, vb: VarBuilder) -> Result<Self> {
         let (nh, nkv, hd, h) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim, c.hidden_size);
+        if c.fused {
+            let w = vb.get(((nh + 2 * nkv) * hd, h), "qkv_proj.weight")?;
+            return Ok(Self {
+                q: rows(&w, 0, nh * hd)?,
+                k: rows(&w, nh * hd, nkv * hd)?,
+                v: rows(&w, (nh + nkv) * hd, nkv * hd)?,
+                o: linear_no_bias(nh * hd, h, vb.pp("o_proj"))?,
+                qk_norm: None,
+                nh,
+                nkv,
+                hd,
+                window: c.sliding_window,
+                rope_dim: c.rope_dim,
+                mscale: c.rope_mscale as f64,
+            });
+        }
         let bias = vb.contains_tensor("q_proj.bias");
         let qk_norm = if vb.contains_tensor("q_norm.weight") {
             Some((RmsNorm::new(hd, c.rms_norm_eps, vb.pp("q_norm"))?, RmsNorm::new(hd, c.rms_norm_eps, vb.pp("k_norm"))?))
@@ -400,6 +546,8 @@ impl Attention {
             nkv,
             hd,
             window: c.sliding_window,
+            rope_dim: 0,
+            mscale: 1.0,
         })
     }
 
@@ -414,9 +562,18 @@ impl Attention {
         }
         let pos = Tensor::arange(offset as u32, (offset + t) as u32, x.device())?.to_dtype(DType::F32)?;
         let f = pos.unsqueeze(1)?.broadcast_mul(&inv_freq.unsqueeze(0)?)?;
-        let (cos, sin) = (f.cos()?.to_dtype(x.dtype())?, f.sin()?.to_dtype(x.dtype())?);
-        let q = candle_nn::rotary_emb::rope(&q.transpose(1, 2)?.contiguous()?, &cos, &sin)?;
-        let k = candle_nn::rotary_emb::rope(&k.transpose(1, 2)?.contiguous()?, &cos, &sin)?;
+        let (cos, sin) = ((f.cos()? * self.mscale)?.to_dtype(x.dtype())?, (f.sin()? * self.mscale)?.to_dtype(x.dtype())?);
+        let rope = |x: Tensor| -> Result<Tensor> {
+            let x = x.transpose(1, 2)?.contiguous()?;
+            let rd = self.rope_dim;
+            if rd == 0 || rd == self.hd {
+                return Ok(candle_nn::rotary_emb::rope(&x, &cos, &sin)?);
+            }
+            // Phi-3: rotate the first rd dims, pass the rest.
+            let r = candle_nn::rotary_emb::rope(&x.narrow(D::Minus1, 0, rd)?.contiguous()?, &cos, &sin)?;
+            Ok(Tensor::cat(&[&r, &x.narrow(D::Minus1, rd, self.hd - rd)?], D::Minus1)?.contiguous()?)
+        };
+        let (q, k) = (rope(q)?, rope(k)?);
 
         let (k, v) = match kv.take() {
             Some((pk, pv)) => (Tensor::cat(&[&pk, &k], 2)?, Tensor::cat(&[&pv, &v], 2)?),
@@ -492,13 +649,19 @@ impl Model {
         for li in 0..cfg.num_hidden_layers {
             let l = m.pp(format!("layers.{li}"));
             let mv = l.pp("mlp");
-            layers.push(Layer {
-                attn: Attention::new(&cfg, l.pp("self_attn"))?,
-                mlp: Mlp {
+            let mlp = if cfg.fused {
+                let gu = mv.get((2 * i, h), "gate_up_proj.weight")?;
+                Mlp { gate: rows(&gu, 0, i)?, up: rows(&gu, i, i)?, down: linear_no_bias(i, h, mv.pp("down_proj"))? }
+            } else {
+                Mlp {
                     gate: linear_no_bias(h, i, mv.pp("gate_proj"))?,
                     up: linear_no_bias(h, i, mv.pp("up_proj"))?,
                     down: linear_no_bias(i, h, mv.pp("down_proj"))?,
-                },
+                }
+            };
+            layers.push(Layer {
+                attn: Attention::new(&cfg, l.pp("self_attn"))?,
+                mlp,
                 ln1: RmsNorm::hidden(&cfg, l.pp("input_layernorm"))?,
                 ln2: RmsNorm::hidden(&cfg, l.pp("post_attention_layernorm"))?,
             });

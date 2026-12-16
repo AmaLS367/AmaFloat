@@ -1270,12 +1270,17 @@ void attn_op(const Op& op, float* sm, float* red) {
 // hd / 8 lanes, so a warp scores 256 / hd keys at once.
 // x = proj [q | k | v (| gate: nh)]; y = out; p0 / p1 = q / k norm weight (f32, or null);
 // p2 = inv_freq (hd / 2; zeros = partial rotary); p3 = pos; p4 = kc; p5 = vc; i0 = nh,
-// i1 = nkv, i2 = hd; i3: q/k norm rounds once (bf16(x * inv * w)); i4: per-head output
+// i1 = nkv, i2 = hd; i3 bit 0: q/k norm rounds once (bf16(x * inv * w)); i3 >> 16 = rd != 0:
+// Phi-3 RoPE, rotate-half on the first rd dims only (inv_freq rd / 2, cos / sin times
+// inv_freq[hd / 2], longrope's attention factor); hd 96: a key on 16 lanes (12 used); i4: per-head output
 // gate (LFM3: out = bf16(bf16(o) * bf16(sigmoid(gate)))); N = max context; K = window
 // (0: none); f0 = eps, f1 = scale.
 // ---------------------------------------------------------------------------
 __device__ float norm_rope(float x, const float* w, float eps, int t, int hd, const float* inv_freq, int pos, float* buf, float* red,
-                          bool once) {
+                          int mode) {
+    const bool once = mode & 1;
+    const int rd = (mode >> 16) ? (mode >> 16) : hd;
+    const float ms = (mode >> 16) ? inv_freq[hd / 2] : 1.0f;
     float n = x;  // x == 0 for t >= hd
     if (w) {
         float inv = rsqrtf(block_sum(x * x, red) / (float)hd + eps);
@@ -1283,16 +1288,20 @@ __device__ float norm_rope(float x, const float* w, float eps, int t, int hd, co
     }
     if (t < hd) buf[t] = n;
     __syncthreads();
-    if (t < hd) {
-        int half = hd / 2, f = t % half;
+    if (t < rd) {
+        int half = rd / 2, f = t % half;
         float ang = (float)pos * inv_freq[f];
-        float c = bfr(cosf(ang)), s = bfr(sinf(ang));
+        float c = bfr(cosf(ang) * ms), s = bfr(sinf(ang) * ms);
         float other = t < half ? -buf[t + half] : buf[t - half];
         n = bfr(bfr(n * c) + bfr(other * s));
     }
     __syncthreads();  // buf is reused by the next call
     return n;
 }
+
+// Lanes per key of the decode attention: hd / 8 rounded up to a power of two (hd 96: 16
+// lanes, the last 4 idle).
+__device__ __forceinline__ int key_lanes(int hd) { return hd == 96 ? 16 : hd >> 3; }
 
 // MODE (prefill): 0 = write k / v at pos and attend (decode), 1 = only write k / v,
 // 2 = only attend (k / v already in the cache). Z: KVZ caches (kvz.cuh).
@@ -1305,7 +1314,8 @@ __device__ __forceinline__ void attn_std_head(const Op& op, float* sm, float* re
     const int lane = t & 31, w = t >> 5, pos = __ldcg((const int*)op.p[3]);
     const int jw = op.K > 0 ? max(0, pos + 1 - op.K) : 0, share = (pos + 1 - jw + NS - 1) / NS;
     const int j0 = min(pos + 1, jw + S * share), T = min(pos + 1, j0 + share);  // keys j0 .. T - 1
-    const int L = hd >> 3, KPW = 32 / L, sub = lane / L, d0 = (lane % L) * 8;
+    const int L = key_lanes(hd), KPW = 32 / L, sub = lane / L, d0 = (lane % L) * 8;
+    const bool dl = d0 < hd;  // a lane with dims (hd 96: 12 of 16)
     const bf16* proj = (const bf16*)op.x;
     float* qs = sm;              // 256
     float* buf = sm + 256;       // 256
@@ -1341,7 +1351,7 @@ __device__ __forceinline__ void attn_std_head(const Op& op, float* sm, float* re
 
         float qf[8];
 #pragma unroll
-        for (int j = 0; j < 8; j++) qf[j] = qs[d0 + j];
+        for (int j = 0; j < 8; j++) qf[j] = dl ? qs[d0 + j] : 0.0f;
         const bf16* Kc = kc + (size_t)kh * maxt * hd + d0;
         const bf16* Vc = vc + (size_t)kh * maxt * hd + d0;
         const bool z = Z;
@@ -1349,13 +1359,13 @@ __device__ __forceinline__ void attn_std_head(const Op& op, float* sm, float* re
         float m = -INFINITY, s = 0.0f, acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         // KVZ: the next key's raw words are loaded while this one is decoded.
         KvzRaw rk = {}, rv = {};
-        if (z && j0 + w * KPW + sub < T) {
+        if (z && dl && j0 + w * KPW + sub < T) {
             rk = kvz_fetch(kz, (size_t)kh * maxt + j0 + w * KPW + sub, d0);
             rv = kvz_fetch(vz, (size_t)kh * maxt + j0 + w * KPW + sub, d0);
         }
         for (int jb = j0 + w * KPW; jb < T; jb += WPB * KPW) {
             const int j = jb + sub;
-            const bool ok = j < T;
+            const bool ok = j < T && dl;
             float sc = 0.0f;
             uint4 vv = make_uint4(0, 0, 0, 0);
             if (ok) {
@@ -1391,8 +1401,9 @@ __device__ __forceinline__ void attn_std_head(const Op& op, float* sm, float* re
         }
         const int slot = w * KPW + sub, ns = WPB * KPW;
         if (lane % L == 0) { wm[slot] = m; ws[slot] = s; }
+        if (dl)
 #pragma unroll
-        for (int j = 0; j < 8; j++) wacc[slot * hd + d0 + j] = acc[j];
+            for (int j = 0; j < 8; j++) wacc[slot * hd + d0 + j] = acc[j];
         __syncthreads();
         float M = -INFINITY, Ssum = 0.0f, ov = 0.0f;
         if (t < hd) {
@@ -1453,7 +1464,8 @@ __device__ __forceinline__ void attn_std_pair(const Op& op, float* sm, float* re
     const int lane = t & 31, w = t >> 5, pos = __ldcg((const int*)op.p[3]);
     const int jw = op.K > 0 ? max(0, pos + 1 - op.K) : 0, share = (pos + 1 - jw + NS - 1) / NS;
     const int j0 = min(pos + 1, jw + S * share), T = min(pos + 1, j0 + share);  // keys j0 .. T - 1
-    const int L = hd >> 3, KPW = 32 / L, sub = lane / L, d0 = (lane % L) * 8;
+    const int L = key_lanes(hd), KPW = 32 / L, sub = lane / L, d0 = (lane % L) * 8;
+    const bool dl = d0 < hd;
     const bf16* proj = (const bf16*)op.x;
     float* qs = sm;              // 2 x hd (<= 512)
     float* buf = sm + 512;       // 256
@@ -1492,13 +1504,13 @@ __device__ __forceinline__ void attn_std_pair(const Op& op, float* sm, float* re
         for (int j = 0; j < 8; j++) acc[i][j] = 0.0f;
     // The next key's raw words are loaded while this one is decoded.
     KvzRaw rk = {}, rv = {};
-    if (j0 + w * KPW + sub < T) {
+    if (dl && j0 + w * KPW + sub < T) {
         rk = kvz_fetch(kz, (size_t)kh * maxt + j0 + w * KPW + sub, d0);
         rv = kvz_fetch(vz, (size_t)kh * maxt + j0 + w * KPW + sub, d0);
     }
     for (int jb = j0 + w * KPW; jb < T; jb += WPB * KPW) {
         const int j = jb + sub;
-        const bool ok = j < T;
+        const bool ok = j < T && dl;
         float sc[2] = {0.0f, 0.0f};
         uint4 vv = make_uint4(0, 0, 0, 0);
         if (ok) {
@@ -1542,8 +1554,9 @@ __device__ __forceinline__ void attn_std_pair(const Op& op, float* sm, float* re
         Ss[i] = ovs[i] = 0.0f;
         if (i >= n) continue;  // uniform
         if (lane % L == 0) { wm[slot] = m[i]; ws[slot] = s[i]; }
+        if (dl)
 #pragma unroll
-        for (int j = 0; j < 8; j++) wacc[slot * hd + d0 + j] = acc[i][j];
+            for (int j = 0; j < 8; j++) wacc[slot * hd + d0 + j] = acc[i][j];
         __syncthreads();
         if (t < hd) {
             float M = -INFINITY;
@@ -2525,12 +2538,18 @@ __device__ void pf_flash(const Op* ops, const float* qbuf, int T, float* sm) {
         const int nk = min(FKT, jmax - j0);
         for (int r = 0; r < nk; r++) {
             float v[DPL];
-            const unsigned* vr = vs + r * (HD / 2) + lane * (DPL / 2);
+            if (DPL % 2 == 0) {
+                const unsigned* vr = vs + r * (HD / 2) + lane * (DPL / 2);
 #pragma unroll
-            for (int k = 0; k < DPL / 2; k++) {
-                const unsigned u = vr[k];
-                v[2 * k] = __uint_as_float(u << 16);
-                v[2 * k + 1] = __uint_as_float(u & 0xffff0000u);
+                for (int k = 0; k < DPL / 2; k++) {
+                    const unsigned u = vr[k];
+                    v[2 * k] = __uint_as_float(u << 16);
+                    v[2 * k + 1] = __uint_as_float(u & 0xffff0000u);
+                }
+            } else {  // head_dim 96: 3 dims per lane
+                const unsigned short* vr = reinterpret_cast<const unsigned short*>(vs + r * (HD / 2)) + lane * DPL;
+#pragma unroll
+                for (int k = 0; k < DPL; k++) v[k] = __uint_as_float((unsigned)vr[k] << 16);
             }
 #pragma unroll
             for (int e = 0; e < QW; e++) {
@@ -2577,6 +2596,7 @@ extern "C" __global__ void __launch_bounds__(NT) pf_attn_q(const Op* ops, const 
 #endif
     switch (ops[0].i2) {
         case 64: pf_flash<0, 64, 4>(ops, qbuf, T, sm); break;
+        case 96: pf_flash<0, 96, 4>(ops, qbuf, T, sm); break;
         case 128: pf_flash<0, 128, 4>(ops, qbuf, T, sm); break;
         case 256:
             if (qw == 4) pf_flash<0, 256, 4>(ops, qbuf, T, sm); else pf_flash<0, 256, 2>(ops, qbuf, T, sm);

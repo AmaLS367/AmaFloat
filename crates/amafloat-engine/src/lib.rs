@@ -25,6 +25,9 @@ pub mod vkq4;
 
 use anyhow::Result;
 
+/// KV cache length of Llama-like models when `--ctx` is not given.
+pub const DEFAULT_CONTEXT: usize = 4096;
+
 /// A supported model family, from its `config.json`.
 pub enum Arch {
     /// Qwen3.5: hybrid Gated DeltaNet + gated attention.

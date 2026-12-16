@@ -73,7 +73,7 @@ pub(crate) const HZ_ROWS: usize = 4;
 pub(crate) const HZ_LB: u32 = 8;
 /// Workgroups of a GEMV dispatch per core (8 warps each).
 pub(crate) const WG_PER_CORE: usize = 4;
-pub const DEFAULT_CONTEXT: usize = 4096;
+pub use crate::DEFAULT_CONTEXT;
 
 /// A GEMV weight matrix in device memory.
 pub enum VMat {
@@ -260,6 +260,8 @@ struct Dims {
     sandwich: bool,
     /// KVZ caches.
     kvz: bool,
+    /// OP_ATTN_STD RoPE bits (Phi-3 rotary dims << 16; llama::Config::rope_mode).
+    rope_mode: i32,
 }
 
 /// One op dispatch of a graph.
@@ -329,7 +331,7 @@ impl VkModel {
     fn new_llama(vk: Gpu, c: &crate::llama::Config, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
         let (nh, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
         let lfm = c.family == Family::Lfm3;
-        ensure!(matches!(hd, 64 | 128 | 256), "attention needs head_dim 64, 128 or 256 (got {hd})");
+        ensure!(matches!(hd, 64 | 96 | 128 | 256), "attention needs head_dim 64, 96, 128 or 256 (got {hd})");
         ensure!(nh % nkv == 0, "num_attention_heads must be a multiple of num_key_value_heads");
         ensure!(c.hidden_size.is_multiple_of(8) && c.intermediate_size.is_multiple_of(8), "dims must be multiples of 8");
         ensure!((1..=8).contains(&c.norm_groups) && c.hidden_size.is_multiple_of(8 * c.norm_groups), "RMSNorm groups: 1..=8");
@@ -358,6 +360,7 @@ impl VkModel {
             loops: c.loops,
             sandwich: lfm,
             kvz,
+            rope_mode: c.rope_mode(),
         };
         ensure!(!hz || c.vocab_size.is_multiple_of(HZ_ROWS), "vocab_size must be a multiple of {HZ_ROWS} for --hz");
         ensure!(d.ip * 2 <= 8 * 6144 && d.hp <= 8192, "GEMV input too wide for the shared-memory staging");
@@ -376,7 +379,7 @@ impl VkModel {
             let mixer = match *kind {
                 LayerKind::Attn { window, rope } => {
                     let qkv = |s: &str| ["q", "k", "v"].map(|x| format!("{a}.{x}_proj.{s}"));
-                    let mut names = qkv("weight").to_vec();
+                    let mut names = if c.fused { vec![format!("{a}.qkv_proj.weight")] } else { qkv("weight").to_vec() };
                     if lfm {
                         names.push(format!("{a}.gate_proj.weight"));
                     }
@@ -438,21 +441,27 @@ impl VkModel {
             };
             let post = |n: &str| -> Result<Option<Buffer>> { if lfm { Ok(Some(norm_w(&format!("{l}.{n}.weight"), d.hp)?)) } else { Ok(None) } };
             // gate and up rows each padded to the down projection's (padded) K.
-            let gu = [format!("{l}.{gate}.weight"), format!("{l}.{up}.weight")];
+            let gu = if c.fused {
+                ensure!(d.ip == inter, "fused gate_up_proj with padded rows");
+                vec![format!("{l}.mlp.gate_up_proj.weight")]
+            } else {
+                vec![format!("{l}.{gate}.weight"), format!("{l}.{up}.weight")]
+            };
+            let gu_rows = if c.fused { Some(2 * d.ip) } else { Some(d.ip) };
             layers.push(Layer {
                 mixer,
                 ln1: norm_w(&format!("{l}.{ln1}.weight"), d.hp)?,
                 ln2: norm_w(&format!("{l}.{ln2}.weight"), d.hp)?,
                 post1: post("post_operator_norm")?,
                 post2: post("post_ffn_norm")?,
-                w_gate_up: load_mat(&vk, w, hz, warps, &gu, h, d.hp, Some(d.ip))?,
+                w_gate_up: load_mat(&vk, w, hz, warps, &gu, h, d.hp, gu_rows)?,
                 w_down: load(&[format!("{l}.{down}.weight")], inter, d.ip)?,
             });
         }
         let embed = load(&["model.embed_tokens.weight".into()], h, d.hp)?;
         let lm_head = if c.tie_word_embeddings { None } else { Some(load(&["lm_head.weight".into()], h, d.hp)?) };
         let final_norm = norm_w(if lfm { "model.embedding_norm.weight" } else { "model.norm.weight" }, d.hp)?;
-        let ropes = c.ropes.iter().map(|f| rope_table(&vk, f, ctx)).collect::<Result<Vec<_>>>()?;
+        let ropes = c.ropes.iter().map(|f| rope_table_scaled(&vk, f, ctx, c.rope_mscale)).collect::<Result<Vec<_>>>()?;
         let act = d.qp.max(d.hp);
         Self::finish(vk, hz, d, layers, embed, lm_head, final_norm, ropes, act)
     }
@@ -490,6 +499,7 @@ impl VkModel {
             loops: 1,
             sandwich: false,
             kvz,
+            rope_mode: 0,
         };
         let warps = vk.cores as usize * WG_PER_CORE * 8;
         let g = |n: &str| w.get(n).with_context(|| format!("missing tensor {n}"));
@@ -604,6 +614,7 @@ impl VkModel {
             loops: 1,
             sandwich: false,
             kvz,
+            rope_mode: 0,
         };
         let warps = vk.cores as usize * WG_PER_CORE * 8;
         let g = |n: &str| w.get(n).with_context(|| format!("missing tensor {n}"));
@@ -938,7 +949,7 @@ impl VkModel {
                         i0: d.nh as i32,
                         i1: d.nkv as i32,
                         i2: d.hd as i32,
-                        i3: d.norm_once as i32,
+                        i3: d.norm_once as i32 | d.rope_mode,
                         i4: at.gate as i32,
                         f0: d.eps,
                         f1: 1.0 / (d.hd as f32).sqrt(),
@@ -1617,11 +1628,16 @@ impl VkKvz {
 
 /// RoPE table [pos][pairs]: bf16 cos | bf16 sin << 16 of `pos * inv_freq` (f32, as candle).
 pub(crate) fn rope_table(vk: &Gpu, inv_freq: &[f32], ctx: usize) -> Result<Buffer> {
+    rope_table_scaled(vk, inv_freq, ctx, 1.0)
+}
+
+/// `rope_table` with cos and sin times `ms` before rounding (Phi-3 longrope's attention factor).
+pub(crate) fn rope_table_scaled(vk: &Gpu, inv_freq: &[f32], ctx: usize, ms: f32) -> Result<Buffer> {
     let t: Vec<u32> = (0..ctx)
         .flat_map(|pos| {
             inv_freq.iter().map(move |&fr| {
                 let ang = pos as f32 * fr;
-                bf16_bits(ang.cos()) as u32 | (bf16_bits(ang.sin()) as u32) << 16
+                bf16_bits(ang.cos() * ms) as u32 | (bf16_bits(ang.sin() * ms) as u32) << 16
             })
         })
         .collect();

@@ -79,8 +79,14 @@ fn main() -> Result<()> {
         return perplexity(&mut r, &tok, &std::fs::read_to_string(path)?, a.ppl_tokens, a.ppl_prefill, &model_type);
     }
 
+    let mut chat_rendered = false;
     let text = if !a.chat {
         a.prompt.clone()
+    } else if tok.token_to_id("<|assistant|>").is_some() && tok.token_to_id("<|end|>").is_some() {
+        // Phi-3 / Phi-4: the model's own template (BOS and newlines differ between versions).
+        let t = amafloat_engine::chat::ChatTemplate::from_dir(&a.engine.model, &tok, &model_type)?;
+        chat_rendered = true;
+        t.render(&serde_json::json!([{"role": "user", "content": a.prompt}]), None, &serde_json::Map::new())?
     } else if tok.token_to_id("<|im_start|>").is_some() {
         let think = if model_type.starts_with("qwen3") {
             "<think>\n\n</think>\n\n"
@@ -95,7 +101,7 @@ fn main() -> Result<()> {
     } else {
         anyhow::bail!("--chat: unknown chat format for this tokenizer");
     };
-    let ids = encode(&tok, &text, &model_type)?;
+    let ids = runtime::encode_with(&tok, &text, &model_type, !chat_rendered)?;
     ensure!(!ids.is_empty(), "empty prompt");
     let eos = runtime::eos_ids(&tok, &a.engine.model);
 

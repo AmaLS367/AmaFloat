@@ -139,6 +139,51 @@ fn qwen3_like(seed: u64, model_type: &str, extra: &serde_json::Value, zero_kv: b
     model_dir(cfg, &st)
 }
 
+/// Phi-4-mini-like: fused qkv_proj / gate_up_proj, partial rotary in the Phi-3 layout (48 of
+/// 64 dims), longrope with the short factors (context 256 <= 4096), tied embeddings.
+fn phi4_mini() -> tempfile::TempDir {
+    phi3_like(7, 256, 4, 2, 0.75, true, 4096)
+}
+
+/// Phi-3.5-mini-like: H 768, head_dim 96 (a key on 16 lanes), full rotary, longrope with the
+/// long factors (context 256 > 128), untied lm_head.
+fn phi35_mini() -> tempfile::TempDir {
+    phi3_like(8, 768, 8, 4, 1.0, false, 128)
+}
+
+/// head_dim = hidden / heads (Phi-3 configs carry no head_dim).
+fn phi3_like(seed: u64, h: usize, nh: usize, nkv: usize, partial: f64, tied: bool, orig: usize) -> tempfile::TempDir {
+    let (f, hd) = (512, h / nh);
+    let mut r = Rng(seed);
+    let mut st = St::default();
+    st.bf(&mut r, "model.embed_tokens.weight", &[VOCAB, h], 1.0, 0.0);
+    st.bf(&mut r, "model.norm.weight", &[h], 0.1, 1.0);
+    if !tied {
+        st.bf(&mut r, "lm_head.weight", &[VOCAB, h], 1.0, 0.0);
+    }
+    for l in 0..2 {
+        let p = format!("model.layers.{l}");
+        st.bf(&mut r, &format!("{p}.input_layernorm.weight"), &[h], 0.1, 1.0);
+        st.bf(&mut r, &format!("{p}.post_attention_layernorm.weight"), &[h], 0.1, 1.0);
+        st.bf(&mut r, &format!("{p}.self_attn.qkv_proj.weight"), &[(nh + 2 * nkv) * hd, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{p}.self_attn.o_proj.weight"), &[h, nh * hd], 1.0, 0.0);
+        st.bf(&mut r, &format!("{p}.mlp.gate_up_proj.weight"), &[2 * f, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{p}.mlp.down_proj.weight"), &[h, f], 1.0, 0.0);
+    }
+    let pairs = (hd as f64 * partial) as usize / 2;
+    let short: Vec<f64> = (0..pairs).map(|i| 1.0 + i as f64 * 0.05).collect();
+    let long: Vec<f64> = (0..pairs).map(|i| 1.0 + i as f64 * 1.5).collect();
+    let cfg = json!({
+        "model_type": "phi3", "hidden_size": h, "intermediate_size": f, "num_hidden_layers": 2,
+        "num_attention_heads": nh, "num_key_value_heads": nkv, "rms_norm_eps": 1e-5,
+        "vocab_size": VOCAB, "rope_theta": 10000.0, "tie_word_embeddings": tied, "hidden_act": "silu",
+        "max_position_embeddings": 32 * orig, "original_max_position_embeddings": orig,
+        "partial_rotary_factor": partial, "sliding_window": 262144, "attention_bias": false,
+        "rope_scaling": {"type": "longrope", "short_factor": short, "long_factor": long},
+    });
+    model_dir(cfg, &st)
+}
+
 /// LFM3: a gated short-conv layer, a full and a sliding (window 8, partial rotary) attention
 /// layer with output gates; sandwich norms; H 256 (FFN 768: K % 256 == 0 for --hz).
 fn lfm3() -> tempfile::TempDir {
@@ -387,11 +432,15 @@ fn check(dir: &Path, steps: usize, max_diff: f32) {
 
 /// Vulkan BF16 and --hz teacher-forced on `toks` against the logits `cl`.
 fn compare(dir: &Path, prompt: &[u32], toks: &[u32], cl: &[Vec<f32>], max_diff: f32) {
+    compare_on(backend(), dir, prompt, toks, cl, max_diff)
+}
+
+fn compare_on(be: Backend, dir: &Path, prompt: &[u32], toks: &[u32], cl: &[Vec<f32>], max_diff: f32) {
     let steps = toks.len();
-    let mut vr = runtime::load(&args(dir, Engine::Fast, false)).unwrap().runner;
+    let mut vr = runtime::load(&EngineArgs { backend: Some(be), ..args(dir, Engine::Fast, false) }).unwrap().runner;
     let vl = forced(&mut vr, prompt, toks);
     // --hz with every routed expert in host-visible memory (Qwen4): the same logits.
-    let mut hr = runtime::load(&EngineArgs { expert_vram: Some(0), ..args(dir, Engine::Fast, true) }).unwrap().runner;
+    let mut hr = runtime::load(&EngineArgs { expert_vram: Some(0), backend: Some(be), ..args(dir, Engine::Fast, true) }).unwrap().runner;
     let hl = forced(&mut hr, prompt, toks);
     assert!(vl == hl, "BF16 and --hz logits differ");
     let mut worst = 0.0f32;
@@ -421,6 +470,41 @@ fn qwen4_moe_2_layers() {
 fn nanbeige_looped_2_layers() {
     let d = nanbeige();
     check(d.path(), 40, 0.5);
+}
+
+#[test]
+fn phi4_mini_2_layers() {
+    let d = phi4_mini();
+    check(d.path(), 40, 0.5);
+    check_cuda(d.path(), 40, 0.5);
+}
+
+#[test]
+fn phi35_mini_2_layers() {
+    let d = phi35_mini();
+    check(d.path(), 40, 0.5);
+    check_cuda(d.path(), 40, 0.5);
+}
+
+/// The CUDA megakernel (BF16 and --hz) against the CPU reference, where it is built.
+fn check_cuda(dir: &Path, steps: usize, max_diff: f32) {
+    #[cfg(feature = "cuda")]
+    {
+        // 512 embedding rows are too few for the split-K of --hz.
+        // SAFETY: only the CUDA engine reads it; no other thread writes the environment.
+        unsafe { std::env::set_var("AMAF_HZ_SPLIT", "0") };
+        let prompt: Vec<u32> = PROMPT.iter().map(|&b| b as u32).collect();
+        let mut cr = runtime::load(&args(dir, Engine::Candle, false)).unwrap().runner;
+        let (toks, cl) = greedy(&mut cr, steps);
+        drop(cr);
+        compare_on(Backend::Cuda, dir, &prompt, &toks, &cl, max_diff);
+        // KVZ caches: the logits of the plain caches.
+        let cu = |kvz: bool| EngineArgs { backend: Some(Backend::Cuda), kvz, ..args(dir, Engine::Fast, false) };
+        let pl = forced(&mut runtime::load(&cu(false)).unwrap().runner, &prompt, &toks);
+        let zl = forced(&mut runtime::load(&cu(true)).unwrap().runner, &prompt, &toks);
+        assert!(pl == zl, "CUDA KVZ logits differ from the plain cache");
+    }
+    let _ = (dir, steps, max_diff);
 }
 
 /// LFM3 has no CPU reference: the CUDA megakernel is the reference where it is built.
@@ -536,6 +620,13 @@ fn kvz_qwen3_escapes_and_pool() {
 fn kvz_lfm3_nanbeige() {
     kvz_same(lfm3().path(), false);
     kvz_same(nanbeige().path(), false);
+}
+
+/// Phi-3 RoPE and head_dim 96 with KVZ caches.
+#[test]
+fn kvz_phi3() {
+    kvz_same(phi4_mini().path(), false);
+    kvz_same(phi35_mini().path(), false);
 }
 
 /// Qwen4: KVZ caches, KV caches in host memory and the expert cache (2 of 16 experts in

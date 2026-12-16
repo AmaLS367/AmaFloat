@@ -3,7 +3,7 @@
 The standalone megakernel (`amafloat-run`) runs every model below in three ways, from the same weights.
 These are measured results for these models and GPUs, not a general speedup claim.
 
-[RTX 3050](#rtx-3050) · [Gemma 4 in 4 GB](#gemma-4-e2b-in-4-gb) · [T4](#t4) · [Nanbeige4.3-3B](#nanbeige43-3b-looped-layers) · [Qwen4-35B-A3B](#qwen4-35b-a3b-routed-experts-in-host-ram) · [Size on disk](#size-on-disk) · [Quality](#quality) · [Methodology](#methodology) · [Reproduce](#reproduce)
+[RTX 3050](#rtx-3050) · [Gemma 4 in 4 GB](#gemma-4-e2b-in-4-gb) · [T4](#t4) · [Nanbeige4.3-3B](#nanbeige43-3b-looped-layers) · [Phi-4-mini / Phi-3.5-mini](#phi-4-mini-and-phi-35-mini) · [Qwen4-35B-A3B](#qwen4-35b-a3b-routed-experts-in-host-ram) · [Size on disk](#size-on-disk) · [Quality](#quality) · [Methodology](#methodology) · [Reproduce](#reproduce)
 
 ## ⚙️ Three ways to run the same weights
 
@@ -130,6 +130,41 @@ passes. Every token streams the layers twice, so per token it reads about as muc
 - 🧩 **The DFlash2 draft model** ([Nanbeige4.3-3B-Dflash2](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2))
   compresses the same way (table below); the megakernel does not run speculative decoding, so it is not
   benchmarked. The FP8 / INT8 / INT4 / GGUF variants are already quantized: AmaFloat compresses BF16 only.
+
+<a id="phi-4-mini-and-phi-35-mini"></a>
+
+### 🔷 Phi-4-mini and Phi-3.5-mini
+
+Both are 3.8 B Phi-3 decoders (`model_type` `phi3`, fused `qkv_proj` / `gate_up_proj`, `longrope`).
+[Phi-4-mini-instruct](https://huggingface.co/microsoft/Phi-4-mini-instruct) has grouped-query attention,
+RoPE on 96 of its 128 head dims and a 200k vocabulary with a tied embedding.
+[Phi-3.5-mini-instruct](https://huggingface.co/microsoft/Phi-3.5-mini-instruct) has 32 KV heads of
+96 dims, so its KV cache takes 1.5 GB at context 4096.
+
+| Model | Variant | Load | VRAM (total) | GEMV weights | Decode, tok/s | vs BF16 | PPL | Logits vs BF16 |
+| :--- | :--- | ---: | ---: | ---: | :--- | ---: | ---: | :--- |
+| **Phi-4-mini-instruct** | safetensors → BF16 | 24–36 s | 8050 MiB | 7316 MiB | 33.7 (33.61–33.70) | — | 6.3268 | — |
+| | `.amaf` → BF16 | 31–36 s | 8050 MiB | 7316 MiB | 33.6 (33.59–33.69) | 0.0 % | — | identical |
+| | `.amaf` → `--hz` | 50–62 s | **5938 MiB** | 5024 MiB | 29.1 (28.91–29.40) | −13.4 % | 6.3268 | identical |
+| | `.amaf` → `--hz --kvz` | 59 s | **5874 MiB** | 5024 MiB | 28.3 (one run) | | | argmax same ¹ |
+| **Phi-3.5-mini-instruct** | safetensors → BF16 | 27–35 s | 9042 MiB | 7288 MiB | 34.5 (34.51–34.54) | — | 4.6669 | — |
+| | `.amaf` → BF16 | 32–35 s | 9042 MiB | 7288 MiB | 34.5 (34.50–34.51) | 0.0 % | — | identical |
+| | `.amaf` → `--hz` | 48–53 s | **6930 MiB** | 4977 MiB | 29.8 (29.70–29.92) | −13.7 % | 4.6669 | identical |
+| | `.amaf` → `--hz --kvz` | 48 s | **6642 MiB** | 4977 MiB | 29.0 (one run) | | | identical |
+
+¹ The KVZ decode attention splits the keys in another order (logits within 0.25); the cache itself is lossless.
+
+- 💾 **`--hz` saves 2.1 GB of VRAM** on both (GEMV weights −31 %); `--kvz` shrinks the KV cache at context 4096
+  `512 → 406 MiB` (Phi-4-mini) and `1536 → 1222 MiB` (Phi-3.5-mini). Decode is 13–14 % slower on the T4, as for
+  the other models there: the Huffman stream, not memory, is the limit. Neither fits in 4 GB even with `--hz`,
+  so both were measured on the T4 only.
+- 🧾 **`transformers` 5.24.1 on the same T4** (BF16, eager attention): the same next token (` Paris`) for the
+  default prompt, logits within 0.375 / 0.25 (mean 0.045 / 0.058), perplexity `6.3303` vs `6.3268` (Phi-4-mini,
+  NLL −0.03 %) and `4.6634` vs `4.6669` (Phi-3.5-mini, NLL +0.05 %) over the same 1023 tokens. The engine uses
+  the short longrope factors up to `--ctx 4096` (the default), as `transformers` does for such sequences; a larger
+  `--ctx` uses the long factors for the whole context.
+- 📥 Ready to download: [AmaLS367/Phi-4-mini-instruct-AmaFloat](https://huggingface.co/AmaLS367/Phi-4-mini-instruct-AmaFloat),
+  [AmaLS367/Phi-3.5-mini-instruct-AmaFloat](https://huggingface.co/AmaLS367/Phi-3.5-mini-instruct-AmaFloat).
 
 <a id="kvz-t4"></a>
 
@@ -262,6 +297,8 @@ byte for byte.
 | Qwen3.5-9B | 19.306 GB | 12.938 GB | 67.0 % | |
 | Nanbeige4.3-3B (2 shards) | 8.340 GB | 5.616 GB | 67.3 % | 54.0 s ¹ |
 | Nanbeige4.3-3B-Dflash2 | 1.745 GB | 1.173 GB | 67.2 % | 10.9 s ¹ |
+| Phi-4-mini-instruct (2 shards) | 7.672 GB | 5.193 GB | 67.7 % | 31.7 s ¹ |
+| Phi-3.5-mini-instruct (2 shards) | 7.642 GB | 5.142 GB | 67.3 % | 52.1 s ¹ |
 | Qwen4-35B-A3B (33 shards) | 113.647 GB | 76.309 GB | 67.1 % | 20.8 s |
 
 ¹ On the Colab T4 VM (2 CPU cores); the other times are from the laptop.

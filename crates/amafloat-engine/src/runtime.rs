@@ -159,7 +159,11 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         Backend::Metal => amafloat_gpu::device::Api::Metal,
         _ => amafloat_gpu::device::Api::Vulkan,
     };
-    let arch = Arch::from_dir(&a.model)?;
+    let mut arch = Arch::from_dir(&a.model)?;
+    if let Arch::Llama(c) = &mut arch {
+        // Phi-3 longrope: short or long factors for this KV cache length.
+        c.set_ctx(a.ctx.unwrap_or(crate::DEFAULT_CONTEXT));
+    }
     let tok = Tokenizer::from_file(a.model.join("tokenizer.json")).map_err(anyhow::Error::msg)?;
     let weights = if a.engine == Engine::Mock {
         Vec::new()
@@ -513,7 +517,7 @@ pub fn encode_with(tok: &Tokenizer, text: &str, model_type: &str, special: bool)
 /// End-of-sequence tokens: the usual names, plus generation_config.json's `eos_token_id`.
 pub fn eos_ids(tok: &Tokenizer, model: &Path) -> Vec<u32> {
     let mut eos: Vec<u32> =
-        ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>", "</s>", "<eos>"].iter().filter_map(|s| tok.token_to_id(s)).collect();
+        ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>", "</s>", "<eos>", "<|end|>"].iter().filter_map(|s| tok.token_to_id(s)).collect();
     if let Some(v) = std::fs::read(model.join("generation_config.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) {
         let ids = match &v["eos_token_id"] {
             serde_json::Value::Array(a) => a.iter().filter_map(|x| x.as_u64()).collect(),
