@@ -71,7 +71,13 @@ jobs:
       CUDA_ROOT: /usr/local/cuda
     steps:
       - name: build tools
-        run: apt-get update && apt-get install -y --no-install-recommends curl ca-certificates build-essential pkg-config python3 git
+        run: |
+          # The image's mirrors can lag (404 on a just-superseded package): retry with a fresh index.
+          for i in 1 2 3; do
+            apt-get update && apt-get install -y --no-install-recommends --fix-missing curl ca-certificates build-essential pkg-config python3 git && exit 0
+            sleep 20
+          done
+          exit 1
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:

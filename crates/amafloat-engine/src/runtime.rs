@@ -390,7 +390,10 @@ impl Runner {
         match self {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.verify(prev, drafts),
-            _ => Ok(vec![self.next(prev)?]),
+            _ => {
+                let _ = drafts;
+                Ok(vec![self.next(prev)?])
+            }
         }
     }
 
