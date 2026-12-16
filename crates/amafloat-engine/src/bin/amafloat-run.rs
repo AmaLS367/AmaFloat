@@ -44,6 +44,12 @@ struct Args {
     /// Fast engine: time every kernel of a decode step (after the prompt) and exit.
     #[arg(long)]
     profile: bool,
+    /// Speculative decoding with prompt-lookup drafts (greedy, output identical).
+    #[arg(long)]
+    spec: bool,
+    /// Prompt lookup: longest suffix n-gram to match.
+    #[arg(long, default_value_t = 3)]
+    spec_ngram: usize,
 }
 
 fn vram_mib() -> String {
@@ -126,6 +132,7 @@ fn main() -> Result<()> {
         return profile(&mut r, next);
     }
 
+    ensure!(!(a.spec && a.dump_trace.is_some()), "--dump-trace does not work with --spec");
     let mut trace = a.dump_trace.map(std::fs::File::create).transpose()?;
     let mut record = |r: &Runner, token: u32| -> Result<()> {
         use std::io::Write;
@@ -137,11 +144,28 @@ fn main() -> Result<()> {
     };
     record(&r, next)?;
     let mut out = vec![next];
+    let st = if a.spec { r.spec_tokens() } else { 0 };
+    if a.spec && st == 0 {
+        println!("--spec: not supported for this model / engine, decoding normally");
+    }
+    let mut sd = amafloat_engine::spec::SpecDecoder::new(st, &ids);
+    sd.max_n = a.spec_ngram;
+    sd.push(next);
     let t2 = Instant::now();
-    while out.len() < a.max_tokens && (a.ignore_eos || !eos.contains(&next)) {
-        next = r.next(next)?;
-        record(&r, next)?;
-        out.push(next);
+    'decode: while out.len() < a.max_tokens && (a.ignore_eos || !eos.contains(&next)) {
+        if st == 0 {
+            next = r.next(next)?;
+            record(&r, next)?;
+            out.push(next);
+            continue;
+        }
+        for t in sd.next(&mut r, next)? {
+            out.push(t);
+            next = t;
+            if out.len() >= a.max_tokens || (!a.ignore_eos && eos.contains(&t)) {
+                break 'decode;
+            }
+        }
     }
     let decode_s = t2.elapsed().as_secs_f64();
     let n_dec = out.len() - 1;
@@ -150,6 +174,9 @@ fn main() -> Result<()> {
     println!("---");
     println!("prefill: {} tokens in {:.3}s ({:.1} tok/s)", ids.len(), prefill_s, ids.len() as f64 / prefill_s);
     println!("decode : {n_dec} tokens in {decode_s:.3}s ({:.2} tok/s, {:.3} ms/token)", n_dec as f64 / decode_s, decode_s * 1e3 / n_dec.max(1) as f64);
+    if sd.verifies > 0 {
+        println!("spec   : {} verify steps of {st} tokens, {:.2} tokens each", sd.verifies, sd.verified as f64 / sd.verifies as f64);
+    }
     println!("VRAM   : {}", vram_mib());
     stats(&r)?;
     Ok(())

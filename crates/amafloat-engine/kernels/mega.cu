@@ -16,6 +16,12 @@
 
 #include "common.cuh"
 #include "op.cuh"
+#ifdef SPEC
+#define SPEC_T SPEC  // tokens per verify step
+#ifndef SPEC_UNROLL
+#define SPEC_UNROLL 2  // BF16 GEMV loads in flight per row (registers: 2 blocks per SM)
+#endif
+#endif
 #include "kvz.cuh"
 
 #define NT 256      // threads per block
@@ -72,7 +78,9 @@ __shared__ unsigned long long* s_trace;
 // The MLP input is staged as packed bf16 (bf16-exact, half the smem) for IN_GEGLU, and for
 // IN_SWIGLU in the _pk builds (intermediate size > 12288: f32 would not fit in 64 KB).
 // Not in every build: the packed loads make the HZ GEMV loops spill.
-#ifdef SWIGLU_PK
+#if defined(SPEC)  // verify builds: every input packed (SPEC_T tokens' inputs share the smem)
+#define PACKED(IN) true
+#elif defined(SWIGLU_PK)
 #define PACKED(IN) ((IN) == IN_GEGLU || (IN) == IN_SWIGLU)
 #else
 #define PACKED(IN) ((IN) == IN_GEGLU)
@@ -89,6 +97,27 @@ __device__ __forceinline__ void load_x8(const float* xs, int c, float4& xa, floa
         xb = reinterpret_cast<const float4*>(xs)[2 * c + 1];
     }
 }
+
+// Store 8 staged (bf16-exact) values of chunk c: f32, or packed bf16 if PK.
+template <bool PK>
+__device__ __forceinline__ void put8(float* xs, int c, const float (&v)[8]) {
+    if (PK) {
+        unsigned pk[4];
+#pragma unroll
+        for (int e = 0; e < 8; e += 2) pk[e / 2] = (__float_as_uint(v[e]) >> 16) | (__float_as_uint(v[e + 1]) & 0xffff0000u);
+        reinterpret_cast<uint4*>(xs)[c] = make_uint4(pk[0], pk[1], pk[2], pk[3]);
+    } else {
+#pragma unroll
+        for (int e = 0; e < 8; e++) xs[c * 8 + e] = v[e];
+    }
+}
+
+// Verify builds: token tk's copy of a per-token activation pointer (regions op.ts bytes apart).
+#ifdef SPEC
+#define TOKP(T, p, tk) ((T)((const char*)(p) + (size_t)(tk) * op.ts))
+#else
+#define TOKP(T, p, tk) ((T)(p))
+#endif
 
 __device__ __forceinline__ void grid_sync(unsigned long long* bar, unsigned long long target) {
     __syncthreads();
@@ -416,11 +445,13 @@ __device__ void hz_row(const HMat* mp, int K, unsigned t, bf16* ebuf) {
 // Stage the GEMV input into shared memory as f32. All loads are 16-byte vectors
 // issued up front: this runs right after a grid barrier, on the critical path.
 // ALL: every block writes the side outputs (prefill: one block per token), not just block 0.
+// tk (verify builds): the token; its inputs are op.ts bytes past token 0's (the embedding
+// row's id: tk ints past p0), and xs is its slot of SPEC_T packed slots of K bf16.
 template <int IN, bool ALL = false>
-__device__ void stage_x(const Op& op, float* xs, float* red) {
+__device__ void stage_x(const Op& op, float* xs, float* red, int tk = 0) {
     const int K = op.K, kc = K >> 3, t = threadIdx.x;
     const float eps = op.f0;
-    const uint4* x = (const uint4*)op.x;
+    const uint4* x = IN == IN_EMBED ? (const uint4*)op.x : TOKP(const uint4*, op.x, tk);
 #ifdef Q4
     if (IN == IN_HCMIX) {
         // Hyper-connection input mix: x = raw mix logits u [i0 streams][K], s0 = normed streams;
@@ -463,7 +494,9 @@ __device__ void stage_x(const Op& op, float* xs, float* red) {
                     float f[8], u[8];
                     unpack8(a[j], f);
                     if (IN == IN_SWIGLU || IN == IN_GEGLU) unpack8(b[j], u);
-                    if constexpr (PACKED(IN)) {  // bf16-exact values, kept packed: half the smem
+                    if constexpr (PACKED(IN) && IN == IN_PLAIN) {  // verify builds
+                        put8<true>(xs, c, f);
+                    } else if constexpr (PACKED(IN)) {  // bf16-exact values, kept packed: half the smem
                         unsigned pk[4];
 #pragma unroll
                         for (int e = 0; e < 8; e += 2) {
@@ -489,10 +522,14 @@ __device__ void stage_x(const Op& op, float* xs, float* red) {
     const bool ehz = false;
 #endif
     if (IN == IN_EMBED) {
-        const unsigned tok = __ldcg((const unsigned*)op.p[0]);
+        const unsigned tok = __ldcg((const unsigned*)op.p[0] + tk);
         if (ehz) {
             // The row is decoded into shared memory past xs (the host sizes it).
+#ifdef SPEC
+            bf16* ebuf = (bf16*)(xs + (SPEC_T - tk) * (K >> 1));
+#else
             bf16* ebuf = (bf16*)(xs + K);
+#endif
             hz_row((const HMat*)op.x, K, tok, ebuf);
             __syncthreads();
             x = (const uint4*)ebuf;
@@ -505,7 +542,7 @@ __device__ void stage_x(const Op& op, float* xs, float* red) {
         int c = t + j * NT;
         if (c < kc) {
             a[j] = IN == IN_EMBED ? (ehz ? x[c] : __ldg(x + c)) : __ldcg(x + c);
-            if (IN == IN_GATED) b[j] = __ldcg((const uint4*)op.p[0] + c);
+            if (IN == IN_GATED) b[j] = __ldcg(TOKP(const uint4*, op.p[0], tk) + c);
             if (IN == IN_SANDWICH) b[j] = __ldcg((const uint4*)op.s[0] + c);
         }
     }
@@ -566,7 +603,7 @@ __device__ void stage_x(const Op& op, float* xs, float* red) {
     if (IN == IN_EMBED && (ALL || blockIdx.x == 0))  // the embedding row also seeds the residual stream
 #pragma unroll
         for (int j = 0; j < XCH; j++)
-            if (t + j * NT < kc) ((uint4*)op.p[1])[t + j * NT] = a[j];
+            if (t + j * NT < kc) TOKP(uint4*, op.p[1], tk)[t + j * NT] = a[j];
 
     if (IN == IN_RMS || IN == IN_EMBED || IN == IN_SANDWICH) {
         float ss = 0.0f;
@@ -613,14 +650,15 @@ __device__ void stage_x(const Op& op, float* xs, float* red) {
                 unpack8(a[j], f);
 #ifdef SW
                 if (!w1) {  // no norm weight: the (sandwiched / embedded) input as is
-#pragma unroll
-                    for (int e = 0; e < 8; e++) xs[c * 8 + e] = f[e];
+                    put8<PACKED(IN)>(xs, c, f);
                     continue;
                 }
 #endif
                 const float iv = ng > 1 ? g_inv[min(c / ((op.i0 ? op.i0 : K) / 8 / ng), ng - 1)] : inv;
+                float v[8];
 #pragma unroll
-                for (int e = 0; e < 8; e++) xs[c * 8 + e] = rw ? bfr(bfr(f[e] * iv) * w1[c * 8 + e]) : bfr(f[e] * iv * w1[c * 8 + e]);
+                for (int e = 0; e < 8; e++) v[e] = rw ? bfr(bfr(f[e] * iv) * w1[c * 8 + e]) : bfr(f[e] * iv * w1[c * 8 + e]);
+                put8<PACKED(IN)>(xs, c, v);
             }
         }
     } else if (IN == IN_GATED) {
@@ -639,16 +677,19 @@ __device__ void stage_x(const Op& op, float* xs, float* red) {
 #pragma unroll
             for (int m = 8; m > 0; m >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, m);
             float inv = rsqrtf(ss / 128.0f + eps);
-            if (c < kc)
+            if (c < kc) {
+                float v[8];
 #pragma unroll
                 for (int e = 0; e < 8; e++) {
                     int i = c * 8 + e;
 #ifdef Q4  // transformers: bf16(bf16(w * bf16(norm)) * sigmoid(z))
-                    xs[i] = bfr(bfr(bfr(f[e] * inv) * w[i & 127]) * sigm(z[e]));
+                    v[e] = bfr(bfr(bfr(f[e] * inv) * w[i & 127]) * sigm(z[e]));
 #else
-                    xs[i] = bfr(bfr(f[e] * inv) * w[i & 127] * silu(z[e]));
+                    v[e] = bfr(bfr(f[e] * inv) * w[i & 127] * silu(z[e]));
 #endif
                 }
+                put8<PACKED(IN)>(xs, c, v);
+            }
         }
     }
     __syncthreads();
@@ -656,16 +697,16 @@ __device__ void stage_x(const Op& op, float* xs, float* red) {
 
 // One finished row: bf16 out (+ f32 bias p6), residual add, or logit (tracking this warp's argmax).
 template <int OUT>
-__device__ __forceinline__ void store_row(const Op& op, int row, float a, float& best, int& bi) {
+__device__ __forceinline__ void store_row(const Op& op, int row, float a, float& best, int& bi, int tk = 0) {
     if (OUT == OUT_LOGITS) {
         float l = bfr(a);
 #ifdef SW
         if (op.i4) l = bfr(bfr(tanhf(bfr(l / (float)op.i4))) * (float)op.i4);  // final logit softcap
 #endif
-        if ((threadIdx.x & 31) == 0) ((float*)op.y)[row] = l;
+        if ((threadIdx.x & 31) == 0) TOKP(float*, op.y, tk)[row] = l;
         if (l > best || (l == best && row < bi)) { best = l; bi = row; }
     } else if ((threadIdx.x & 31) == 0) {
-        bf16* y = (bf16*)op.y;
+        bf16* y = TOKP(bf16*, op.y, tk);
         if (OUT == OUT_BF16) {
             const float* bias = (const float*)op.p[6];
             y[row] = f2bf(bias ? a + __ldg(bias + row) : a);
@@ -712,7 +753,8 @@ __device__ SPLIT_ROWS_ATTR void split_rows(const Op& op, int g, int s, int nu, c
 }
 
 // Per-block argmax partial: p3 = values, p4 = indices; the last block reduces.
-__device__ void logits_tail(const Op& op, float best, int bi) {
+// tk (verify builds): the token; partials and counter op.ts bytes apart, tok and pos tk ints.
+__device__ void logits_tail(const Op& op, float best, int bi, int tk = 0) {
     const int lane = threadIdx.x & 31;
     __shared__ float sv[WPB];
     __shared__ int si[WPB];
@@ -722,22 +764,22 @@ __device__ void logits_tail(const Op& op, float best, int bi) {
     if (threadIdx.x == 0) {
         for (int k = 1; k < WPB; k++)
             if (sv[k] > best || (sv[k] == best && si[k] < bi)) { best = sv[k]; bi = si[k]; }
-        ((float*)op.p[3])[blockIdx.x] = best;
-        ((int*)op.p[4])[blockIdx.x] = bi;
+        float* pv = TOKP(float*, op.p[3], tk);
+        int* pi = TOKP(int*, op.p[4], tk);
+        pv[blockIdx.x] = best;
+        pi[blockIdx.x] = bi;
         // The last block to finish reduces the partials: p5 = counter, p0 = tok, p1 = pos.
         __threadfence();
-        unsigned* cnt = (unsigned*)op.p[5];
+        unsigned* cnt = TOKP(unsigned*, op.p[5], tk);
         if (atomicAdd(cnt, 1u) == gridDim.x - 1) {
             __threadfence();
-            const float* pv = (const float*)op.p[3];
-            const int* pi = (const int*)op.p[4];
             for (int k = 0; k < gridDim.x; k++) {
                 float v = __ldcg(pv + k);
                 int i = __ldcg(pi + k);
                 if (v > best || (v == best && i < bi)) { best = v; bi = i; }
             }
-            *(unsigned*)op.p[0] = (unsigned)bi;
-            *(int*)op.p[1] += 1;
+            ((unsigned*)op.p[0])[tk] = (unsigned)bi;
+            ((int*)op.p[1])[tk] += 1;
             *cnt = 0;
         }
     }
@@ -1044,6 +1086,463 @@ __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
     if (OUT == OUT_LOGITS) logits_tail(op, best, bi);
 }
 
+#ifdef SPEC
+// ---------------------------------------------------------------------------
+// Verify builds: every GEMV runs SPEC_T tokens. The weights are read (and decoded) once;
+// each token's sums take exactly the decode GEMVs' order, so its results are bit-identical
+// to a decode step. Inputs are staged as packed bf16, token t at xs + t * K / 2; outputs
+// and per-token inputs are op.ts bytes apart (TOKP). No split-K (the host clears op.sp).
+// ---------------------------------------------------------------------------
+// All SPEC_T tokens' inputs: loads issued together, one reduction pass for all RMSNorms
+// (each token's sum in block_sum's order). Other modes: stage_x token by token.
+template <int IN>
+__device__ __forceinline__ void stage_all(const Op& op, float* xs, float* red) {
+    const int K = op.K, kc = K >> 3, t = threadIdx.x, xst = K >> 1;
+    const bool batched = IN == IN_PLAIN || IN == IN_SWIGLU || IN == IN_GATED || (IN == IN_RMS && (op.i1 >> 8) <= 1);
+    if (!batched) {
+#pragma unroll 1
+        for (int tk = 0; tk < SPEC_T; tk++) stage_x<IN>(op, xs + tk * xst, red, tk);
+        return;
+    }
+    if (IN == IN_PLAIN || IN == IN_SWIGLU) {
+        for (int c = t; c < kc; c += NT) {
+            uint4 a[SPEC_T], b[SPEC_T];
+#pragma unroll
+            for (int tk = 0; tk < SPEC_T; tk++) {
+                const uint4* x = TOKP(const uint4*, op.x, tk);
+                a[tk] = __ldcg(x + c);
+                if (IN == IN_SWIGLU) b[tk] = __ldcg(x + kc + c);
+            }
+#pragma unroll
+            for (int tk = 0; tk < SPEC_T; tk++) {
+                float f[8], u[8];
+                unpack8(a[tk], f);
+                if (IN == IN_SWIGLU) {
+                    unpack8(b[tk], u);
+#pragma unroll
+                    for (int e = 0; e < 8; e++) f[e] = bfr(bfr(silu(f[e])) * u[e]);
+                }
+                put8<true>(xs + tk * xst, c, f);
+            }
+        }
+        __syncthreads();
+        return;
+    }
+    // RMS / GATED: K <= NT * 8 * XCH. Few live registers (2 blocks per SM): GATED token by
+    // token; RMS stages the raw rows, reduces every token's sum (block_sum's order), then
+    // normalizes the staged values in place.
+    const float eps = op.f0;
+    if (IN == IN_GATED) {
+        const float* w = (const float*)op.p[1];
+#pragma unroll 1
+        for (int tk = 0; tk < SPEC_T; tk++)
+#pragma unroll
+            for (int j = 0; j < XCH; j++) {
+                const int c = t + j * NT;
+                float f[8], z[8], ss = 0.0f;
+                if (c < kc) {
+                    unpack8(__ldcg(TOKP(const uint4*, op.x, tk) + c), f);
+                    unpack8(__ldcg(TOKP(const uint4*, op.p[0], tk) + c), z);
+#pragma unroll
+                    for (int e = 0; e < 8; e++) ss += f[e] * f[e];
+                }
+#pragma unroll
+                for (int m = 8; m > 0; m >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, m);
+                const float inv = rsqrtf(ss / 128.0f + eps);
+                if (c < kc) {
+                    float v[8];
+#pragma unroll
+                    for (int e = 0; e < 8; e++) v[e] = bfr(bfr(f[e] * inv) * w[(c * 8 + e) & 127] * silu(z[e]));
+                    put8<true>(xs + tk * xst, c, v);
+                }
+            }
+        __syncthreads();
+        return;
+    }
+    static_assert(SPEC_T * WPB <= 32, "red holds 32 floats");
+    const int lane = t & 31, w = t >> 5;
+    float ss[SPEC_T];
+#pragma unroll
+    for (int tk = 0; tk < SPEC_T; tk++) {
+        ss[tk] = 0.0f;
+#pragma unroll
+        for (int j = 0; j < XCH; j++) {
+            const int c = t + j * NT;
+            if (c < kc) {
+                const uint4 v = __ldcg(TOKP(const uint4*, op.x, tk) + c);
+                reinterpret_cast<uint4*>(xs + tk * xst)[c] = v;  // raw bf16, normalized below
+                float f[8];
+                unpack8(v, f);
+#pragma unroll
+                for (int e = 0; e < 8; e++) ss[tk] += f[e] * f[e];
+            }
+        }
+    }
+#pragma unroll
+    for (int tk = 0; tk < SPEC_T; tk++) ss[tk] = warp_sum(ss[tk]);
+    __syncthreads();
+    if (lane == 0)
+#pragma unroll
+        for (int tk = 0; tk < SPEC_T; tk++) red[tk * WPB + w] = ss[tk];
+    __syncthreads();
+    const float* w1 = (const float*)op.p[2];
+    const bool rw = op.i1 & 1;
+#pragma unroll 1
+    for (int tk = 0; tk < SPEC_T; tk++) {
+        const float inv = rsqrtf(warp_sum(lane < WPB ? red[tk * WPB + lane] : 0.0f) / (float)(op.i0 ? op.i0 : K) + eps);
+#pragma unroll
+        for (int j = 0; j < XCH; j++) {
+            const int c = t + j * NT;
+            if (c < kc) {
+                float f[8], v[8];
+                unpack8(reinterpret_cast<const uint4*>(xs + tk * xst)[c], f);
+#pragma unroll
+                for (int e = 0; e < 8; e++) v[e] = rw ? bfr(bfr(f[e] * inv) * w1[c * 8 + e]) : bfr(f[e] * inv * w1[c * 8 + e]);
+                put8<true>(xs + tk * xst, c, v);
+            }
+        }
+    }
+    __syncthreads();
+}
+
+template <int OUT>
+__device__ __forceinline__ void tail_all(const Op& op, const float (&best)[SPEC_T], const int (&bi)[SPEC_T]) {
+    if (OUT == OUT_LOGITS)
+#pragma unroll
+        for (int t = 0; t < SPEC_T; t++) {
+            logits_tail(op, best[t], bi[t], t);
+            __syncthreads();  // thread 0 has read the block's partials (shared) before the next token's
+        }
+}
+
+template <int IN, int OUT>
+__device__ void gemv_op_t(const Op& op, float* xs, float* red, unsigned* cnt) {
+    stage_all<IN>(op, xs, red);
+    const int N = op.N, K = op.K, kc = K >> 3, lane = threadIdx.x & 31, xst = K >> 1;
+    const int nw = gridDim.x * WPB;
+    float best[SPEC_T];
+    int bi[SPEC_T];
+#pragma unroll
+    for (int t = 0; t < SPEC_T; t++) best[t] = -INFINITY, bi[t] = 0x7fffffff;
+    for (int base = first_row(); base < N;) {
+        unsigned nx = 0;
+        if (lane == 0) nx = atomicAdd(cnt, 1u);
+        const uint4* wr[ROWS];
+        float acc[SPEC_T][ROWS];
+#pragma unroll
+        for (int r = 0; r < ROWS; r++) wr[r] = reinterpret_cast<const uint4*>(op.W + (size_t)min(base + r, N - 1) * K);
+#pragma unroll
+        for (int t = 0; t < SPEC_T; t++)
+#pragma unroll
+            for (int r = 0; r < ROWS; r++) acc[t][r] = 0.0f;
+        for (int c0 = (lane - (op.i2 ? 0 : ((base >> 2) * kc) & 31)) & 31; c0 < kc; c0 += 32 * SPEC_UNROLL) {
+            uint4 v[SPEC_UNROLL][ROWS];
+#pragma unroll
+            for (int u = 0; u < SPEC_UNROLL; u++) {
+                int c = c0 + u * 32;
+#pragma unroll
+                for (int r = 0; r < ROWS; r++)
+                    if (c < kc) v[u][r] = __ldg(wr[r] + c);
+            }
+#pragma unroll
+            for (int u = 0; u < SPEC_UNROLL; u++) {
+                int c = c0 + u * 32;
+                if (c < kc) {
+#pragma unroll
+                    for (int t = 0; t < SPEC_T; t++) {
+                        float4 xv[2];
+                        load_x8<true>(xs + t * xst, c, xv[0], xv[1]);
+                        const float* xp = reinterpret_cast<const float*>(xv);
+#pragma unroll
+                        for (int r = 0; r < ROWS; r++) acc[t][r] += dot8(v[u][r], xp);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < SPEC_T; t++)
+#pragma unroll
+            for (int r = 0; r < ROWS; r++)
+                if (base + r < N) store_row<OUT>(op, base + r, warp_sum(acc[t][r]), best[t], bi[t], t);
+        base = (__shfl_sync(0xffffffffu, nx, 0) + nw) * ROWS;
+    }
+    tail_all<OUT>(op, best, bi);
+}
+
+#ifdef HZ
+// hz_half for SPEC_T tokens: each decoded weight times every token's input.
+template <bool FIRST>
+__device__ __forceinline__ void hz_half_t(HzStream (&st)[HR], const unsigned* sb, const unsigned short* lut, const unsigned (&lw)[HR],
+                                          const float4 (&x)[SPEC_T], float (&f)[SPEC_T][HR]) {
+#pragma unroll
+    for (int r = 0; r < HR; r++) {
+        HzStream& t = st[r];
+        if (t.cnt < HGS * 8) {
+#ifdef HZ2
+            if (r & 1) {
+                t.lo |= __funnelshift_l(t.n0, 0u, t.cnt);
+                t.hi |= t.n0 << t.cnt;
+            } else {
+                t.hi |= t.n0 >> t.cnt;
+                t.lo |= __funnelshift_r(0u, t.n0, t.cnt);
+            }
+#else
+            t.hi |= t.n0 >> t.cnt;
+            t.lo |= __funnelshift_r(0u, t.n0, t.cnt);
+#endif
+            t.cnt += 32;
+#ifdef HZ2
+            t.n0 = __ldg(sb + t.wi);
+            t.wi += (r & 1) ? -32 : 32;
+#else
+            t.n0 = __ldg(sb + (t.wi * (32u * HR) + r * 32u));
+            t.wi++;
+#endif
+        }
+    }
+    unsigned used[HR], e0[HR];
+#pragma unroll
+    for (int h = 0; h < 4; h++)
+#pragma unroll
+        for (int r = 0; r < HR; r++) {
+#ifdef HZ2
+            const bool rev = r & 1;
+            const unsigned o = rev ? (h ? __funnelshift_r(st[r].hi, st[r].hi, used[r]) & 0x1feu : (st[r].hi << 1) & 0x1feu)
+                                   : (h ? __funnelshift_l(st[r].hi, st[r].hi, used[r]) & 0x1feu : (st[r].hi >> 23) & 0x1feu);
+            const unsigned e = *reinterpret_cast<const unsigned short*>(reinterpret_cast<const char*>(lut) + (rev ? 512 : 0) + o);
+            used[r] = h ? used[r] + e : e + (rev ? 31 : 9);
+#else
+            const unsigned o = h ? __funnelshift_l(st[r].hi, st[r].hi, used[r]) & 0x1feu : (st[r].hi >> 23) & 0x1feu;
+            const unsigned e = *reinterpret_cast<const unsigned short*>(reinterpret_cast<const char*>(lut) + o);
+            used[r] = h ? used[r] + e : e + 9;
+#endif
+            const float v = hz_val(lw[r], e, h);
+            if (FIRST && h == 0) {
+                e0[r] = e;
+                continue;
+            }
+            const float v0 = FIRST && h == 1 ? hz_val(lw[r], e0[r], 0) : 0.0f;
+#pragma unroll
+            for (int t = 0; t < SPEC_T; t++) {
+                const float xv = h == 0 ? x[t].x : h == 1 ? x[t].y : h == 2 ? x[t].z : x[t].w;
+                if (FIRST && h == 1) f[t][r] = __fmaf_rn(v0, x[t].x, __fmul_rn(v, xv));
+                else f[t][r] = __fmaf_rn(v, xv, f[t][r]);
+            }
+        }
+#pragma unroll
+    for (int r = 0; r < HR; r++) {
+#ifdef HZ2
+        if (r & 1) {
+            const unsigned len = (used[r] & 0xff) - 31;
+            st[r].hi = __funnelshift_rc(st[r].hi, st[r].lo, len);
+            st[r].lo = __funnelshift_rc(st[r].lo, 0u, len);
+            st[r].cnt -= len;
+            continue;
+        }
+#endif
+        const unsigned len = (used[r] & 0xff) - 9;
+        st[r].hi = __funnelshift_lc(st[r].lo, st[r].hi, len);
+        st[r].lo = __funnelshift_lc(0u, st[r].lo, len);
+        st[r].cnt -= len;
+    }
+}
+
+template <int IN, int OUT>
+__device__ void gemv_hz_t(const Op& op, float* xs, float* red, unsigned* cnt) {
+#ifdef HZ2
+    unsigned short* const lut = hz2_lut;
+#else
+    __shared__ __align__(16) unsigned short lut[256];
+#endif
+#ifdef HZ_ANYK
+    __shared__ __align__(16) float xzero[8];
+    if (threadIdx.x < 8) xzero[threadIdx.x] = 0.0f;
+#endif
+    const HMat* mp = (const HMat*)op.W;
+    const unsigned* stream = (const unsigned*)__ldg((const unsigned long long*)&mp->stream);
+    const unsigned* off = (const unsigned*)__ldg((const unsigned long long*)&mp->off);
+    const unsigned char* lo = (const unsigned char*)__ldg((const unsigned long long*)&mp->lo);
+#ifdef HZ2
+    if (threadIdx.x < 256) ((unsigned*)lut)[threadIdx.x] = __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->lut) + threadIdx.x);
+#else
+    if (threadIdx.x < 128) ((unsigned*)lut)[threadIdx.x] = __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->lut) + threadIdx.x);
+#endif
+    stage_all<IN>(op, xs, red);  // ends with __syncthreads
+    const int N = op.N, K = op.K, lane = threadIdx.x & 31, xst = K >> 1;
+#ifdef HZ_ANYK
+    const int kc = K >> 3;
+#else
+    const int nu = K >> 8;
+#endif
+    const int G = N / HR, S = __ldg(&mp->S), nw = gridDim.x * WPB;
+    float best[SPEC_T];
+    int bi[SPEC_T];
+#pragma unroll
+    for (int t = 0; t < SPEC_T; t++) best[t] = -INFINITY, bi[t] = 0x7fffffff;
+    for (int s = blockIdx.x * WPB + (threadIdx.x >> 5); s < S;) {
+        unsigned nx = 0;
+        if (lane == 0) nx = atomicAdd(cnt, 1u);
+#ifdef HZ2
+        const unsigned* sb = stream;
+        HzStream st[HR];
+        {
+            unsigned i0[HR];
+            hz2_start(off, s, lane, i0);
+            hz2_init<0>(st[0], stream, i0[0]);
+            hz2_init<1>(st[1], stream, i0[1]);
+            hz2_init<2>(st[2], stream, i0[2]);
+            hz2_init<3>(st[3], stream, i0[3]);
+        }
+#else
+        const unsigned* sb = stream + __ldg(off + s) + lane;
+        HzStream st[HR];
+#pragma unroll
+        for (int r = 0; r < HR; r++) hz_init(st[r], sb + r * 32);
+#endif
+        float acc[SPEC_T][HR];
+#pragma unroll
+        for (int t = 0; t < SPEC_T; t++)
+#pragma unroll
+            for (int r = 0; r < HR; r++) acc[t][r] = 0.0f;
+#ifdef HZ_ANYK
+        const int g0 = hz_g0(s, G, S), g1 = hz_g0(s + 1, G, S);
+        int skip = (g0 * kc) & 31;
+        const int nwin = ((g1 - g0) * kc + skip + 31) >> 5;
+        int lg = g0, lp = lane - skip;
+        if (lp < 0) { lp += kc; lg--; }
+        uint2 lb[HR];
+        {
+            const unsigned char* pb = lo + (size_t)lg * HR * K + lp * 8;
+#pragma unroll
+            for (int r = 0; r < HR; r++)
+                if (nwin > 0) lb[r] = __ldg(reinterpret_cast<const uint2*>(pb + (unsigned)r * K));
+        }
+        int rem = kc + skip, row = g0 * HR;
+        for (int w = 0; w < nwin; w++) {
+            int np = lp + 32, ng = lg;
+            if (np >= kc) { np -= kc; ng++; }
+            uint2 cl[HR];
+            const unsigned char* pb = lo + (size_t)ng * HR * K + np * 8;
+#pragma unroll
+            for (int r = 0; r < HR; r++) {
+                cl[r] = lb[r];
+                if (ng < g1) lb[r] = __ldg(reinterpret_cast<const uint2*>(pb + (unsigned)r * K));
+            }
+            const bool dummy = lane < skip;
+            skip = 0;
+            unsigned lw[HR];
+            float f[SPEC_T][HR];
+            float4 xh[SPEC_T];
+#pragma unroll
+            for (int t = 0; t < SPEC_T; t++) {
+                float4 xb;
+                if (dummy) load_x8<false>(xzero, 0, xh[t], xb);
+                else load_x8<true>(xs + t * xst, lp, xh[t], xb);
+            }
+#pragma unroll
+            for (int r = 0; r < HR; r++) lw[r] = cl[r].x;
+            hz_half_t<true>(st, sb, lut, lw, xh, f);
+#pragma unroll
+            for (int t = 0; t < SPEC_T; t++) {
+                float4 xa;
+                if (dummy) load_x8<false>(xzero, 0, xa, xh[t]);
+                else load_x8<true>(xs + t * xst, lp, xa, xh[t]);
+            }
+#pragma unroll
+            for (int r = 0; r < HR; r++) lw[r] = cl[r].y;
+            hz_half_t<false>(st, sb, lut, lw, xh, f);
+            if (rem <= 32) {
+                const bool mine = lane < rem;
+#pragma unroll
+                for (int t = 0; t < SPEC_T; t++)
+#pragma unroll
+                    for (int r = 0; r < HR; r++) {
+                        store_row<OUT>(op, row + r, warp_sum(mine ? acc[t][r] + f[t][r] : acc[t][r]), best[t], bi[t], t);
+                        acc[t][r] = mine ? 0.0f : __fadd_rn(0.0f, f[t][r]);
+                    }
+                row += HR;
+                rem += kc - 32;
+            } else {
+#pragma unroll
+                for (int t = 0; t < SPEC_T; t++)
+#pragma unroll
+                    for (int r = 0; r < HR; r++) acc[t][r] += f[t][r];
+                rem -= 32;
+            }
+            lp = np;
+            lg = ng;
+        }
+#else
+        const int g0 = hz_g0(s, G, S);
+        const int total = (hz_g0(s + 1, G, S) - g0) * nu;
+        int u = 0, pu = 0;
+        const unsigned char* pb = lo + (size_t)g0 * HR * K + lane * 8;
+#ifndef SPEC_NOLB
+        uint2 lb[HR];
+#pragma unroll
+        for (int r = 0; r < HR; r++) lb[r] = __ldg(reinterpret_cast<const uint2*>(pb + (unsigned)r * K));
+        if (++pu == nu) { pu = 0; pb += (size_t)HR * K; }
+#endif
+        int row = g0 * HR;
+        for (int it = 0; it < total; it++) {
+            uint2 cl[HR];
+#ifdef SPEC_NOLB  // low bytes loaded when used (fewer registers)
+#pragma unroll
+            for (int r = 0; r < HR; r++) cl[r] = __ldg(reinterpret_cast<const uint2*>(pb + ((unsigned)r * K + (unsigned)pu * 256u)));
+#else
+#pragma unroll
+            for (int r = 0; r < HR; r++) {
+                cl[r] = lb[r];
+                if (it + 1 < total) lb[r] = __ldg(reinterpret_cast<const uint2*>(pb + ((unsigned)r * K + (unsigned)pu * 256u)));
+            }
+#endif
+            if (++pu == nu) { pu = 0; pb += (size_t)HR * K; }
+            unsigned lw[HR];
+            float f[SPEC_T][HR];
+            float4 xh[SPEC_T];
+            const int c = lane + 32 * u;
+#pragma unroll
+            for (int t = 0; t < SPEC_T; t++) {  // elements 0..3 of the token's chunk c (packed bf16)
+                const float4 w = reinterpret_cast<const float4*>(xs + t * xst)[c];
+                xh[t] = make_float4(__uint_as_float(__float_as_uint(w.x) << 16), __uint_as_float(__float_as_uint(w.x) & 0xffff0000u),
+                                    __uint_as_float(__float_as_uint(w.y) << 16), __uint_as_float(__float_as_uint(w.y) & 0xffff0000u));
+            }
+#pragma unroll
+            for (int r = 0; r < HR; r++) lw[r] = cl[r].x;
+            hz_half_t<true>(st, sb, lut, lw, xh, f);
+#pragma unroll
+            for (int t = 0; t < SPEC_T; t++) {
+                const float4 w = reinterpret_cast<const float4*>(xs + t * xst)[c];
+                xh[t] = make_float4(__uint_as_float(__float_as_uint(w.z) << 16), __uint_as_float(__float_as_uint(w.z) & 0xffff0000u),
+                                    __uint_as_float(__float_as_uint(w.w) << 16), __uint_as_float(__float_as_uint(w.w) & 0xffff0000u));
+            }
+#pragma unroll
+            for (int r = 0; r < HR; r++) lw[r] = cl[r].y;
+            hz_half_t<false>(st, sb, lut, lw, xh, f);
+#pragma unroll
+            for (int t = 0; t < SPEC_T; t++)
+#pragma unroll
+                for (int r = 0; r < HR; r++) acc[t][r] += f[t][r];
+            if (++u == nu) {
+                u = 0;
+#pragma unroll
+                for (int t = 0; t < SPEC_T; t++)
+#pragma unroll
+                    for (int r = 0; r < HR; r++) {
+                        store_row<OUT>(op, row + r, warp_sum(acc[t][r]), best[t], bi[t], t);
+                        acc[t][r] = 0.0f;
+                    }
+                row += HR;
+            }
+        }
+#endif
+        s = __shfl_sync(0xffffffffu, nx, 0) + nw;
+    }
+    tail_all<OUT>(op, best, bi);
+}
+#endif  // HZ
+#endif  // SPEC
+
 // ---------------------------------------------------------------------------
 // Gated DeltaNet. Work item = (head, group of 32 value columns): 4 items per head.
 // x = proj [qkv | z | b | a]; y = core output o (bf16, gated norm happens in out_proj);
@@ -1144,6 +1643,123 @@ __device__ void delta_op(const Op& op, float* sm, float* red) {
         __syncthreads();
     }
 }
+
+#ifdef SPEC
+// Verify builds: delta_op over SPEC_T tokens (positions p4[0] + t, inputs / outputs op.ts
+// bytes apart), each item's state slice carried in registers, every token's arithmetic
+// delta_op's. The ring (p0) is only read: a token's conv inputs are the ring's slots before the
+// first token and the earlier tokens' projections. After token t the state goes to s0 + t
+// state sizes (the last token's to W) and the ring to s1 + t ring sizes, for the host to pick
+// the one after the last accepted token.
+__device__ void delta_op_t(const Op& op, float* sm, float* red) {
+    const int nh = op.i0, rep = nh / op.i1, kd = op.i1 * DH, vd = nh * DH, t = threadIdx.x, lane = t & 31, w = t >> 5;
+    const float* ring = (const float*)op.p[0];
+    const float* cw = (const float*)op.p[1];
+    const int pos0 = __ldcg((const int*)op.p[4]);
+    const size_t sst = (size_t)nh * DH * DH, rst = (size_t)(2 * kd + vd) * 4;
+    float* qs = sm;
+    float* ks = sm + 128;
+    float* vs = sm + 256;
+    float* part = sm + 288;
+    float* sc = sm + 544;
+    for (int item = blockIdx.x; item < nh * 4; item += gridDim.x) {
+        const int h = item >> 2, g = item & 3;
+        float s[16];
+        {
+            const float* S0 = delta_col(op, item);
+#pragma unroll
+            for (int r = 0; r < 16; r++) s[r] = __ldcg(S0 + r * DH);
+        }
+        const int kh = h / rep;
+        const int c = t < 128 ? kh * DH + t : kd + kh * DH + (t - 128);
+        const int cv = 2 * kd + h * DH + g * 32 + lane;  // threads < 32: v of value head h
+        const bool own = g == 0 && h % rep == 0;
+        // Conv inputs at positions pos - 3 .. pos - 1 (oldest first), from the ring.
+        float hq[3], hv[3];
+#pragma unroll
+        for (int i = 0; i < 3; i++) {
+            hq[i] = __ldcg(ring + c * 4 + ((pos0 - 3 + i) & 3));
+            hv[i] = t < 32 ? __ldcg(ring + cv * 4 + ((pos0 - 3 + i) & 3)) : 0.0f;
+        }
+        for (int tk = 0; tk < SPEC_T; tk++) {
+            const int pos = pos0 + tk;
+            const bf16* proj = TOKP(const bf16*, op.x, tk);
+            const float* wq = cw + c * 4;
+            const float xq = ldf(proj + c);
+            const float oq = wq[0] * hq[0] + wq[1] * hq[1] + wq[2] * hq[2] + wq[3] * xq;
+            const float val = bfr(silu(bfr(oq)));
+            if (own) {  // the ring after this token: slot (p & 3) = input at p
+                float* rr = (float*)op.s[1] + tk * rst + c * 4;
+                rr[(pos - 3) & 3] = hq[0];
+                rr[(pos - 2) & 3] = hq[1];
+                rr[(pos - 1) & 3] = hq[2];
+                rr[pos & 3] = xq;
+            }
+            hq[0] = hq[1], hq[1] = hq[2], hq[2] = xq;
+            float ss = warp_sum(val * val);
+            if (lane == 0) part[w] = ss;
+            if (t < 32) {
+                const float* wv = cw + cv * 4;
+                const float xv = ldf(proj + cv);
+                const float ov = wv[0] * hv[0] + wv[1] * hv[1] + wv[2] * hv[2] + wv[3] * xv;
+                vs[t] = bfr(silu(bfr(ov)));
+                float* rr = (float*)op.s[1] + tk * rst + cv * 4;
+                rr[(pos - 3) & 3] = hv[0];
+                rr[(pos - 2) & 3] = hv[1];
+                rr[(pos - 1) & 3] = hv[2];
+                rr[pos & 3] = xv;
+                hv[0] = hv[1], hv[1] = hv[2], hv[2] = xv;
+            }
+            if (t == 0) {
+                const bf16* ba = proj + 2 * kd + 2 * vd;
+                float b = ldf(ba + h), a = ldf(ba + nh + h);
+                float x = a + ((const float*)op.p[3])[h];
+                float sp = fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)));
+                sc[0] = expf(((const float*)op.p[2])[h] * sp);
+                sc[1] = bfr(sigm(b));
+            }
+            __syncthreads();
+            float tot = t < 128 ? part[0] + part[1] + part[2] + part[3] : part[4] + part[5] + part[6] + part[7];
+            if (t < 128) qs[t] = val * rsqrtf(tot + 1e-6f) * rsqrtf((float)DH);
+            else ks[t - 128] = val * rsqrtf(tot + 1e-6f);
+            __syncthreads();
+            const float decay = sc[0], beta = sc[1];
+            float* S = (tk == SPEC_T - 1 ? (float*)op.W : (float*)op.s[0] + tk * sst) + (size_t)h * DH * DH + g * 32 + lane;
+            float kvp = 0.0f;
+#pragma unroll
+            for (int r = 0; r < 16; r++) {
+                int i = w * 16 + r;
+                s[r] *= decay;
+                kvp += s[r] * ks[i];
+            }
+            part[w * 32 + lane] = kvp;
+            __syncthreads();
+            float kv = 0.0f;
+#pragma unroll
+            for (int k = 0; k < WPB; k++) kv += part[k * 32 + lane];
+            float delta = (vs[lane] - kv) * beta;
+            __syncthreads();
+            float op_ = 0.0f;
+#pragma unroll
+            for (int r = 0; r < 16; r++) {
+                int i = w * 16 + r;
+                s[r] += ks[i] * delta;
+                S[i * DH] = s[r];
+                op_ += s[r] * qs[i];
+            }
+            part[w * 32 + lane] = op_;
+            __syncthreads();
+            if (w == 0) {
+                float o = 0.0f;
+#pragma unroll
+                for (int k = 0; k < WPB; k++) o += part[k * 32 + lane];
+                TOKP(bf16*, op.y, tk)[h * DH + g * 32 + lane] = f2bf(o);
+            }
+            __syncthreads();
+        }
+    }
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // Gated attention, one work item per q head h (blockDim == head_dim == 256):
@@ -1622,9 +2238,15 @@ __device__ __forceinline__ void attn_std_pair(const Op& op, float* sm, float* re
 }
 
 // Work items of attn_std_op: (head, part), parts = idle blocks per head, at most op.sp.
+// Verify builds (smaller grid): sp_pad = the decode step's part count (same sums).
+#ifdef SPEC
+#define ATTN_NS(n) (op.sp_pad > 0 ? op.sp_pad : op.part ? max(1, min(op.sp, (int)gridDim.x / (n))) : 1)
+#else
+#define ATTN_NS(n) (op.part ? max(1, min(op.sp, (int)gridDim.x / (n))) : 1)
+#endif
 #define ATTN_STD_ITEMS(F)                                                                       \
     {                                                                                           \
-        const int nh_ = op.i0, ns_ = op.part ? max(1, min(op.sp, (int)gridDim.x / nh_)) : 1;  \
+        const int nh_ = op.i0, ns_ = ATTN_NS(nh_);                                              \
         for (int it = blockIdx.x; it < nh_ * ns_; it += gridDim.x) F(op, sm, red, it % nh_, it / nh_, ns_); \
     }
 
@@ -2079,7 +2701,10 @@ __device__ void argmax_op(const Op& op) {
 #endif
 
 // times (optional): block 0 stores the global timer at start and after each op's barrier.
-extern "C" __global__ void __launch_bounds__(NT, 2) mega_step(const Op* ops, int nops, unsigned long long* bar,
+#ifndef SPEC_MINB
+#define SPEC_MINB 2
+#endif
+extern "C" __global__ void __launch_bounds__(NT, SPEC_MINB) mega_step(const Op* ops, int nops, unsigned long long* bar,
                                                           unsigned long long bar_base, unsigned long long* times,
                                                           unsigned* cnts) {
     if (times && blockIdx.x == 0 && threadIdx.x == 0) times[0] = gtime();
@@ -2130,7 +2755,11 @@ extern "C" __global__ void __launch_bounds__(NT, 2) mega_step(const Op* ops, int
         default: __trap();                                                                                \
     }
 #endif
-#ifdef HZ  // both paths in one kernel spill: a build has one or the other
+#if defined(SPEC) && defined(HZ)
+                GEMV_CASES(gemv_hz_t)
+#elif defined(SPEC)
+                GEMV_CASES(gemv_op_t)
+#elif defined(HZ)  // both paths in one kernel spill: a build has one or the other
                 GEMV_CASES(gemv_hz)
 #elif defined(SPLIT)  // all GEMVs: in one kernel with gemv_op it spills
                 GEMV_CASES(gemv_split)
@@ -2149,7 +2778,11 @@ extern "C" __global__ void __launch_bounds__(NT, 2) mega_step(const Op* ops, int
                 break;
             case OP_PLE: ple_op(op, red); break;
 #else
+#ifdef SPEC
+            case OP_DELTA: if (op.ts) delta_op_t(op, sm, red); else delta_op(op, sm, red); break;
+#else
             case OP_DELTA: delta_op(op, sm, red); break;
+#endif
             case OP_ATTN: if (KVZ_ON) attn_std_op_z(op, sm, red); else attn_op(op, sm, red); break;
 #endif
 #ifdef Q4
@@ -2181,6 +2814,7 @@ extern "C" __global__ void __launch_bounds__(NT, 2) mega_step(const Op* ops, int
     }
 }
 
+#ifndef SPEC  // verify builds stage packed inputs: their prefill kernels would be wrong
 // ---------------------------------------------------------------------------
 // Batched prefill (separate kernels, not part of mega_step). The host keeps one copy of
 // every op per prompt token (own activation buffers, tok and pos); a GEMV of T tokens is
@@ -2692,3 +3326,4 @@ extern "C" __global__ void __launch_bounds__(NT) pf_attn_kq(const Op* ops, float
     const float q = norm_rope(qx, (const float*)op.p[0], op.f0, t, hd, (const float*)op.p[2], pos, buf, red, op.i3);
     if (t < hd) qbuf[((size_t)blockIdx.y * nh + h) * hd + t] = q * op.f1;
 }
+#endif  // !SPEC

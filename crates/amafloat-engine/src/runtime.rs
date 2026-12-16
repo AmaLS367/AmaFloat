@@ -375,6 +375,25 @@ impl Runner {
         }
     }
 
+    /// Tokens one speculative `verify` checks (0: not supported by this engine / model).
+    pub fn spec_tokens(&mut self) -> usize {
+        match self {
+            #[cfg(feature = "cuda")]
+            Runner::Fast(m) => m.spec_tokens(),
+            _ => 0,
+        }
+    }
+
+    /// Speculative step after `prev` with guessed continuations `drafts`: the greedy tokens
+    /// (at least one), exactly as repeated `next` calls would produce them.
+    pub fn verify(&mut self, prev: u32, drafts: &[u32]) -> Result<Vec<u32>> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Runner::Fast(m) => m.verify(prev, drafts),
+            _ => Ok(vec![self.next(prev)?]),
+        }
+    }
+
     pub fn logits(&self) -> Result<Vec<f32>> {
         match self {
             #[cfg(feature = "cuda")]

@@ -10,6 +10,7 @@ use amafloat_engine::grammar::{Constraint, Grammars};
 use amafloat_engine::runtime::Runner;
 use amafloat_engine::sampling::{Sampler, SamplingParams};
 use amafloat_engine::snapshot::Snapshot;
+use amafloat_engine::spec::SpecDecoder;
 use amafloat_engine::tools::ToolFormat;
 use anyhow::Result;
 use serde_json::Value;
@@ -112,6 +113,8 @@ pub struct Worker {
     pub max_slots: usize,
     pub slot_ram: usize,
     pub metrics: Arc<Metrics>,
+    /// Speculative decoding of greedy requests (prompt-lookup drafts, `--spec`).
+    pub spec: bool,
     /// Tokens fed since the last reset (the live state).
     fed: Vec<u32>,
     slots: Vec<Slot>,
@@ -126,7 +129,7 @@ impl Worker {
     #[allow(clippy::too_many_arguments)]
     pub fn new(r: Runner, tok: Tokenizer, eos: Vec<u32>, grammars: Option<Arc<Grammars>>, max_slots: usize, slot_ram: usize, metrics: Arc<Metrics>) -> Self {
         let think = tok.token_to_id("<think>").zip(tok.token_to_id("</think>"));
-        Worker { r, tok, eos, grammars, think, max_slots, slot_ram, metrics, fed: Vec::new(), slots: Vec::new() }
+        Worker { r, tok, eos, grammars, think, max_slots, slot_ram, metrics, spec: false, fed: Vec::new(), slots: Vec::new() }
     }
 
     pub fn run(mut self, jobs: std_mpsc::Receiver<Job>) {
@@ -284,6 +287,15 @@ impl Worker {
         let mut ids: Vec<u32> = Vec::new();
         let mut lps: Vec<TokLp> = Vec::new();
         let mut finish;
+        // Speculation (greedy, unconstrained): `ahead` = tokens after the current one that the
+        // model produced in the same verify; all but the last of them are already fed.
+        let st = if self.spec && !need_logits { self.r.spec_tokens() } else { 0 };
+        let mut sd = (st > 1).then(|| SpecDecoder::new(st, &self.fed));
+        if let Some(sd) = sd.as_mut() {
+            sd.push(next);
+        }
+        let mut ahead: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
+        let mut cur;
         loop {
             let t = if need_logits {
                 let mut l = self.r.logits()?;
@@ -312,6 +324,7 @@ impl Worker {
             } else {
                 next
             };
+            cur = t;
             match cstate {
                 2 if ids.is_empty() && !job.think_open && self.think.is_some_and(|(o, _)| o == t) => cstate = 1,
                 2 if !self.eos.contains(&t) => cons.as_mut().unwrap().accept(t)?,
@@ -339,8 +352,23 @@ impl Worker {
                 finish = "length";
                 break;
             }
-            next = self.r.feed(&[t])?;
+            if let Some(n) = ahead.pop_front() {
+                next = n; // t was fed by the verify that produced it
+            } else if let Some(sd) = sd.as_mut().filter(|_| self.fed.len() + st < ctx) {
+                let got = sd.next(&mut self.r, t)?;
+                next = got[0];
+                ahead.extend(&got[1..]);
+            } else {
+                next = self.r.feed(&[t])?;
+            }
             self.fed.push(t);
+        }
+        if !ahead.is_empty() {
+            // Stopped inside a verified run: the model has seen the current token and all but
+            // the last of the ones after it.
+            self.fed.push(cur);
+            let n = ahead.len() - 1;
+            self.fed.extend(ahead.iter().take(n));
         }
         let (mut content, reasoning) = filter.push("", true);
         let mut calls = Vec::new();
@@ -366,8 +394,9 @@ impl Worker {
         }
         let _ = job.tx.send(Event::End { i, finish, tokens: ids.len() });
         let (pf, dec) = ((t1 - t0).as_secs_f64(), t1.elapsed().as_secs_f64());
+        let spec = sd.filter(|d| d.verifies > 0).map_or(String::new(), |d| format!(", spec {:.2} tok/verify", d.verified as f64 / d.verifies as f64));
         println!(
-            "request: prompt {} tok ({} cached), prefill {:.1} tok/s; {} tok out, {:.1} tok/s; {finish}{}",
+            "request: prompt {} tok ({} cached), prefill {:.1} tok/s; {} tok out, {:.1} tok/s{spec}; {finish}{}",
             job.prompt.len(),
             reuse,
             (job.prompt.len() - reuse) as f64 / pf.max(1e-9),

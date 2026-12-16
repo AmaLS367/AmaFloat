@@ -427,6 +427,9 @@ pub struct FastModel {
     attn_part: Option<CudaSlice<f32>>,
     /// prefill_setup ran (it may have left `prefill` unset).
     pf_tried: bool,
+    /// Speculative verify (`verify`), set up on first use (`spec_tried`).
+    spec: Option<Spec>,
+    spec_tried: bool,
     gemma: Option<GemmaState>,
     /// KVZ caches requested (`new`); the pool exists once the megakernel is loaded.
     kvz_on: bool,
@@ -543,6 +546,8 @@ pub(crate) struct Op {
     pub(crate) sp: i32,
     pub(crate) sp_pad: i32,
     pub(crate) part: u64,
+    /// Verify tables (`Spec`): byte stride between the tokens' activation regions.
+    pub(crate) ts: i64,
 }
 
 /// mega.cu SPLIT_GMAX / SPLIT_CMAX: row groups and slices per group of a split-K GEMV.
@@ -705,6 +710,8 @@ impl KvzPool {
 }
 
 struct Mega {
+    /// The build's name (build.rs), e.g. `mega_hz2_anyk`.
+    build: String,
     func: CudaFunction,
     ops: CudaSlice<u8>,
     nops: i32,
@@ -729,6 +736,33 @@ struct Mega {
     /// (not in the sandwich builds) pf_delta, pf_delta_ring.
     pf: (CudaFunction, CudaFunction, CudaFunction, Option<(CudaFunction, CudaFunction)>, CudaFunction, CudaFunction, Option<CudaFunction>),
 }
+
+/// Speculative verify: one megakernel launch runs `t` tokens (the `_spec` builds: every GEMV
+/// reads its weights once for all of them, in the decode order, so each token's logits are
+/// bit-identical to a decode step's). Per token an activation region (`ts` bytes: h, h2,
+/// tmp, proj, act, logits, argmax partials); the non-GEMV ops run token by token in order.
+struct Spec {
+    t: usize,
+    func: CudaFunction,
+    ops: CudaSlice<u8>,
+    nops: i32,
+    grid: u32,
+    smem: u32,
+    cnts: CudaSlice<u32>,
+    _region: CudaSlice<u8>,
+    /// Input ids; lm_head overwrites each with the argmax after it.
+    tok: CudaSlice<u32>,
+    /// Positions (lm_head increments them; rewritten every verify).
+    pos: CudaSlice<i32>,
+    /// DeltaNet layers: (layer, states after tokens 0 .. t - 2, rings after tokens 0 .. t - 1);
+    /// the last token's state is written to the layer's own.
+    snaps: Vec<(usize, CudaSlice<f32>, CudaSlice<f32>)>,
+    /// AMAF_SPEC_PROF: per-op timestamps and labels, summed over verifies.
+    prof: Option<(CudaSlice<u64>, Vec<&'static str>, Vec<f64>, usize)>,
+}
+
+/// Tokens per verify of the `_spec` builds (mega.cu SPEC_T).
+pub const SPEC_T: usize = 4;
 
 fn grid(n: i32, sms: u32) -> LaunchConfig {
     let blocks = (n as u32).div_ceil(ROWS_PER_BLOCK).min(sms * 64);
@@ -1335,6 +1369,8 @@ impl FastModel {
             split_part: None,
             attn_part: None,
             pf_tried: false,
+            spec: None,
+            spec_tried: false,
             gemma,
             kvz_on: kvz,
             kvz: None,
@@ -2219,6 +2255,7 @@ impl FastModel {
         pre.push(Op { ty: OP_FEED, i0: (self.d.ctx + 1) as i32, p: [a!(self.tok), a!(self.pos), feed.device_ptr(s).0, 0, 0, 0, 0], ..Default::default() });
         let pre_bytes = unsafe { std::slice::from_raw_parts(pre.as_ptr() as *const u8, std::mem::size_of_val(pre.as_slice())) };
         let mega = Mega {
+            build: name.clone(),
             func,
             ops: s.clone_htod(bytes)?,
             nops: ops.len() as i32,
@@ -2319,6 +2356,229 @@ impl FastModel {
         }
         m.bar_base += (nops as u64 - 1) * m.grid as u64;
         Ok(())
+    }
+
+    /// Tokens a `verify` call checks (`SPEC_T`), or 0 when this model cannot verify: needs the
+    /// megakernel, attention / DeltaNet layers, no KVZ / split-K / sandwich norms
+    /// (AMAF_SPEC_DBG prints why not).
+    pub fn spec_tokens(&mut self) -> usize {
+        if !self.spec_tried {
+            self.spec_tried = true;
+            if let Err(e) = self.spec_setup()
+                && std::env::var_os("AMAF_SPEC_DBG").is_some()
+            {
+                eprintln!("speculative verify off: {e:#}");
+            }
+        }
+        self.spec.as_ref().map_or(0, |s| s.t)
+    }
+
+    fn spec_setup(&mut self) -> Result<()> {
+        ensure!(self.can_snapshot(), "needs the megakernel without --kvz");
+        ensure!(self.layers.iter().all(|l| matches!(l.mixer, Mixer::Std(_) | Mixer::Attn(_) | Mixer::Delta(_))), "needs attention or DeltaNet layers");
+        ensure!(!self.d.sandwich && self.gemma.is_none(), "sandwich-norm models are not supported");
+        let m = self.mega.as_ref().context("needs the megakernel")?;
+        let name = format!("{}_spec", m.build);
+        let ptx = mega_ptx(&name).ok_or_else(|| anyhow::anyhow!("no verify build {name}"))?;
+        // AMAF_SPEC_T: tokens of an AMAF_SPEC_PTX build compiled with another SPEC.
+        let t = std::env::var("AMAF_SPEC_T").ok().and_then(|v| v.parse().ok()).unwrap_or(SPEC_T);
+        let (s, c) = (self.stream.clone(), self.d.clone());
+        // AMAF_SPEC_PTX: an alternative build of the same kernel (A/B tests).
+        let alt = std::env::var("AMAF_SPEC_PTX").ok().map(std::fs::read_to_string).transpose()?;
+        let module = load_ptx(&self._ctx, alt.as_deref().unwrap_or(ptx))?;
+        let func = module.load_function("mega_step")?;
+        // Shared memory: SPEC_T packed inputs of the widest K (+ the Huffman embedding row's
+        // scratch past them), or the attention ops' needs.
+        let one = self.mega_ops(&Acts::default(), 0, 0, 0).0;
+        let kmax = one.iter().filter(|o| o.ty == OP_GEMV).map(|o| o.k as usize).max().unwrap_or(0);
+        let erow = if self.hz { c.hp * 2 + 32 * 4 * ((4 * c.hp / 8).div_ceil(32) * 2 + 5) + 512 } else { 0 };
+        let smem = (t * kmax * 2 + erow).max((512 + 64 + 2048) * 4) as u32;
+        let fixed = func.get_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)? as u32;
+        let limit = self._ctx.attribute(cu::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as u32;
+        ensure!(smem + fixed <= limit, "{name}: {smem} + {fixed} shared bytes, limit {limit}");
+        func.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem as i32)?;
+        let per_sm = func.occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?;
+        ensure!(per_sm > 0, "{name}: occupancy 0");
+        let grid = self.sms * per_sm;
+        // Token region: activations (bf16), logits, argmax partials and counter.
+        let al = |b: usize| b.div_ceil(256) * 256;
+        let lens = [self.h.len(), self.h2.len(), self.tmp.len(), self.proj.len(), self.act.len()];
+        let mut offs = Vec::new();
+        let mut r = 0usize;
+        for &n in &lens {
+            offs.push(r);
+            r += al(n * 2);
+        }
+        let (o_logits, o_pv, o_pi, o_done) =
+            (r, r + al(c.vocab * 4), r + al(c.vocab * 4) + al(grid as usize * 4), r + al(c.vocab * 4) + 2 * al(grid as usize * 4));
+        let ts = o_done + 256;
+        let region = s.alloc_zeros::<u8>(ts * t)?;
+        let tok = s.alloc_zeros::<u32>(t)?;
+        let pos = s.alloc_zeros::<i32>(t)?;
+        let (rb, tb, pb) = (region.device_ptr(&s).0, tok.device_ptr(&s).0, pos.device_ptr(&s).0);
+        let mut tables = Vec::with_capacity(t);
+        let mut labels0 = Vec::new();
+        for i in 0..t {
+            let base = rb + (i * ts) as u64;
+            let ab = Acts {
+                h: base + offs[0] as u64,
+                h2: base + offs[1] as u64,
+                tmp: base + offs[2] as u64,
+                proj: base + offs[3] as u64,
+                act: base + offs[4] as u64,
+                logits: base + o_logits as u64,
+                tok: tb + 4 * i as u64,
+                pos: pb + 4 * i as u64,
+                raw: 0,
+                buf: 0,
+            };
+            let (tb, lb) = self.mega_ops(&ab, base + o_pv as u64, base + o_pi as u64, base + o_done as u64);
+            tables.push(tb);
+            labels0 = lb;
+        }
+        ensure!(tables[0].iter().filter(|o| o.ty == OP_GEMV).all(|o| o.sp == 0), "split-K GEMVs are not supported");
+        // Attention split over idle blocks: as many parts as in a decode step (mega.cu ATTN_NS).
+        let dgrid = m.grid as i32;
+        for tb in tables.iter_mut() {
+            for o in tb.iter_mut().filter(|o| o.ty == OP_ATTN_STD && o.part != 0) {
+                o.sp_pad = o.sp.min(dgrid / o.i0).max(1);
+            }
+        }
+        // DeltaNet: one op for all tokens (delta_op_t) with its layer's snapshot buffers.
+        let mut snaps = Vec::new();
+        let mut delta_ops: HashMap<u64, (u64, u64)> = HashMap::new();
+        for (li, l) in self.layers.iter().enumerate() {
+            if let Mixer::Delta(d) = &l.mixer {
+                let st = s.alloc_zeros::<f32>(d.state.len() * (t - 1).max(1))?;
+                let rg = s.alloc_zeros::<f32>(d.ring.len() * t)?;
+                delta_ops.insert(d.state.device_ptr(&s).0, (st.device_ptr(&s).0, rg.device_ptr(&s).0));
+                snaps.push((li, st, rg));
+            }
+        }
+        // GEMVs once (token 0's op, regions ts apart); runs of other ops token by token.
+        let mut flat: Vec<Op> = Vec::new();
+        let mut labels: Vec<&'static str> = Vec::new();
+        let n0 = tables[0].len();
+        let mut i = 0;
+        while i < n0 {
+            if tables[0][i].ty == OP_GEMV {
+                flat.push(Op { ts: ts as i64, sp: 0, part: 0, ..tables[0][i] });
+                labels.push(labels0[i]);
+                i += 1;
+            } else if tables[0][i].ty == OP_DELTA {
+                let o = tables[0][i];
+                let &(st, rg) = delta_ops.get(&o.w).context("DeltaNet op without its layer")?;
+                flat.push(Op { ts: ts as i64, s: [st, rg, 0], ..o });
+                labels.push(labels0[i]);
+                i += 1;
+            } else {
+                let j = (i..n0).find(|&j| tables[0][j].ty == OP_GEMV || tables[0][j].ty == OP_DELTA).unwrap_or(n0);
+                for tb in &tables {
+                    flat.extend_from_slice(&tb[i..j]);
+                    labels.extend_from_slice(&labels0[i..j]);
+                }
+                i = j;
+            }
+        }
+        // SAFETY: Op is repr(C) plain data.
+        let bytes = unsafe { std::slice::from_raw_parts(flat.as_ptr() as *const u8, std::mem::size_of_val(flat.as_slice())) };
+        if std::env::var_os("AMAF_SPEC_DBG").is_some() {
+            eprintln!("{name}: {t} tokens, {} ops, grid {grid}, shared {smem} + {fixed}, region {ts} B", flat.len());
+        }
+        self.spec = Some(Spec {
+            t,
+            func,
+            ops: s.clone_htod(bytes)?,
+            nops: flat.len() as i32,
+            grid,
+            smem,
+            cnts: s.alloc_zeros(flat.len())?,
+            _region: region,
+            tok,
+            pos,
+            snaps,
+            prof: if std::env::var_os("AMAF_SPEC_PROF").is_some() {
+                Some((s.alloc_zeros(flat.len() + 1)?, labels.clone(), vec![0.0; flat.len()], 0))
+            } else {
+                None
+            },
+        });
+        Ok(())
+    }
+
+    /// Speculative step: feed `prev` (the token the last step returned) and the guesses
+    /// `drafts` (at most `spec_tokens() - 1`; padded), and return the greedy tokens that
+    /// follow: the one after `prev`, and one more for every leading guess that matched.
+    /// Identical to as many `step` calls. The position advances by the returned count and
+    /// `step(None)` continues from the last returned token.
+    pub fn verify(&mut self, prev: u32, drafts: &[u32]) -> Result<Vec<u32>> {
+        ensure!(self.spec_tokens() > 0, "speculative verify not available for this model");
+        let sp = self.spec.as_mut().unwrap();
+        let t = sp.t;
+        let p0 = self.host_pos;
+        ensure!(p0 + t <= self.d.ctx, "context limit {} reached", self.d.ctx);
+        let mut ids = Vec::with_capacity(t);
+        ids.push(prev);
+        ids.extend(drafts.iter().take(t - 1));
+        while ids.len() < t {
+            ids.push(*ids.last().unwrap());
+        }
+        let posv: Vec<i32> = (0..t).map(|i| (p0 + i) as i32).collect();
+        let s = self.stream.clone();
+        s.memcpy_htod(&ids, &mut sp.tok)?;
+        s.memcpy_htod(&posv, &mut sp.pos)?;
+        let m = self.mega.as_mut().unwrap();
+        let cfg = LaunchConfig { grid_dim: (sp.grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: sp.smem };
+        unsafe {
+            let mut b = s.launch_builder(&sp.func);
+            let null = 0u64;
+            b.arg(&sp.ops).arg(&sp.nops).arg(&mut m.bar).arg(&m.bar_base);
+            match sp.prof.as_mut() {
+                Some(p) => b.arg(&mut p.0),
+                None => b.arg(&null),
+            };
+            b.arg(&mut sp.cnts);
+            b.launch_cooperative(cfg)?;
+        }
+        m.bar_base += (sp.nops as u64 - 1) * sp.grid as u64;
+        if let Some((tb, labels, acc, n)) = sp.prof.as_mut() {
+            let tv = s.clone_dtoh(tb)?;
+            for (i, a) in acc.iter_mut().enumerate() {
+                *a += (tv[i + 1] - tv[i]) as f64 / 1e6;
+            }
+            *n += 1;
+            if *n % 50 == 0 {
+                let mut agg: Vec<(&str, f64)> = Vec::new();
+                for (l, a) in labels.iter().zip(acc.iter()) {
+                    match agg.iter_mut().find(|x| x.0 == *l) {
+                        Some(x) => x.1 += a / *n as f64,
+                        None => agg.push((l, a / *n as f64)),
+                    }
+                }
+                let tot: f64 = agg.iter().map(|x| x.1).sum();
+                eprintln!("verify ({n}): {tot:.3} ms: {}", agg.iter().map(|(l, a)| format!("{l} {a:.3}")).collect::<Vec<_>>().join(", "));
+            }
+        }
+        let y = s.clone_dtoh(&sp.tok)?;
+        let mut a = 1;
+        while a < t && a <= drafts.len() && ids[a] == y[a - 1] {
+            a += 1;
+        }
+        let out = y[..a].to_vec();
+        // DeltaNet: the state and ring after the last accepted token.
+        let sp = self.spec.as_ref().unwrap();
+        for (li, st, rg) in &sp.snaps {
+            let Mixer::Delta(d) = &mut self.layers[*li].mixer else { unreachable!() };
+            let (n, rn) = (d.state.len(), d.ring.len());
+            if a < t {
+                s.memcpy_dtod(&st.slice((a - 1) * n..a * n), &mut d.state)?;
+            }
+            s.memcpy_dtod(&rg.slice((a - 1) * rn..a * rn), &mut d.ring)?;
+        }
+        self.host_pos = p0 + a;
+        s.memcpy_htod(&[(p0 + a) as i32], &mut self.pos)?;
+        s.memcpy_htod(&[out[a - 1]], &mut self.tok)?;
+        Ok(out)
     }
 
     /// Whether `save` / `restore` work: the megakernel with plain (not KVZ) KV caches.

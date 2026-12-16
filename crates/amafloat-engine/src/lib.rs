@@ -15,6 +15,7 @@ pub mod qwen4;
 pub mod runtime;
 pub mod sampling;
 pub mod snapshot;
+pub mod spec;
 pub mod tools;
 #[cfg(feature = "gpu")]
 pub mod vkfast;

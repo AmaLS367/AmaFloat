@@ -95,6 +95,10 @@ struct Args {
     /// Host RAM for those conversations, in MiB.
     #[arg(long, default_value_t = 4096)]
     cache_ram: usize,
+    /// Speculative decoding of greedy requests: drafts looked up in the context, checked
+    /// several tokens per step (CUDA megakernel; output identical).
+    #[arg(long)]
+    spec: bool,
 }
 
 pub struct AppState {
@@ -186,7 +190,7 @@ fn main() -> Result<()> {
     let model_dir = engine.model.clone();
     let worker_dir = model_dir.clone();
     let wm = metrics.clone();
-    let (slots, slot_ram) = (a.cache_slots, a.cache_ram << 20);
+    let (slots, slot_ram, spec) = (a.cache_slots, a.cache_ram << 20, a.spec);
     std::thread::spawn(move || {
         let t0 = Instant::now();
         let loaded = match runtime::load(&engine) {
@@ -220,7 +224,9 @@ fn main() -> Result<()> {
             println!("conversation cache: {slots} slots, {} MiB{}", slot_ram >> 20, if r.can_rewind() { ", rewind" } else { "" });
         }
         let _ = ready_tx.send(Ok((tok.clone(), model_type, r.context(), grammars.clone(), size)));
-        worker::Worker::new(r, tok, eos, grammars, slots, slot_ram, wm).run(job_rx);
+        let mut w = worker::Worker::new(r, tok, eos, grammars, slots, slot_ram, wm);
+        w.spec = spec;
+        w.run(job_rx);
     });
     let (tok, model_type, context, grammars, size) = ready_rx.recv().context("worker died")??;
 

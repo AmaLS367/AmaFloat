@@ -16,4 +16,6 @@ struct Op {
     // of HR rows, nu = K / 256); 0 = off. part: SPLIT_GMAX counters, then partial sums.
     int sp, sp_pad;
     float* part;
+    // Speculative verify builds (-DSPEC): byte stride between the tokens' activation regions.
+    long long ts;
 };
