@@ -14,9 +14,9 @@ use crate::fast::FastModel;
 use crate::fast_q4::{ExpertMem, Q4Fast};
 use crate::mock::MockModel;
 use crate::snapshot::Snapshot;
-#[cfg(feature = "vulkan")]
+#[cfg(feature = "gpu")]
 use crate::vkfast::VkModel;
-#[cfg(feature = "vulkan")]
+#[cfg(feature = "gpu")]
 use crate::vkq4::VkQ4;
 use crate::{Arch, llama, loader, qwen4, qwen35};
 
@@ -38,6 +38,21 @@ pub enum Backend {
     Cuda,
     /// Vulkan, one dispatch per op (AMD, Intel, NVIDIA, lavapipe).
     Vulkan,
+    /// Metal, one dispatch per op (Apple silicon; the Vulkan engine's kernels as MSL).
+    Metal,
+}
+
+impl Backend {
+    /// The default: cuda when built with CUDA, else metal on Apple builds with Metal, else vulkan.
+    pub fn default_for_build() -> Self {
+        if cfg!(feature = "cuda") {
+            Backend::Cuda
+        } else if cfg!(all(feature = "metal", target_vendor = "apple")) {
+            Backend::Metal
+        } else {
+            Backend::Vulkan
+        }
+    }
 }
 
 /// Engine options common to the binaries.
@@ -52,7 +67,7 @@ pub struct EngineArgs {
     pub weights: Vec<PathBuf>,
     #[arg(long, value_enum, default_value_t = Engine::Fast)]
     pub engine: Engine,
-    /// Fast engine GPU API (default: cuda when built with CUDA, else vulkan).
+    /// Fast engine GPU API (default: cuda when built with CUDA, else metal on Apple, else vulkan).
     #[arg(long, value_enum)]
     pub backend: Option<Backend>,
     /// Vulkan device index (enumeration order, as `gpu-bench list`; default: the first
@@ -103,9 +118,9 @@ pub enum Runner {
         last: Option<Tensor>,
     },
     Mock(Box<MockModel>),
-    #[cfg(feature = "vulkan")]
+    #[cfg(feature = "gpu")]
     Vk(Box<VkModel>),
-    #[cfg(feature = "vulkan")]
+    #[cfg(feature = "gpu")]
     VkQ4(Box<VkQ4>),
 }
 
@@ -128,14 +143,22 @@ pub struct Loaded {
 
 /// Load the model described by `a`, printing what went where.
 pub fn load(a: &EngineArgs) -> Result<Loaded> {
-    let backend = a.backend.unwrap_or(if cfg!(feature = "cuda") { Backend::Cuda } else { Backend::Vulkan });
-    #[cfg(not(feature = "cuda"))]
+    let backend = a.backend.unwrap_or_else(Backend::default_for_build);
+    let fast = a.engine == Engine::Fast;
     anyhow::ensure!(
-        a.engine != Engine::Fast || backend == Backend::Vulkan,
-        "this build has no CUDA (built without the `cuda` feature): --backend vulkan, or --engine mock / candle on --cpu"
+        !fast || backend != Backend::Cuda || cfg!(feature = "cuda"),
+        "this build has no CUDA (built without the `cuda` feature): --backend vulkan / metal, or --engine mock / candle on --cpu"
     );
-    #[cfg(not(feature = "vulkan"))]
-    anyhow::ensure!(a.engine != Engine::Fast || backend == Backend::Cuda, "this build has no Vulkan engine (built without the `vulkan` feature)");
+    anyhow::ensure!(!fast || backend != Backend::Vulkan || cfg!(feature = "vulkan"), "this build has no Vulkan engine (built without the `vulkan` feature)");
+    anyhow::ensure!(
+        !fast || backend != Backend::Metal || cfg!(any(all(feature = "metal", target_vendor = "apple"), feature = "metal-emu")),
+        "this build has no Metal engine (needs macOS and the `metal` feature, or `metal-emu`)"
+    );
+    #[cfg(feature = "gpu")]
+    let api = match backend {
+        Backend::Metal => amafloat_gpu::device::Api::Metal,
+        _ => amafloat_gpu::device::Api::Vulkan,
+    };
     let arch = Arch::from_dir(&a.model)?;
     let tok = Tokenizer::from_file(a.model.join("tokenizer.json")).map_err(anyhow::Error::msg)?;
     let weights = if a.engine == Engine::Mock {
@@ -152,8 +175,8 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         Arch::Qwen4(_) => "qwen4_moe".to_string(),
     };
     let runner = match a.engine {
-        #[cfg(feature = "vulkan")]
-        Engine::Fast if backend == Backend::Vulkan && matches!(arch, Arch::Qwen4(_)) => {
+        #[cfg(feature = "gpu")]
+        Engine::Fast if backend != Backend::Cuda && matches!(arch, Arch::Qwen4(_)) => {
             let Arch::Qwen4(cfg) = &arch else { unreachable!() };
             let m = VkQ4::new(
                 cfg,
@@ -162,6 +185,7 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                 a.kv_host,
                 a.expert_cache,
                 a.ctx.unwrap_or(4096),
+                api,
                 a.device,
                 loader::load_raw(&weights, prefix)?,
                 a.expert_vram.map(|m| m << 20),
@@ -171,7 +195,8 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
             let (nops, nsteps) = m.graph_info();
             let mib = |b: usize| b as f64 / (1 << 20) as f64;
             println!(
-                "vulkan qwen4: {}, {:.0} MiB device + {:.0} MiB host-visible memory; experts {:.0} MiB device{} + {:.0} MiB host; {nops} ops ({nsteps} dispatches per token), context {}{}{}",
+                "{} qwen4: {}, {:.0} MiB device + {:.0} MiB host-visible memory; experts {:.0} MiB device{} + {:.0} MiB host; {nops} ops ({nsteps} dispatches per token), context {}{}{}",
+                api.name(),
                 m.device_name(),
                 mib(d),
                 mib(h),
@@ -184,12 +209,13 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
             );
             Runner::VkQ4(Box::new(m))
         }
-        #[cfg(feature = "vulkan")]
-        Engine::Fast if backend == Backend::Vulkan => {
-            let m = VkModel::new(&arch, a.hz, a.kvz, a.ctx, a.device, &loader::load_raw(&weights, prefix)?)?;
+        #[cfg(feature = "gpu")]
+        Engine::Fast if backend != Backend::Cuda => {
+            let m = VkModel::new(&arch, a.hz, a.kvz, a.ctx, api, a.device, &loader::load_raw(&weights, prefix)?)?;
             let (nops, nsteps) = m.graph_info();
             println!(
-                "vulkan: {}, GEMV weights {:.1} MiB{}, {nops} ops ({nsteps} dispatches per token), context {}, KV cache {:.1} MiB{}",
+                "{}: {}, GEMV weights {:.1} MiB{}, {nops} ops ({nsteps} dispatches per token), context {}, KV cache {:.1} MiB{}",
+                api.name(),
                 m.device_name(),
                 m.weight_bytes() as f64 / (1 << 20) as f64,
                 if a.hz { " (Huffman)" } else { "" },
@@ -290,9 +316,9 @@ impl Runner {
                 m.reset();
                 Ok(())
             }
-            #[cfg(feature = "vulkan")]
+            #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.reset(),
-            #[cfg(feature = "vulkan")]
+            #[cfg(feature = "gpu")]
             Runner::VkQ4(m) => m.reset(),
         }
     }
@@ -305,9 +331,9 @@ impl Runner {
             #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.feed(ids),
             Runner::Mock(m) => m.feed(ids),
-            #[cfg(feature = "vulkan")]
+            #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.feed(ids),
-            #[cfg(feature = "vulkan")]
+            #[cfg(feature = "gpu")]
             Runner::VkQ4(m) => m.feed(ids),
             Runner::Candle { model, dev, last } => {
                 let x = Tensor::new(ids, dev)?.unsqueeze(0)?;
@@ -337,9 +363,9 @@ impl Runner {
             Runner::Fast(m) => m.step(None),
             #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.step(None),
-            #[cfg(feature = "vulkan")]
+            #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.step(),
-            #[cfg(feature = "vulkan")]
+            #[cfg(feature = "gpu")]
             Runner::VkQ4(m) => m.step(),
             _ => self.feed(&[prev]),
         }
@@ -353,9 +379,9 @@ impl Runner {
             Runner::Q4(m) => m.logits(),
             Runner::Candle { last, .. } => Ok(last.as_ref().context("no step yet")?.flatten_all()?.to_vec1::<f32>()?),
             Runner::Mock(m) => Ok(m.logits()),
-            #[cfg(feature = "vulkan")]
+            #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.logits(),
-            #[cfg(feature = "vulkan")]
+            #[cfg(feature = "gpu")]
             Runner::VkQ4(m) => m.logits(),
         }
     }
@@ -368,7 +394,7 @@ impl Runner {
             Runner::Q4(m) => m.synchronize(),
             Runner::Candle { dev, .. } => Ok(dev.synchronize()?),
             Runner::Mock(_) => Ok(()),
-            #[cfg(feature = "vulkan")]
+            #[cfg(feature = "gpu")]
             Runner::Vk(_) | Runner::VkQ4(_) => Ok(()),
         }
     }
@@ -379,7 +405,7 @@ impl Runner {
         if let Runner::Fast(m) = self {
             return m.can_snapshot();
         }
-        #[cfg(feature = "vulkan")]
+        #[cfg(feature = "gpu")]
         if let Runner::Vk(m) = self {
             return m.can_snapshot();
         }
@@ -392,7 +418,7 @@ impl Runner {
         if let Runner::Fast(m) = self {
             return m.can_rewind();
         }
-        #[cfg(feature = "vulkan")]
+        #[cfg(feature = "gpu")]
         if let Runner::Vk(m) = self {
             return m.can_rewind();
         }
@@ -404,7 +430,7 @@ impl Runner {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.rewind(p),
             Runner::Mock(m) => m.rewind(p),
-            #[cfg(feature = "vulkan")]
+            #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.rewind(p),
             _ => anyhow::bail!("rewind not supported"),
         }
@@ -415,7 +441,7 @@ impl Runner {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.save(),
             Runner::Mock(m) => Ok(Snapshot::of_tokens(m.tokens().to_vec())),
-            #[cfg(feature = "vulkan")]
+            #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.save(),
             _ => anyhow::bail!("snapshots not supported"),
         }
@@ -426,7 +452,7 @@ impl Runner {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.restore(s),
             Runner::Mock(m) => m.restore(s.tokens()),
-            #[cfg(feature = "vulkan")]
+            #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.restore(s),
             _ => anyhow::bail!("snapshots not supported"),
         }
@@ -441,9 +467,9 @@ impl Runner {
             Runner::Q4(m) => m.context(),
             Runner::Candle { .. } => usize::MAX,
             Runner::Mock(m) => m.context(),
-            #[cfg(feature = "vulkan")]
+            #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.context(),
-            #[cfg(feature = "vulkan")]
+            #[cfg(feature = "gpu")]
             Runner::VkQ4(m) => m.context(),
         }
     }

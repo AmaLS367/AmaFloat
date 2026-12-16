@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use amafloat_gpu::vulkan::{Buffer, Graph, HgemvGpu, Step, Vulkan};
+use amafloat_gpu::device::{Api, Buffer, Gpu, Graph, HgemvGpu, Step};
 use anyhow::{Context, Result, bail, ensure};
 use bytemuck::{Pod, Zeroable};
 
@@ -277,7 +277,7 @@ pub struct VkModel {
     decode: Option<Graph>,
     prefill: Option<Graph>,
     pf: Option<Prefill>,
-    vk: Vulkan,
+    vk: Gpu,
     hz: bool,
     d: Dims,
     layers: Vec<Layer>,
@@ -313,20 +313,20 @@ fn bf16_bits(x: f32) -> u16 {
 
 impl VkModel {
     /// `kvz`: lossless compressed KV caches (ops.comp KVZ builds; kvz.cuh format).
-    pub fn new(arch: &Arch, hz: bool, kvz: bool, ctx: Option<usize>, device: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
-        let vk = Vulkan::new(device)?;
-        ensure!(vk.ops, "{}: the Vulkan engine needs bufferDeviceAddress, scalarBlockLayout and 16-bit storage (Vulkan 1.2)", vk.name);
+    pub fn new(arch: &Arch, hz: bool, kvz: bool, ctx: Option<usize>, api: Api, device: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
+        let vk = Gpu::new(api, device)?;
+        ensure!(vk.ops, "{}: the {} engine needs bufferDeviceAddress, scalarBlockLayout and 16-bit storage (Vulkan 1.2) / Metal 3", vk.name, vk.api.name());
         match arch {
             Arch::Llama(c) if matches!(c.family, Family::Llama | Family::Lfm3) => Self::new_llama(vk, c, hz, kvz, ctx, w),
             Arch::Llama(c) if c.family == Family::Gemma4 => Self::new_gemma(vk, c, hz, kvz, ctx, w),
             Arch::Qwen35 { cfg, tied } => Self::new_q35(vk, cfg, *tied, hz, kvz, ctx, w),
-            Arch::Llama(c) => bail!("--backend vulkan: {} is not supported yet", c.model_type),
-            Arch::Qwen4(_) => bail!("--backend vulkan: qwen4_moe is not supported yet"),
+            Arch::Llama(c) => bail!("--backend {}: {} is not supported yet", api.name(), c.model_type),
+            Arch::Qwen4(_) => bail!("--backend {}: qwen4_moe is not supported yet", api.name()),
         }
     }
 
     /// Llama-like models (Nanbeige loops included) and LFM3.
-    fn new_llama(vk: Vulkan, c: &crate::llama::Config, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
+    fn new_llama(vk: Gpu, c: &crate::llama::Config, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
         let (nh, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
         let lfm = c.family == Family::Lfm3;
         ensure!(matches!(hd, 64 | 128 | 256), "attention needs head_dim 64, 128 or 256 (got {hd})");
@@ -457,7 +457,7 @@ impl VkModel {
         Self::finish(vk, hz, d, layers, embed, lm_head, final_norm, ropes, act)
     }
 
-    fn new_gemma(vk: Vulkan, c: &crate::llama::Config, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
+    fn new_gemma(vk: Gpu, c: &crate::llama::Config, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
         let gm = c.gemma.as_ref().unwrap();
         let ctx = ctx.unwrap_or(DEFAULT_CONTEXT);
         let (nh, nkv) = (c.num_attention_heads, c.num_key_value_heads);
@@ -466,7 +466,7 @@ impl VkModel {
         let qmax = nh * *gm.layer_hd.iter().max().unwrap();
         ensure!(gm.layer_hd.iter().all(|&x| x == 256 || x == 512), "Gemma 4 attention needs head_dim 256 or 512");
         ensure!(gm.ple_dim == 256, "Gemma 4 per-layer input width {} != 256", gm.ple_dim);
-        ensure!([h, ip, qmax].iter().all(|k| k % 256 == 0), "Gemma 4: K % 256 != 0 is not supported on Vulkan");
+        ensure!([h, ip, qmax].iter().all(|k| k % 256 == 0), "Gemma 4: K % 256 != 0 is not supported on the GPU engine");
         ensure!(c.tie_word_embeddings, "Gemma 4 with an untied lm_head is not supported");
         ensure!(ip <= 16384 && h <= 8192, "GEMV input too wide for the shared-memory staging");
         let d = Dims {
@@ -573,7 +573,7 @@ impl VkModel {
         Self::finish_g(vk, hz, d, layers, embed, None, final_norm, ropes, qmax.max(h), Some(gs))
     }
 
-    fn new_q35(vk: Vulkan, cfg: &crate::qwen35::Config, tied: bool, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
+    fn new_q35(vk: Gpu, cfg: &crate::qwen35::Config, tied: bool, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
         ensure!(cfg.linear_key_head_dim == 128 && cfg.linear_value_head_dim == 128, "delta kernel assumes 128-dim heads");
         ensure!(cfg.linear_num_value_heads.is_multiple_of(cfg.linear_num_key_heads), "value heads not a multiple of key heads");
         ensure!(cfg.head_dim == 256 && cfg.linear_conv_kernel_dim == 4, "unsupported attention/conv shape");
@@ -581,7 +581,7 @@ impl VkModel {
         let (nh, nkv, hd) = (cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim);
         let (h, inter) = (cfg.hidden_size, cfg.intermediate_size);
         let nv = cfg.linear_num_value_heads;
-        ensure!([h, inter, nh * hd, nv * 128].iter().all(|k| k % 256 == 0), "Qwen3.5: K % 256 != 0 is not supported on Vulkan");
+        ensure!([h, inter, nh * hd, nv * 128].iter().all(|k| k % 256 == 0), "Qwen3.5: K % 256 != 0 is not supported on the GPU engine");
         let rd = (hd as f64 * cfg.rope_parameters.partial_rotary_factor) as usize;
         let d = Dims {
             q35: true,
@@ -660,7 +660,7 @@ impl VkModel {
 
     #[allow(clippy::too_many_arguments)]
     fn finish(
-        vk: Vulkan,
+        vk: Gpu,
         hz: bool,
         d: Dims,
         layers: Vec<Layer>,
@@ -675,7 +675,7 @@ impl VkModel {
 
     #[allow(clippy::too_many_arguments)]
     fn finish_g(
-        vk: Vulkan,
+        vk: Gpu,
         hz: bool,
         d: Dims,
         layers: Vec<Layer>,
@@ -1561,7 +1561,7 @@ pub(crate) struct VkKvz {
 }
 
 impl VkKvz {
-    pub(crate) fn new(vk: &Vulkan, step: usize) -> Result<Self> {
+    pub(crate) fn new(vk: &Gpu, step: usize) -> Result<Self> {
         // AMAF_KVZ_POOL: initial capacity in 16-byte units (tests of the regrow path).
         let cap = std::env::var("AMAF_KVZ_POOL").ok().and_then(|v| v.parse().ok()).unwrap_or(step * 16).max(1);
         let k = VkKvz { ctl: vk.alloc(24)?, pool: vk.alloc(cap * 16)?, cap, used: 0, step };
@@ -1569,19 +1569,19 @@ impl VkKvz {
         Ok(k)
     }
 
-    fn write_ctl(&self, vk: &Vulkan, cnt: u32) -> Result<()> {
+    fn write_ctl(&self, vk: &Gpu, cnt: u32) -> Result<()> {
         vk.write_at(&self.ctl, 0, &[self.pool.addr])?;
         vk.write_at(&self.ctl, 8, &[self.cap as u32, cnt, 0u32])
     }
 
     /// (units allocated, error flag).
-    fn counters(&self, vk: &Vulkan) -> Result<(usize, u32)> {
+    fn counters(&self, vk: &Gpu) -> Result<(usize, u32)> {
         let c = vk.read::<u32>(&self.ctl, 5)?;
         Ok((c[3] as usize, c[4]))
     }
 
     /// Before a submission of `tokens` token steps.
-    pub(crate) fn reserve(&mut self, vk: &Vulkan, tokens: usize) -> Result<()> {
+    pub(crate) fn reserve(&mut self, vk: &Gpu, tokens: usize) -> Result<()> {
         let need = tokens * self.step;
         if self.used + need <= self.cap {
             self.used += need;
@@ -1603,12 +1603,12 @@ impl VkKvz {
         Ok(())
     }
 
-    pub(crate) fn reset(&mut self, vk: &Vulkan) -> Result<()> {
+    pub(crate) fn reset(&mut self, vk: &Gpu) -> Result<()> {
         self.used = 0;
         self.write_ctl(vk, 0)
     }
 
-    pub(crate) fn overflow_bytes(&self, vk: &Vulkan) -> Result<usize> {
+    pub(crate) fn overflow_bytes(&self, vk: &Gpu) -> Result<usize> {
         let (cnt, err) = self.counters(vk)?;
         ensure!(err == 0, "KVZ overflow pool exhausted");
         Ok(cnt * 16)
@@ -1616,7 +1616,7 @@ impl VkKvz {
 }
 
 /// RoPE table [pos][pairs]: bf16 cos | bf16 sin << 16 of `pos * inv_freq` (f32, as candle).
-pub(crate) fn rope_table(vk: &Vulkan, inv_freq: &[f32], ctx: usize) -> Result<Buffer> {
+pub(crate) fn rope_table(vk: &Gpu, inv_freq: &[f32], ctx: usize) -> Result<Buffer> {
     let t: Vec<u32> = (0..ctx)
         .flat_map(|pos| {
             inv_freq.iter().map(move |&fr| {
@@ -1631,16 +1631,7 @@ pub(crate) fn rope_table(vk: &Vulkan, inv_freq: &[f32], ctx: usize) -> Result<Bu
 /// Row-concatenated BF16 matrices, columns zero-padded from `k_dim` to `kd` (and each part's
 /// rows to `rows` with zero rows); Huffman-coded under `hz` (slices for `warps`).
 #[allow(clippy::too_many_arguments)]
-fn load_mat(
-    vk: &Vulkan,
-    w: &HashMap<String, RawTensor>,
-    hz: bool,
-    warps: usize,
-    names: &[String],
-    k_dim: usize,
-    kd: usize,
-    rows: Option<usize>,
-) -> Result<VMat> {
+fn load_mat(vk: &Gpu, w: &HashMap<String, RawTensor>, hz: bool, warps: usize, names: &[String], k_dim: usize, kd: usize, rows: Option<usize>) -> Result<VMat> {
     let mut v = Vec::new();
     for name in names {
         let part = w.get(name).with_context(|| format!("missing tensor {name}"))?.bf16()?;

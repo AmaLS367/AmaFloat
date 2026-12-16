@@ -7,6 +7,19 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+### 🍎 2026-12-16 — Metal backend for `amafloat-run` / `amafloat-serve` (Apple silicon)
+- `--backend metal` (cargo feature `metal`, macOS, Metal 3; the default without CUDA on Apple): the Vulkan engine on
+  Metal. The engine code is shared through a backend-neutral device API (`amafloat-gpu` `device.rs`); the kernels
+  are `ops.comp` itself, translated at build time GLSL → SPIR-V → MSL 3.0 (`glslc`, `spirv-cross`), buffer device
+  addresses as `gpuAddress` pointers. All models and options of the Vulkan engine.
+- Not yet run on Apple hardware. Verified without a Mac: `aarch64-apple-darwin` build, and `--features metal-emu`
+  runs the generated MSL as C++ on the CPU (a fiber per GPU thread): Qwen3-0.6B, Qwen3.5-0.8B, Gemma 4 E2B `--hz`
+  and the Qwen4 test model pass `vk-check` (BF16 / `--hz` and KVZ / plain bit-identical), and so does the 2-layer
+  synthetic test suite (`AMAF_TEST_BACKEND=metal`).
+- Fix found by the emulator: `spirv-cross` forwarded a load through a buffer pointer past a store to the same
+  address (the LFM3 / Qwen4 conv ring); the MSL is generated with `--force-temporary`.
+- `OP_NORM` no longer caches the row in 32 KB of shared memory (Apple GPUs have 32 KB in all); same bits.
+
 ### 🌋 2026-12-14 — Vulkan backend for `amafloat-run` / `amafloat-serve`
 - `--backend vulkan` (cargo feature `vulkan`; `--device N`): the fast engine's op list on Vulkan for AMD, Intel and
   NVIDIA GPUs. One compute dispatch per op (`shaders/ops.comp`), all ops of a token recorded once into a command

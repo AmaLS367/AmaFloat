@@ -127,18 +127,8 @@ fn main() -> Result<()> {
             let [bits, opt, affine, sorted] = audit(&v2, &w);
             let regions = (v2.stream.len() - hgemv2::PRE - hgemv2::POST) * 4;
             let alloc = v2.stream.len() * 4 + w.len() + s * 8 + 1024 + go.len() * 2 + 48;
-            for (x, y) in sums.iter_mut().zip([
-                old,
-                v2.bytes() + go.len() * 2,
-                old_alloc,
-                alloc,
-                regions * 8 - bits,
-                opt,
-                s * 8,
-                go.len() * 2,
-                affine,
-                sorted,
-            ]) {
+            for (x, y) in sums.iter_mut().zip([old, v2.bytes() + go.len() * 2, old_alloc, alloc, regions * 8 - bits, opt, s * 8, go.len() * 2, affine, sorted])
+            {
                 *x += y;
             }
             count += 1;

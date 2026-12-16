@@ -1396,7 +1396,6 @@ void main() {
 // ---------------------------------------------------------------------------
 shared float sv[WPB];
 shared int si[WPB];
-shared float nbuf[8192];
 
 void main() {
     op = ROps(pc.ops).o[op_index()];
@@ -1468,14 +1467,14 @@ void main() {
         float ss = 0.0;
         for (int i = int(t); i < K; i += NT) {
             float f = ldbf(op.x, uint(i));
-            nbuf[i] = f;
             ss = fma(f, f, ss);
         }
         const float inv = inversesqrt(block_sum(ss) / float(op.i0 != 0 ? op.i0 : K) + op.f0);
         const bool rw = (op.i1 & 1) != 0;
         RF32 w = RF32(op.p[2]);
+        // x is re-read rather than kept in shared memory (Apple GPUs have 32 KiB).
         for (int i = int(t); i < K; i += NT) {
-            float f = nbuf[i];
+            float f = ldbf(op.x, uint(i));
             stbf(op.y, uint(i), rw ? bfr(f * inv) * w.v[i] : f * inv * w.v[i]);
         }
     }

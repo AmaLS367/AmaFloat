@@ -1,4 +1,4 @@
-//! Check the Vulkan engine against the candle reference: both decode greedily from the same
+//! Check the Vulkan / Metal engine against the candle reference: both decode greedily from the same
 //! prompt; per step the tokens must agree and the logits are compared (max |diff|, and the
 //! margin of the reference's top token over the runner-up, which bounds how far the
 //! logits may drift before the greedy choice could change).
@@ -10,7 +10,7 @@ use anyhow::{Result, bail, ensure};
 use clap::Parser;
 
 #[derive(Parser)]
-#[command(about = "Vulkan engine vs candle reference: greedy tokens and logits per step")]
+#[command(about = "Vulkan / Metal engine vs candle reference: greedy tokens and logits per step")]
 struct Args {
     #[command(flatten)]
     engine: EngineArgs,
@@ -108,7 +108,13 @@ fn margin(l: &[f32]) -> f32 {
 fn main() -> Result<()> {
     let a = Args::parse();
     let model_ref = EngineArgs { engine: Engine::Candle, cpu: a.ref_cpu || !cfg!(feature = "cuda"), hz: false, backend: None, ..a.engine.clone() };
-    let vk_args = EngineArgs { engine: Engine::Fast, backend: Some(Backend::Vulkan), ..a.engine.clone() };
+    let backend = a.engine.backend.filter(|b| *b != Backend::Cuda).unwrap_or(if cfg!(all(feature = "metal", target_vendor = "apple")) {
+        Backend::Metal
+    } else {
+        Backend::Vulkan
+    });
+    let api = if backend == Backend::Metal { "metal" } else { "vulkan" };
+    let vk_args = EngineArgs { engine: Engine::Fast, backend: Some(backend), ..a.engine.clone() };
     let loaded = runtime::load(&vk_args)?;
     let tok = loaded.tok.clone();
     let text = if a.chat {
@@ -125,13 +131,13 @@ fn main() -> Result<()> {
     let mut vr = loaded.runner;
     let (vt, vl, vs) = run(&mut vr, &ids, a.tokens)?;
     let fmt = |hz: bool| if hz { "--hz" } else { "BF16" };
-    println!("vulkan {}: {} tokens in {vs:.2}s ({:.1} tok/s incl. logits readback)", fmt(vk_args.hz), vt.len(), vt.len() as f64 / vs);
+    println!("{api} {}: {} tokens in {vs:.2}s ({:.1} tok/s incl. logits readback)", fmt(vk_args.hz), vt.len(), vt.len() as f64 / vs);
     if a.both {
         let other = EngineArgs { hz: !vk_args.hz, ..vk_args.clone() };
         let mut r = runtime::load(&other)?.runner;
         let (ot, ol, _) = run(&mut r, &ids, a.tokens)?;
         let same = ot == vt && ol.iter().zip(&vl).all(|(x, y)| x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits()));
-        println!("vulkan {} vs {}: {} steps, tokens and logits bit-identical: {same}", fmt(other.hz), fmt(vk_args.hz), ot.len());
+        println!("{api} {} vs {}: {} steps, tokens and logits bit-identical: {same}", fmt(other.hz), fmt(vk_args.hz), ot.len());
         if !same {
             bail!("BF16 and --hz logits differ");
         }
@@ -151,7 +157,7 @@ fn main() -> Result<()> {
         drop(r);
         let same = ot == vt && ol.iter().zip(&vl).all(|(x, y)| x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits()));
         let kv = |z: bool| if z { "KVZ" } else { "plain" };
-        println!("vulkan {} vs {} KV cache: {} steps, tokens and logits bit-identical: {same}", kv(other.kvz), kv(vk_args.kvz), ot.len());
+        println!("{api} {} vs {} KV cache: {} steps, tokens and logits bit-identical: {same}", kv(other.kvz), kv(vk_args.kvz), ot.len());
         if !same {
             bail!("KVZ and plain KV cache logits differ");
         }
@@ -179,11 +185,11 @@ fn main() -> Result<()> {
         let fl = forced(&mut vr, &ids, &ct)?;
         let (worst, ties, bad) = compare(&fl, &cl, &ct, false);
         println!(
-            "vulkan teacher-forced on the megakernel's tokens: max |logit diff| {worst:.4}, argmax differs at {ties} near-tie step(s) and {} other step(s)",
+            "{api} teacher-forced on the megakernel's tokens: max |logit diff| {worst:.4}, argmax differs at {ties} near-tie step(s) and {} other step(s)",
             bad.len()
         );
         if a.no_ref {
-            ensure!(bad.is_empty() && worst <= a.max_diff, "vulkan vs cuda megakernel: steps {bad:?}, max |diff| {worst:.4}");
+            ensure!(bad.is_empty() && worst <= a.max_diff, "{api} vs cuda megakernel: steps {bad:?}, max |diff| {worst:.4}");
             println!("PASS (vs the CUDA megakernel)");
             return Ok(());
         }
@@ -197,7 +203,7 @@ fn main() -> Result<()> {
     // Teacher-forced on the reference tokens: every step comparable.
     let fl = forced(&mut vr, &ids, &ct)?;
     let (worst, ties, bad) = compare(&fl, &cl, &ct, true);
-    println!("--- vulkan (free-running) ---\n{}", tok.decode(&vt, false).map_err(anyhow::Error::msg)?);
+    println!("--- {api} (free-running) ---\n{}", tok.decode(&vt, false).map_err(anyhow::Error::msg)?);
     if greedy_same < ct.len() {
         println!("--- candle ---\n{}", tok.decode(&ct, false).map_err(anyhow::Error::msg)?);
     }

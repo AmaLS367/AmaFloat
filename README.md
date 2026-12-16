@@ -59,7 +59,7 @@ Each BF16 weight gets only the bits its exponent actually needs instead of a fla
 | **CUDA** (`sm_75+`) | ✅ Supported | Standalone megakernel & `mistral.rs --isq amaf`. One build runs on any NVIDIA GPU from Turing up (T4, A10/A10G, A100, L4, H100, B200, RTX 20xx–50xx): the kernels ship as `sm_75` PTX that the driver compiles for the GPU at hand. With a CUDA 12 toolkit the target drops to `sm_70` (V100, untested). |
 | **CPU** | ✅ Supported | `mistral.rs --cpu --dtype bf16 --isq amaf` (memory savings over the shared `HgemvLayout`) |
 | **Vulkan** | ✅ Supported | `amafloat-run` / `amafloat-serve --backend vulkan` (AMD, Intel, NVIDIA): Llama-like models, LFM3, Nanbeige, Qwen3.5, Gemma 4, Qwen4 MoE with experts in host-visible memory; BF16 and `--hz`, `--kvz`, batched prefill, snapshots ([details](#vulkan-engine)). `amafloat-gpu` kernels bit-exact on NVIDIA and Intel ([details](#vulkan-metal)) |
-| **Metal** | 🧪 Implemented, not run on hardware | `amafloat-gpu`: same kernel set in MSL (`simdgroup`); verified by CPU emulation of the MSL and an `aarch64-apple-darwin` build |
+| **Metal** | 🧪 Implemented, not run on hardware | `amafloat-run` / `amafloat-serve --backend metal` (Apple silicon, Metal 3): the Vulkan engine's kernels translated to MSL at build time, every model and option of the Vulkan engine ([details](#metal-engine)); `amafloat-gpu` kernels in MSL (`simdgroup`). Verified by CPU emulation of the MSL and an `aarch64-apple-darwin` build |
 
 ---
 
@@ -263,6 +263,40 @@ target/release/amafloat-serve --model models/qwen3.5-0.8B --backend vulkan --dev
 target/release/vk-check --model models/qwen3-0.6b --chat --both          # vs the CPU reference
 ```
 
+<a id="metal-engine"></a>
+
+### Metal Engine (`amafloat-run --backend metal`)
+
+> [!NOTE]
+> Built and verified without a Mac: the generated MSL runs in a CPU emulator and the Metal host code compiles for `aarch64-apple-darwin`. Not yet run on Apple hardware, so no speed numbers yet.
+
+The Vulkan engine on Apple silicon, with the same engine code (`vkfast.rs`, `vkq4.rs`, `vkprefill.rs`) over a backend-neutral device API (`amafloat-gpu` `device.rs`). The kernels are not a second copy: at build time `ops.comp` goes GLSL → SPIR-V (`glslc`) → MSL 3.0 (`spirv-cross`), so every op, mode and fix lands on both backends at once.
+
+- **Same ops, same order**: buffer device addresses become Metal 3 `gpuAddress` pointers in the same op table; the x staging length (a specialization constant that sizes a threadgroup array) becomes a preprocessor macro, the input / output modes function constants. Every buffer is made resident per encoder, dispatches run concurrently with a buffer barrier after each one, as on Vulkan.
+- **Unified memory**: all buffers are shared storage. Qwen4 MoE experts, `--kv-host` and the prefill scratch need no copies or staging; the device budget is the recommended working set.
+- **Everything the Vulkan engine has**: Llama-like models, LFM3, Nanbeige, Qwen3.5, Gemma 4, Qwen4 MoE; BF16 and `--hz`, `--kvz`, batched prefill, snapshots, `amafloat-serve`.
+- **Checks without a Mac** (`--features metal-emu`, Linux): `--backend metal` runs the generated MSL rewritten as C++ (`tools/metal-emu/ops2cpp.py`), each GPU thread a fiber, threadgroups in parallel. The emulator found a `spirv-cross` bug before any Mac did: a load through a buffer pointer was forwarded past a store to the same address (the LFM3 / Qwen4 conv ring read its new value); the build passes `--force-temporary` since.
+
+| Model (Metal path in the CPU emulator) | vs reference (teacher-forced) | BF16 vs `--hz` | KVZ vs plain KV |
+| :--- | :--- | :---: | :---: |
+| Qwen3-0.6B | max \|Δlogit\| 0.28 (CPU reference), greedy tokens identical | bit-identical | bit-identical |
+| Qwen3.5-0.8B | max \|Δlogit\| 0.47, greedy tokens identical | bit-identical | bit-identical |
+| Gemma 4 E2B `--hz` | max \|Δlogit\| 0.63 vs the CUDA megakernel | | |
+| Qwen4 MoE (6-layer test model) | max \|Δlogit\| 0.06 (Vulkan: 0.06) | bit-identical | |
+| 2-layer synthetic Qwen3, LFM3, Nanbeige, Qwen4 MoE | `cargo test` suite as on Vulkan: KVZ, `--kv-host`, `--expert-cache`, prefill fallback, snapshots | ✅ | ✅ |
+
+Building on the Mac needs `glslc` and `spirv-cross` (`brew install shaderc spirv-cross`, or `GLSLC` / `SPIRV_CROSS`). Threadgroup memory is 32 KB on Apple GPUs (48 KB on the RTX 3050): a GEMV stages its input as bf16, so `K` up to about 14k (`intermediate_size` of most models up to 8B) fits. `AMAF_MTL_CORES` overrides the GPU core count guessed from the device name, `AMAF_MTL_U64=1` selects the 64-bit stream builds.
+
+```bash
+cargo build --release -p amafloat-engine --no-default-features --features metal --bin amafloat-run --bin amafloat-serve --bin vk-check
+target/release/amafloat-run --model models/qwen3-0.6b --hz --chat --prompt "Hi"    # metal is the default without CUDA
+target/release/vk-check --model models/qwen3-0.6b --chat --both --both-kv              # vs the CPU reference
+# on Linux, the Metal path in the CPU emulator (slow: seconds per token)
+cargo build --release -p amafloat-engine --no-default-features --features vulkan,metal-emu --bin vk-check
+target/release/vk-check --model models/qwen3-0.6b --backend metal --tokens 4 --ctx 256
+AMAF_TEST_BACKEND=metal cargo test --release -p amafloat-engine --no-default-features --features metal-emu --test vulkan_synthetic
+```
+
 ---
 
 <a id="how-it-works"></a>
@@ -381,7 +415,7 @@ Requests run one at a time. Only the part of a prompt the model has not processe
 | [`crates/amafloat-core`](crates/amafloat-core) | Pure-Rust Huffman codec, `.amaf` container, safetensors reader, entropy stats, GPU layout (`hgemv.rs`), and rayon CPU GEMV / dequant / row gather (`cpu.rs`) |
 | [`crates/amafloat-cli`](crates/amafloat-cli) | CLI tools: `amafloat analyze \| compress \| decompress \| verify \| check \| info` |
 | [`crates/amafloat-engine`](crates/amafloat-engine) | candle references for Qwen3.5 (Gated DeltaNet + gated attention, `qwen35.rs`) and Llama-like models (`llama.rs`), cooperative megakernel (`fast.rs` + `mega.cu`), standalone `hgemv.cu`, CUDA-graph `decode.cu`, `amafloat-run`, the OpenAI-compatible `amafloat-serve`, and `gemv-bench` |
-| [`crates/amafloat-gpu`](crates/amafloat-gpu) | Vulkan (`shaders/amafloat.comp`, `vulkan.rs`) and Metal (`shaders/amafloat.metal`, `metal.rs`) kernels: Huffman GEMV (BF16 / 8-bit), dequant, row gather; CPU replica (`reference.rs`), `gpu-bench`, MSL CPU emulator (`tools/metal-emu`) |
+| [`crates/amafloat-gpu`](crates/amafloat-gpu) | Vulkan (`shaders/amafloat.comp`, `vulkan.rs`) and Metal (`shaders/amafloat.metal`, `metal.rs`) kernels: Huffman GEMV (BF16 / 8-bit), dequant, row gather; the decode engine's ops (`shaders/ops.comp`, SPIR-V and generated MSL) behind one device API (`device.rs`); CPU replica (`reference.rs`), `gpu-bench`, MSL CPU emulators (`tools/metal-emu`, `emu.rs`) |
 | [`crates/amafloat-torch`](crates/amafloat-torch) | Python package `amafloat` (PyTorch / `diffusers`): Huffman-coded BF16 weights of any `Linear` / `Conv` in VRAM, decoded per group of layers into a shared scratch buffer (`kernels/flat.cu`) with side-stream prefetch, bit-identical outputs; `save` / `load`; `set_budget` keeps layers decoded as BF16 within a VRAM budget (BF16 speed when the model fits); ComfyUI nodes in [`comfyui/`](comfyui). Benchmarks: [docs/diffusion.md](docs/diffusion.md) |
 | `mistralrs-quant` integration | `AmaFloatLayer` (`QuantMethod`), `IsqType::AmaFloat` (`--isq amaf`), CUDA kernels (`amafloat_hgemv`, `amafloat_dequant_bf16`, `amafloat_gather_rows`), CPU path via `amafloat_core::cpu`, and safe `UnquantLinear` fallback |
 
@@ -409,11 +443,12 @@ Requests run one at a time. Only the part of a prompt the model has not processe
 - [x] `amafloat-serve`: tool calls, structured output, logprobs, `n`, Ollama and Anthropic APIs, conversation cache
 - [x] CI without a GPU: clippy, tests, the server against the official SDKs (mock engine), CUDA kernels compiled in a container
 - [ ] `amafloat-serve`: concurrent requests
+- [x] Metal `amafloat-run` / `amafloat-serve` (`--backend metal`): the Vulkan engine's kernels as generated MSL, verified in CPU emulation
 - [ ] Metal: run and tune on Apple Silicon
 - [x] Vulkan `amafloat-run` / `amafloat-serve` (`--backend vulkan`): Llama-like, Qwen3.5, Gemma 4, Qwen4 MoE
 - [x] Vulkan: batched prefill (x5–9), `--kvz`, snapshots, LFM3 / Nanbeige, Qwen4 `--kv-host` / `--expert-cache`
 - [ ] Vulkan: cooperative-matrix GEMM and a prefill attention kernel; run and tune on AMD (Strix Halo)
-- [ ] Vulkan / Metal backends in `mistral.rs` and a Metal `amafloat-run`
+- [ ] Vulkan / Metal backends in `mistral.rs`
 - [ ] FP16 (`F16`) weight support: lossless entropy coding for FP16-native models (~15–17% reduction over raw storage)
 - [x] Arbitrary bit-width support (1..=64 bits, 8-bit FP8/INT8, 12-bit, 16-bit, 32-bit, 64-bit) with dynamic `LB=8/12` CPU/CUDA GEMV — see [docs/varbit-and-8bit.md](docs/varbit-and-8bit.md)
 - [x] Diffusion models in PyTorch / `diffusers` (`amafloat-torch`): bit-identical images, −31 % transformer VRAM on SANA 600M ([docs/diffusion.md](docs/diffusion.md))

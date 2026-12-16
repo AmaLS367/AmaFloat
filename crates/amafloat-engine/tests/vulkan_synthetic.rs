@@ -1,7 +1,8 @@
-//! The Vulkan engines on 2-layer synthetic models (random weights, byte tokenizer) against
-//! the CPU references: teacher-forced logits close, greedy argmax equal up to near-ties,
-//! BF16 and `--hz` bit-identical. Skipped (passes) without a Vulkan device the engine can use.
-#![cfg(feature = "vulkan")]
+//! The Vulkan / Metal engines on 2-layer synthetic models (random weights, byte tokenizer)
+//! against the CPU references: teacher-forced logits close, greedy argmax equal up to
+//! near-ties, BF16 and `--hz` bit-identical. Skipped (passes) without a device the engine
+//! can use. `AMAF_TEST_BACKEND=metal` selects Metal (on Linux: the `metal-emu` CPU emulator).
+#![cfg(feature = "gpu")]
 
 use std::path::Path;
 
@@ -291,7 +292,7 @@ fn args(model: &Path, engine: Engine, hz: bool) -> EngineArgs {
         model: model.to_path_buf(),
         weights: Vec::new(),
         engine,
-        backend: Some(Backend::Vulkan),
+        backend: Some(backend()),
         device: None,
         no_mega: false,
         hz,
@@ -321,13 +322,24 @@ fn argmax(v: &[f32]) -> usize {
     (0..v.len()).fold(0, |b, i| if v[i] > v[b] { i } else { b })
 }
 
+/// Vulkan, or Metal with `AMAF_TEST_BACKEND=metal` (the default of a Metal-only build).
+fn backend() -> Backend {
+    match std::env::var("AMAF_TEST_BACKEND").as_deref() {
+        Ok("metal") => Backend::Metal,
+        Ok("vulkan") => Backend::Vulkan,
+        _ if cfg!(feature = "vulkan") => Backend::Vulkan,
+        _ => Backend::Metal,
+    }
+}
+
 fn require_vulkan() -> bool {
     std::env::var("AMAF_REQUIRE_VULKAN").is_ok_and(|v| v != "0")
 }
 
 /// Whether the device the engine would pick (or AMAF_VK_DEVICE) has what it needs.
 fn have_vulkan() -> bool {
-    match amafloat_gpu::vulkan::Vulkan::new(None) {
+    let api = if backend() == Backend::Metal { amafloat_gpu::device::Api::Metal } else { amafloat_gpu::device::Api::Vulkan };
+    match amafloat_gpu::device::Gpu::new(api, None) {
         Ok(vk) if vk.ops => true,
         Ok(vk) => {
             if require_vulkan() {
@@ -558,7 +570,9 @@ fn qwen4_kvz_kv_host_expert_cache() {
         }
         if let Some((slots, swaps, hits, reads)) = m.cache_stats() {
             eprintln!("{name}: {slots} slots, {swaps} copies, {hits} of {reads} selections from device memory");
-            assert!(slots == 2 && swaps > 0 && hits > 0 && hits < reads);
+            // 2 slots in 1 MiB; with --hz the slot size follows the device's Huffman slice
+            // count (its core count), so a smaller GPU fits one more.
+            assert!((2..=3).contains(&slots) && swaps > 0 && hits > 0 && hits < reads);
         }
     }
 }

@@ -18,7 +18,7 @@
 //!
 //! The last prompt token takes the decode graph (logits, argmax).
 
-use amafloat_gpu::vulkan::{Buffer, Graph, HgemvGpu, Step, Vulkan};
+use amafloat_gpu::device::{Buffer, Gpu, Graph, HgemvGpu, Step};
 use anyhow::{Context, Result, bail};
 
 use crate::vkfast::{OP_ATTN, OP_ATTN_G, OP_ATTN_STD, OP_CONV, OP_DELTA, OP_GEMV, OP_NORM, OP_PLE, VkOp};
@@ -232,7 +232,7 @@ impl Prefill {
         self.slab.as_mut().map(|s| &mut s.bufs[pos])
     }
 
-    fn allowed_dev_bytes(&self, vk: &Vulkan) -> usize {
+    fn allowed_dev_bytes(&self, vk: &Gpu) -> usize {
         if let Some(lim) = self.mem_limit {
             return lim;
         }
@@ -251,7 +251,7 @@ impl Prefill {
         self.disabled = true;
     }
 
-    fn alloc_slab(&self, vk: &Vulkan, m: usize) -> Result<PfSlab> {
+    fn alloc_slab(&self, vk: &Gpu, m: usize) -> Result<PfSlab> {
         let mut bufs = Vec::with_capacity(self.acts.len());
         let mut map = Vec::with_capacity(self.acts.len() + 1);
         let mut dev_bytes = 0usize;
@@ -355,7 +355,7 @@ impl Prefill {
     /// Ensure buffers are allocated for the next chunk (`left` tokens to go) and return the
     /// chunk size `c >= 1`, or `None` if batched prefill does not fit and callers should fall
     /// back to token-by-token prefill.
-    pub fn prepare(&mut self, vk: &Vulkan, left: usize) -> Option<usize> {
+    pub fn prepare(&mut self, vk: &Gpu, left: usize) -> Option<usize> {
         if self.disabled || left == 0 {
             return None;
         }
@@ -453,7 +453,7 @@ impl Prefill {
         }
     }
 
-    fn record(slab: &PfSlab, ebuf: Option<usize>, vk: &Vulkan, c: usize, embed: Option<&HgemvGpu>) -> Result<Graph> {
+    fn record(slab: &PfSlab, ebuf: Option<usize>, vk: &Gpu, c: usize, embed: Option<&HgemvGpu>) -> Result<Graph> {
         let mut v = Vec::new();
         if let (Some(g), Some(e)) = (embed, ebuf) {
             v.push(Step::Desc(vk.gather(g, &slab.ids, c, &slab.bufs[e], None)));
@@ -478,7 +478,7 @@ impl Prefill {
     /// Run a chunk: `ids` at positions p0.. (`ids.len()` from `prepare`). Adapts the chunk size
     /// to ~1 s per submission at most (`AMAF_VK_PF_SECS`; i915 preempts compute after 7.5 s
     /// and kills contexts that miss heartbeats), at least 8 tokens.
-    pub fn run(&mut self, vk: &Vulkan, ids: &[u32], p0: usize, embed: Option<&HgemvGpu>) -> Result<()> {
+    pub fn run(&mut self, vk: &Gpu, ids: &[u32], p0: usize, embed: Option<&HgemvGpu>) -> Result<()> {
         let c = ids.len();
         let ebuf = self.ebuf;
         let slab = self.slab.as_mut().context("prefill: run called before prepare")?;

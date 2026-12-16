@@ -12,9 +12,17 @@ description = "CUDA inference with Huffman-coded weights in VRAM: persistent meg
 [features]
 default = ["cuda"]
 cuda = ["candle-core/cuda", "candle-nn/cuda", "dep:cudarc"]
-# Vulkan decode engine (`--backend vulkan`): AMD / Intel / NVIDIA, Apple via MoltenVK not tested.
-# Builds without CUDA; needs `glslc` at build time.
-vulkan = ["dep:amafloat-gpu"]
+# Per-op GPU decode engine (vkfast.rs / vkq4.rs) over amafloat-gpu's device API.
+gpu = ["dep:amafloat-gpu"]
+# Vulkan backend (`--backend vulkan`): AMD / Intel / NVIDIA. Builds without CUDA; needs
+# `glslc` at build time.
+vulkan = ["gpu", "amafloat-gpu/vulkan"]
+# Metal backend (`--backend metal`, Apple silicon, Metal 3): the same kernels translated
+# to MSL; needs `glslc` and `spirv-cross` at build time (`brew install shaderc spirv-cross`).
+metal = ["gpu", "amafloat-gpu/metal"]
+# CPU emulator of the Metal engine on Linux (`--backend metal`): slow, for checking the
+# Metal kernels without a Mac (needs python3 and a C++20 compiler).
+metal-emu = ["gpu", "amafloat-gpu/metal-emu"]
 
 [dependencies]
 amafloat-core.workspace = true
@@ -24,7 +32,7 @@ serde.workspace = true
 serde_json.workspace = true
 rayon.workspace = true
 bytemuck.workspace = true
-amafloat-gpu = { path = "../amafloat-gpu", version = "0.1.0", default-features = false, features = ["vulkan"], optional = true }
+amafloat-gpu = { path = "../amafloat-gpu", version = "0.1.0", default-features = false, optional = true }
 cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "cublas", "cuda-version-from-build-system", "dynamic-linking"] }
 candle-core = "0.11.1"
 candle-nn = "0.11.1"
@@ -61,7 +69,7 @@ required-features = ["cuda"]
 [[bin]]
 name = "vk-check"
 path = "src/bin/vk-check.rs"
-required-features = ["vulkan"]
+required-features = ["gpu"]
 
 [lints]
 workspace = true

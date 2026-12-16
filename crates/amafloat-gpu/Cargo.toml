@@ -13,8 +13,12 @@ description = "AmaFloat Huffman GEMV / dequant / gather kernels on Vulkan and Me
 default = ["vulkan", "metal"]
 # Vulkan backend: GLSL compiled to SPIR-V at build time (needs `glslc`, or GLSLC=path).
 vulkan = ["dep:ash"]
-# Metal backend (macOS / iOS only; a no-op elsewhere). MSL is compiled at runtime.
+# Metal backend (macOS / iOS only; a no-op elsewhere). MSL is compiled at runtime; the
+# decode engine's kernels are generated from ops.comp (needs `glslc` and `spirv-cross`).
 metal = []
+# CPU emulator of the Metal decode engine on non-Apple hosts (`--backend metal` runs it):
+# the generated MSL rewritten as C++ (needs python3 and a C++20 compiler). Slow; for tests.
+metal-emu = ["metal", "dep:cc"]
 
 [dependencies]
 amafloat-core.workspace = true
@@ -22,6 +26,9 @@ anyhow.workspace = true
 bytemuck.workspace = true
 clap.workspace = true
 ash = { version = "0.38", optional = true }
+
+[build-dependencies]
+cc = { version = "1", optional = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2 = "0.6"

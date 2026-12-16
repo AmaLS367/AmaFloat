@@ -13,6 +13,12 @@ pub mod vulkan;
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
 pub mod metal;
 
+#[cfg(all(feature = "metal-emu", not(target_vendor = "apple")))]
+pub mod emu;
+
+#[cfg(any(feature = "vulkan", feature = "metal-emu", all(feature = "metal", target_vendor = "apple")))]
+pub mod device;
+
 /// Threads per workgroup / threadgroup.
 pub const NT: u32 = 256;
 /// Warps (32-lane clusters) per workgroup.

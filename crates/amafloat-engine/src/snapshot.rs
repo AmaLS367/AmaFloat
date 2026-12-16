@@ -2,7 +2,7 @@
 //! the mock engine's tokens. Not tied to CUDA, so the server builds without it.
 
 /// A model state in host memory (`FastModel::save`, `VkModel::save`).
-#[cfg_attr(not(any(feature = "cuda", feature = "vulkan")), allow(dead_code))]
+#[cfg_attr(not(any(feature = "cuda", feature = "gpu")), allow(dead_code))]
 pub struct Snapshot {
     pub(crate) pos: usize,
     pub(crate) kv: Vec<Vec<u16>>,

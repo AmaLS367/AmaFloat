@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use amafloat_gpu::vulkan::{Buffer, Graph, HgemvGpu, Step, Vulkan};
+use amafloat_gpu::device::{Api, Buffer, Gpu, Graph, HgemvGpu, Step};
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 
@@ -38,12 +38,12 @@ struct Mem {
 
 impl Mem {
     /// `b` in device memory, or in host-visible memory (`host`; `dl`: device-local too).
-    fn put(&mut self, vk: &Vulkan, b: &[u8], host: bool, dl: bool) -> Result<u64> {
+    fn put(&mut self, vk: &Gpu, b: &[u8], host: bool, dl: bool) -> Result<u64> {
         Ok(self.put_i(vk, b, host, dl)?.0)
     }
 
     /// As `put`; (address, index in `keep`).
-    fn put_i(&mut self, vk: &Vulkan, b: &[u8], host: bool, dl: bool) -> Result<(u64, usize)> {
+    fn put_i(&mut self, vk: &Gpu, b: &[u8], host: bool, dl: bool) -> Result<(u64, usize)> {
         let buf = if host {
             let mut x = vk.alloc_host(b.len().max(16), dl)?;
             x.host_mut().context("host buffer not mapped")?[..b.len()].copy_from_slice(b);
@@ -59,16 +59,16 @@ impl Mem {
         Ok((a, self.keep.len() - 1))
     }
 
-    fn u16s(&mut self, vk: &Vulkan, v: &[u16]) -> Result<u64> {
+    fn u16s(&mut self, vk: &Gpu, v: &[u16]) -> Result<u64> {
         self.put(vk, bytemuck::cast_slice(v), false, false)
     }
 
-    fn f32s(&mut self, vk: &Vulkan, v: &[f32]) -> Result<u64> {
+    fn f32s(&mut self, vk: &Gpu, v: &[f32]) -> Result<u64> {
         self.put(vk, bytemuck::cast_slice(v), false, false)
     }
 
     /// Zeroed device buffer; (address, index in `keep`).
-    fn zeros(&mut self, vk: &Vulkan, bytes: usize) -> Result<(u64, usize)> {
+    fn zeros(&mut self, vk: &Gpu, bytes: usize) -> Result<(u64, usize)> {
         let b = vk.alloc(bytes.max(16))?;
         self.dev += bytes;
         let a = b.addr;
@@ -77,7 +77,7 @@ impl Mem {
     }
 
     /// Zeroed buffer in host-visible memory; (address, index in `keep`).
-    fn zeros_host(&mut self, vk: &Vulkan, bytes: usize) -> Result<(u64, usize)> {
+    fn zeros_host(&mut self, vk: &Gpu, bytes: usize) -> Result<(u64, usize)> {
         let b = vk.alloc_host(bytes.max(16), false)?;
         self.host += bytes;
         let a = b.addr;
@@ -104,14 +104,14 @@ impl Enc {
     }
 
     /// The descriptor of a layout whose stream and low bytes are at `st` / `lo`.
-    fn rec(mem: &mut Mem, vk: &Vulkan, l: &amafloat_core::hgemv::HgemvLayout, st: u64, lo: u64, n: usize) -> Result<[u64; 6]> {
+    fn rec(mem: &mut Mem, vk: &Gpu, l: &amafloat_core::hgemv::HgemvLayout, st: u64, lo: u64, n: usize) -> Result<[u64; 6]> {
         let off = mem.put(vk, bytemuck::cast_slice(&l.slice_off), false, false)?;
         let lut = mem.u16s(vk, &l.lut)?;
         Ok([st, off, lo, lut, l.slices as u64 | (n as u64) << 32, 0])
     }
 
     /// One matrix (`slices`: Huffman slices, default `self.slices`): data or descriptor address.
-    fn mat(&self, mem: &mut Mem, vk: &Vulkan, mut v: Vec<u16>, k: usize, slices: Option<usize>) -> Result<u64> {
+    fn mat(&self, mem: &mut Mem, vk: &Gpu, mut v: Vec<u16>, k: usize, slices: Option<usize>) -> Result<u64> {
         pad4(&mut v, k);
         let n = v.len() / k;
         if !self.hz {
@@ -260,7 +260,7 @@ pub struct VkQ4 {
     decode: Option<Graph>,
     prefill: Option<Graph>,
     pf: Option<Prefill>,
-    vk: Vulkan,
+    vk: Gpu,
     mem: Mem,
     hz: bool,
     d: Dims,
@@ -302,13 +302,14 @@ impl VkQ4 {
         kv_host: bool,
         expert_cache: bool,
         ctx: usize,
+        api: Api,
         device: Option<usize>,
         mut w: HashMap<String, RawTensor>,
         expert_budget: Option<usize>,
         reserve: usize,
     ) -> Result<Self> {
-        let vk = Vulkan::new(device)?;
-        ensure!(vk.ops, "{}: the Vulkan engine needs bufferDeviceAddress, scalarBlockLayout and 16-bit storage (Vulkan 1.2)", vk.name);
+        let vk = Gpu::new(api, device)?;
+        ensure!(vk.ops, "{}: the {} engine needs bufferDeviceAddress, scalarBlockLayout and 16-bit storage (Vulkan 1.2) / Metal 3", vk.name, vk.api.name());
         let c = cfg;
         let (h, ns) = (c.hidden_size, c.hc_count);
         let nsh = ns * h;
@@ -1238,7 +1239,7 @@ fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
 }
 
 impl ExpertCache {
-    fn new(vk: &Vulkan, keep: &[Buffer], hz: bool, ne: usize, layers: Vec<XLayer>, budget: usize, counts: usize) -> Result<Self> {
+    fn new(vk: &Gpu, keep: &[Buffer], hz: bool, ne: usize, layers: Vec<XLayer>, budget: usize, counts: usize) -> Result<Self> {
         let slot_size = |p: &[(usize, usize)]| p.iter().fold(0usize, |o, x| o.next_multiple_of(256) + x.1);
         let slot_bytes = layers.iter().flat_map(|l| l.parts.iter().map(|p| slot_size(p))).max().unwrap_or(0).next_multiple_of(256).max(256);
         let nslots = (budget / slot_bytes).min(layers.len() * ne);
@@ -1271,7 +1272,7 @@ impl ExpertCache {
     }
 
     /// Copy experts into slots (`Some`) and point the tables at their new place (`None`: host).
-    fn apply(&mut self, vk: &Vulkan, keep: &[Buffer], moves: &[(usize, Option<u32>)]) -> Result<()> {
+    fn apply(&mut self, vk: &Gpu, keep: &[Buffer], moves: &[(usize, Option<u32>)]) -> Result<()> {
         let mut copies = Vec::new();
         let mut recs: Vec<(usize, usize, [u64; 6])> = Vec::new();
         for &(i, s) in moves {
@@ -1310,7 +1311,7 @@ impl ExpertCache {
 
     /// After a token: decay the scores, add the selections, swap the most used experts outside
     /// the slots for the least used inside (up to max_swaps, each by more than margin).
-    fn update(&mut self, vk: &Vulkan, keep: &[Buffer]) -> Result<()> {
+    fn update(&mut self, vk: &Gpu, keep: &[Buffer]) -> Result<()> {
         let now: Vec<u32> = bytemuck::pod_collect_to_vec(&keep[self.counts].host().context("counters not mapped")?[..self.prev.len() * 4]);
         for (i, (&n, p)) in now.iter().zip(self.prev.iter_mut()).enumerate() {
             let u = n.wrapping_sub(*p);
