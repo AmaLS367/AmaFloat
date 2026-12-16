@@ -1,0 +1,65 @@
+=== qwen2.5-0.5b  Չրք 16 Դեկ 2026 12:57:30  +04
+/dev/nvme0n1p6  193G  179G   13G  94% /home
+290 tensors hashed -> /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/qwen2.5-0.5b.ref_sha256.json
+ELAPSED 990 ms : /home/ama/Coding_projects/wip/AmaFloat/.venv/bin/python /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/21_ref_hashes.py /home/ama/Coding_projects/wip/AmaFloat/models/qwen2.5-0.5b/model.safetensors /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/qwen2.5-0.5b.ref_sha256.json
+--- AmaFloat v1
+/home/ama/Coding_projects/wip/AmaFloat/models/qwen2.5-0.5b/model.safetensors -> /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/v1/qwen2.5-0.5b.amaf
+  file     0.988 GB -> 0.665 GB (67.27%)
+  BF16     0.988 GB -> 0.664 GB (67.24%, 10.759 bits/weight)
+  0.57s, 1.75 GB/s
+ELAPSED 581 ms : /home/ama/Coding_projects/wip/AmaFloat/target/colab/release/amafloat compress /home/ama/Coding_projects/wip/AmaFloat/models/qwen2.5-0.5b/model.safetensors /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/v1/qwen2.5-0.5b.amaf
+/home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/v1/qwen2.5-0.5b.amaf
+  format     .amaf v3
+  size       0.665 GB (original .safetensors 0.988 GB, 67.27%)
+  tensors    290
+  checksums  CRC-32 on every tensor
+
+  dtype      tensors     original       stored    ratio     bits/w  encodings
+  BF16           290     0.988 GB     0.664 GB   67.24%     10.759  bf16_hi_huff 242, raw 48
+OK   /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/v1/qwen2.5-0.5b.amaf: 290 tensors, 0.988 GB, all checksums match (0.26s)
+ELAPSED 269 ms : /home/ama/Coding_projects/wip/AmaFloat/target/colab/release/amafloat check /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/v1/qwen2.5-0.5b.amaf
+OK: 290 tensors bit-identical, decoded 0.988 GB in 0.30s (3.29 GB/s)
+ELAPSED 326 ms : /home/ama/Coding_projects/wip/AmaFloat/target/colab/release/amafloat verify /home/ama/Coding_projects/wip/AmaFloat/models/qwen2.5-0.5b/model.safetensors /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/v1/qwen2.5-0.5b.amaf
+/dev/nvme0n1p6  193G  179G   13G  94% /home
+--- AM21 encode
+AM21 encode qwen2.5-0.5b: H=896 L=24 heads=14/2 hd=64 emb_start=14 settings={'window': 6, 'cov_decay': 0.35, 'cov_min_rows': 1024, 'chol_bc': 16, 'chol_reg': 0.005, 'emb_depth_frac': 0.5833333333333334, 'root_attn_emb': True, 'k_max': 10, 'pen_ht': 23.0, 'pen_ols': 18.5, 'ht_nodes': ['G', 'D.T', 'O.T'], 'mlp_dag': [['G', []], ['D.T', ['G']], ['U', ['D.T', 'G']]], 'attn_dag': [['K', []], ['V', []], ['Q', ['K#GQA']], ['O.T', ['V#GQA', 'Q']]], 'ln_chain': ['input_layernorm.weight', 'post_attention_layernorm.weight']}
+  LUTs built (0.4s)
+  [embed] 9.88520 bpw (168,214,809 B) 160s RSS_peak=2573MB
+  [layer 0] 10.42200 bpw  168s  RSS_peak=2573MB
+  [layer 1] 10.44719 bpw  178s  RSS_peak=2573MB
+  [layer 2] 10.44353 bpw  190s  RSS_peak=2573MB
+  [layer 3] 10.41020 bpw  203s  RSS_peak=2643MB
+  [layer 4] 10.41246 bpw  218s  RSS_peak=2717MB
+  [layer 5] 10.39194 bpw  234s  RSS_peak=2789MB
+  [layer 6] 10.39426 bpw  251s  RSS_peak=2860MB
+  [layer 7] 10.39743 bpw  269s  RSS_peak=2883MB
+  [layer 8] 10.41128 bpw  287s  RSS_peak=2900MB
+  [layer 9] 10.38063 bpw  306s  RSS_peak=2918MB
+  [layer 10] 10.39516 bpw  324s  RSS_peak=2923MB
+  [layer 11] 10.36550 bpw  343s  RSS_peak=2940MB
+  [layer 12] 10.39365 bpw  361s  RSS_peak=2942MB
+  [layer 13] 10.38193 bpw  380s  RSS_peak=2974MB
+  [layer 14] 10.39621 bpw  405s  RSS_peak=3194MB
+  [layer 15] 10.38422 bpw  429s  RSS_peak=3234MB
+  [layer 16] 10.40358 bpw  454s  RSS_peak=3234MB
+  [layer 17] 10.42925 bpw  479s  RSS_peak=3234MB
+  [layer 18] 10.40763 bpw  504s  RSS_peak=3234MB
+  [layer 19] 10.39879 bpw  528s  RSS_peak=3234MB
+  [layer 20] 10.39016 bpw  552s  RSS_peak=3234MB
+  [layer 21] 10.40652 bpw  577s  RSS_peak=3234MB
+  [layer 22] 10.38050 bpw  602s  RSS_peak=3234MB
+  [layer 23] 10.29903 bpw  627s  RSS_peak=3234MB
+
+AM21 qwen2.5-0.5b: 633,431,438 B, 10.25732 bpw, 35.892% saved, 242 records, encode 627s, peak RSS 3234 MB
+ELAPSED 629344 ms : /home/ama/Coding_projects/wip/AmaFloat/.venv/bin/python /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/21_encode_archive.py --model-dir /home/ama/Coding_projects/wip/AmaFloat/models/qwen2.5-0.5b --out-dir /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21
+/dev/nvme0n1p6  193G  183G  8.4G  96% /home
+--- AM21 standalone decode (models dir masked)
+AM21 decode qwen2.5-0.5b.am21.bin: 633,431,438 B, 242 records, model=qwen2.5-0.5b
+  40 tensors, 87s, RSS_peak=1224MB
+  80 tensors, 123s, RSS_peak=1240MB
+  120 tensors, 159s, RSS_peak=1361MB
+  160 tensors, 197s, RSS_peak=1362MB
+
+[VERIFIED 290/290 SHA-256] 633,431,438 B 10.25732 bpw 35.892% EOF=633431438  decode 204s  peak RSS 1362 MB
+ELAPSED 206240 ms : bwrap --dev-bind / / --tmpfs /home/ama/Coding_projects/wip/AmaFloat/models /home/ama/Coding_projects/wip/AmaFloat/.venv/bin/python /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/21_decode_verify.py --archive /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/qwen2.5-0.5b.am21.bin --ref-sha /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/qwen2.5-0.5b.ref_sha256.json --out-json /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/qwen2.5-0.5b.am21.verified.json
+=== done qwen2.5-0.5b Չրք 16 Դեկ 2026 01:11:28  +04

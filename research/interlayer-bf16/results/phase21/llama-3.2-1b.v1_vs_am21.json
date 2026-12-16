@@ -1,0 +1,108 @@
+{
+ "amaf": "/home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/v1/llama-3.2-1b.v1_manifest.json",
+ "amaf_file_bytes": 1661541081,
+ "amaf_payload_bytes": 1661383612,
+ "amaf_container_overhead": 157469,
+ "am21_archive_bytes": 1585526029,
+ "families": {
+  "embed": {
+   "n": 262668288,
+   "v1_bytes": 353363100,
+   "encodings": {
+    "bf16_hi_huff": 1
+   },
+   "v1_bpw": 10.762261487766654,
+   "am21_bytes": 328006829,
+   "am21_bpw": 9.989994041458099,
+   "am21_vs_v1_pct": 7.1756985944485985
+  },
+  "norms": {
+   "n": 67584,
+   "v1_bytes": 77268,
+   "encodings": {
+    "bf16_hi_huff": 33
+   },
+   "v1_bpw": 9.146306818181818,
+   "am21_bytes": 65496,
+   "am21_bpw": 7.752840909090909,
+   "am21_vs_v1_pct": 15.235284982140085
+  },
+  "mlp_down": {
+   "n": 268435456,
+   "v1_bytes": 359979008,
+   "encodings": {
+    "bf16_hi_huff": 16
+   },
+   "v1_bpw": 10.72821044921875,
+   "am21_bytes": 348557397,
+   "am21_bpw": 10.387819916009903,
+   "am21_vs_v1_pct": 3.1728547349072045
+  },
+  "mlp_gate": {
+   "n": 268435456,
+   "v1_bytes": 361411976,
+   "encodings": {
+    "bf16_hi_huff": 16
+   },
+   "v1_bpw": 10.770916223526001,
+   "am21_bytes": 348564857,
+   "am21_bpw": 10.388042241334915,
+   "am21_vs_v1_pct": 3.5547020721859
+  },
+  "mlp_up": {
+   "n": 268435456,
+   "v1_bytes": 359743000,
+   "encodings": {
+    "bf16_hi_huff": 16
+   },
+   "v1_bpw": 10.721176862716675,
+   "am21_bytes": 345848298,
+   "am21_bpw": 10.30708247423172,
+   "am21_vs_v1_pct": 3.862396766580589
+  },
+  "attn_k": {
+   "n": 16777216,
+   "v1_bytes": 22720772,
+   "encodings": {
+    "bf16_hi_huff": 16
+   },
+   "v1_bpw": 10.834108352661133,
+   "am21_bytes": 21566302,
+   "am21_bpw": 10.283614158630371,
+   "am21_vs_v1_pct": 5.081121363305785
+  },
+  "attn_o": {
+   "n": 67108864,
+   "v1_bytes": 90276244,
+   "encodings": {
+    "bf16_hi_huff": 16
+   },
+   "v1_bpw": 10.761766910552979,
+   "am21_bytes": 85668453,
+   "am21_bpw": 10.212475419044495,
+   "am21_vs_v1_pct": 5.104101362480251
+  },
+  "attn_q": {
+   "n": 67108864,
+   "v1_bytes": 91196644,
+   "encodings": {
+    "bf16_hi_huff": 16
+   },
+   "v1_bpw": 10.871487140655518,
+   "am21_bytes": 85380692,
+   "am21_bpw": 10.178171634674072,
+   "am21_vs_v1_pct": 6.3773750270898155
+  },
+  "attn_v": {
+   "n": 16777216,
+   "v1_bytes": 22615600,
+   "encodings": {
+    "bf16_hi_huff": 16
+   },
+   "v1_bpw": 10.783958435058594,
+   "am21_bytes": 21845723,
+   "am21_bpw": 10.416852474212646,
+   "am21_vs_v1_pct": 3.404185606395582
+  }
+ }
+}

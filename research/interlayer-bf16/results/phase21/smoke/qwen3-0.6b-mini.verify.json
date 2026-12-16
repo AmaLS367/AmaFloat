@@ -1,0 +1,13 @@
+{
+ "archive": "results/phase21/smoke/qwen3-0.6b-mini.am21.bin",
+ "archive_bytes": 82508493,
+ "total_weights": 80748288,
+ "raw_bytes": 161496576,
+ "bpw": 8.174389331944722,
+ "savings_pct": 48.91006667534549,
+ "tensors_verified": 36,
+ "sha256_match": "36/36",
+ "eof_exact": true,
+ "decode_time_s": 24.4,
+ "decode_peak_rss_mb": 909.4
+}

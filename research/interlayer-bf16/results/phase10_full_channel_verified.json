@@ -1,0 +1,260 @@
+{
+  "verified_tensors": 452,
+  "total_bf16_tensors": 452,
+  "all_bit_exact_verified": true,
+  "dual_shift_phi8_used_tensors": 199,
+  "total_weights": 873436192,
+  "raw_bf16_bytes": 1746872384,
+  "encoded_bytes": 1144757986,
+  "amaf_v1_bpw": 10.78,
+  "amaf_v1_savings_pct": 32.625,
+  "phase6_joint_rans_bytes": 1153117207,
+  "phase6_joint_rans_bpw": 10.56166,
+  "phase6_joint_rans_savings_pct": 33.99,
+  "phase10_channel_aware_bpw": 10.4851,
+  "phase10_channel_aware_savings_pct": 34.468,
+  "bytes_saved_vs_phase6": 8359221,
+  "bytes_saved_vs_amaf_v1": 32197283,
+  "family_breakdown": {
+    "lm_embed": {
+      "count": 1,
+      "n_weights": 254279680,
+      "raw_bytes": 508559360,
+      "enc_bytes": 330618418,
+      "bpw": 10.40173,
+      "savings_pct": 34.989
+    },
+    "lm_linattn_in_proj_qkv": {
+      "count": 18,
+      "n_weights": 113246208,
+      "raw_bytes": 226492416,
+      "enc_bytes": 149028444,
+      "bpw": 10.52775,
+      "savings_pct": 34.202
+    },
+    "lm_mlp_down": {
+      "count": 24,
+      "n_weights": 88080384,
+      "raw_bytes": 176160768,
+      "enc_bytes": 115711914,
+      "bpw": 10.50966,
+      "savings_pct": 34.315
+    },
+    "lm_mlp_gate": {
+      "count": 24,
+      "n_weights": 88080384,
+      "raw_bytes": 176160768,
+      "enc_bytes": 115797608,
+      "bpw": 10.51745,
+      "savings_pct": 34.266
+    },
+    "lm_mlp_up": {
+      "count": 24,
+      "n_weights": 88080384,
+      "raw_bytes": 176160768,
+      "enc_bytes": 115675582,
+      "bpw": 10.50636,
+      "savings_pct": 34.335
+    },
+    "lm_linattn_in_proj_z": {
+      "count": 18,
+      "n_weights": 37748736,
+      "raw_bytes": 75497472,
+      "enc_bytes": 49651590,
+      "bpw": 10.52254,
+      "savings_pct": 34.234
+    },
+    "lm_linattn_out_proj": {
+      "count": 18,
+      "n_weights": 37748736,
+      "raw_bytes": 75497472,
+      "enc_bytes": 49736644,
+      "bpw": 10.54057,
+      "savings_pct": 34.121
+    },
+    "vis_mlp_fc1": {
+      "count": 24,
+      "n_weights": 28348416,
+      "raw_bytes": 56696832,
+      "enc_bytes": 37291912,
+      "bpw": 10.52388,
+      "savings_pct": 34.226
+    },
+    "vis_mlp_fc2": {
+      "count": 24,
+      "n_weights": 28320768,
+      "raw_bytes": 56641536,
+      "enc_bytes": 37231666,
+      "bpw": 10.51713,
+      "savings_pct": 34.268
+    },
+    "lm_fullattn_q_proj": {
+      "count": 6,
+      "n_weights": 25165824,
+      "raw_bytes": 50331648,
+      "enc_bytes": 33110068,
+      "bpw": 10.52541,
+      "savings_pct": 34.216
+    },
+    "vis_attn_qkv": {
+      "count": 24,
+      "n_weights": 21261312,
+      "raw_bytes": 42522624,
+      "enc_bytes": 28018666,
+      "bpw": 10.54259,
+      "savings_pct": 34.109
+    },
+    "vis_merger": {
+      "count": 6,
+      "n_weights": 12588544,
+      "raw_bytes": 25177088,
+      "enc_bytes": 16507402,
+      "bpw": 10.49043,
+      "savings_pct": 34.435
+    },
+    "lm_fullattn_o_proj": {
+      "count": 6,
+      "n_weights": 12582912,
+      "raw_bytes": 25165824,
+      "enc_bytes": 16572788,
+      "bpw": 10.53669,
+      "savings_pct": 34.146
+    },
+    "mtp_mlp": {
+      "count": 3,
+      "n_weights": 11010048,
+      "raw_bytes": 22020096,
+      "enc_bytes": 14478952,
+      "bpw": 10.52054,
+      "savings_pct": 34.247
+    },
+    "mtp_attn": {
+      "count": 6,
+      "n_weights": 7340544,
+      "raw_bytes": 14681088,
+      "enc_bytes": 9670806,
+      "bpw": 10.53961,
+      "savings_pct": 34.127
+    },
+    "vis_attn_proj": {
+      "count": 24,
+      "n_weights": 7087104,
+      "raw_bytes": 14174208,
+      "enc_bytes": 9357600,
+      "bpw": 10.56296,
+      "savings_pct": 33.981
+    },
+    "lm_fullattn_k_proj": {
+      "count": 6,
+      "n_weights": 3145728,
+      "raw_bytes": 6291456,
+      "enc_bytes": 4160430,
+      "bpw": 10.58052,
+      "savings_pct": 33.872
+    },
+    "lm_fullattn_v_proj": {
+      "count": 6,
+      "n_weights": 3145728,
+      "raw_bytes": 6291456,
+      "enc_bytes": 4185096,
+      "bpw": 10.64325,
+      "savings_pct": 33.48
+    },
+    "mtp_fc": {
+      "count": 1,
+      "n_weights": 2097152,
+      "raw_bytes": 4194304,
+      "enc_bytes": 2770658,
+      "bpw": 10.56922,
+      "savings_pct": 33.942
+    },
+    "vis_pos_embed": {
+      "count": 1,
+      "n_weights": 1769472,
+      "raw_bytes": 3538944,
+      "enc_bytes": 1923680,
+      "bpw": 8.69719,
+      "savings_pct": 45.643
+    },
+    "vis_patch_embed": {
+      "count": 2,
+      "n_weights": 1180416,
+      "raw_bytes": 2360832,
+      "enc_bytes": 1576629,
+      "bpw": 10.68524,
+      "savings_pct": 33.217
+    },
+    "lm_linattn_conv1d": {
+      "count": 18,
+      "n_weights": 442368,
+      "raw_bytes": 884736,
+      "enc_bytes": 677820,
+      "bpw": 12.25803,
+      "savings_pct": 23.387
+    },
+    "lm_linattn_in_proj_a": {
+      "count": 18,
+      "n_weights": 294912,
+      "raw_bytes": 589824,
+      "enc_bytes": 428776,
+      "bpw": 11.63129,
+      "savings_pct": 27.304
+    },
+    "lm_linattn_in_proj_b": {
+      "count": 18,
+      "n_weights": 294912,
+      "raw_bytes": 589824,
+      "enc_bytes": 429788,
+      "bpw": 11.65875,
+      "savings_pct": 27.133
+    },
+    "lm_norm": {
+      "count": 49,
+      "n_weights": 50176,
+      "raw_bytes": 100352,
+      "enc_bytes": 57885,
+      "bpw": 9.22911,
+      "savings_pct": 42.318
+    },
+    "vis_norm": {
+      "count": 48,
+      "n_weights": 36864,
+      "raw_bytes": 73728,
+      "enc_bytes": 71434,
+      "bpw": 15.50217,
+      "savings_pct": 3.111
+    },
+    "mtp_norm": {
+      "count": 5,
+      "n_weights": 5120,
+      "raw_bytes": 10240,
+      "enc_bytes": 8980,
+      "bpw": 14.03125,
+      "savings_pct": 12.305
+    },
+    "lm_fullattn_k_norm": {
+      "count": 6,
+      "n_weights": 1536,
+      "raw_bytes": 3072,
+      "enc_bytes": 3078,
+      "bpw": 16.03125,
+      "savings_pct": -0.195
+    },
+    "lm_fullattn_q_norm": {
+      "count": 6,
+      "n_weights": 1536,
+      "raw_bytes": 3072,
+      "enc_bytes": 3078,
+      "bpw": 16.03125,
+      "savings_pct": -0.195
+    },
+    "lm_linattn_dt_bias": {
+      "count": 18,
+      "n_weights": 288,
+      "raw_bytes": 576,
+      "enc_bytes": 594,
+      "bpw": 16.5,
+      "savings_pct": -3.125
+    }
+  }
+}

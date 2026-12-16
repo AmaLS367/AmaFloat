@@ -1,0 +1,13 @@
+{
+ "archive": "/home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/llama-3.2-1b.am21.bin",
+ "archive_bytes": 1585526029,
+ "total_weights": 1235814400,
+ "raw_bytes": 2471628800,
+ "bpw": 10.263845632483324,
+ "savings_pct": 35.85096479697923,
+ "tensors_verified": 146,
+ "sha256_match": "146/146",
+ "eof_exact": true,
+ "decode_time_s": 670.1,
+ "decode_peak_rss_mb": 3190.2
+}

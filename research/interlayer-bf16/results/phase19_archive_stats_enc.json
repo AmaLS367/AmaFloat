@@ -1,0 +1,251 @@
+{
+  "archive_bytes": 1117376030,
+  "bpw": 10.2343,
+  "savings_pct": 36.036,
+  "mode_counts": {
+    "p18_dag": 18,
+    "p19_adapt": 260
+  },
+  "family_breakdown": {
+    "lm_embed": {
+      "count": 1,
+      "n_weights": 254279680,
+      "raw_bytes": 508559360,
+      "enc_bytes": 317752513,
+      "bpw": 9.99695,
+      "savings_pct": 37.519
+    },
+    "lm_linattn_in_proj_qkv": {
+      "count": 18,
+      "n_weights": 113246208,
+      "raw_bytes": 226492416,
+      "enc_bytes": 146328417,
+      "bpw": 10.33701,
+      "savings_pct": 35.394
+    },
+    "lm_mlp_gate": {
+      "count": 24,
+      "n_weights": 88080384,
+      "raw_bytes": 176160768,
+      "enc_bytes": 114349534,
+      "bpw": 10.38593,
+      "savings_pct": 35.088
+    },
+    "lm_mlp_down": {
+      "count": 24,
+      "n_weights": 88080384,
+      "raw_bytes": 176160768,
+      "enc_bytes": 114621988,
+      "bpw": 10.41067,
+      "savings_pct": 34.933
+    },
+    "lm_mlp_up": {
+      "count": 24,
+      "n_weights": 88080384,
+      "raw_bytes": 176160768,
+      "enc_bytes": 114093854,
+      "bpw": 10.3627,
+      "savings_pct": 35.233
+    },
+    "lm_linattn_out_proj": {
+      "count": 18,
+      "n_weights": 37748736,
+      "raw_bytes": 75497472,
+      "enc_bytes": 48856125,
+      "bpw": 10.35396,
+      "savings_pct": 35.288
+    },
+    "lm_linattn_in_proj_z": {
+      "count": 18,
+      "n_weights": 37748736,
+      "raw_bytes": 75497472,
+      "enc_bytes": 48499617,
+      "bpw": 10.27841,
+      "savings_pct": 35.76
+    },
+    "vis_mlp_fc1": {
+      "count": 24,
+      "n_weights": 28348416,
+      "raw_bytes": 56696832,
+      "enc_bytes": 36329836,
+      "bpw": 10.25238,
+      "savings_pct": 35.923
+    },
+    "vis_mlp_fc2": {
+      "count": 24,
+      "n_weights": 28320768,
+      "raw_bytes": 56641536,
+      "enc_bytes": 36735240,
+      "bpw": 10.37691,
+      "savings_pct": 35.144
+    },
+    "lm_fullattn_q_proj": {
+      "count": 6,
+      "n_weights": 25165824,
+      "raw_bytes": 50331648,
+      "enc_bytes": 31912887,
+      "bpw": 10.14483,
+      "savings_pct": 36.595
+    },
+    "vis_attn_qkv": {
+      "count": 24,
+      "n_weights": 21261312,
+      "raw_bytes": 42522624,
+      "enc_bytes": 27537007,
+      "bpw": 10.36136,
+      "savings_pct": 35.242
+    },
+    "vis_merger": {
+      "count": 6,
+      "n_weights": 12588544,
+      "raw_bytes": 25177088,
+      "enc_bytes": 15848402,
+      "bpw": 10.07163,
+      "savings_pct": 37.052
+    },
+    "lm_fullattn_o_proj": {
+      "count": 6,
+      "n_weights": 12582912,
+      "raw_bytes": 25165824,
+      "enc_bytes": 16052706,
+      "bpw": 10.20604,
+      "savings_pct": 36.212
+    },
+    "mtp_mlp": {
+      "count": 3,
+      "n_weights": 11010048,
+      "raw_bytes": 22020096,
+      "enc_bytes": 14181383,
+      "bpw": 10.30432,
+      "savings_pct": 35.598
+    },
+    "mtp_attn": {
+      "count": 6,
+      "n_weights": 7340544,
+      "raw_bytes": 14681088,
+      "enc_bytes": 9374938,
+      "bpw": 10.21716,
+      "savings_pct": 36.143
+    },
+    "vis_attn_proj": {
+      "count": 24,
+      "n_weights": 7087104,
+      "raw_bytes": 14174208,
+      "enc_bytes": 9134964,
+      "bpw": 10.31165,
+      "savings_pct": 35.552
+    },
+    "lm_fullattn_k_proj": {
+      "count": 6,
+      "n_weights": 3145728,
+      "raw_bytes": 6291456,
+      "enc_bytes": 4076697,
+      "bpw": 10.36758,
+      "savings_pct": 35.203
+    },
+    "lm_fullattn_v_proj": {
+      "count": 6,
+      "n_weights": 3145728,
+      "raw_bytes": 6291456,
+      "enc_bytes": 4030195,
+      "bpw": 10.24932,
+      "savings_pct": 35.942
+    },
+    "mtp_fc": {
+      "count": 1,
+      "n_weights": 2097152,
+      "raw_bytes": 4194304,
+      "enc_bytes": 2754892,
+      "bpw": 10.50908,
+      "savings_pct": 34.318
+    },
+    "vis_pos_embed": {
+      "count": 1,
+      "n_weights": 1769472,
+      "raw_bytes": 3538944,
+      "enc_bytes": 1747125,
+      "bpw": 7.89897,
+      "savings_pct": 50.631
+    },
+    "vis_patch_embed": {
+      "count": 2,
+      "n_weights": 1180416,
+      "raw_bytes": 2360832,
+      "enc_bytes": 1501094,
+      "bpw": 10.17332,
+      "savings_pct": 36.417
+    },
+    "lm_linattn_conv1d": {
+      "count": 18,
+      "n_weights": 442368,
+      "raw_bytes": 884736,
+      "enc_bytes": 637506,
+      "bpw": 11.52897,
+      "savings_pct": 27.944
+    },
+    "lm_linattn_in_proj_a": {
+      "count": 18,
+      "n_weights": 294912,
+      "raw_bytes": 589824,
+      "enc_bytes": 424998,
+      "bpw": 11.52881,
+      "savings_pct": 27.945
+    },
+    "lm_linattn_in_proj_b": {
+      "count": 18,
+      "n_weights": 294912,
+      "raw_bytes": 589824,
+      "enc_bytes": 424998,
+      "bpw": 11.52881,
+      "savings_pct": 27.945
+    },
+    "lm_norm": {
+      "count": 49,
+      "n_weights": 50176,
+      "raw_bytes": 100352,
+      "enc_bytes": 87115,
+      "bpw": 13.88951,
+      "savings_pct": 13.191
+    },
+    "vis_norm": {
+      "count": 48,
+      "n_weights": 36864,
+      "raw_bytes": 73728,
+      "enc_bytes": 53136,
+      "bpw": 11.53125,
+      "savings_pct": 27.93
+    },
+    "mtp_norm": {
+      "count": 5,
+      "n_weights": 5120,
+      "raw_bytes": 10240,
+      "enc_bytes": 7645,
+      "bpw": 11.94531,
+      "savings_pct": 25.342
+    },
+    "lm_fullattn_k_norm": {
+      "count": 6,
+      "n_weights": 1536,
+      "raw_bytes": 3072,
+      "enc_bytes": 2214,
+      "bpw": 11.53125,
+      "savings_pct": 27.93
+    },
+    "lm_fullattn_q_norm": {
+      "count": 6,
+      "n_weights": 1536,
+      "raw_bytes": 3072,
+      "enc_bytes": 2214,
+      "bpw": 11.53125,
+      "savings_pct": 27.93
+    },
+    "lm_linattn_dt_bias": {
+      "count": 18,
+      "n_weights": 288,
+      "raw_bytes": 576,
+      "enc_bytes": 414,
+      "bpw": 11.5,
+      "savings_pct": 28.125
+    }
+  }
+}

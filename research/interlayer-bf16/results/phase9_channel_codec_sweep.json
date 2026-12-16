@@ -1,0 +1,75 @@
+{
+  "dense_matrices": [
+    {
+      "tensor": "12.mlp.down_proj.weight",
+      "n_weights": 3670016,
+      "base_c_rans_bpw": 10.60617,
+      "ch_shift_phi8_bpw": 10.52492,
+      "dual_shift_phi8_bpw": 10.51273,
+      "dual_shift_phi8_mant16_bpw": 10.54778,
+      "best_gain_vs_base_bpw": 0.09344
+    },
+    {
+      "tensor": "12.linear_attn.out_proj.weight",
+      "n_weights": 2097152,
+      "base_c_rans_bpw": 10.69676,
+      "ch_shift_phi8_bpw": 10.60459,
+      "dual_shift_phi8_bpw": 10.54847,
+      "dual_shift_phi8_mant16_bpw": 10.56732,
+      "best_gain_vs_base_bpw": 0.14828
+    },
+    {
+      "tensor": "11.self_attn.o_proj.weight",
+      "n_weights": 2097152,
+      "base_c_rans_bpw": 10.69798,
+      "ch_shift_phi8_bpw": 10.56928,
+      "dual_shift_phi8_bpw": 10.53843,
+      "dual_shift_phi8_mant16_bpw": 10.55719,
+      "best_gain_vs_base_bpw": 0.15955
+    },
+    {
+      "tensor": "12.linear_attn.in_proj_qkv.weight",
+      "n_weights": 6291456,
+      "base_c_rans_bpw": 10.65013,
+      "ch_shift_phi8_bpw": 10.6381,
+      "dual_shift_phi8_bpw": 10.53739,
+      "dual_shift_phi8_mant16_bpw": 10.56366,
+      "best_gain_vs_base_bpw": 0.11274
+    },
+    {
+      "tensor": "12.mlp.gate_proj.weight",
+      "n_weights": 3670016,
+      "base_c_rans_bpw": 10.63341,
+      "ch_shift_phi8_bpw": 10.62626,
+      "dual_shift_phi8_bpw": 10.53481,
+      "dual_shift_phi8_mant16_bpw": 10.55961,
+      "best_gain_vs_base_bpw": 0.0986
+    },
+    {
+      "tensor": "12.mlp.up_proj.weight",
+      "n_weights": 3670016,
+      "base_c_rans_bpw": 10.54343,
+      "ch_shift_phi8_bpw": 10.5229,
+      "dual_shift_phi8_bpw": 10.51551,
+      "dual_shift_phi8_mant16_bpw": 10.5538,
+      "best_gain_vs_base_bpw": 0.02791
+    },
+    {
+      "tensor": "11.self_attn.q_proj.weight",
+      "n_weights": 4194304,
+      "base_c_rans_bpw": 10.61398,
+      "ch_shift_phi8_bpw": 10.59412,
+      "dual_shift_phi8_bpw": 10.53253,
+      "dual_shift_phi8_mant16_bpw": 10.56457,
+      "best_gain_vs_base_bpw": 0.08146
+    }
+  ],
+  "embed_tokens_channel": {
+    "n_test_weights_sub128": 31784960,
+    "base_sub128_bpw": 10.51918,
+    "dual_shift_phi8_sub128_bpw": 10.46044,
+    "per_column_16_bpw": 10.32287,
+    "gain_dual_vs_base_bpw": 0.05873,
+    "gain_per_col_vs_base_bpw": 0.19631
+  }
+}

@@ -1,0 +1,8 @@
+OK qwen3-0.6b
+OK qwen3-0.6b-base
+OK qwen2.5-0.5b
+OK lfm3
+OK gemma
+FAIL llama-download
+OK llama
+QUEUE_DONE

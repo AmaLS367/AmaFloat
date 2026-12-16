@@ -1,0 +1,106 @@
+{
+  "embed_tokens": {
+    "h_base_full": 10.49908,
+    "row_rms_mean": 0.0196,
+    "row_rms_std": 0.00195,
+    "row_rms_min": 0.01083,
+    "row_rms_max": 0.03303,
+    "row_rms_special_248044_plus_mean": 0.01346,
+    "adj_token_head_gain_bpw": -1.12102,
+    "adj_token_tail_gain_bpw": -0.88834,
+    "eff_rank_of_1024": 370.22,
+    "vq_results": [
+      {
+        "K": 64,
+        "r2_oot": 0.22341,
+        "h_base_ev": 10.49919,
+        "h_ulp_res_ev": 11.49552,
+        "overhead_bpw": 0.00998,
+        "net_gain_bpw": -1.00631
+      },
+      {
+        "K": 512,
+        "r2_oot": 0.23942,
+        "h_base_ev": 10.49919,
+        "h_ulp_res_ev": 11.46782,
+        "overhead_bpw": 0.04178,
+        "net_gain_bpw": -1.01041
+      }
+    ],
+    "svd_results": [
+      {
+        "rank": 64,
+        "var_explained": 0.31602,
+        "h_base_ev": 10.49919,
+        "h_ulp_res_ev": 11.34972,
+        "overhead_bpw": 1.00412,
+        "net_gain_bpw": -1.85466
+      },
+      {
+        "rank": 128,
+        "var_explained": 0.38713,
+        "h_base_ev": 10.49919,
+        "h_ulp_res_ev": 11.22315,
+        "overhead_bpw": 2.00825,
+        "net_gain_bpw": -2.7322
+      },
+      {
+        "rank": 256,
+        "var_explained": 0.50792,
+        "h_base_ev": 10.49919,
+        "h_ulp_res_ev": 10.99351,
+        "overhead_bpw": 4.01649,
+        "net_gain_bpw": -4.51081
+      },
+      {
+        "rank": 512,
+        "var_explained": 0.71011,
+        "h_base_ev": 10.49919,
+        "h_ulp_res_ev": 10.49777,
+        "overhead_bpw": 8.03299,
+        "net_gain_bpw": -8.03157
+      }
+    ]
+  },
+  "visual_and_conv1d": {
+    "patch_embed": {
+      "n_elems": 1179648,
+      "r_temporal_t0_t1": 0.93076,
+      "temp_ulp_gain_bpw_on_t1": 0.81089,
+      "r_spatial_x": 0.33448,
+      "r_spatial_y": 0.36346,
+      "r_rgb_rg": 0.78484,
+      "r_rgb_gb": 0.76534
+    },
+    "pos_embed": {
+      "n_elems": 1769472,
+      "h_base_bpw": 10.74243,
+      "r_spatial_x": 0.98466,
+      "r_spatial_y": 0.98554,
+      "h_ulp_left_bpw": 8.43368,
+      "h_ulp_planar_bpw": 8.63677,
+      "planar_gain_bpw": 2.10567
+    },
+    "conv1d_taps": {
+      "r_taps_L0_L12_L22": [
+        [
+          0.6666,
+          0.2599
+        ],
+        [
+          0.7351,
+          0.1818
+        ],
+        [
+          0.9135,
+          0.4984
+        ]
+      ],
+      "diff_gain_bpw": [
+        -0.3048,
+        -0.4665,
+        -0.3914
+      ]
+    }
+  }
+}

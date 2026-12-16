@@ -1,0 +1,123 @@
+{
+  "dense_hypotheses": [
+    {
+      "tensor": "12.mlp.down_proj.weight",
+      "n": 3670016,
+      "l2_rms": 10.51326,
+      "l1_mean": 10.51242,
+      "median": 10.51319,
+      "geom_mean": 10.51278,
+      "geom_phi4": 10.51383,
+      "geom_phi12": 10.51278,
+      "geom_phi16": 10.51278,
+      "geom_phi8_m16": 10.51595,
+      "block256_geom_phi8": 10.54368,
+      "sparse_out05pct": 10.52003
+    },
+    {
+      "tensor": "12.linear_attn.out_proj.weight",
+      "n": 2097152,
+      "l2_rms": 10.54919,
+      "l1_mean": 10.54706,
+      "median": 10.54809,
+      "geom_mean": 10.54719,
+      "geom_phi4": 10.54756,
+      "geom_phi12": 10.54719,
+      "geom_phi16": 10.54719,
+      "geom_phi8_m16": 10.54609,
+      "block256_geom_phi8": 10.61053,
+      "sparse_out05pct": 10.56435
+    },
+    {
+      "tensor": "11.self_attn.o_proj.weight",
+      "n": 2097152,
+      "l2_rms": 10.53931,
+      "l1_mean": 10.53704,
+      "median": 10.53823,
+      "geom_mean": 10.53735,
+      "geom_phi4": 10.53782,
+      "geom_phi12": 10.53735,
+      "geom_phi16": 10.53735,
+      "geom_phi8_m16": 10.53601,
+      "block256_geom_phi8": 10.56992,
+      "sparse_out05pct": 10.5564
+    },
+    {
+      "tensor": "12.linear_attn.in_proj_qkv.weight",
+      "n": 6291456,
+      "l2_rms": 10.53773,
+      "l1_mean": 10.53466,
+      "median": 10.5372,
+      "geom_mean": 10.53609,
+      "geom_phi4": 10.53761,
+      "geom_phi12": 10.53609,
+      "geom_phi16": 10.53609,
+      "geom_phi8_m16": 10.53445,
+      "block256_geom_phi8": 10.61655,
+      "sparse_out05pct": 10.55733
+    },
+    {
+      "tensor": "12.mlp.gate_proj.weight",
+      "n": 3670016,
+      "l2_rms": 10.53527,
+      "l1_mean": 10.53133,
+      "median": 10.53341,
+      "geom_mean": 10.53301,
+      "geom_phi4": 10.53423,
+      "geom_phi12": 10.53301,
+      "geom_phi16": 10.53301,
+      "geom_phi8_m16": 10.53189,
+      "block256_geom_phi8": 10.64095,
+      "sparse_out05pct": 10.55836
+    },
+    {
+      "tensor": "12.mlp.up_proj.weight",
+      "n": 3670016,
+      "l2_rms": 10.51593,
+      "l1_mean": 10.51552,
+      "median": 10.51724,
+      "geom_mean": 10.51658,
+      "geom_phi4": 10.51772,
+      "geom_phi12": 10.51658,
+      "geom_phi16": 10.51658,
+      "geom_phi8_m16": 10.51952,
+      "block256_geom_phi8": 10.54205,
+      "sparse_out05pct": 10.5216
+    },
+    {
+      "tensor": "11.self_attn.q_proj.weight",
+      "n": 4194304,
+      "l2_rms": 10.53292,
+      "l1_mean": 10.52777,
+      "median": 10.52994,
+      "geom_mean": 10.52848,
+      "geom_phi4": 10.52971,
+      "geom_phi12": 10.52848,
+      "geom_phi16": 10.52848,
+      "geom_phi8_m16": 10.53126,
+      "block256_geom_phi8": 10.55126,
+      "sparse_out05pct": 10.53991
+    },
+    {
+      "tensor": "6.mlp.linear_fc1.weight",
+      "n": 2359296,
+      "l2_rms": 10.49086,
+      "l1_mean": 10.49099,
+      "median": 10.49213,
+      "geom_mean": 10.49245,
+      "geom_phi4": 10.49306,
+      "geom_phi12": 10.49245,
+      "geom_phi16": 10.49245,
+      "geom_phi8_m16": 10.49879,
+      "block256_geom_phi8": 10.53132,
+      "sparse_out05pct": 10.49938
+    }
+  ],
+  "embed_tokens_hypotheses": {
+    "n_sub": 15892480,
+    "per_col_m8_bpw": 10.37875,
+    "per_col_m16_bpw": 10.44159,
+    "per_col_row_phi4_m16_bpw": 10.44439,
+    "per_col_row_phi8_m16_bpw": 10.45294
+  }
+}

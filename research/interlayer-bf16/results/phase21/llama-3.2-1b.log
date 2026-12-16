@@ -1,0 +1,63 @@
+=== llama-3.2-1b  Չրք 16 Դեկ 2026 03:05:24  +04
+/dev/nvme0n1p6  193G  186G  5.0G  98% /home
+tmpfs           7.7G  2.6G  5.2G  34% /dev/shm
+146 tensors hashed -> /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/llama-3.2-1b.ref_sha256.json
+ELAPSED 1741 ms : /home/ama/Coding_projects/wip/AmaFloat/.venv/bin/python /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/21_ref_hashes.py /dev/shm/p21src/llama-3.2-1b/model.safetensors /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/llama-3.2-1b.ref_sha256.json
+/dev/shm/p21src/llama-3.2-1b/model.safetensors -> /dev/shm/p21v1/llama-3.2-1b.amaf
+  file     2.472 GB -> 1.662 GB (67.22%)
+  BF16     2.472 GB -> 1.661 GB (67.22%, 10.755 bits/weight)
+  1.17s, 2.12 GB/s
+ELAPSED 1225 ms : /home/ama/Coding_projects/wip/AmaFloat/target/colab/release/amafloat compress /dev/shm/p21src/llama-3.2-1b/model.safetensors /dev/shm/p21v1/llama-3.2-1b.amaf
+/dev/shm/p21v1/llama-3.2-1b.amaf
+  format     .amaf v3
+  size       1.662 GB (original .safetensors 2.472 GB, 67.22%)
+  tensors    146
+  checksums  CRC-32 on every tensor
+
+  dtype      tensors     original       stored    ratio     bits/w  encodings
+  BF16           146     2.472 GB     1.661 GB   67.22%     10.755  bf16_hi_huff 146
+OK   /dev/shm/p21v1/llama-3.2-1b.amaf: 146 tensors, 2.472 GB, all checksums match (0.50s)
+ELAPSED 502 ms : /home/ama/Coding_projects/wip/AmaFloat/target/colab/release/amafloat check /dev/shm/p21v1/llama-3.2-1b.amaf
+removed temp /dev/shm/p21v1/llama-3.2-1b.amaf
+--- AM21b encode
+AM21b encode llama-3.2-1b: H=2048 L=16 prefix=model.layers. kinds=['attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn'] emb_start=10
+  [embed] 9.98999 bpw (328,006,829 B) 260s RSS_peak=3878MB
+  [layer 0] attn 10.40362 bpw  301s  RSS_peak=4183MB
+  [layer 1] attn 10.39990 bpw  357s  RSS_peak=4470MB
+  [layer 2] attn 10.39195 bpw  422s  RSS_peak=4826MB
+  [layer 3] attn 10.37000 bpw  496s  RSS_peak=4963MB
+  [layer 4] attn 10.33521 bpw  576s  RSS_peak=4963MB
+  [layer 5] attn 10.31825 bpw  665s  RSS_peak=4963MB
+  [layer 6] attn 10.29075 bpw  762s  RSS_peak=4963MB
+  [layer 7] attn 10.29212 bpw  862s  RSS_peak=4963MB
+  [layer 8] attn 10.29651 bpw  957s  RSS_peak=4963MB
+  [layer 9] attn 10.32189 bpw  1051s  RSS_peak=4963MB
+  [layer 10] attn 10.33403 bpw  1167s  RSS_peak=4963MB
+  [layer 11] attn 10.35703 bpw  1282s  RSS_peak=4963MB
+  [layer 12] attn 10.35890 bpw  1394s  RSS_peak=4963MB
+  [layer 13] attn 10.34490 bpw  1504s  RSS_peak=4963MB
+  [layer 14] attn 10.31017 bpw  1614s  RSS_peak=4963MB
+  [layer 15] attn 10.27895 bpw  1723s  RSS_peak=4963MB
+
+AM21 llama-3.2-1b: 1,585,526,029 B, 10.26385 bpw, 35.851% saved, 162 records, encode 1724s, peak RSS 4963 MB
+ELAPSED 1725871 ms : /home/ama/Coding_projects/wip/AmaFloat/.venv/bin/python /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/21b_encode_generic.py --model-dir /dev/shm/p21src/llama-3.2-1b --out-dir /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21 --tag llama-3.2-1b
+/dev/nvme0n1p6  193G  188G  3.5G  99% /home
+--- AM21 standalone decode (sources masked)
+AM21 decode llama-3.2-1b.am21.bin: 1,585,526,029 B, 162 records, model=llama-3.2-1b
+  40 tensors, 306s, RSS_peak=2655MB
+  80 tensors, 511s, RSS_peak=3190MB
+
+[VERIFIED 146/146 SHA-256] 1,585,526,029 B 10.26385 bpw 35.851% EOF=1585526029  decode 670s  peak RSS 3190 MB
+ELAPSED 672960 ms : bwrap --dev-bind / / --tmpfs /home/ama/Coding_projects/wip/AmaFloat/models --tmpfs /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/src --tmpfs /dev/shm/p21src /home/ama/Coding_projects/wip/AmaFloat/.venv/bin/python /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/21_decode_verify.py --archive /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/llama-3.2-1b.am21.bin --ref-sha /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/llama-3.2-1b.ref_sha256.json --out-json /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/llama-3.2-1b.am21.verified.json
+=== done llama-3.2-1b Չրք 16 Դեկ 2026 03:45:28  +04
+{'tail_bytes_am20_chain': 65496, 'tail_bytes_one_group': 68287, 'delta_bytes': 2791, 'archive_bytes': 1585526029, 'variant_archive_bytes': 1585528820, 'n_small_tensors': 33, 'variant_savings_pct': 35.85085187549198}
+mlp_down       n=268,435,456 v1= 359,979,008 (10.7282) am21=348557397 (10.3878) gain=3.173%
+mlp_gate       n=268,435,456 v1= 361,411,976 (10.7709) am21=348564857 (10.388) gain=3.555%
+mlp_up         n=268,435,456 v1= 359,743,000 (10.7212) am21=345848298 (10.3071) gain=3.862%
+embed          n=262,668,288 v1= 353,363,100 (10.7623) am21=328006829 (9.99) gain=7.176%
+attn_o         n= 67,108,864 v1=  90,276,244 (10.7618) am21=85668453 (10.2125) gain=5.104%
+attn_q         n= 67,108,864 v1=  91,196,644 (10.8715) am21=85380692 (10.1782) gain=6.377%
+attn_k         n= 16,777,216 v1=  22,720,772 (10.8341) am21=21566302 (10.2836) gain=5.081%
+attn_v         n= 16,777,216 v1=  22,615,600 (10.7840) am21=21845723 (10.4169) gain=3.404%
+norms          n=     67,584 v1=      77,268 (9.1463) am21=65496 (7.7528) gain=15.235%
+file v1=1,661,541,081 am21=1,585,526,029

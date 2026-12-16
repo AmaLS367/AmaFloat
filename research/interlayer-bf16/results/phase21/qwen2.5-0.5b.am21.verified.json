@@ -1,0 +1,13 @@
+{
+ "archive": "/home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/qwen2.5-0.5b.am21.bin",
+ "archive_bytes": 633431438,
+ "total_weights": 494032768,
+ "raw_bytes": 988065536,
+ "bpw": 10.257318607659645,
+ "savings_pct": 35.89175870212722,
+ "tensors_verified": 290,
+ "sha256_match": "290/290",
+ "eof_exact": true,
+ "decode_time_s": 204.4,
+ "decode_peak_rss_mb": 1361.6
+}

@@ -1,0 +1,13 @@
+{
+ "archive": "/home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/gemma-3-1b-it.am21.bin",
+ "archive_bytes": 1285583078,
+ "total_weights": 999885952,
+ "raw_bytes": 1999771904,
+ "bpw": 10.285837703218377,
+ "savings_pct": 35.71351435488515,
+ "tensors_verified": 340,
+ "sha256_match": "340/340",
+ "eof_exact": true,
+ "decode_time_s": 387.1,
+ "decode_peak_rss_mb": 2108.8
+}

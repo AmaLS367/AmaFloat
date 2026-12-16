@@ -1,0 +1,9 @@
+{
+ "tail_bytes_am20_chain": 65496,
+ "tail_bytes_one_group": 68287,
+ "delta_bytes": 2791,
+ "archive_bytes": 1585526029,
+ "variant_archive_bytes": 1585528820,
+ "n_small_tensors": 33,
+ "variant_savings_pct": 35.85085187549198
+}

@@ -1,0 +1,59 @@
+{
+  "phase": "20A",
+  "lm_results": [
+    {
+      "name": "L12.gate",
+      "p19_bytes": 4776817,
+      "p19_bpw": 10.41263,
+      "p20_bytes": 4763103,
+      "p20_bpw": 10.38274,
+      "gain_bpw": 0.02989,
+      "gain_bytes": 13714
+    },
+    {
+      "name": "L12.down.T",
+      "p19_bytes": 4779994,
+      "p19_bpw": 10.41956,
+      "p20_bytes": 4767214,
+      "p20_bpw": 10.3917,
+      "gain_bpw": 0.02786,
+      "gain_bytes": 12780
+    },
+    {
+      "name": "L12.lin.O.T",
+      "p19_bytes": 2708134,
+      "p19_bpw": 10.33071,
+      "p20_bytes": 2701570,
+      "p20_bpw": 10.30567,
+      "gain_bpw": 0.02504,
+      "gain_bytes": 6564
+    },
+    {
+      "name": "L20.gate",
+      "p19_bytes": 4769847,
+      "p19_bpw": 10.39744,
+      "p20_bytes": 4759312,
+      "p20_bpw": 10.37448,
+      "gain_bpw": 0.02296,
+      "gain_bytes": 10535
+    },
+    {
+      "name": "L23.o_proj.T",
+      "p19_bytes": 2714112,
+      "p19_bpw": 10.35352,
+      "p20_bytes": 2706449,
+      "p20_bpw": 10.32428,
+      "gain_bpw": 0.02923,
+      "gain_bytes": 7663
+    }
+  ],
+  "embed_result": {
+    "name": "embed_tokens[140k:+4k]",
+    "p19_bytes": 5215204,
+    "p19_bpw": 9.94721,
+    "p20_bytes": 5196745,
+    "p20_bpw": 9.912,
+    "gain_bpw": 0.03521,
+    "gain_bytes": 18459
+  }
+}

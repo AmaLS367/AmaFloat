@@ -1,0 +1,55 @@
+=== lfm3-1.7b  Չրք 16 Դեկ 2026 01:17:03  +04
+/dev/nvme0n1p6  193G  183G  8.2G  96% /home
+tmpfs           7.7G  1.9G  5.8G  25% /dev/shm
+286 tensors hashed -> /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/lfm3-1.7b.ref_sha256.json
+ELAPSED 3434 ms : /home/ama/Coding_projects/wip/AmaFloat/.venv/bin/python /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/21_ref_hashes.py /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/src/lfm3-1.7b/model.safetensors /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/lfm3-1.7b.ref_sha256.json
+/home/ama/Coding_projects/wip/AmaFloat/out/lfm3/model.amaf
+  format     .amaf v1
+  size       2.325 GB (original .safetensors 3.458 GB, 67.23%)
+  tensors    286
+  checksums  none (written before format v3)
+
+  dtype      tensors     original       stored    ratio     bits/w  encodings
+  BF16           286     3.458 GB     2.324 GB   67.23%     10.756  bf16_hi_huff 286
+OK   /home/ama/Coding_projects/wip/AmaFloat/out/lfm3/model.amaf: 286 tensors, 3.458 GB, decodes, 0 of 286 tensors have checksums (format v1) (0.95s)
+ELAPSED 965 ms : /home/ama/Coding_projects/wip/AmaFloat/target/colab/release/amafloat check /home/ama/Coding_projects/wip/AmaFloat/out/lfm3/model.amaf
+--- AM21b encode
+AM21b encode lfm3-1.7b: H=2048 L=24 prefix=model.layers. kinds=['conv', 'conv', 'attn', 'conv', 'attn', 'conv', 'attn', 'conv', 'attn', 'conv', 'attn', 'conv', 'attn', 'conv', 'attn', 'conv', 'attn', 'conv', 'attn', 'conv', 'attn', 'conv', 'attn', 'conv'] emb_start=14
+  [embed] 9.82071 bpw (321,805,056 B) 292s RSS_peak=3818MB
+  [layer 0] conv 10.39691 bpw  332s  RSS_peak=3856MB
+  [layer 1] conv 10.41160 bpw  388s  RSS_peak=3899MB
+  [layer 2] attn 10.36252 bpw  456s  RSS_peak=3923MB
+  [layer 3] conv 10.36214 bpw  535s  RSS_peak=3923MB
+  [layer 4] attn 10.35982 bpw  624s  RSS_peak=3923MB
+  [layer 5] conv 10.35003 bpw  724s  RSS_peak=3923MB
+  [layer 6] attn 10.35398 bpw  836s  RSS_peak=3923MB
+  [layer 7] conv 10.32761 bpw  945s  RSS_peak=3923MB
+  [layer 8] attn 10.33840 bpw  1050s  RSS_peak=3923MB
+  [layer 9] conv 10.32025 bpw  1156s  RSS_peak=3923MB
+  [layer 10] attn 10.33687 bpw  1270s  RSS_peak=3923MB
+  [layer 11] conv 10.32653 bpw  1381s  RSS_peak=3923MB
+  [layer 12] attn 10.34776 bpw  1491s  RSS_peak=3923MB
+  [layer 13] conv 10.31833 bpw  1602s  RSS_peak=3923MB
+  [layer 14] attn 10.36999 bpw  1733s  RSS_peak=3923MB
+  [layer 15] conv 10.36815 bpw  1855s  RSS_peak=3923MB
+  [layer 16] attn 10.38203 bpw  1976s  RSS_peak=3923MB
+  [layer 17] conv 10.38170 bpw  2097s  RSS_peak=3923MB
+  [layer 18] attn 10.33243 bpw  2225s  RSS_peak=3953MB
+  [layer 19] conv 10.36537 bpw  2349s  RSS_peak=3953MB
+  [layer 20] attn 10.40236 bpw  2465s  RSS_peak=3955MB
+  [layer 21] conv 10.38973 bpw  2578s  RSS_peak=3955MB
+  [layer 22] attn 10.33756 bpw  2687s  RSS_peak=3955MB
+  [layer 23] conv 10.28726 bpw  2797s  RSS_peak=3955MB
+
+AM21 lfm3-1.7b: 2,220,366,673 B, 10.27471 bpw, 35.783% saved, 168 records, encode 2799s, peak RSS 3955 MB
+ELAPSED 2801072 ms : /home/ama/Coding_projects/wip/AmaFloat/.venv/bin/python /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/21b_encode_generic.py --model-dir /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/src/lfm3-1.7b --out-dir /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21 --tag lfm3-1.7b
+/dev/nvme0n1p6  193G  187G  4.3G  98% /home
+--- AM21 standalone decode (sources masked)
+AM21 decode lfm3-1.7b.am21.bin: 2,220,366,673 B, 168 records, model=lfm3-1.7b
+  40 tensors, 326s, RSS_peak=2891MB
+  80 tensors, 552s, RSS_peak=2938MB
+  120 tensors, 763s, RSS_peak=3046MB
+
+[VERIFIED 286/286 SHA-256] 2,220,366,673 B 10.27471 bpw 35.783% EOF=2220366673  decode 882s  peak RSS 3046 MB
+ELAPSED 885164 ms : bwrap --dev-bind / / --tmpfs /home/ama/Coding_projects/wip/AmaFloat/models --tmpfs /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/src --tmpfs /dev/shm/p21src /home/ama/Coding_projects/wip/AmaFloat/.venv/bin/python /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/21_decode_verify.py --archive /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/lfm3-1.7b.am21.bin --ref-sha /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/lfm3-1.7b.ref_sha256.json --out-json /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/lfm3-1.7b.am21.verified.json
+=== done lfm3-1.7b Չրք 16 Դեկ 2026 02:18:34  +04

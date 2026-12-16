@@ -1,0 +1,13 @@
+{
+ "archive": "results/phase21/smoke/lfm3-mini.am21.bin",
+ "archive_bytes": 283601103,
+ "total_weights": 219240704,
+ "raw_bytes": 438481408,
+ "bpw": 10.34848357356123,
+ "savings_pct": 35.32197766524231,
+ "tensors_verified": 36,
+ "sha256_match": "36/36",
+ "eof_exact": true,
+ "decode_time_s": 96.9,
+ "decode_peak_rss_mb": 1759.7
+}

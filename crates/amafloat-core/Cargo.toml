@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
+readme = "README.md"
 description = "Lossless BF16 weight compression: Huffman codec, .amaf container with CRC-32, CPU decoder and GPU weight layout (pure Rust)"
 
 [dependencies]

@@ -1,0 +1,64 @@
+=== gemma-3-1b-it  Չրք 16 Դեկ 2026 02:19:04  +04
+/dev/nvme0n1p6  193G  185G  6.1G  97% /home
+tmpfs           7.7G  1.9G  5.8G  25% /dev/shm
+340 tensors hashed -> /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/gemma-3-1b-it.ref_sha256.json
+ELAPSED 3958 ms : /home/ama/Coding_projects/wip/AmaFloat/.venv/bin/python /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/21_ref_hashes.py /dev/shm/p21src/gemma-3-1b-it/model.safetensors /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/gemma-3-1b-it.ref_sha256.json
+/dev/shm/p21src/gemma-3-1b-it/model.safetensors -> /dev/shm/p21v1/gemma-3-1b-it.amaf
+  file     2.000 GB -> 1.347 GB (67.35%)
+  BF16     2.000 GB -> 1.347 GB (67.34%, 10.774 bits/weight)
+  1.04s, 1.92 GB/s
+ELAPSED 1103 ms : /home/ama/Coding_projects/wip/AmaFloat/target/colab/release/amafloat compress /dev/shm/p21src/gemma-3-1b-it/model.safetensors /dev/shm/p21v1/gemma-3-1b-it.amaf
+/dev/shm/p21v1/gemma-3-1b-it.amaf
+  format     .amaf v3
+  size       1.347 GB (original .safetensors 2.000 GB, 67.35%)
+  tensors    340
+  checksums  CRC-32 on every tensor
+
+  dtype      tensors     original       stored    ratio     bits/w  encodings
+  BF16           340     2.000 GB     1.347 GB   67.34%     10.774  bf16_hi_huff 288, raw 52
+OK   /dev/shm/p21v1/gemma-3-1b-it.amaf: 340 tensors, 2.000 GB, all checksums match (0.41s)
+ELAPSED 412 ms : /home/ama/Coding_projects/wip/AmaFloat/target/colab/release/amafloat check /dev/shm/p21v1/gemma-3-1b-it.amaf
+removed temp /dev/shm/p21v1/gemma-3-1b-it.amaf
+--- AM21b encode
+AM21b encode gemma-3-1b-it: H=1152 L=26 prefix=model.layers. kinds=['attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn', 'attn'] emb_start=16
+  [embed] 10.03001 bpw (378,620,220 B) 373s RSS_peak=4068MB
+  [layer 0] attn 10.47595 bpw  387s  RSS_peak=4068MB
+  [layer 1] attn 10.45424 bpw  405s  RSS_peak=4068MB
+  [layer 2] attn 10.45285 bpw  426s  RSS_peak=4068MB
+  [layer 3] attn 10.41641 bpw  451s  RSS_peak=4068MB
+  [layer 4] attn 10.42137 bpw  479s  RSS_peak=4068MB
+  [layer 5] attn 10.39776 bpw  510s  RSS_peak=4141MB
+  [layer 6] attn 10.39290 bpw  544s  RSS_peak=4266MB
+  [layer 7] attn 10.38715 bpw  579s  RSS_peak=4317MB
+  [layer 8] attn 10.38411 bpw  614s  RSS_peak=4368MB
+  [layer 9] attn 10.36853 bpw  650s  RSS_peak=4419MB
+  [layer 10] attn 10.37331 bpw  685s  RSS_peak=4470MB
+  [layer 11] attn 10.37662 bpw  721s  RSS_peak=4521MB
+  [layer 12] attn 10.38528 bpw  757s  RSS_peak=4572MB
+  [layer 13] attn 10.38895 bpw  793s  RSS_peak=4578MB
+  [layer 14] attn 10.39068 bpw  829s  RSS_peak=4626MB
+  [layer 15] attn 10.37878 bpw  865s  RSS_peak=4677MB
+  [layer 16] attn 10.35618 bpw  918s  RSS_peak=5282MB
+  [layer 17] attn 10.37907 bpw  969s  RSS_peak=5334MB
+  [layer 18] attn 10.37130 bpw  1022s  RSS_peak=5385MB
+  [layer 19] attn 10.39125 bpw  1073s  RSS_peak=5385MB
+  [layer 20] attn 10.37834 bpw  1124s  RSS_peak=5385MB
+  [layer 21] attn 10.40898 bpw  1176s  RSS_peak=5385MB
+  [layer 22] attn 10.40591 bpw  1227s  RSS_peak=5385MB
+  [layer 23] attn 10.40436 bpw  1278s  RSS_peak=5385MB
+  [layer 24] attn 10.39622 bpw  1329s  RSS_peak=5385MB
+  [layer 25] attn 10.34892 bpw  1380s  RSS_peak=5385MB
+
+AM21 gemma-3-1b-it: 1,285,583,078 B, 10.28584 bpw, 35.714% saved, 262 records, encode 1381s, peak RSS 5385 MB
+ELAPSED 1382620 ms : /home/ama/Coding_projects/wip/AmaFloat/.venv/bin/python /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/21b_encode_generic.py --model-dir /dev/shm/p21src/gemma-3-1b-it --out-dir /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21 --tag gemma-3-1b-it
+/dev/nvme0n1p6  193G  186G  5.0G  98% /home
+--- AM21 standalone decode (sources masked)
+AM21 decode gemma-3-1b-it.am21.bin: 1,285,583,078 B, 262 records, model=gemma-3-1b-it
+  40 tensors, 169s, RSS_peak=2013MB
+  80 tensors, 231s, RSS_peak=2013MB
+  120 tensors, 291s, RSS_peak=2109MB
+  160 tensors, 354s, RSS_peak=2109MB
+
+[VERIFIED 340/340 SHA-256] 1,285,583,078 B 10.28584 bpw 35.714% EOF=1285583078  decode 387s  peak RSS 2109 MB
+ELAPSED 388332 ms : bwrap --dev-bind / / --tmpfs /home/ama/Coding_projects/wip/AmaFloat/models --tmpfs /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/src --tmpfs /dev/shm/p21src /home/ama/Coding_projects/wip/AmaFloat/.venv/bin/python /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/21_decode_verify.py --archive /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/gemma-3-1b-it.am21.bin --ref-sha /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/gemma-3-1b-it.ref_sha256.json --out-json /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/gemma-3-1b-it.am21.verified.json
+=== done gemma-3-1b-it Չրք 16 Դեկ 2026 02:48:41  +04

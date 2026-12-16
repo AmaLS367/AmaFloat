@@ -1,0 +1,260 @@
+{
+  "phase": 20,
+  "archive_path": "/home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/qwen3.5-0.8B.p20.bin",
+  "archive_bytes": 1113483429,
+  "raw_bytes": 1746872384,
+  "total_weights": 873436192,
+  "bpw": 10.19865,
+  "savings_pct": 36.258,
+  "tensors_verified": 452,
+  "sha256_match": "452/452",
+  "eof_exact": true,
+  "decode_time_s": 378.1,
+  "peak_rss_mb": 1130.2,
+  "mode_counts": {
+    "p18_dag": 2,
+    "p20_v20": 276
+  },
+  "family_breakdown": {
+    "lm_embed": {
+      "count": 1,
+      "n_weights": 254279680,
+      "raw_bytes": 508559360,
+      "enc_bytes": 316493164,
+      "bpw": 9.95732,
+      "savings_pct": 37.767
+    },
+    "lm_linattn_in_proj_qkv": {
+      "count": 18,
+      "n_weights": 113246208,
+      "raw_bytes": 226492416,
+      "enc_bytes": 145928935,
+      "bpw": 10.30879,
+      "savings_pct": 35.57
+    },
+    "lm_mlp_gate": {
+      "count": 24,
+      "n_weights": 88080384,
+      "raw_bytes": 176160768,
+      "enc_bytes": 113799784,
+      "bpw": 10.33599,
+      "savings_pct": 35.4
+    },
+    "lm_mlp_down": {
+      "count": 24,
+      "n_weights": 88080384,
+      "raw_bytes": 176160768,
+      "enc_bytes": 114259656,
+      "bpw": 10.37776,
+      "savings_pct": 35.139
+    },
+    "lm_mlp_up": {
+      "count": 24,
+      "n_weights": 88080384,
+      "raw_bytes": 176160768,
+      "enc_bytes": 113741543,
+      "bpw": 10.3307,
+      "savings_pct": 35.433
+    },
+    "lm_linattn_out_proj": {
+      "count": 18,
+      "n_weights": 37748736,
+      "raw_bytes": 75497472,
+      "enc_bytes": 48628905,
+      "bpw": 10.30581,
+      "savings_pct": 35.589
+    },
+    "lm_linattn_in_proj_z": {
+      "count": 18,
+      "n_weights": 37748736,
+      "raw_bytes": 75497472,
+      "enc_bytes": 48392506,
+      "bpw": 10.25571,
+      "savings_pct": 35.902
+    },
+    "vis_mlp_fc1": {
+      "count": 24,
+      "n_weights": 28348416,
+      "raw_bytes": 56696832,
+      "enc_bytes": 36235426,
+      "bpw": 10.22574,
+      "savings_pct": 36.089
+    },
+    "vis_mlp_fc2": {
+      "count": 24,
+      "n_weights": 28320768,
+      "raw_bytes": 56641536,
+      "enc_bytes": 36671204,
+      "bpw": 10.35882,
+      "savings_pct": 35.257
+    },
+    "lm_fullattn_q_proj": {
+      "count": 6,
+      "n_weights": 25165824,
+      "raw_bytes": 50331648,
+      "enc_bytes": 31839363,
+      "bpw": 10.12146,
+      "savings_pct": 36.741
+    },
+    "vis_attn_qkv": {
+      "count": 24,
+      "n_weights": 21261312,
+      "raw_bytes": 42522624,
+      "enc_bytes": 27389805,
+      "bpw": 10.30597,
+      "savings_pct": 35.588
+    },
+    "vis_merger": {
+      "count": 6,
+      "n_weights": 12588544,
+      "raw_bytes": 25177088,
+      "enc_bytes": 15847550,
+      "bpw": 10.07109,
+      "savings_pct": 37.056
+    },
+    "lm_fullattn_o_proj": {
+      "count": 6,
+      "n_weights": 12582912,
+      "raw_bytes": 25165824,
+      "enc_bytes": 15989373,
+      "bpw": 10.16577,
+      "savings_pct": 36.464
+    },
+    "mtp_mlp": {
+      "count": 3,
+      "n_weights": 11010048,
+      "raw_bytes": 22020096,
+      "enc_bytes": 14096192,
+      "bpw": 10.24242,
+      "savings_pct": 35.985
+    },
+    "mtp_attn": {
+      "count": 6,
+      "n_weights": 7340544,
+      "raw_bytes": 14681088,
+      "enc_bytes": 9327103,
+      "bpw": 10.16503,
+      "savings_pct": 36.469
+    },
+    "vis_attn_proj": {
+      "count": 24,
+      "n_weights": 7087104,
+      "raw_bytes": 14174208,
+      "enc_bytes": 9125011,
+      "bpw": 10.30041,
+      "savings_pct": 35.622
+    },
+    "lm_fullattn_k_proj": {
+      "count": 6,
+      "n_weights": 3145728,
+      "raw_bytes": 6291456,
+      "enc_bytes": 4055229,
+      "bpw": 10.31298,
+      "savings_pct": 35.544
+    },
+    "lm_fullattn_v_proj": {
+      "count": 6,
+      "n_weights": 3145728,
+      "raw_bytes": 6291456,
+      "enc_bytes": 4003171,
+      "bpw": 10.18059,
+      "savings_pct": 36.371
+    },
+    "mtp_fc": {
+      "count": 1,
+      "n_weights": 2097152,
+      "raw_bytes": 4194304,
+      "enc_bytes": 2750578,
+      "bpw": 10.49262,
+      "savings_pct": 34.421
+    },
+    "vis_pos_embed": {
+      "count": 1,
+      "n_weights": 1769472,
+      "raw_bytes": 3538944,
+      "enc_bytes": 1747125,
+      "bpw": 7.89897,
+      "savings_pct": 50.631
+    },
+    "vis_patch_embed": {
+      "count": 2,
+      "n_weights": 1180416,
+      "raw_bytes": 2360832,
+      "enc_bytes": 1501094,
+      "bpw": 10.17332,
+      "savings_pct": 36.417
+    },
+    "lm_linattn_conv1d": {
+      "count": 18,
+      "n_weights": 442368,
+      "raw_bytes": 884736,
+      "enc_bytes": 637506,
+      "bpw": 11.52897,
+      "savings_pct": 27.944
+    },
+    "lm_linattn_in_proj_a": {
+      "count": 18,
+      "n_weights": 294912,
+      "raw_bytes": 589824,
+      "enc_bytes": 424998,
+      "bpw": 11.52881,
+      "savings_pct": 27.945
+    },
+    "lm_linattn_in_proj_b": {
+      "count": 18,
+      "n_weights": 294912,
+      "raw_bytes": 589824,
+      "enc_bytes": 424998,
+      "bpw": 11.52881,
+      "savings_pct": 27.945
+    },
+    "lm_norm": {
+      "count": 49,
+      "n_weights": 50176,
+      "raw_bytes": 100352,
+      "enc_bytes": 87115,
+      "bpw": 13.88951,
+      "savings_pct": 13.191
+    },
+    "vis_norm": {
+      "count": 48,
+      "n_weights": 36864,
+      "raw_bytes": 73728,
+      "enc_bytes": 53136,
+      "bpw": 11.53125,
+      "savings_pct": 27.93
+    },
+    "mtp_norm": {
+      "count": 5,
+      "n_weights": 5120,
+      "raw_bytes": 10240,
+      "enc_bytes": 7645,
+      "bpw": 11.94531,
+      "savings_pct": 25.342
+    },
+    "lm_fullattn_k_norm": {
+      "count": 6,
+      "n_weights": 1536,
+      "raw_bytes": 3072,
+      "enc_bytes": 2214,
+      "bpw": 11.53125,
+      "savings_pct": 27.93
+    },
+    "lm_fullattn_q_norm": {
+      "count": 6,
+      "n_weights": 1536,
+      "raw_bytes": 3072,
+      "enc_bytes": 2214,
+      "bpw": 11.53125,
+      "savings_pct": 27.93
+    },
+    "lm_linattn_dt_bias": {
+      "count": 18,
+      "n_weights": 288,
+      "raw_bytes": 576,
+      "enc_bytes": 414,
+      "bpw": 11.5,
+      "savings_pct": 28.125
+    }
+  }
+}

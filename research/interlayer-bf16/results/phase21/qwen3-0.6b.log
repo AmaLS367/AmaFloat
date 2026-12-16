@@ -1,0 +1,75 @@
+=== qwen3-0.6b  Չրք 16 Դեկ 2026 12:23:02  +04
+/dev/nvme0n1p6  193G  175G   16G  92% /home
+311 tensors hashed -> /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/qwen3-0.6b.ref_sha256.json
+scripts/21_run_model.sh: line 13: bc: command not found
+ELAPSED  s : /home/ama/Coding_projects/wip/AmaFloat/.venv/bin/python /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/21_ref_hashes.py /home/ama/Coding_projects/wip/AmaFloat/models/qwen3-0.6b/model.safetensors /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/qwen3-0.6b.ref_sha256.json
+--- AmaFloat v1
+/home/ama/Coding_projects/wip/AmaFloat/models/qwen3-0.6b/model.safetensors -> /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/v1/qwen3-0.6b.amaf
+  file     1.503 GB -> 1.015 GB (67.52%)
+  BF16     1.503 GB -> 1.015 GB (67.50%, 10.801 bits/weight)
+  0.92s, 1.64 GB/s
+scripts/21_run_model.sh: line 13: bc: command not found
+ELAPSED  s : /home/ama/Coding_projects/wip/AmaFloat/target/colab/release/amafloat compress /home/ama/Coding_projects/wip/AmaFloat/models/qwen3-0.6b/model.safetensors /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/v1/qwen3-0.6b.amaf
+/home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/v1/qwen3-0.6b.amaf
+  format     .amaf v3
+  size       1.015 GB (original .safetensors 1.503 GB, 67.52%)
+  tensors    311
+  checksums  CRC-32 on every tensor
+
+  dtype      tensors     original       stored    ratio     bits/w  encodings
+  BF16           311     1.503 GB     1.015 GB   67.50%     10.801  bf16_hi_huff 255, raw 56
+OK   /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/v1/qwen3-0.6b.amaf: 311 tensors, 1.503 GB, all checksums match (0.38s)
+scripts/21_run_model.sh: line 13: bc: command not found
+ELAPSED  s : /home/ama/Coding_projects/wip/AmaFloat/target/colab/release/amafloat check /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/v1/qwen3-0.6b.amaf
+OK: 311 tensors bit-identical, decoded 1.503 GB in 0.55s (2.74 GB/s)
+scripts/21_run_model.sh: line 13: bc: command not found
+ELAPSED  s : /home/ama/Coding_projects/wip/AmaFloat/target/colab/release/amafloat verify /home/ama/Coding_projects/wip/AmaFloat/models/qwen3-0.6b/model.safetensors /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/v1/qwen3-0.6b.amaf
+/dev/nvme0n1p6  193G  175G   16G  92% /home
+--- AM21 encode
+AM21 encode qwen3-0.6b: H=1024 L=28 heads=16/8 hd=128 emb_start=17 settings={'window': 6, 'cov_decay': 0.35, 'cov_min_rows': 1024, 'chol_bc': 16, 'chol_reg': 0.005, 'emb_depth_frac': 0.5833333333333334, 'root_attn_emb': True, 'k_max': 10, 'pen_ht': 23.0, 'pen_ols': 18.5, 'ht_nodes': ['G', 'D.T', 'O.T'], 'mlp_dag': [['G', []], ['D.T', ['G']], ['U', ['D.T', 'G']]], 'attn_dag': [['K', []], ['V', []], ['Q', ['K#GQA']], ['O.T', ['V#GQA', 'Q']]], 'ln_chain': ['input_layernorm.weight', 'post_attention_layernorm.weight']}
+  LUTs built (0.3s)
+  [embed] 9.90396 bpw (192,610,353 B) 173s RSS_peak=2790MB
+  [layer 0] 10.45600 bpw  183s  RSS_peak=2790MB
+  [layer 1] 10.44112 bpw  195s  RSS_peak=2790MB
+  [layer 2] 10.41788 bpw  209s  RSS_peak=2790MB
+  [layer 3] 10.42362 bpw  223s  RSS_peak=2790MB
+  [layer 4] 10.39923 bpw  239s  RSS_peak=2790MB
+  [layer 5] 10.42273 bpw  257s  RSS_peak=2884MB
+  [layer 6] 10.37695 bpw  276s  RSS_peak=2962MB
+  [layer 7] 10.38974 bpw  295s  RSS_peak=2985MB
+  [layer 8] 10.39451 bpw  313s  RSS_peak=3027MB
+  [layer 9] 10.38389 bpw  331s  RSS_peak=3042MB
+  [layer 10] 10.38036 bpw  350s  RSS_peak=3070MB
+  [layer 11] 10.36576 bpw  370s  RSS_peak=3130MB
+  [layer 12] 10.37211 bpw  389s  RSS_peak=3139MB
+  [layer 13] 10.34574 bpw  408s  RSS_peak=3163MB
+  [layer 14] 10.35538 bpw  428s  RSS_peak=3192MB
+  [layer 15] 10.37037 bpw  447s  RSS_peak=3222MB
+  [layer 16] 10.37138 bpw  466s  RSS_peak=3244MB
+  [layer 17] 10.36947 bpw  492s  RSS_peak=3542MB
+  [layer 18] 10.38673 bpw  517s  RSS_peak=3542MB
+  [layer 19] 10.37370 bpw  542s  RSS_peak=3542MB
+  [layer 20] 10.39620 bpw  566s  RSS_peak=3542MB
+  [layer 21] 10.37908 bpw  591s  RSS_peak=3542MB
+  [layer 22] 10.39846 bpw  616s  RSS_peak=3542MB
+  [layer 23] 10.40421 bpw  640s  RSS_peak=3542MB
+  [layer 24] 10.38685 bpw  665s  RSS_peak=3542MB
+  [layer 25] 10.36190 bpw  690s  RSS_peak=3542MB
+  [layer 26] 10.36379 bpw  714s  RSS_peak=3542MB
+  [layer 27] 10.29617 bpw  739s  RSS_peak=3542MB
+
+AM21 qwen3-0.6b: 764,444,945 B, 8.13637 bpw, 49.148% saved, 283 records, encode 740s, peak RSS 3542 MB
+scripts/21_run_model.sh: line 13: bc: command not found
+ELAPSED  s : /home/ama/Coding_projects/wip/AmaFloat/.venv/bin/python /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/21_encode_archive.py --model-dir /home/ama/Coding_projects/wip/AmaFloat/models/qwen3-0.6b --out-dir /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21
+/dev/nvme0n1p6  193G  177G   14G  93% /home
+--- AM21 standalone decode (models dir masked)
+AM21 decode qwen3-0.6b.am21.bin: 764,444,945 B, 283 records, model=qwen3-0.6b
+  40 tensors, 106s, RSS_peak=1472MB
+  80 tensors, 151s, RSS_peak=1556MB
+  120 tensors, 195s, RSS_peak=1572MB
+  160 tensors, 244s, RSS_peak=1712MB
+
+[VERIFIED 311/311 SHA-256] 764,444,945 B 8.13637 bpw 49.148% EOF=764444945  decode 288s  peak RSS 1942 MB
+scripts/21_run_model.sh: line 13: bc: command not found
+ELAPSED  s : bwrap --dev-bind / / --tmpfs /home/ama/Coding_projects/wip/AmaFloat/models /home/ama/Coding_projects/wip/AmaFloat/.venv/bin/python /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/21_decode_verify.py --archive /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/qwen3-0.6b.am21.bin --ref-sha /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/qwen3-0.6b.ref_sha256.json --out-json /home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase21/qwen3-0.6b.am21.verified.json
+=== done qwen3-0.6b Չրք 16 Դեկ 2026 12:40:17  +04

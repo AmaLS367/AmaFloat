@@ -1,0 +1,377 @@
+{
+ "tag": "lfm3-mini",
+ "archive": "results/phase21/smoke/lfm3-mini.am21.bin",
+ "archive_bytes": 283601103,
+ "header_bytes_incl_meta_luts": 16023,
+ "raw_bytes": 438481408,
+ "total_weights": 219240704,
+ "n_tensors": 36,
+ "bpw": 10.34848357356123,
+ "savings_pct": 35.32197766524231,
+ "encode_time_s": 215.5,
+ "encode_peak_rss_mb": 3345.1,
+ "encode_peak_gpu_mb": 734.3,
+ "settings": {
+  "window": 6,
+  "cov_decay": 0.35,
+  "cov_min_rows": 1024,
+  "chol_bc": 16,
+  "chol_reg": 0.005,
+  "emb_depth_frac": 0.5833333333333334,
+  "root_attn_emb": true,
+  "k_max": 10,
+  "pen_ht": 23.0,
+  "pen_ols": 18.5,
+  "ht_nodes": [
+   "G",
+   "D.T",
+   "O.T",
+   "CO.T"
+  ],
+  "mlp_dag": [
+   [
+    "G",
+    []
+   ],
+   [
+    "D.T",
+    [
+     "G"
+    ]
+   ],
+   [
+    "U",
+    [
+     "D.T",
+     "G"
+    ]
+   ]
+  ],
+  "attn_dag": [
+   [
+    "K",
+    []
+   ],
+   [
+    "V",
+    []
+   ],
+   [
+    "Q",
+    [
+     "K#GQA"
+    ]
+   ],
+   [
+    "O.T",
+    [
+     "V#GQA",
+     "Q"
+    ]
+   ]
+  ],
+  "ln_chain": [
+   "input_layernorm.weight",
+   "post_attention_layernorm.weight"
+  ],
+  "conv_dag": [
+   [
+    "CI",
+    []
+   ],
+   [
+    "CO.T",
+    []
+   ]
+  ],
+  "search_row_batch": 1024,
+  "search_pool_chunk": 8192
+ },
+ "families": {
+  "embed": {
+   "count": 1,
+   "n": 33554432,
+   "enc_bytes": 42387222,
+   "bpw": 10.10590124130249
+  },
+  "mlp_gate": {
+   "count": 3,
+   "n": 47185920,
+   "enc_bytes": 61569483,
+   "bpw": 10.438619486490886
+  },
+  "mlp_down": {
+   "count": 3,
+   "n": 47185920,
+   "enc_bytes": 61679699,
+   "bpw": 10.457305738661024
+  },
+  "mlp_up": {
+   "count": 3,
+   "n": 47185920,
+   "enc_bytes": 60346828,
+   "bpw": 10.231327989366319
+  },
+  "conv_in": {
+   "count": 2,
+   "n": 25165824,
+   "enc_bytes": 33014536,
+   "bpw": 10.495038350423178
+  },
+  "conv_out": {
+   "count": 2,
+   "n": 8388608,
+   "enc_bytes": 10894945,
+   "bpw": 10.390229225158691
+  },
+  "attn_k": {
+   "count": 1,
+   "n": 1048576,
+   "enc_bytes": 1364247,
+   "bpw": 10.408378601074219
+  },
+  "attn_v": {
+   "count": 1,
+   "n": 1048576,
+   "enc_bytes": 1368315,
+   "bpw": 10.439414978027344
+  },
+  "attn_q": {
+   "count": 1,
+   "n": 4194304,
+   "enc_bytes": 5407222,
+   "bpw": 10.313457489013672
+  },
+  "attn_o": {
+   "count": 1,
+   "n": 4194304,
+   "enc_bytes": 5426604,
+   "bpw": 10.350425720214844
+  },
+  "norms": {
+   "count": 15,
+   "n": 26880,
+   "enc_bytes": 38326,
+   "bpw": 11.406547619047618
+  },
+  "other": {
+   "count": 3,
+   "n": 61440,
+   "enc_bytes": 87601,
+   "bpw": 11.406380208333333
+  }
+ },
+ "nodes": [
+  {
+   "name": "model.embed_tokens.weight",
+   "bytes": 42387222,
+   "n": 33554432,
+   "bpw": 10.10590124130249,
+   "sec": 22.9
+  },
+  {
+   "name": "model.layers.0.feed_forward.w1.weight",
+   "layer": 0,
+   "bytes": 20553867,
+   "n": 15728640,
+   "bpw": 10.454237365722657,
+   "edges": 12414,
+   "mean_k": 1.61640625,
+   "chol": false,
+   "emb": false,
+   "sec": 8.41
+  },
+  {
+   "name": "model.layers.0.feed_forward.w2.weight",
+   "layer": 0,
+   "bytes": 20543818,
+   "n": 15728640,
+   "bpw": 10.449126180013021,
+   "edges": 1974,
+   "mean_k": 0.25703125,
+   "chol": false,
+   "emb": false,
+   "sec": 9.64
+  },
+  {
+   "name": "model.layers.0.feed_forward.w3.weight",
+   "layer": 0,
+   "bytes": 20190173,
+   "n": 15728640,
+   "bpw": 10.269253031412761,
+   "edges": 5973,
+   "mean_k": 0.777734375,
+   "chol": true,
+   "emb": false,
+   "sec": 13.9
+  },
+  {
+   "name": "model.layers.0.conv.in_proj.weight",
+   "layer": 0,
+   "bytes": 16403720,
+   "n": 12582912,
+   "bpw": 10.429204305013021,
+   "edges": 20593,
+   "mean_k": 3.3517252604166665,
+   "chol": false,
+   "emb": true,
+   "sec": 5.53
+  },
+  {
+   "name": "model.layers.0.conv.out_proj.weight",
+   "layer": 0,
+   "bytes": 5433939,
+   "n": 4194304,
+   "bpw": 10.364416122436523,
+   "edges": 8442,
+   "mean_k": 4.1220703125,
+   "chol": true,
+   "emb": false,
+   "sec": 5.64
+  },
+  {
+   "name": "model.layers.1.feed_forward.w1.weight",
+   "layer": 1,
+   "bytes": 20531067,
+   "n": 15728640,
+   "bpw": 10.442640686035157,
+   "edges": 16510,
+   "mean_k": 2.1497395833333335,
+   "chol": true,
+   "emb": false,
+   "sec": 16.18
+  },
+  {
+   "name": "model.layers.1.feed_forward.w2.weight",
+   "layer": 1,
+   "bytes": 20581293,
+   "n": 15728640,
+   "bpw": 10.468186950683593,
+   "edges": 6629,
+   "mean_k": 0.8631510416666667,
+   "chol": true,
+   "emb": false,
+   "sec": 17.66
+  },
+  {
+   "name": "model.layers.1.feed_forward.w3.weight",
+   "layer": 1,
+   "bytes": 20060183,
+   "n": 15728640,
+   "bpw": 10.203136698404949,
+   "edges": 11620,
+   "mean_k": 1.5130208333333333,
+   "chol": true,
+   "emb": false,
+   "sec": 16.37
+  },
+  {
+   "name": "model.layers.1.conv.in_proj.weight",
+   "layer": 1,
+   "bytes": 16610816,
+   "n": 12582912,
+   "bpw": 10.560872395833334,
+   "edges": 34445,
+   "mean_k": 5.606282552083333,
+   "chol": true,
+   "emb": false,
+   "sec": 10.34
+  },
+  {
+   "name": "model.layers.1.conv.out_proj.weight",
+   "layer": 1,
+   "bytes": 5461006,
+   "n": 4194304,
+   "bpw": 10.41604232788086,
+   "edges": 10940,
+   "mean_k": 5.341796875,
+   "chol": true,
+   "emb": false,
+   "sec": 6.13
+  },
+  {
+   "name": "model.layers.2.feed_forward.w1.weight",
+   "layer": 2,
+   "bytes": 20484549,
+   "n": 15728640,
+   "bpw": 10.418980407714844,
+   "edges": 25901,
+   "mean_k": 3.3725260416666667,
+   "chol": true,
+   "emb": true,
+   "sec": 20.04
+  },
+  {
+   "name": "model.layers.2.feed_forward.w2.weight",
+   "layer": 2,
+   "bytes": 20554588,
+   "n": 15728640,
+   "bpw": 10.454604085286459,
+   "edges": 11126,
+   "mean_k": 1.4486979166666667,
+   "chol": true,
+   "emb": true,
+   "sec": 19.88
+  },
+  {
+   "name": "model.layers.2.feed_forward.w3.weight",
+   "layer": 2,
+   "bytes": 20096472,
+   "n": 15728640,
+   "bpw": 10.22159423828125,
+   "edges": 17009,
+   "mean_k": 2.214713541666667,
+   "chol": true,
+   "emb": true,
+   "sec": 17.85
+  },
+  {
+   "name": "model.layers.2.self_attn.k_proj.weight",
+   "layer": 2,
+   "bytes": 1364247,
+   "n": 1048576,
+   "bpw": 10.408378601074219,
+   "edges": 3549,
+   "mean_k": 6.931640625,
+   "chol": true,
+   "emb": false,
+   "sec": 4.14
+  },
+  {
+   "name": "model.layers.2.self_attn.v_proj.weight",
+   "layer": 2,
+   "bytes": 1368315,
+   "n": 1048576,
+   "bpw": 10.439414978027344,
+   "edges": 3730,
+   "mean_k": 7.28515625,
+   "chol": true,
+   "emb": false,
+   "sec": 4.58
+  },
+  {
+   "name": "model.layers.2.self_attn.q_proj.weight",
+   "layer": 2,
+   "bytes": 5407222,
+   "n": 4194304,
+   "bpw": 10.313457489013672,
+   "edges": 11224,
+   "mean_k": 5.48046875,
+   "chol": true,
+   "emb": false,
+   "sec": 6.66
+  },
+  {
+   "name": "model.layers.2.self_attn.o_proj.weight",
+   "layer": 2,
+   "bytes": 5426604,
+   "n": 4194304,
+   "bpw": 10.350425720214844,
+   "edges": 9711,
+   "mean_k": 4.74169921875,
+   "chol": true,
+   "emb": true,
+   "sec": 6.94
+  }
+ ]
+}

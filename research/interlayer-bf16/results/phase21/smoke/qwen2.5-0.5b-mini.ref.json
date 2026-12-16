@@ -1,0 +1,173 @@
+{
+ "model.embed_tokens.weight": {
+  "shape": [
+   16384,
+   896
+  ],
+  "sha256": "60352f7c88ee8b136d4180a9dbd7cea36af51a681cf8b587f674d78759529505"
+ },
+ "model.layers.0.input_layernorm.weight": {
+  "shape": [
+   896
+  ],
+  "sha256": "ae3323f8a893f231da4dd8b6ab41ba9711f590ec5999e50f05f5262b0a297659"
+ },
+ "model.layers.0.mlp.down_proj.weight": {
+  "shape": [
+   896,
+   4864
+  ],
+  "sha256": "db708f9a857fe3b09bdd61078acbcb6d5d4b58987364cdcfe8339d7eefd572c6"
+ },
+ "model.layers.0.mlp.gate_proj.weight": {
+  "shape": [
+   4864,
+   896
+  ],
+  "sha256": "6e6dd78db44916446c66f317f912975f5b9929d9b753fb58286318d50d662f22"
+ },
+ "model.layers.0.mlp.up_proj.weight": {
+  "shape": [
+   4864,
+   896
+  ],
+  "sha256": "c965f51e214622678aad9e6b5954ff8652de85ae0a3a2633265fa02f7563c6b1"
+ },
+ "model.layers.0.post_attention_layernorm.weight": {
+  "shape": [
+   896
+  ],
+  "sha256": "b3865588813dd4131c42b537022f2780e8261dfdcedb94d522875ac352851992"
+ },
+ "model.layers.0.self_attn.k_proj.bias": {
+  "shape": [
+   128
+  ],
+  "sha256": "c6e4d121a4c306597cf550623c35a19c3844adf802e75175144811799fd36b98"
+ },
+ "model.layers.0.self_attn.k_proj.weight": {
+  "shape": [
+   128,
+   896
+  ],
+  "sha256": "b1d27ec2e8d3022c520a44e56cb71a8f9797e2fd48558dc56681a20554367f24"
+ },
+ "model.layers.0.self_attn.o_proj.weight": {
+  "shape": [
+   896,
+   896
+  ],
+  "sha256": "8450c5e779c06840601c0b7420769b78cd2a06293cba8fe0ea172e40411dcdab"
+ },
+ "model.layers.0.self_attn.q_proj.bias": {
+  "shape": [
+   896
+  ],
+  "sha256": "7c8a620c44aadef0303da6c921a9c2ee3f65fe71feb4ce7d4bde1e147d82164a"
+ },
+ "model.layers.0.self_attn.q_proj.weight": {
+  "shape": [
+   896,
+   896
+  ],
+  "sha256": "07e266e1e88b5dd74e5d774783a3d2d86b1d0d39b5ef4962d398e608263f6ac0"
+ },
+ "model.layers.0.self_attn.v_proj.bias": {
+  "shape": [
+   128
+  ],
+  "sha256": "7a4965b66d4631d25bcd16759cfae4d20fd1cc479d93104ed0e5135608d83dfb"
+ },
+ "model.layers.0.self_attn.v_proj.weight": {
+  "shape": [
+   128,
+   896
+  ],
+  "sha256": "11f5e090bd52c9748baf4cd2990d0e074b3076c2ddea2cb9482b5c714a6c5bda"
+ },
+ "model.layers.1.input_layernorm.weight": {
+  "shape": [
+   896
+  ],
+  "sha256": "6168ec5224119dda3436d1d6b6c1dd0d88c7d0da4d3ef80117bb6078ec9abd3e"
+ },
+ "model.layers.1.mlp.down_proj.weight": {
+  "shape": [
+   896,
+   4864
+  ],
+  "sha256": "a6aee2ff447ca098242322598c326ccbf99435d83c9ef6c0c0994fb5a7600328"
+ },
+ "model.layers.1.mlp.gate_proj.weight": {
+  "shape": [
+   4864,
+   896
+  ],
+  "sha256": "2672ed32a27d2a0cc9cc83382f8f2bd639113dfc4f6debbff2d5a758e9a85cb1"
+ },
+ "model.layers.1.mlp.up_proj.weight": {
+  "shape": [
+   4864,
+   896
+  ],
+  "sha256": "d20c2e64ad5b7f95091e3f43e19f36c5f4a0c7d410974019c96b2a23ef689530"
+ },
+ "model.layers.1.post_attention_layernorm.weight": {
+  "shape": [
+   896
+  ],
+  "sha256": "07500d5074471642cddc2e065581b9c9c96b50326610d43d7fefe9cbd0376437"
+ },
+ "model.layers.1.self_attn.k_proj.bias": {
+  "shape": [
+   128
+  ],
+  "sha256": "6f46bc82d10b2c34eab626d0f2d9b4a7d6889c4c6f55baa1c64094f24f141a14"
+ },
+ "model.layers.1.self_attn.k_proj.weight": {
+  "shape": [
+   128,
+   896
+  ],
+  "sha256": "4d1b0fc0cf06a1b48022ea67dddb672b1804743d39e1bb7de4f545f17dee31c3"
+ },
+ "model.layers.1.self_attn.o_proj.weight": {
+  "shape": [
+   896,
+   896
+  ],
+  "sha256": "ce1efc370a5c87e45d30c451fdf19f60eb66a7907709669de42b619095b07bc6"
+ },
+ "model.layers.1.self_attn.q_proj.bias": {
+  "shape": [
+   896
+  ],
+  "sha256": "c33737b073eec83666f9b6a3082be6ff3ca8ae731fcda276e1cd5af5cedb837e"
+ },
+ "model.layers.1.self_attn.q_proj.weight": {
+  "shape": [
+   896,
+   896
+  ],
+  "sha256": "35e7cb935f2bb40075286014f87d1d200921ef6f892be0d77424ee69953116c6"
+ },
+ "model.layers.1.self_attn.v_proj.bias": {
+  "shape": [
+   128
+  ],
+  "sha256": "0cf835641f70e7510d240ba6e5f1a31e672af085c428c56964e2a7672d09b5bc"
+ },
+ "model.layers.1.self_attn.v_proj.weight": {
+  "shape": [
+   128,
+   896
+  ],
+  "sha256": "07cde2ab85f342ab170e70fcf1dcc0fbf88ebf7ccafa0925586c7812724a9fbf"
+ },
+ "model.norm.weight": {
+  "shape": [
+   896
+  ],
+  "sha256": "875e9693a48e05580deb463587c4c4cab300de9aa97017c2d7c03d6301991716"
+ }
+}
