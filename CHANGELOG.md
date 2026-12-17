@@ -7,6 +7,14 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+### ⚡ 2026-12-17 — Faster 8-bit Huffman GEMV (fused LUT, `LB = 10`)
+- CUDA `hgemv8`: one `u32` LUT entry holds the decoded value and the code length (`bf16 << 16 | len`, exact for
+  E4M3 / E5M2 / I8 / U8), one shared-memory load per weight instead of two.
+- New code length limit `LB = 10` (3 symbols per refill check), chosen automatically for FP8 / INT8 unless
+  `LB = 12` saves another > 2 %; supported by the CUDA, Vulkan, Metal and CPU decoders. Costs 0.6–1.3 pp of size.
+- RTX 3050, Qwen3.5-0.8B `--no-mega --hz`: FP8 111 → 127 tok/s, INT8 109 → 125 tok/s (plain 8-bit: 173 / 170);
+  kernel x0.53–0.60 → x0.67–0.79 of plain 8-bit on CUDA, x0.45 → x0.58–0.62 on Vulkan. Bit-exact everywhere.
+
 ### 🎯 2026-12-17 — MTP drafts for speculative decoding (Qwen3.5)
 - `--mtp` (`amafloat-run`, `amafloat-serve`; CUDA megakernel, BF16 and `--hz`, not `--kvz`): loads Qwen3.5's
   multi-token-prediction head (`mtp.*`) and drafts with it instead of prompt lookup; implies `--spec`. Output stays

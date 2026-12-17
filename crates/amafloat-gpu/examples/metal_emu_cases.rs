@@ -72,8 +72,8 @@ fn main() -> Result<()> {
         o.arr(&rf::gather_bf16(&w, k, &ids, None, false));
         o.arr(&rf::gather_bf16(&w, k, &ids, Some(0.37), false));
     }
-    // 8-bit: lb chosen automatically (12 for Gaussian INT8) and forced 8.
-    let u8_cases = [(256usize, 512usize, 16usize, 0u32), (128, 768, 8, 8)];
+    // 8-bit: lb chosen automatically (10 for Gaussian INT8) and forced 8 and 12.
+    let u8_cases = [(256usize, 512usize, 16usize, 0u32), (128, 768, 8, 8), (128, 512, 8, 12)];
     o.u32(u8_cases.len() as u32);
     for (n, k, slices, lb) in u8_cases {
         let w: Vec<u8> = (0..n * k).map(|_| (gauss(&mut seed) * 14.0).clamp(-127.0, 127.0).round() as i8 as u8).collect();

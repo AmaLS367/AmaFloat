@@ -128,6 +128,7 @@ struct Kernels {
     argmax_final: CudaFunction,
     // 8-bit (plain + dynamic-LB Huffman) kernels from hgemv.cu
     hgemv8_lb8: CudaFunction,
+    hgemv8_lb10: CudaFunction,
     hgemv8_lb12: CudaFunction,
     pgemv8: CudaFunction,
     rms_norm_bf16: CudaFunction,
@@ -933,6 +934,7 @@ impl FastModel {
             argmax_partial: f("argmax_partial")?,
             argmax_final: f("argmax_final")?,
             hgemv8_lb8: fh("hgemv8_lb8")?,
+            hgemv8_lb10: fh("hgemv8_lb10")?,
             hgemv8_lb12: fh("hgemv8_lb12")?,
             pgemv8: fh("pgemv8")?,
             rms_norm_bf16: fh("rms_norm_bf16")?,
@@ -1529,7 +1531,11 @@ impl FastModel {
                             .launch(cfg)?;
                     }
                     Mat::Hz8(h8) => {
-                        let func = if h8.lb == 12 { &self.k.hgemv8_lb12 } else { &self.k.hgemv8_lb8 };
+                        let func = match h8.lb {
+                            12 => &self.k.hgemv8_lb12,
+                            10 => &self.k.hgemv8_lb10,
+                            _ => &self.k.hgemv8_lb8,
+                        };
                         s.launch_builder(func)
                             .arg(&h8.stream)
                             .arg(&h8.off)

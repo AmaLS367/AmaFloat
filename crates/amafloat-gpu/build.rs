@@ -9,6 +9,7 @@ const VARIANTS: &[(&str, &str, &str, &[&str])] = &[
     ("pgemv", "amafloat.comp", "K_PGEMV", &[]),
     ("pgemv_hx", "amafloat.comp", "K_PGEMV", &["HX"]),
     ("hgemv8_lb8", "amafloat.comp", "K_HGEMV8", &["LB=8"]),
+    ("hgemv8_lb10", "amafloat.comp", "K_HGEMV8", &["LB=10"]),
     ("hgemv8_lb12", "amafloat.comp", "K_HGEMV8", &["LB=12"]),
     ("pgemv8", "amafloat.comp", "K_PGEMV8", &[]),
     ("dequant", "amafloat.comp", "K_DEQUANT", &[]),

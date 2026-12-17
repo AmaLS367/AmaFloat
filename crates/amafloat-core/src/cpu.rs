@@ -104,13 +104,14 @@ fn walk<const R: usize, const M: usize, const LB: u32>(p: &Plane, rb: usize, lan
     let mut e = [[0u16; 8]; M];
     for gi in 0..p.ng {
         for u in 0..p.nu {
-            for jg in 0..8 / gs {
+            // Groups of gs symbols per refill check; LB = 10 (gs = 3) ends with a group of 2.
+            for j0 in (0..8).step_by(gs) {
                 for m in 0..M {
                     b[m].refill(p.st, p.nc, col(m), need);
                 }
-                for h in 0..gs {
+                for h in 0..gs.min(8 - j0) {
                     for m in 0..M {
-                        e[m][jg * gs + h] = b[m].sym::<LB>(p.lut);
+                        e[m][j0 + h] = b[m].sym::<LB>(p.lut);
                     }
                 }
             }
@@ -140,12 +141,12 @@ fn walk_all<const R: usize, const LB: u32>(p: &Plane, mut f: impl FnMut(usize, u
     }
 }
 
-/// Calls `$f::<R, LB, FMA>(args)` with R = 4 if rows % 4 == 0 else 1, LB = 8 or 12,
+/// Calls `$f::<R, LB, FMA>(args)` with R = 4 if rows % 4 == 0 else 1, LB = 8, 10 or 12,
 /// and the AVX2 + FMA + BMI2 build when the CPU has it.
 macro_rules! dispatch {
     ($rows:expr, $lb:expr, $f:ident, $avx:ident, ($($a:expr),*)) => {{
-        // The decoders index the LUT unchecked with LB bits: only 8 and 12 are instantiated.
-        assert!($lb == 8 || $lb == 12, "code length limit must be 8 or 12, got {}", $lb);
+        // The decoders index the LUT unchecked with LB bits: only 8, 10 and 12 are instantiated.
+        assert!($lb == 8 || $lb == 10 || $lb == 12, "code length limit must be 8, 10 or 12, got {}", $lb);
         #[cfg(target_arch = "x86_64")]
         {
             if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") && std::arch::is_x86_feature_detected!("bmi2") {
@@ -153,8 +154,10 @@ macro_rules! dispatch {
                 return unsafe {
                     match ($rows % 4 == 0, $lb) {
                         (true, 8) => $avx::<4, 8>($($a),*),
+                        (true, 10) => $avx::<4, 10>($($a),*),
                         (true, _) => $avx::<4, 12>($($a),*),
                         (false, 8) => $avx::<1, 8>($($a),*),
+                        (false, 10) => $avx::<1, 10>($($a),*),
                         (false, _) => $avx::<1, 12>($($a),*),
                     }
                 };
@@ -162,8 +165,10 @@ macro_rules! dispatch {
         }
         match ($rows % 4 == 0, $lb) {
             (true, 8) => $f::<4, 8, false>($($a),*),
+            (true, 10) => $f::<4, 10, false>($($a),*),
             (true, _) => $f::<4, 12, false>($($a),*),
             (false, 8) => $f::<1, 8, false>($($a),*),
+            (false, 10) => $f::<1, 10, false>($($a),*),
             (false, _) => $f::<1, 12, false>($($a),*),
         }
     }};
@@ -338,9 +343,11 @@ fn walk_row<const LB: u32>(
         let bo = if a == g0 { 0 } else { goff[a / every * nc + c] as usize };
         let mut b = Bits::at(st, nc, c, bo);
         let mut e = [0u16; 8];
-        for _ in 0..(g - a) * nu * 8 / gs {
-            b.refill(st, nc, c, need);
-            for _ in 0..gs {
+        for _ in 0..(g - a) * nu {
+            for j in 0..8 {
+                if j % gs == 0 {
+                    b.refill(st, nc, c, need);
+                }
                 b.sym::<LB>(lut);
             }
         }
@@ -384,10 +391,10 @@ pub fn decode_rows_with_offsets(h: &HgemvLayout, goff: &[u16], every: usize, ids
             }
         };
         let a = (&h.stream[..], &h.slice_off[..], &h.lut[..], h.n, h.k, h.rows, h.slices, goff, every, t);
-        if h.lb == 8 {
-            walk_row::<8>(a.0, a.1, a.2, a.3, a.4, a.5, a.6, a.7, a.8, a.9, f)
-        } else {
-            walk_row::<12>(a.0, a.1, a.2, a.3, a.4, a.5, a.6, a.7, a.8, a.9, f)
+        match h.lb {
+            8 => walk_row::<8>(a.0, a.1, a.2, a.3, a.4, a.5, a.6, a.7, a.8, a.9, f),
+            10 => walk_row::<10>(a.0, a.1, a.2, a.3, a.4, a.5, a.6, a.7, a.8, a.9, f),
+            _ => walk_row::<12>(a.0, a.1, a.2, a.3, a.4, a.5, a.6, a.7, a.8, a.9, f),
         }
     });
     Ok(())
@@ -506,10 +513,10 @@ pub fn decode_rows_u8(h: &Hgemv8Layout, ids: &[u32], out: &mut [u8]) -> Result<(
             }
         };
         let a = (&h.stream[..], &h.slice_off[..], &h.lut[..], h.n, h.k, h.rows, h.slices, id as usize);
-        if h.lb == 8 {
-            walk_row::<8>(a.0, a.1, a.2, a.3, a.4, a.5, a.6, &[], 0, a.7, f)
-        } else {
-            walk_row::<12>(a.0, a.1, a.2, a.3, a.4, a.5, a.6, &[], 0, a.7, f)
+        match h.lb {
+            8 => walk_row::<8>(a.0, a.1, a.2, a.3, a.4, a.5, a.6, &[], 0, a.7, f),
+            10 => walk_row::<10>(a.0, a.1, a.2, a.3, a.4, a.5, a.6, &[], 0, a.7, f),
+            _ => walk_row::<12>(a.0, a.1, a.2, a.3, a.4, a.5, a.6, &[], 0, a.7, f),
         }
     });
     Ok(())
@@ -611,10 +618,10 @@ pub fn decode_rows_f32(h: &Hgemv32Layout, ids: &[u32], out: &mut [f32]) -> Resul
             }
         };
         let a = (&h.stream[..], &h.slice_off[..], &h.lut[..], h.n, h.k, h.rows, h.slices, t);
-        if h.lb == 8 {
-            walk_row::<8>(a.0, a.1, a.2, a.3, a.4, a.5, a.6, &[], 0, a.7, f)
-        } else {
-            walk_row::<12>(a.0, a.1, a.2, a.3, a.4, a.5, a.6, &[], 0, a.7, f)
+        match h.lb {
+            8 => walk_row::<8>(a.0, a.1, a.2, a.3, a.4, a.5, a.6, &[], 0, a.7, f),
+            10 => walk_row::<10>(a.0, a.1, a.2, a.3, a.4, a.5, a.6, &[], 0, a.7, f),
+            _ => walk_row::<12>(a.0, a.1, a.2, a.3, a.4, a.5, a.6, &[], 0, a.7, f),
         }
     });
     Ok(())
@@ -642,7 +649,7 @@ mod tests {
     fn dequant_matches_original() {
         for (n, k, rows, slices) in [(64, 256, 2, 4), (70, 512, 2, 7), (36, 768, 4, 9), (8, 256, 2, 4)] {
             let w = weights(n * k, (n * k) as u64);
-            for lb in [8, 12] {
+            for lb in [8, 10, 12] {
                 let h = hgemv::encode(&w, n, k, rows, slices, lb).unwrap();
                 assert_eq!(dequant(&h), w, "{n}x{k} rows {rows} slices {slices} lb {lb}");
             }
@@ -651,7 +658,7 @@ mod tests {
 
     /// A hand-edited layout with an unsupported `lb` must panic, not read past the LUT.
     #[test]
-    #[should_panic(expected = "code length limit must be 8 or 12")]
+    #[should_panic(expected = "code length limit must be 8, 10 or 12")]
     fn rejects_unsupported_lb() {
         let mut h = hgemv::encode(&weights(8 * 256, 1), 8, 256, 2, 1, 12).unwrap();
         h.lb = 9;
@@ -665,7 +672,7 @@ mod tests {
         for (n, k, rows, slices) in [(32, 256, 32, 1), (64, 512, 64, 1), (96, 256, 32, 3)] {
             let zero = vec![0u16; n * k];
             let w = weights(n * k, 7);
-            for lb in [8, 12] {
+            for lb in [8, 10, 12] {
                 for src in [&zero, &w] {
                     let h = hgemv::encode(src, n, k, rows, slices, lb).unwrap();
                     assert_eq!(&dequant(&h), src, "{n}x{k} rows {rows} slices {slices} lb {lb}");
@@ -680,7 +687,7 @@ mod tests {
             let w = weights(n * k, (n * 31 + k) as u64);
             let x_bits = weights(k, (n + k * 7) as u64);
             let x: Vec<f32> = x_bits.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
-            for lb in [8, 12] {
+            for lb in [8, 10, 12] {
                 let h = hgemv::encode(&w, n, k, rows, slices, lb).unwrap();
                 let mut y = vec![0.0f32; n];
                 gemv(&h, &x, &mut y);
@@ -748,7 +755,7 @@ mod tests {
                 })
                 .collect();
             let lut = dtype.lut_256().unwrap();
-            for lb in [8, 12] {
+            for lb in [8, 10, 12] {
                 let h = hgemv::encode_u8(&w, dtype, n, k, rows, slices, lb).unwrap();
                 assert_eq!(dequant_u8(&h), w);
                 let mut y = vec![0.0f32; n];

@@ -4,7 +4,7 @@
 // One source, one kernel per build (glslc -DKERNEL=...):
 //   K_HGEMV    Huffman BF16 GEMV (+ optional bias)    HX: x staged as bf16
 //   K_PGEMV    plain BF16 GEMV, same slices and summation order (bit-identical)
-//   K_HGEMV8   Huffman 8-bit GEMV (LB = 8 or 12), row scales, out mode
+//   K_HGEMV8   Huffman 8-bit GEMV (LB = 8, 10 or 12), row scales, out mode
 //   K_PGEMV8   plain 8-bit GEMV, same order as K_HGEMV8
 //   K_DEQUANT  Huffman BF16 -> dense BF16 matrix
 //   K_GATHER   Huffman BF16 rows by id (embedding lookup), optional scale
@@ -323,6 +323,7 @@ void main() {
                 uint used[R];
                 [[unroll]] for (int r = 0; r < R; r++) used[r] = 0u;
                 [[unroll]] for (int h = 0; h < GS; h++) {
+                    if (e + h >= 8) break;  // GS = 3 (LB = 10): groups of 3, 3, 2
                     [[unroll]] for (int r = 0; r < R; r++) {
                         uint en = next_code(r);
                         used[r] += en;

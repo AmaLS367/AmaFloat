@@ -143,7 +143,7 @@ int main(int argc, char** argv) {
                 std::memcpy(yp.data(), y0.data(), n * 2);
             }
             dispatch(groups, [&](uint t, uint l, uint s, uint gi, uint ng) {
-                auto f = lb == 12 ? hgemv8<12> : hgemv8<8>;
+                auto f = lb == 12 ? hgemv8<12> : lb == 10 ? hgemv8<10> : hgemv8<8>;
                 f(stream.data(), off.data(), (const uint*)lut.data(), (const uint4*)x.data(), yh.data(), vl.data(), sc.data(), p, xs.data(), t,
                   l, s, gi, ng);
             });

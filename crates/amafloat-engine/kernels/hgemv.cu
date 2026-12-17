@@ -546,7 +546,7 @@ __device__ __forceinline__ void store_rows_mode(float (&acc)[R], void* y, const 
     }
 }
 
-// Templated 8-bit Huffman GEMV (T_LB = 8 or 12) so 16-bit (LB=8) and 8-bit (LB=12)
+// Templated 8-bit Huffman GEMV (T_LB = 8, 10 or 12) so 16-bit (LB=8) and 8-bit (LB=10/12)
 // coexist in the same PTX and are selected dynamically at runtime.
 // mode: 0 = store bf16, 1 = residual add into bf16, 2 = store f32.
 template <int T_LB>
@@ -620,6 +620,7 @@ __device__ __forceinline__ void hgemv8_impl(
 #pragma unroll
                 for (int h = 0; h < T_GS; h++) {
                     const int ee = e + h;
+                    if (ee >= 8) break;  // T_GS = 3 (LB = 10): groups of 3, 3, 2
 #pragma unroll
                     for (int r = 0; r < R; r++) {
                         const unsigned en = clut[hi[r] >> (32 - T_LB)];
@@ -656,6 +657,14 @@ extern "C" __global__ void __launch_bounds__(NT, MINB) hgemv8_lb12(
     const float* __restrict__ row_scale, const bf16* __restrict__ x, void* __restrict__ y,
     int N, int K, int S, int mode) {
     hgemv8_impl<12>(stream, off, lutg, val_lutg, row_scale, x, y, N, K, S, mode);
+}
+
+extern "C" __global__ void __launch_bounds__(NT, MINB) hgemv8_lb10(
+    const unsigned* __restrict__ stream, const unsigned* __restrict__ off,
+    const unsigned short* __restrict__ lutg, const float* __restrict__ val_lutg,
+    const float* __restrict__ row_scale, const bf16* __restrict__ x, void* __restrict__ y,
+    int N, int K, int S, int mode) {
+    hgemv8_impl<10>(stream, off, lutg, val_lutg, row_scale, x, y, N, K, S, mode);
 }
 
 // Plain 8-bit reference GEMV with the same slice/summation order as `hgemv8`.
@@ -728,7 +737,7 @@ extern "C" __global__ void embed_u8(const unsigned char* __restrict__ W, const f
     }
 }
 
-// Single-warp O(1) random row decode for compressed 8-bit embeddings (dynamic lb = 8 or 12).
+// Single-warp O(1) random row decode for compressed 8-bit embeddings (dynamic lb = 8, 10 or 12).
 extern "C" __global__ void embed_hz8(
     const unsigned* __restrict__ stream, const unsigned* __restrict__ off,
     const unsigned short* __restrict__ lutg, const float* __restrict__ val_lut,

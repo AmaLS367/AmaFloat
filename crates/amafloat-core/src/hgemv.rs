@@ -18,9 +18,10 @@
 //! to the longest. A stream refills from its own column:
 //!
 //! * a left-aligned 64-bit buffer with `cnt` valid bits, starting with words 0, 1;
-//! * codes are at most `lb` bits (8 or 12); before every group of `32 / lb`
-//!   symbols (4 or 2), if `cnt < 32 / lb * lb` it appends its next word. A group
-//!   needs at most that many bits, and `cnt` stays < 64.
+//! * codes are at most `lb` bits (8, 10 or 12); before every group of `32 / lb`
+//!   symbols (4, 3 or 2), if `cnt < 32 / lb * lb` it appends its next word. A group
+//!   needs at most that many bits, and `cnt` stays < 64. Groups restart at every
+//!   8-weight chunk (`lb = 10`: 3, 3, 2); the stream itself does not depend on it.
 //!
 //! LUT entries (`1 << lb`, by the next `lb` bits) are `len | sym << 8`.
 //!
@@ -158,24 +159,30 @@ pub fn group(lb: u32) -> usize {
     (32 / lb) as usize
 }
 
-/// Automatically choose the best code length limit (`8` or `12`) for a symbol
+/// Automatically choose the best code length limit (`8`, `10` or `12`) for a symbol
 /// histogram.
 ///
 /// Picks `8` (smaller 256-entry LUT, 4 symbols/refill) when it is within 2% of
-/// `12` (true for BF16 high bytes), and `12` (4096-entry LUT, 2 symbols/refill)
-/// when the alphabet is dense (like 8-bit FP8/INT8 where `lb = 8` would collapse
-/// to 8 bits/symbol under the Kraft inequality).
+/// `12` (true for BF16 high bytes). Dense alphabets (8-bit FP8/INT8, where `lb = 8`
+/// would collapse to 8 bits/symbol under the Kraft inequality) get `10`
+/// (1024-entry LUT, 3 symbols/refill, ~15% faster GPU decode) unless `12`
+/// (4096-entry LUT, 2 symbols/refill) saves another > 2%.
 pub fn choose_lb(hist: &[u64; 256]) -> u32 {
     let total: u64 = hist.iter().sum();
     if total == 0 {
         return 8;
     }
-    let l8 = code_lengths(hist, 8);
-    let l12 = code_lengths(hist, 12);
-    let c8: u64 = hist.iter().zip(&l8).map(|(&f, &l)| f * l as u64).sum();
-    let c12: u64 = hist.iter().zip(&l12).map(|(&f, &l)| f * l as u64).sum();
-    // Prefer lb=8 unless lb=12 saves > 2% bits.
-    if c12 * 100 < c8 * 98 { 12 } else { 8 }
+    let bits = |lb: u32| -> u64 { hist.iter().zip(&code_lengths(hist, lb)).map(|(&f, &l)| f * l as u64).sum() };
+    let (c8, c10, c12) = (bits(8), bits(10), bits(12));
+    // Prefer lb=8 unless lb=12 saves > 2% bits; then lb=10 (3 symbols per refill instead
+    // of 2) unless lb=12 saves another > 2%.
+    if c12 * 100 >= c8 * 98 {
+        8
+    } else if c12 * 100 < c10 * 98 {
+        12
+    } else {
+        10
+    }
 }
 /// Minimum zero words appended to the stream so a decoder may read a little past the end.
 /// The actual pad is `stream_pad(rows)`: the CPU decoder loads a refill word speculatively,
@@ -457,7 +464,7 @@ struct SymStreams {
 }
 
 /// Shared warp-interleaved Huffman stream builder for any symbol plane `sym_at(idx) -> u8`.
-/// Pass `lb = 0` to auto-select `8` or `12` via [`choose_lb`]. With `every > 0` it also
+/// Pass `lb = 0` to auto-select `8`, `10` or `12` via [`choose_lb`]. With `every > 0` it also
 /// records the bit offset of every `every`-th row group in each stream.
 #[allow(clippy::too_many_arguments)]
 fn encode_sym_streams(
@@ -486,7 +493,7 @@ fn encode_streams(
     sym_at: impl Fn(usize) -> u8 + Sync,
 ) -> Result<SymStreams> {
     ensure!(!split || every == 0, "split layout: no group offsets");
-    ensure!(lb == 0 || lb == 8 || lb == 12, "code length limit must be 0 (auto), 8, or 12");
+    ensure!(lb == 0 || lb == 8 || lb == 10 || lb == 12, "code length limit must be 0 (auto), 8, 10 or 12");
     ensure!(k.is_multiple_of(8) && k >= 256, "K must be a multiple of 8 and at least 256");
     ensure!(rows > 0 && n.is_multiple_of(rows), "N must be a multiple of the row group");
     ensure!(slices > 0, "need at least one slice");
@@ -927,7 +934,7 @@ mod tests {
             (96, 1000, 4, 2),
         ] {
             let w = weights(n * k, (n * k) as u64);
-            for lb in [8, 12] {
+            for lb in [8, 10, 12] {
                 let h = encode(&w, n, k, rows, slices, lb).unwrap();
                 assert_eq!(decode(&h), w, "{n}x{k} rows {rows} slices {slices} lb {lb}");
             }
@@ -939,7 +946,7 @@ mod tests {
         // Slices that start and end inside row groups, one column block each, uneven shares.
         for (n, k, slices) in [(16, 256, 4), (16, 768, 5), (32, 1024, 32), (8, 512, 3), (64, 3072, 37)] {
             let w = weights(n * k, (n * 3 + k) as u64);
-            for lb in [8, 12] {
+            for lb in [8, 10, 12] {
                 let h = encode_split(&w, n, k, 4, slices, lb).unwrap();
                 assert!(h.split);
                 assert_eq!(decode(&h), w, "{n}x{k} split slices {slices} lb {lb}");
@@ -974,7 +981,7 @@ mod tests {
     fn roundtrip_extremes() {
         // A single symbol (1-bit codes) and a flat alphabet (long codes).
         let one = vec![0x3f80u16; 32 * 512];
-        for lb in [8, 12] {
+        for lb in [8, 10, 12] {
             assert_eq!(decode(&encode(&one, 32, 512, 2, 3, lb).unwrap()), one);
             let flat: Vec<u16> = (0..64 * 1024).map(|i| (i as u16).wrapping_mul(40503)).collect();
             assert_eq!(decode(&encode(&flat, 64, 1024, 2, 5, lb).unwrap()), flat);
@@ -1013,7 +1020,7 @@ mod tests {
     fn roundtrip_hgemv8_and_random_rows() {
         for (n, k, rows, slices) in [(64, 256, 4, 4), (72, 512, 4, 5), (36, 768, 4, 9)] {
             let w: Vec<u8> = weights(n * k, (n * 17 + k) as u64).into_iter().map(|b| (b >> 8) as u8).collect();
-            for lb in [8, 12] {
+            for lb in [8, 10, 12] {
                 let h = encode_u8(&w, WeightDtype::F8E4M3, n, k, rows, slices, lb).unwrap();
                 assert_eq!(decode_u8(&h), w, "u8 decode mismatch {n}x{k} lb={lb}");
                 let go = group_offsets_u8(&w, &h, 4).unwrap();
@@ -1031,7 +1038,7 @@ mod tests {
         for (n, k, rows, slices) in [(64, 256, 4, 4), (36, 512, 4, 5)] {
             let w: Vec<f32> =
                 weights(n * k, (n * 29 + k) as u64).into_iter().enumerate().map(|(i, b)| f32::from_bits(((b as u32) << 16) | (i as u32 & 0xFFFF))).collect();
-            for lb in [8, 12] {
+            for lb in [8, 10, 12] {
                 let h = encode_f32(&w, n, k, rows, slices, lb).unwrap();
                 let dec = decode_f32(&h);
                 assert_eq!(dec.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), w.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),);

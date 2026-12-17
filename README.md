@@ -143,7 +143,7 @@ Batch 1 greedy decode, 400 tokens, Windows 11 ([community runs #4–#9](docs/com
 Full 14-model disk compression table (up to **Qwen4-35B-A3B**: `113.647 → 76.309 GB`, **67.1%**): [docs/model-benchmarks.md#size-on-disk](docs/model-benchmarks.md#size-on-disk).
 
 > [!TIP]
-> **8-bit (`FP8` / `INT8`) & arbitrary bit-width coding (`1..=64` bits)**: `.amaf` v2/v3 handles every `.safetensors` dtype (`~82.6%` on `FP8 E4M3`, `~88.3–89.0%` on `INT8`, plus per-tensor CRC-32 in v3). See [docs/varbit-and-8bit.md](docs/varbit-and-8bit.md) for dynamic `LB=8/12` GPU kernel results.
+> **8-bit (`FP8` / `INT8`) & arbitrary bit-width coding (`1..=64` bits)**: `.amaf` v2/v3 handles every `.safetensors` dtype (`~82.6%` on `FP8 E4M3`, `~88.3–89.0%` on `INT8`, plus per-tensor CRC-32 in v3). See [docs/varbit-and-8bit.md](docs/varbit-and-8bit.md) for dynamic `LB=8/10/12` GPU kernel results.
 
 <a id="mistralrs"></a>
 
@@ -417,7 +417,7 @@ target/release/amafloat-run --model models/qwen3-0.6b --hz --chat --prompt "Hi" 
 
 ### Standalone GPU Kernels (`amafloat-gpu`)
 
-The `mistral.rs` kernel set (`hgemv` + bias, `dequant_bf16`, `gather_rows`) and 8-bit `hgemv8` (`LB = 8 / 12`) implemented in Vulkan compute (GLSL → SPIR-V) and Metal (MSL) with bit-exact parity against `reference.rs`.
+The `mistral.rs` kernel set (`hgemv` + bias, `dequant_bf16`, `gather_rows`) and 8-bit `hgemv8` (`LB = 8 / 10 / 12`) implemented in Vulkan compute (GLSL → SPIR-V) and Metal (MSL) with bit-exact parity against `reference.rs`.
 
 `gpu-bench` (Vulkan, RTX 3050 Laptop, Qwen3.5-0.8B layer-0 matrices — Huffman vs plain BF16):
 
@@ -440,7 +440,7 @@ cd crates/amafloat-gpu && tools/metal-emu/run.sh ../../models/qwen3.5-0.8B      
 ```
 
 - Verified bit-exact on RTX 3050 (FTZ replica) and Intel UHD (TGL) iGPU (`DenormPreserve`). Intel UHD runs ~10× slower than BF16 due to SIMD32 register spills (333 spills).
-- 8-bit (`LB = 12`): x0.57–0.62 vs plain 8-bit on Vulkan (same as CUDA x0.52–0.59). `AMAF_VK_STATS=1` prints pipeline stats.
+- 8-bit (`LB = 10`, the default for FP8 / INT8): x0.58–0.62 vs plain 8-bit on Vulkan (x0.45 at `LB = 12`); CUDA x0.67–0.79. `AMAF_VK_STATS=1` prints pipeline stats.
 
 </details>
 

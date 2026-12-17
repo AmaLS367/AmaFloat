@@ -315,7 +315,7 @@ impl Metal {
 
     pub fn upload_hgemv8(&self, h: &Hgemv8Layout) -> Result<Hgemv8Gpu> {
         check_shape(h.n, h.k)?;
-        ensure!(h.rows == ROWS && (h.lb == 8 || h.lb == 12), "kernels need rows = {ROWS}, lb = 8 or 12");
+        ensure!(h.rows == ROWS && matches!(h.lb, 8 | 10 | 12), "kernels need rows = {ROWS}, lb = 8, 10 or 12");
         Ok(Hgemv8Gpu {
             n: h.n,
             k: h.k,
@@ -358,7 +358,11 @@ impl Metal {
     pub fn hgemv8<'a>(&self, w: &'a Hgemv8Gpu, row_scale: Option<&'a Buffer>, x: &'a Buffer, y: &'a Buffer, mode: OutMode) -> Result<Dispatch<'a>> {
         let (_, xs_bytes) = self.xs(w.k, true, (4 << w.lb) + 1024)?; // lut + val_lut
         Ok(Dispatch {
-            kernel: if w.lb == 12 { "hgemv8_lb12" } else { "hgemv8_lb8" },
+            kernel: match w.lb {
+                12 => "hgemv8_lb12",
+                10 => "hgemv8_lb10",
+                _ => "hgemv8_lb8",
+            },
             hx: false,
             xs_bytes,
             bufs: [Some(&w.stream), Some(&w.off), None, Some(&w.lut), Some(x), Some(y), Some(&w.val_lut), row_scale],

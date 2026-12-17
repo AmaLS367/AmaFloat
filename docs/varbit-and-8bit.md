@@ -28,7 +28,7 @@ and 32-bit (`F32`) weights.
   `.safetensors` dtype (`BF16`, `F16`, `F32`, `F64`, `F8_E4M3`, `F8_E5M2`, `I8`, `U8`, `I16`, `U16`,
   `I32`, `U32`, `I64`, `U64`, `BOOL`) and still read `.amaf` v1 files.
 
-### 2. `LB = 8 / 12`, chosen per matrix for the GEMV
+### 2. `LB = 8 / 10 / 12`, chosen per matrix for the GEMV
 
 In the warp-interleaved `HgemvLayout` / `Hgemv8Layout` the Huffman code length limit `LB` is chosen
 **per matrix** by `hgemv::choose_lb(&hist)`:
@@ -36,10 +36,13 @@ In the warp-interleaved `HgemvLayout` / `Hgemv8Layout` the Huffman code length l
 | Weights | `LB` | LUT | Symbols per refill check | Why |
 | :--- | ---: | ---: | ---: | :--- |
 | 16-bit `BF16` | 8 | 256 entries | 4 | fastest |
-| 8-bit `FP8` / `INT8` | 12 | 4096 entries | 2 | a dense 256-symbol alphabet hits the Kraft limit at `LB = 8` ($2^8 = 256$) and stays at 8 bits/symbol (100 % size); `LB = 12` gives the full lossless reduction |
+| 8-bit `FP8` / `INT8` | 10 | 1024 entries | 3 | a dense 256-symbol alphabet hits the Kraft limit at `LB = 8` ($2^8 = 256$) and stays at 8 bits/symbol (100 % size); `LB = 10` keeps almost all of the reduction (+0.6–1.3 pp size vs `LB = 12`) and decodes ~15 % faster |
+| 8-bit, very skewed | 12 | 4096 entries | 2 | only when `LB = 12` saves another > 2 % over `LB = 10` |
 
-`hgemv8_lb8` and `hgemv8_lb12` are both compiled into the same PTX (`kernels/hgemv.cu`) and picked at
-run time from each matrix's `lb`, so 16-bit and 8-bit weights run side by side without recompiling.
+`hgemv8_lb8`, `hgemv8_lb10` and `hgemv8_lb12` are all compiled into the same PTX (`kernels/hgemv.cu`) and
+picked at run time from each matrix's `lb`, so 16-bit and 8-bit weights run side by side without
+recompiling. With `LB = 10` the 8 weights of a chunk are decoded in groups of 3, 3, 2; the bit stream itself does
+not depend on the grouping. Vulkan, Metal and the CPU decoders support all three.
 
 ## 📊 Benchmarks
 
@@ -114,7 +117,10 @@ Prompt `"The capital of France is"`, greedy, 64 tokens, per-op CUDA Graphs path 
   (`bf16_bits << 16 | len`, exact for every 8-bit format), so a weight costs one shared-memory load
   instead of two dependent ones (`lut` → `val_lut`). Kernel speed vs `pgemv8` went from x0.50–0.60 to
   **x0.59–0.67** (0 mismatches); Qwen3.5-0.8B FP8 `--hz` decodes at 111 tok/s vs 163 tok/s plain.
-  The tables above predate this change.
+- 🚀 **`LB = 10` (done).** 3 symbols per refill check instead of 2: kernel speed x0.67–0.79 of `pgemv8`
+  (CUDA, fused LUT included), x0.58–0.62 on Vulkan (was x0.45 at `LB = 12`); Qwen3.5-0.8B `--hz` decodes at
+  **127 tok/s** (FP8) / 125 tok/s (INT8), vs 173 / 170 tok/s plain, with the same output and VRAM.
+  The tables above predate both changes.
 
 The charts are drawn from [`assets/benchmarks.json`](assets/benchmarks.json) by
 `python3 scripts/render_benchmarks.py`; CI runs it with `--check`, which fails when a chart or a

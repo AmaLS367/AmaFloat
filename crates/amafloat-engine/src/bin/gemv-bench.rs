@@ -467,7 +467,7 @@ fn hg8_bench(ctx: &std::sync::Arc<CudaContext>, model: Option<&str>) -> Result<(
     let rows = 4usize;
     let s = ctx.new_stream()?;
     let m = ctx.load_module(Ptx::from_src(HG_PTX))?;
-    let (fh8, fh12, fp) = (m.load_function("hgemv8_lb8")?, m.load_function("hgemv8_lb12")?, m.load_function("pgemv8")?);
+    let (fh8, fh10, fh12, fp) = (m.load_function("hgemv8_lb8")?, m.load_function("hgemv8_lb10")?, m.load_function("hgemv8_lb12")?, m.load_function("pgemv8")?);
     let sms = ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as u32;
 
     let mut cases: Vec<(String, WeightDtype, usize, usize, Vec<u8>, Vec<f32>)> = Vec::new();
@@ -527,7 +527,11 @@ fn hg8_bench(ctx: &std::sync::Arc<CudaContext>, model: Option<&str>) -> Result<(
         let nw_est = sms as usize * 16;
         let slices_est = (nw_est * ((n / rows) as f64 / (nw_est * 16) as f64).round().max(1.0) as usize).min(n / rows);
         let h_probe = hgemv::encode_u8(&w, dtype, n, k, rows, slices_est, 0)?;
-        let fh = if h_probe.lb == 12 { &fh12 } else { &fh8 };
+        let fh = match h_probe.lb {
+            12 => &fh12,
+            10 => &fh10,
+            _ => &fh8,
+        };
         let occ = fh.occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?.min(fp.occupancy_max_active_blocks_per_multiprocessor(
             256,
             smem as usize,

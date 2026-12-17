@@ -279,7 +279,7 @@ kernel void pgemv(device const uint2* w2 [[buffer(2)]], device const uint4* x8 [
     }
 }
 
-// 8-bit Huffman GEMV (LB = 8 or 12): y = row_scale * (val_lut[W] x), out per p.mode.
+// 8-bit Huffman GEMV (LB = 8, 10 or 12): y = row_scale * (val_lut[W] x), out per p.mode.
 template <int LB>
 kernel void hgemv8(device const uint* stream [[buffer(0)]], device const uint* off [[buffer(1)]],
                    device const uint* lutw [[buffer(3)]], device const uint4* x8 [[buffer(4)]],
@@ -310,6 +310,7 @@ kernel void hgemv8(device const uint* stream [[buffer(0)]], device const uint* o
                 st.refill(stream);
                 uint used[R] = {0u, 0u, 0u, 0u};
                 for (int h = 0; h < GS; h++) {
+                    if (e + h >= 8) break;  // GS = 3 (LB = 10): groups of 3, 3, 2
                     for (int r = 0; r < R; r++) {
                         uint en = st.next(lut, r);
                         used[r] += en;
@@ -328,6 +329,9 @@ kernel void hgemv8(device const uint* stream [[buffer(0)]], device const uint* o
 }
 
 template [[host_name("hgemv8_lb8")]] kernel void hgemv8<8>(
+    device const uint*, device const uint*, device const uint*, device const uint4*, device uint*,
+    device const float*, device const float*, constant Params&, threadgroup uint4*, uint, uint, uint, uint, uint);
+template [[host_name("hgemv8_lb10")]] kernel void hgemv8<10>(
     device const uint*, device const uint*, device const uint*, device const uint4*, device uint*,
     device const float*, device const float*, constant Params&, threadgroup uint4*, uint, uint, uint, uint, uint);
 template [[host_name("hgemv8_lb12")]] kernel void hgemv8<12>(

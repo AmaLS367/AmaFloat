@@ -57,7 +57,7 @@ fn check_device(v: &Vulkan) {
         assert_eq!(v.read::<u16>(&gs, ids_h.len() * k).unwrap(), rf::gather_bf16(&w, k, &ids_h, Some(0.37), ftz), "gather scaled");
     }
     // 8-bit, lb 12 (auto) and 8, every output mode.
-    for (n, k, slices, lb) in [(256usize, 512usize, 16usize, 0u32), (128, 768, 9, 8)] {
+    for (n, k, slices, lb) in [(256usize, 512usize, 16usize, 0u32), (128, 768, 9, 8), (128, 512, 8, 10), (128, 512, 8, 12)] {
         let w: Vec<u8> = (0..n * k).map(|_| (gauss(&mut seed) * 14.0).clamp(-127.0, 127.0).round() as i8 as u8).collect();
         let h = hgemv::encode_u8(&w, WeightDtype::I8, n, k, 4, slices, lb).unwrap();
         let lut = h.value_lut();

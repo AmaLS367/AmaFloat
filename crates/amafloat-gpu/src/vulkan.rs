@@ -39,6 +39,7 @@ const SHADERS: &[(&str, [&[u8]; 4])] = &[
     spv!("pgemv"),
     spv!("pgemv_hx"),
     spv!("hgemv8_lb8"),
+    spv!("hgemv8_lb10"),
     spv!("hgemv8_lb12"),
     spv!("pgemv8"),
     spv!("dequant"),
@@ -150,7 +151,7 @@ pub struct HgemvGpu {
     pub lut: Buffer,
 }
 
-/// Huffman 8-bit matrix in device memory ([`Hgemv8Layout`], rows = 4, lb = 8 or 12).
+/// Huffman 8-bit matrix in device memory ([`Hgemv8Layout`], rows = 4, lb = 8, 10 or 12).
 pub struct Hgemv8Gpu {
     pub n: usize,
     pub k: usize,
@@ -846,7 +847,7 @@ impl Vulkan {
 
     pub fn upload_hgemv8(&self, h: &Hgemv8Layout) -> Result<Hgemv8Gpu> {
         check_shape(h.n, h.k)?;
-        ensure!(h.rows == ROWS && (h.lb == 8 || h.lb == 12), "kernels need rows = {ROWS}, lb = 8 or 12");
+        ensure!(h.rows == ROWS && matches!(h.lb, 8 | 10 | 12), "kernels need rows = {ROWS}, lb = 8, 10 or 12");
         Ok(Hgemv8Gpu {
             n: h.n,
             k: h.k,
@@ -897,7 +898,11 @@ impl Vulkan {
         ensure!(!half_xs(w.k), "hgemv8: k = {} above the f32 x staging limit", w.k);
         let (_, xs_len) = self.xs(w.k, (4 << w.lb) + 1024)?; // lut + val_lut
         Ok(Dispatch {
-            kernel: if w.lb == 12 { "hgemv8_lb12" } else { "hgemv8_lb8" },
+            kernel: match w.lb {
+                12 => "hgemv8_lb12",
+                10 => "hgemv8_lb10",
+                _ => "hgemv8_lb8",
+            },
             xs_len,
             bufs: [Some(&w.stream), Some(&w.off), None, Some(&w.lut), Some(x), Some(y), Some(&w.val_lut), row_scale],
             push: Push { n: w.n as i32, k: w.k as i32, s: w.slices as i32, mode: mode as i32, has_scale: row_scale.is_some() as i32, ..Default::default() },
