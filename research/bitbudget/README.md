@@ -110,7 +110,7 @@ Neighbours, rows, columns and the previous layer change H(L) by ≤ 0.007.
 | **LZ** (`lz.c`, `lzpack.py`): Huffman hi + Huffman of the low-byte length conditioned on hi + payload without the leading one, all tables in the stream | 1 165 552 493 | 10.676 | **33.280%** | SHA-256 of the whole file ✅ |
 | BBCM1 (part 1, bitwise CM from own bits and neighbours) | 1 145 480 556 | 10.492 | 34.429% | SHA-256 of the whole file ✅ |
 | AM20 (cross-layer) + header/F32 (9 280 B) | 1 113 492 709 | 10.199 | 36.260% | 452/452 tensor SHA-256 ✅ |
-| **AM20 + CM2** (`cm2.c`, `am20hook.py`): AM20 values re-coded with a bitwise CM on top of its (mu, σ) | 1 113 353 014 | 10.198 | **36.268%** | see below |
+| **AM20 + CM2** (`cm2.c`, `am20hook.py`): AM20 values re-coded with a bitwise CM on top of its (mu, σ) | 1 113 353 014 | 10.198 | **36.268%** | ✅ SHA (bwrap) |
 
 AM20 + CM2: MSB-first binary decomposition of ord; every prefix is an interval, so P(bit) comes from the AM20 CDF and is
 corrected by adaptive counters (AM20 confidence, split position in σ units, absolute prefix × scale) + a mixer;
