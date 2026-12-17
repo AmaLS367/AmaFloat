@@ -214,6 +214,25 @@ struct HzStream {
     int cnt;
 };
 
+// Stream word loads with an L2 prefetch-size hint (sm_75+): an L2 miss fetches the whole
+// 128 B line from DRAM instead of one 32 B sector (lanes reach a row at different times).
+// T4 (ECC GDDR6): DRAM reads per token -5 %, decode +2 %; RTX 3050 +0.5 %. HZ_L2B=0 disables.
+// (256 needs sm_80.)
+#if !defined(HZ_L2B) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+#define HZ_L2B 128
+#endif
+#if defined(HZ_L2B) && HZ_L2B > 0
+#define HZ_STR2(x) #x
+#define HZ_STR(x) HZ_STR2(x)
+__device__ __forceinline__ unsigned ldg_s(const unsigned* p) {
+    unsigned v;
+    asm("ld.global.nc.L2::" HZ_STR(HZ_L2B) "B.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+#else
+#define ldg_s __ldg
+#endif
+
 __device__ __forceinline__ void hz_init(HzStream& s, const unsigned* col) {
     s.hi = __ldg(col);
     s.lo = __ldg(col + 32 * HR);
@@ -228,7 +247,7 @@ __device__ __forceinline__ void hz_init(HzStream& s, const unsigned* col) {
 template <int RR>
 __device__ __forceinline__ void hz2_init(HzStream& s, const unsigned* stream, unsigned i0) {
     constexpr int st = (RR & 1) ? -32 : 32;
-    unsigned a = __ldg(stream + i0), b = __ldg(stream + i0 + st), c = __ldg(stream + i0 + 2 * st);
+    unsigned a = ldg_s(stream + i0), b = ldg_s(stream + i0 + st), c = ldg_s(stream + i0 + 2 * st);
     // Backward streams stay as stored: hz_half reads them LSB-first.
     s.hi = a;
     s.lo = b;
@@ -289,7 +308,7 @@ __device__ __forceinline__ void hz_half(HzStream (&st)[HR], const unsigned* sb, 
 #endif
             t.cnt += 32;
 #ifdef HZ2
-            t.n0 = __ldg(sb + t.wi);  // sb = stream base
+            t.n0 = ldg_s(sb + t.wi);  // sb = stream base
             t.wi += (r & 1) ? -32 : 32;
 #else
             const unsigned nx = __ldg(sb + (t.wi * (32u * HR) + r * 32u));
@@ -1370,7 +1389,7 @@ __device__ __forceinline__ void hz_half_t(HzStream (&st)[HR], const unsigned* sb
 #endif
             t.cnt += 32;
 #ifdef HZ2
-            t.n0 = __ldg(sb + t.wi);
+            t.n0 = ldg_s(sb + t.wi);
             t.wi += (r & 1) ? -32 : 32;
 #else
             t.n0 = __ldg(sb + (t.wi * (32u * HR) + r * 32u));
