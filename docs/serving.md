@@ -1,6 +1,6 @@
 # 🛰️ Serving AmaFloat models over OpenAI, Ollama and Anthropic APIs
 
-`amafloat-serve` runs a model on the AmaFloat megakernel and serves it over HTTP with
+`amafloat-serve` runs a model on the AmaFloat engine (CUDA megakernel, Vulkan, or Metal) and serves it over HTTP with
 three APIs at once: OpenAI (`/v1/chat/completions`), Ollama (`/api/chat`) and Anthropic
 (`/v1/messages`). Any client that talks one of them can use it: Unsloth Studio, Open WebUI,
 the `openai`, `ollama` and `anthropic` Python packages, `curl`, and others.
@@ -25,11 +25,15 @@ the `openai`, `ollama` and `anthropic` Python packages, `curl`, and others.
 
 ## 📋 1. Requirements
 
-- An NVIDIA GPU, Turing or newer (`sm_75+`: T4, RTX 20xx–50xx, A10, A100, L4, H100, ...).
-- The CUDA toolkit (12.x or 13.x) and an NVIDIA driver at least as new as the toolkit.
-  `nvidia-smi` shows the highest CUDA version the driver supports.
-- Rust (install with [rustup](https://rustup.rs)).
-- Linux. Other platforms are untested.
+**Quickest path (no CUDA toolkit or Rust needed):** install the PyPI package (`pip install amafloat`) or download a ZIP from [GitHub Releases](https://github.com/AmaLS367/AmaFloat/releases/latest) (Windows x64 and Linux x86-64 glibc 2.39+, Vulkan 1.2 driver on AMD / Intel / NVIDIA, plus `curl`) and run `amafloat serve owner/model` — see [the CLI guide](cli.md).
+
+**For source builds** (required for the CUDA megakernel, `--spec` / `--mtp`, or Metal on macOS):
+
+- **CUDA (NVIDIA):** Turing or newer (`sm_75+`: T4, RTX 20xx–50xx, A10, A100, L4, H100, ...), CUDA toolkit (12.x or 13.x) with a matching driver (`nvidia-smi`), Linux or Windows.
+- **Vulkan (AMD / Intel / NVIDIA):** Vulkan 1.2 driver and `glslc` (shaderc / Vulkan SDK).
+- **Metal (Apple Silicon):** macOS with Metal 3, `glslc`, and `spirv-cross` (`brew install shaderc spirv-cross`; not yet run on Apple hardware).
+- **CPU / Mock only:** no GPU toolkit required (`--no-default-features`).
+- **Rust:** install with [rustup](https://rustup.rs).
 
 <a id="2-build"></a>
 
@@ -38,7 +42,10 @@ the `openai`, `ollama` and `anthropic` Python packages, `curl`, and others.
 ```bash
 git clone https://github.com/AmaLS367/AmaFloat
 cd AmaFloat
-cargo build --release -p amafloat-cli -p amafloat-engine
+cargo build --release -p amafloat-cli -p amafloat-engine                                              # CUDA (default)
+# Or without CUDA:
+cargo build --release -p amafloat-cli -p amafloat-engine --no-default-features --features amafloat-engine/vulkan  # Vulkan
+cargo build --release -p amafloat-cli -p amafloat-engine --no-default-features --features amafloat-engine/metal   # Metal (macOS)
 ```
 
 This builds three binaries in `target/release/`:
@@ -73,6 +80,9 @@ hf download AmaLS367/Qwen3.5-0.8B-AmaFloat --local-dir models/Qwen3.5-0.8B-AmaFl
 - `AmaLS367/Qwen3.5-0.8B-AmaFloat`
 - `AmaLS367/LFM3-1.7B-AmaFloat`
 - `AmaLS367/gemma-4-E2B-it-AmaFloat`
+- `AmaLS367/Nanbeige4.3-3B-AmaFloat`
+- `AmaLS367/Phi-4-mini-instruct-AmaFloat`
+- `AmaLS367/Phi-3.5-mini-instruct-AmaFloat`
 - `AmaLS367/Qwen2.5-7B-Instruct-AmaFloat`
 - `AmaLS367/Qwen3-8B-AmaFloat`
 - `AmaLS367/Qwen3.5-9B-AmaFloat`
@@ -100,7 +110,7 @@ A directory compresses to a directory of `.amaf` shards, one per `.safetensors` 
 the server reads `config.json`, `tokenizer.json` and the chat template from it.
 
 **Supported architectures:** Qwen3.5, Qwen4 MoE, and Llama-like models (Llama,
-Mistral, Qwen2/2.5, Qwen3, Phi-3 / Phi-3.5 / Phi-4-mini, LFM3, Gemma 4, Nanbeige 4.3). The weights must be BF16.
+Mistral, Qwen2/2.5, Qwen3, K2 Horizon, Phi-3 / Phi-3.5 / Phi-4-mini, LFM3, Gemma 4, Nanbeige 4.3). The weights must be BF16.
 
 <a id="4-start-the-server"></a>
 
@@ -135,6 +145,12 @@ prefill and decode speed.
 | `--model <dir>` | required | Directory with `config.json`, `tokenizer.json` and the tokenizer config |
 | `--weights <path>...` | the model's `*.safetensors` | `.amaf` files, or a directory of `.amaf` shards |
 | `--hz` | off | Keep the weights compressed in VRAM (recommended). Without it the weights are BF16 in VRAM |
+| `--kvz` | off | Lossless compressed KV cache (`~0.77–0.81×` KV VRAM) on Llama-like, LFM3, Qwen3.5, Gemma 4, and Qwen4 |
+| `--spec` | off | Speculative decoding of greedy requests with prompt-lookup drafts (CUDA megakernel, byte-identical output) |
+| `--mtp` | off | Qwen3.5 only (CUDA megakernel, implies `--spec`, not with `--kvz`): draft with the `mtp.*` head |
+| `--backend <api>` | `cuda` (if built), else `metal` / `vulkan` | GPU backend: `cuda`, `vulkan`, or `metal` |
+| `--device <n>` | first discrete GPU | Vulkan device index (in `gpu-bench list` order, or `AMAF_VK_DEVICE`) |
+| `--engine <name>` | `fast` | `fast`, `candle` (CPU reference with `--cpu`), or `mock` ([GPU-free client testing](#mock-engine)) |
 | `--ctx <n>` | 4096 | Context length (KV cache) for Llama-like and Qwen4 models. Qwen3.5 always has 8192 |
 | `--host <addr>` | `127.0.0.1` | Address to listen on; `0.0.0.0` for every interface |
 | `--port <n>` | `8080` | Port |
@@ -656,8 +672,8 @@ uv run scripts/test_serve.py            # -k <name> for one test, --model <dir> 
   model has one).
 - Text only: no images or audio.
 - One request at a time, with no batching.
-- NVIDIA GPUs only. `--engine candle --cpu` runs on the CPU, but it is a slow reference
-  implementation.
+- Speculative decoding (`--spec` / `--mtp`) is supported on the CUDA megakernel only, for greedy requests.
+- Metal (`--backend metal`) is verified in CPU emulation and `aarch64-apple-darwin` builds, not yet tuned on Apple Silicon hardware. `--engine candle --cpu` runs on the CPU, but it is a slow reference implementation.
 
 <a id="11-troubleshooting"></a>
 

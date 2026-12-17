@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "The amafloat command: analyze, compress, decompress, verify, check and inspect .amaf files"
+description = "The amafloat CLI: run, serve, benchmark, pull models, and compress/verify lossless .amaf files"
 
 [[bin]]
 name = "amafloat"

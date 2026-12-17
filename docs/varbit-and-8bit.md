@@ -1,7 +1,7 @@
 # 🔢 Any bit width, and 8-bit inference
 
 AmaFloat's lossless entropy coding is not limited to 16-bit `BF16`: it handles **any bit width from 1 to 64**
-(`4`, `8`, `12`, `16`, `24`, `32`, `64`, ...). The `.amaf` v2 container compresses all of them, and the CPU
+(`4`, `8`, `12`, `16`, `24`, `32`, `64`, ...). The `.amaf` v2/v3 container compresses all of them, and the CPU
 and CUDA GEMVs decode on the fly 8-bit (`FP8 E4M3`, `FP8 E5M2`, `INT8`, `UINT8`), 16-bit (`BF16`, `F16`)
 and 32-bit (`F32`) weights.
 
@@ -11,7 +11,7 @@ and 32-bit (`F32`) weights.
 
 ## ⚙️ How it works
 
-### 1. Universal bit-width codec (`amafloat-core::varbit`, `.amaf` v2)
+### 1. Universal bit-width codec (`amafloat-core::varbit`, `.amaf` v2/v3)
 
 - **MSB-first planes.** Every `W`-bit value (`1..=64`) is split from MSB to LSB into planes of at most
   8 bits: `8 → [8]`, `12 → [8, 4]`, `16 → [8, 8]`, `32 → [8, 8, 8, 8]`, `64 → 8 × [8]`.
@@ -72,7 +72,7 @@ The 8-bit models were made from the original BF16 weights with per-row symmetric
   <img src="assets/8bit-benchmarks-light.svg" alt="Qwen3.5-0.8B on an RTX 3050: GEMV weight VRAM and decode speed for BF16, FP8 E4M3 and INT8, plain and with AmaFloat --hz" width="900">
 </picture>
 
-Prompt `"The capital of France is"`, greedy, 64 tokens, CUDA Graphs on.
+Prompt `"The capital of France is"`, greedy, 64 tokens, per-op CUDA Graphs path (`--no-mega`, where 8-bit weights run; for BF16 `--hz` in the persistent megakernel, see [model-benchmarks.md](model-benchmarks.md#rtx-3050)).
 
 | Mode | GEMV weights | Process VRAM | Free VRAM | Decode | Output |
 | :--- | ---: | ---: | ---: | ---: | :--- |

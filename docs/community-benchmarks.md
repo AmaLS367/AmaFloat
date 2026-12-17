@@ -49,7 +49,7 @@ Compare rows only within the same model and GPU. `×N` marks runs where BF16 spi
 
 ## 🧮 CPU GEMV & 🗜️ Codec
 
-All 10 submissions passed bit-identical `.amaf` verification (`66.98–67.68%` of BF16 size; see individual submissions for per-model codec speeds).
+All 10 submissions passed bit-identical `.amaf` verification (`66.98–67.68%` of BF16 size; see individual submissions for per-model codec speeds). Note that `amafloat bench` compares against a vectorized AVX2+FMA / NEON BF16 GEMV kernel (memory-bound), whereas end-to-end `mistral.rs --cpu` matches BF16 decode speed while cutting steady-state RAM by ~46% ([README](../README.md#cpu-benchmarks)).
 
 | CPU | Model | BF16 | AmaFloat | Δ | Codec (comp / verify) | Run |
 | :--- | :--- | ---: | ---: | ---: | :--- | :--- |
@@ -383,8 +383,8 @@ Qwen3-0.6B, 596 M params, weights 1137 → 785 MiB.
 ## 🏃 Run it
 
 Requirements: Python 3.8+ (standard library only), Rust (stable, `rustup update stable`), git.
-For the GPU suite also the CUDA toolkit (driver at least as new as the toolkit; see the
-[Quick Start](../README.md#quick-start)).
+For the GPU suite also the CUDA toolkit (driver at least as new as the toolkit; see
+[Source builds](cli.md#source-builds) and [CUDA build instructions](serving.md#2-build)).
 
 ```bash
 git clone https://github.com/AmaLS367/AmaFloat.git

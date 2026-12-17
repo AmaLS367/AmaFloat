@@ -3,7 +3,7 @@
 The standalone megakernel (`amafloat-run`) runs every model below in three ways, from the same weights.
 These are measured results for these models and GPUs, not a general speedup claim.
 
-[RTX 3050](#rtx-3050) · [Gemma 4 in 4 GB](#gemma-4-e2b-in-4-gb) · [T4](#t4) · [Nanbeige4.3-3B](#nanbeige43-3b-looped-layers) · [Phi-4-mini / Phi-3.5-mini](#phi-4-mini-and-phi-35-mini) · [Qwen4-35B-A3B](#qwen4-35b-a3b-routed-experts-in-host-ram) · [Size on disk](#size-on-disk) · [Quality](#quality) · [Methodology](#methodology) · [Reproduce](#reproduce)
+[RTX 3050](#rtx-3050) · [Speculative &amp; MTP](#speculative-decoding) · [Gemma 4 in 4 GB](#gemma-4-e2b-in-4-gb) · [T4](#t4) · [Nanbeige4.3-3B](#nanbeige43-3b-looped-layers) · [Phi-4-mini / Phi-3.5-mini](#phi-4-mini-and-phi-35-mini) · [Qwen4-35B-A3B](#qwen4-35b-a3b-routed-experts-in-host-ram) · [Size on disk](#size-on-disk) · [Quality](#quality) · [Methodology](#methodology) · [Reproduce](#reproduce)
 
 ## ⚙️ Three ways to run the same weights
 
@@ -58,6 +58,30 @@ Decode is the mean of 3 rounds, min–max in brackets.
   the GEMV layout.
 - 🐢 **SmolLM2-360M is too small to profit**: its GEMVs are short, so fixed costs (barriers, attention,
   norms) dominate the step.
+- 🆕 **HZ2 layout (default since 2026-12-15)**: the suite table and chart above were measured on HZ v1.
+  The default `--hz` path in the CUDA megakernel now uses HZ2 (paired forward/backward streams with
+  per-pair heights and `L2::128B` prefetch hints), shrinking GEMV weights by another ~2 %
+  (Qwen3-0.6B `802.5 → 785.8 MiB`, Qwen3.5-0.8B `1006.4 → 988.6 MiB`, Gemma-4-E2B-it
+  `2959.3 → 2924.7 MiB`) and loading ~9 % faster with bit-identical logits
+  ([validation log](../research/hz2/README.md)).
+
+<a id="speculative-decoding"></a>
+
+### ⚡ Speculative decoding (`--spec` / `--mtp`) on RTX 3050
+
+The CUDA megakernel supports T-token verification (`SPEC_T = 4`, BF16, `--hz`, `--kvz`, and split-K)
+with **byte-identical greedy output** to plain decoding: `--spec` drafts via prompt lookup from context
+on every supported model, and `--mtp` (Qwen3.5 only, implies `--spec`, not with `--kvz`) drafts with
+the model's built-in `mtp.*` head.
+
+| Model &amp; Mode | Workload | Plain | Speculative | Speedup |
+| :--- | :--- | ---: | ---: | ---: |
+| **Qwen3-0.6B** (`BF16 --spec`) | Code edit | 128 tok/s | **204 tok/s** | ×1.59 |
+| **Qwen3-0.6B** (`BF16 --spec`) | Repeated list | 127 tok/s | **376 tok/s** | ×2.96 |
+| **Qwen3.5-0.8B** (`BF16 --spec`) | Code edit | 102 tok/s | **275 tok/s** | ×2.70 |
+| **Qwen3.5-0.8B** (`--hz --spec`) | Code edit | 119 tok/s | **259 tok/s** | ×2.18 |
+| **Qwen3.5-0.8B** (`BF16 --mtp`, 400 tok) | Story / Summary / Code / Code edit | 102 / 102 / 102 / 101 | **129 / 133 / 189 / 234 tok/s** | ×1.26–×2.32 |
+| **Qwen3.5-0.8B** (`--hz --mtp`, 400 tok) | Story / Summary / Code / Code edit | 119 tok/s | 113 / 117 / **166 / 211 tok/s** | up to ×1.77 |
 
 <a id="gemma-4-e2b-in-4-gb"></a>
 
@@ -128,8 +152,9 @@ passes. Every token streams the layers twice, so per token it reads about as muc
   model as `transformers` BF16 itself (NLL 12.8998 vs fp32 12.8995, BF16 12.9024), for decode, batched
   prefill, `--hz` and `--kvz`.
 - 🧩 **The DFlash2 draft model** ([Nanbeige4.3-3B-Dflash2](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2))
-  compresses the same way (table below); the megakernel does not run speculative decoding, so it is not
-  benchmarked. The FP8 / INT8 / INT4 / GGUF variants are already quantized: AmaFloat compresses BF16 only.
+  compresses the same way (table below); the megakernel's speculative decoding currently uses prompt
+  lookup (`--spec`) or Qwen3.5's built-in MTP head (`--mtp`), not external draft models like DFlash2,
+  so it is not benchmarked. The FP8 / INT8 / INT4 / GGUF variants are already quantized: AmaFloat compresses BF16 only.
 
 <a id="phi-4-mini-and-phi-35-mini"></a>
 

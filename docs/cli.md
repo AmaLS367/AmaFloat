@@ -1,6 +1,6 @@
 # AmaFloat CLI
 
-The [amafloat package on PyPI](https://pypi.org/project/amafloat/) installs three native executables. Use `amafloat` for chat, model downloads, serving and compression. The lower-level commands `amafloat-run` and `amafloat-serve` expose the full inference and server settings.
+The [amafloat package on PyPI](https://pypi.org/project/amafloat/) installs three native executables (separate from the PyTorch/diffusers extension `amafloat-torch` in [the diffusion guide](diffusion.md)). Use `amafloat` for chat, model downloads, serving and compression. The lower-level commands `amafloat-run` and `amafloat-serve` expose the full inference and server settings.
 
 ## Install and chat
 
