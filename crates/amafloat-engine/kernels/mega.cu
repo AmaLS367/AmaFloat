@@ -543,7 +543,7 @@ __device__ void stage_x(const Op& op, float* xs, float* red, int tk = 0) {
         if (c < kc) {
             a[j] = IN == IN_EMBED ? (ehz ? x[c] : __ldg(x + c)) : __ldcg(x + c);
             if (IN == IN_GATED) b[j] = __ldcg(TOKP(const uint4*, op.p[0], tk) + c);
-            if (IN == IN_SANDWICH) b[j] = __ldcg((const uint4*)op.s[0] + c);
+            if (IN == IN_SANDWICH) b[j] = __ldcg(TOKP(const uint4*, op.s[0], tk) + c);
         }
     }
     if (IN == IN_SANDWICH) {
@@ -581,7 +581,7 @@ __device__ void stage_x(const Op& op, float* xs, float* red, int tk = 0) {
                     u[e / 2] = (unsigned)f2bf(v0) | (unsigned)f2bf(v1) << 16;
                 }
                 a[j] = make_uint4(u[0], u[1], u[2], u[3]);
-                if (ALL || blockIdx.x == 0) ((uint4*)op.s[1])[c] = a[j];
+                if (ALL || blockIdx.x == 0) TOKP(uint4*, op.s[1], tk)[c] = a[j];
             }
         }
     }
@@ -723,17 +723,27 @@ __device__ __forceinline__ void store_row(const Op& op, int row, float a, float&
 #else
 #define SPLIT_ROWS_ATTR __noinline__  // inlined, it makes the Huffman builds spill
 #endif
+// Verify builds (tk = token): every token has its own counters and partials, SPLIT_PART
+// floats apart.
+#define SPLIT_PART (SPLIT_GMAX * (1 + SPLIT_CMAX * HR))
+#ifdef SPEC
+#define SPLIT_TK , int tk
+#else
+#define SPLIT_TK
+#define tk 0
+#endif
 template <int OUT>
-__device__ SPLIT_ROWS_ATTR void split_rows(const Op& op, int g, int s, int nu, const float (&a)[HR], float& best, int& bi) {
+__device__ SPLIT_ROWS_ATTR void split_rows(const Op& op, int g, int s, int nu, const float (&a)[HR], float& best, int& bi SPLIT_TK) {
     const int S = op.sp, V = op.N / HR * nu;
     const int s0 = sp_slice(g * nu, V, S), s1 = sp_slice(g * nu + nu - 1, V, S);
     if (s0 == s1) {
 #pragma unroll
-        for (int r = 0; r < HR; r++) store_row<OUT>(op, g * HR + r, a[r], best, bi);
+        for (int r = 0; r < HR; r++) store_row<OUT>(op, g * HR + r, a[r], best, bi, tk);
         return;
     }
-    unsigned* cnt = (unsigned*)op.part;
-    float* pp = op.part + SPLIT_GMAX + (size_t)g * SPLIT_CMAX * HR;
+    float* part = op.part + (size_t)tk * SPLIT_PART;
+    unsigned* cnt = (unsigned*)part;
+    float* pp = part + SPLIT_GMAX + (size_t)g * SPLIT_CMAX * HR;
     unsigned last = 0;
     if ((threadIdx.x & 31) == 0) {
 #pragma unroll
@@ -747,10 +757,13 @@ __device__ SPLIT_ROWS_ATTR void split_rows(const Op& op, int g, int s, int nu, c
     for (int r = 0; r < HR; r++) {
         float t = __ldcg(pp + r);
         for (int i = 1; i <= s1 - s0; i++) t += __ldcg(pp + i * HR + r);
-        store_row<OUT>(op, g * HR + r, t, best, bi);
+        store_row<OUT>(op, g * HR + r, t, best, bi, tk);
     }
     if ((threadIdx.x & 31) == 0) cnt[g] = 0;
 }
+#ifndef SPEC
+#undef tk
+#endif
 
 // Per-block argmax partial: p3 = values, p4 = indices; the last block reduces.
 // tk (verify builds): the token; partials and counter op.ts bytes apart, tok and pos tk ints.
@@ -1091,7 +1104,7 @@ __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
 // Verify builds: every GEMV runs SPEC_T tokens. The weights are read (and decoded) once;
 // each token's sums take exactly the decode GEMVs' order, so its results are bit-identical
 // to a decode step. Inputs are staged as packed bf16, token t at xs + t * K / 2; outputs
-// and per-token inputs are op.ts bytes apart (TOKP). No split-K (the host clears op.sp).
+// and per-token inputs are op.ts bytes apart (TOKP). Split-K (op.sp): Huffman builds only.
 // ---------------------------------------------------------------------------
 // All SPEC_T tokens' inputs: loads issued together, one reduction pass for all RMSNorms
 // (each token's sum in block_sum's order). Other modes: stage_x token by token.
@@ -1268,6 +1281,61 @@ __device__ void gemv_op_t(const Op& op, float* xs, float* red, unsigned* cnt) {
     }
     tail_all<OUT>(op, best, bi);
 }
+
+#ifdef SPLIT
+// gemv_split for SPEC_T tokens (the _sp builds: BF16 on wide GPUs, sums in split-K order).
+template <int IN, int OUT>
+__device__ void gemv_split_t(const Op& op, float* xs, float* red, unsigned* cnt) {
+    stage_all<IN>(op, xs, red);
+    const int N = op.N, K = op.K, lane = threadIdx.x & 31, nw = gridDim.x * WPB, xst = K >> 1;
+    float best[SPEC_T];
+    int bi[SPEC_T];
+#pragma unroll
+    for (int t = 0; t < SPEC_T; t++) best[t] = -INFINITY, bi[t] = 0x7fffffff;
+    const int nu = K >> 8, S = op.sp, V = N / HR * nu;
+    for (int g = blockIdx.x * WPB + (threadIdx.x >> 5); g < N / HR; g += nw) {
+        int nb = S ? sp_v0(sp_slice(g * nu, V, S) + 1, V, S) - g * nu : nu;
+        bool first = true;
+        float acc[SPEC_T][HR], tot[SPEC_T][HR];
+#pragma unroll
+        for (int t = 0; t < SPEC_T; t++)
+#pragma unroll
+            for (int r = 0; r < HR; r++) acc[t][r] = 0.0f, tot[t][r] = 0.0f;
+        const uint4* wp = reinterpret_cast<const uint4*>(op.W + (size_t)g * HR * K) + lane;
+        for (int u = 0; u < nu; u++) {
+            const int c = lane + 32 * u;
+            uint4 w[HR];
+#pragma unroll
+            for (int r = 0; r < HR; r++) w[r] = __ldg(wp + r * (K >> 3) + 32 * u);
+#pragma unroll
+            for (int t = 0; t < SPEC_T; t++) {
+                float4 xv[2];
+                load_x8<true>(xs + t * xst, c, xv[0], xv[1]);
+                const float* xp = reinterpret_cast<const float*>(xv);
+#pragma unroll
+                for (int r = 0; r < HR; r++) acc[t][r] += dot8(w[r], xp);
+            }
+            if (u + 1 == nb || u + 1 == nu) {
+#pragma unroll
+                for (int t = 0; t < SPEC_T; t++)
+#pragma unroll
+                    for (int r = 0; r < HR; r++) {
+                        const float a = warp_sum(acc[t][r]);
+                        tot[t][r] = first ? a : tot[t][r] + a;
+                        acc[t][r] = 0.0f;
+                    }
+                first = false;
+                if (u + 1 == nb && S) nb = sp_v0(sp_slice(g * nu + u + 1, V, S) + 1, V, S) - g * nu;
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < SPEC_T; t++)
+#pragma unroll
+            for (int r = 0; r < HR; r++) store_row<OUT>(op, g * HR + r, tot[t][r], best[t], bi[t], t);
+    }
+    tail_all<OUT>(op, best, bi);
+}
+#endif  // SPLIT
 
 #ifdef HZ
 // hz_half for SPEC_T tokens: each decoded weight times every token's input.
@@ -1473,14 +1541,17 @@ __device__ void gemv_hz_t(const Op& op, float* xs, float* red, unsigned* cnt) {
             lg = ng;
         }
 #else
-        const int g0 = hz_g0(s, G, S);
-        const int total = (hz_g0(s + 1, G, S) - g0) * nu;
-        int u = 0, pu = 0;
+        // Column blocks as in gemv_hz: whole row groups, or split-K (op.sp) shares.
+        const int V = G * nu;
+        const int v0 = op.sp ? sp_v0(s, V, S) : hz_g0(s, G, S) * nu;
+        const int total = (op.sp ? sp_v0(s + 1, V, S) : hz_g0(s + 1, G, S) * nu) - v0;
+        const int g0 = v0 / nu;
+        int u = v0 - g0 * nu, pu = u;
         const unsigned char* pb = lo + (size_t)g0 * HR * K + lane * 8;
 #ifndef SPEC_NOLB
         uint2 lb[HR];
 #pragma unroll
-        for (int r = 0; r < HR; r++) lb[r] = __ldg(reinterpret_cast<const uint2*>(pb + (unsigned)r * K));
+        for (int r = 0; r < HR; r++) lb[r] = __ldg(reinterpret_cast<const uint2*>(pb + ((unsigned)r * K + (unsigned)pu * 256u)));
         if (++pu == nu) { pu = 0; pb += (size_t)HR * K; }
 #endif
         int row = g0 * HR;
@@ -1523,7 +1594,18 @@ __device__ void gemv_hz_t(const Op& op, float* xs, float* red, unsigned* cnt) {
             for (int t = 0; t < SPEC_T; t++)
 #pragma unroll
                 for (int r = 0; r < HR; r++) acc[t][r] += f[t][r];
-            if (++u == nu) {
+            if (op.sp) {
+                if (++u == nu || it + 1 == total) {
+#pragma unroll
+                    for (int t = 0; t < SPEC_T; t++) {
+                        float a[HR];
+#pragma unroll
+                        for (int r = 0; r < HR; r++) a[r] = warp_sum(acc[t][r]), acc[t][r] = 0.0f;
+                        split_rows<OUT>(op, row / HR, s, nu, a, best[t], bi[t], t);
+                    }
+                    if (u == nu) u = 0, row += HR;
+                }
+            } else if (++u == nu) {
                 u = 0;
 #pragma unroll
                 for (int t = 0; t < SPEC_T; t++)
@@ -2263,7 +2345,7 @@ void attn_std_op(const Op& op, float* sm, float* red) ATTN_STD_ITEMS(attn_std_he
 // Also OP_ATTN (Qwen3.5, GATED).
 __device__ __noinline__ void attn_std_op_z(const Op& op, float* sm, float* red) {
     const int nkv = op.i1, nc = (op.i0 / nkv + 1) / 2, ng = nkv * nc;
-    const int ns = op.part ? max(1, min(op.sp, (int)gridDim.x / ng)) : 1;
+    const int ns = ATTN_NS(ng);
     for (int it = blockIdx.x; it < ng * ns; it += gridDim.x) {
 #ifndef SW
         if (op.type == OP_ATTN) { attn_std_pair<true>(op, sm, red, it % ng / nc, it % ng % nc, it / ng, ns); continue; }
@@ -2595,7 +2677,7 @@ __device__ __forceinline__ void attn_g_pair(const Op& op, float* sm, float* red,
 template <int CH>
 __device__ __noinline__ void attn_g_op_z(const Op& op, float* sm, float* red) {
     const int nkv = op.i1, nc = (op.i0 / nkv + 1) / 2, ng = nkv * nc;
-    const int ns = op.part ? max(1, min(op.sp, (int)gridDim.x / ng)) : 1;
+    const int ns = ATTN_NS(ng);
     for (int it = blockIdx.x; it < ng * ns; it += gridDim.x) attn_g_pair<CH>(op, sm, red, it % ng / nc, it % ng % nc, it / ng, ns);
 }
 
@@ -2624,7 +2706,7 @@ __device__ void ple_op(const Op& op, float* red) {
 // ---------------------------------------------------------------------------
 // LFM3 short convolution, one token: x = proj [B | C | xv] (i0 channels each), y = out;
 // g = bf16(B * xv); out = bf16(bf16(sum_tap w[tap] * g(pos - (i1 - 1 - tap))) * C), taps in
-// order, the last one the current token; p0 = ring of g, f32 [i0][8] (slot = pos & 7, zero
+// order, the last one the current token; p0 = ring of g, f32 [i0][16] (slot = pos & 15, zero
 // before the sequence); p1 = weights f32 [i0][8]; p4 = pos; i1 = width (<= 8).
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ void conv_chan(const Op& op, int c) {
@@ -2637,10 +2719,10 @@ __device__ __forceinline__ void conv_chan(const Op& op, int c) {
         float sum = 0.0f;
         for (int tap = 0; tap < wd; tap++) {
             const int back = wd - 1 - tap;
-            const float v = back == 0 ? g : __ldcg(ring + c * 8 + ((pos - back) & 7));
+            const float v = back == 0 ? g : __ldcg(ring + c * 16 + ((pos - back) & 15));
             sum = __fadd_rn(sum, __fmul_rn(v, cw[c * 8 + tap]));
         }
-        ring[c * 8 + (pos & 7)] = g;
+        ring[c * 16 + (pos & 15)] = g;
         ((bf16*)op.y)[c] = f2bf(bfr(sum) * ldf(proj + hc + c));
     }
 }
@@ -2757,6 +2839,8 @@ extern "C" __global__ void __launch_bounds__(NT, SPEC_MINB) mega_step(const Op* 
 #endif
 #if defined(SPEC) && defined(HZ)
                 GEMV_CASES(gemv_hz_t)
+#elif defined(SPEC) && defined(SPLIT)
+                GEMV_CASES(gemv_split_t)
 #elif defined(SPEC)
                 GEMV_CASES(gemv_op_t)
 #elif defined(HZ)  // both paths in one kernel spill: a build has one or the other

@@ -82,16 +82,20 @@ fn main() {
         ("mega_hz_anyk_spec", "mega", "-DHZ -DHZ_ANYK -DSPEC=4"),
         ("mega_hz2_spec", "mega", "-DHZ -DHZ2 -DSPEC=4"),
         ("mega_hz2_anyk_spec", "mega", "-DHZ -DHZ2 -DHZ_ANYK -DSPEC=4"),
+        ("mega_sw_spec", "mega", "-DSW -DSPEC=4"),
+        ("mega_sp_spec", "mega", "-DSPLIT -DSPEC=4"),
+        ("mega_sw_sp_spec", "mega", "-DSW -DSPLIT -DSPEC=4"),
+        ("mega_hz_sw_spec", "mega", "-DHZ -DSW -DSPEC=4"),
+        ("mega_hz_anyk_sw_spec", "mega", "-DHZ -DHZ_ANYK -DSW -DSPEC=4"),
+        ("mega_hz2_sw_spec", "mega", "-DHZ -DHZ2 -DSW -DSPEC=4"),
+        ("mega_hz2_anyk_sw_spec", "mega", "-DHZ -DHZ2 -DHZ_ANYK -DSW -DSPEC=4"),
         ("hgemv", "hgemv", ""),
         // Prefill attention on tensor cores (bf16 mma): sm_80+, loaded only on such GPUs.
         ("fattn", "fattn", ""),
     ];
     // _kvz: the same megakernel builds with KVZ caches (lossless compressed KV, kvz.cuh).
-    let kvz: Vec<(String, &str, String)> = builds
-        .iter()
-        .filter(|b| b.1 == "mega" && !b.0.ends_with("_spec"))
-        .map(|&(name, src, defs)| (format!("{name}_kvz"), src, format!("{defs} -DKVZ")))
-        .collect();
+    let kvz: Vec<(String, &str, String)> =
+        builds.iter().filter(|b| b.1 == "mega").map(|&(name, src, defs)| (format!("{name}_kvz"), src, format!("{defs} -DKVZ"))).collect();
     let builds: Vec<(String, &str, String)> = builds.iter().map(|&(n, s, d)| (n.to_string(), s, d.to_string())).chain(kvz).collect();
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     // mega_ptx(name): every megakernel build by name.

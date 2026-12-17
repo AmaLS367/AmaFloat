@@ -343,7 +343,8 @@ struct ConvLayer {
     w_out: Mat,
     /// f32 [hidden][8]: taps, the last one the current token.
     conv_w: CudaSlice<f32>,
-    /// f32 [hidden][8]: B * x of the last 8 positions, slot = pos % 8.
+    /// f32 [hidden][16]: B * x of the last 16 positions, slot = pos % 16 (16 > 8 taps: a
+    /// speculative verify's rejected tokens never overwrite a slot still read).
     ring: CudaSlice<f32>,
     n_in: i32,
 }
@@ -692,6 +693,15 @@ impl KvzPool {
         Ok(())
     }
 
+    /// Module `to` continues where module `from` left the pool's counters.
+    pub(crate) fn copy_counters(&self, s: &Arc<CudaStream>, from: &Arc<CudaModule>, to: &Arc<CudaModule>) -> Result<()> {
+        for g in ["g_kvz_cnt", "g_kvz_err"] {
+            let src = from.get_global(g, s)?;
+            s.memcpy_dtod(&src, &mut to.get_global(g, s)?)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_counters(&self, s: &Arc<CudaStream>, cnt: usize) -> Result<()> {
         let m = &self.mods[0];
         s.memcpy_htod(&(cnt as u32).to_le_bytes(), &mut m.get_global("g_kvz_cnt", s)?)?;
@@ -750,6 +760,8 @@ struct Spec {
     smem: u32,
     cnts: CudaSlice<u32>,
     _region: CudaSlice<u8>,
+    _split_part: Option<CudaSlice<f32>>,
+    module: Arc<CudaModule>,
     /// Input ids; lm_head overwrites each with the argmax after it.
     tok: CudaSlice<u32>,
     /// Positions (lm_head increments them; rewritten every verify).
@@ -1300,7 +1312,7 @@ impl FastModel {
                             for (ch, taps) in cw.chunks_exact(wd).enumerate() {
                                 cw8[ch * 8..ch * 8 + wd].copy_from_slice(taps);
                             }
-                            Mixer::Conv(ConvLayer { w_in, w_out, conv_w: up32(&cw8)?, ring: stream.alloc_zeros(d.hidden * 8)?, n_in: n_in as i32 })
+                            Mixer::Conv(ConvLayer { w_in, w_out, conv_w: up32(&cw8)?, ring: stream.alloc_zeros(d.hidden * 16)?, n_in: n_in as i32 })
                         }
                     };
                     let gu_rows = (d.ip != d.inter).then_some(d.ip);
@@ -2374,25 +2386,45 @@ impl FastModel {
     }
 
     fn spec_setup(&mut self) -> Result<()> {
-        ensure!(self.can_snapshot(), "needs the megakernel without --kvz");
-        ensure!(self.layers.iter().all(|l| matches!(l.mixer, Mixer::Std(_) | Mixer::Attn(_) | Mixer::Delta(_))), "needs attention or DeltaNet layers");
-        ensure!(!self.d.sandwich && self.gemma.is_none(), "sandwich-norm models are not supported");
+        ensure!(
+            self.layers.iter().all(|l| matches!(l.mixer, Mixer::Std(_) | Mixer::Attn(_) | Mixer::Delta(_) | Mixer::Conv(_))),
+            "needs attention, DeltaNet or conv layers"
+        );
         let m = self.mega.as_ref().context("needs the megakernel")?;
-        let name = format!("{}_spec", m.build);
+        // KVZ: mega_hz2_kvz -> mega_hz2_spec_kvz (build.rs appends _kvz to every build).
+        let name = match m.build.strip_suffix("_kvz") {
+            Some(b) => format!("{b}_spec_kvz"),
+            None => format!("{}_spec", m.build),
+        };
         let ptx = mega_ptx(&name).ok_or_else(|| anyhow::anyhow!("no verify build {name}"))?;
         // AMAF_SPEC_T: tokens of an AMAF_SPEC_PTX build compiled with another SPEC.
         let t = std::env::var("AMAF_SPEC_T").ok().and_then(|v| v.parse().ok()).unwrap_or(SPEC_T);
+        // LFM3 conv rings (16 slots, slot = pos % 16) are not rolled back: a rejected token's
+        // slot is rewritten before any later token reads it while width + t - 3 < 16.
+        ensure!(
+            !self.layers.iter().any(|l| matches!(l.mixer, Mixer::Conv(_))) || self.d.conv_width + t <= 18,
+            "conv width {} too wide for {t}-token verify",
+            self.d.conv_width
+        );
         let (s, c) = (self.stream.clone(), self.d.clone());
         // AMAF_SPEC_PTX: an alternative build of the same kernel (A/B tests).
         let alt = std::env::var("AMAF_SPEC_PTX").ok().map(std::fs::read_to_string).transpose()?;
         let module = load_ptx(&self._ctx, alt.as_deref().unwrap_or(ptx))?;
         let func = module.load_function("mega_step")?;
-        // Shared memory: SPEC_T packed inputs of the widest K (+ the Huffman embedding row's
-        // scratch past them), or the attention ops' needs.
+        // KVZ: the verify module writes the same overflow pool (its counters are synced
+        // around every launch, verify()).
+        if let Some(kz) = self.kvz.as_mut() {
+            kz.add_module(&s, module.clone())?;
+        }
+        // Shared memory: SPEC_T packed inputs of the widest K, the embedding GEMV's (K = hp) plus
+        // the Huffman embedding row's scratch past them, or the attention ops' needs.
         let one = self.mega_ops(&Acts::default(), 0, 0, 0).0;
         let kmax = one.iter().filter(|o| o.ty == OP_GEMV).map(|o| o.k as usize).max().unwrap_or(0);
         let erow = if self.hz { c.hp * 2 + 32 * 4 * ((4 * c.hp / 8).div_ceil(32) * 2 + 5) + 512 } else { 0 };
-        let smem = (t * kmax * 2 + erow).max((512 + 64 + 2048) * 4) as u32;
+        // attn_std_op: 512 + 64 + 2048 floats; attn_g_op (Gemma 4, head_dim 512): 1088 + 8 * 512;
+        // attn_g_pair (KVZ): 3 * 512 + 64 + 8 * 512, the largest.
+        let att = if self.gemma.is_some() { 3 * 512 + 64 + 8 * 512 } else { 512 + 64 + 2048 };
+        let smem = (t * kmax * 2).max(t * c.hp * 2 + erow).max(att * 4) as u32;
         let fixed = func.get_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)? as u32;
         let limit = self._ctx.attribute(cu::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as u32;
         ensure!(smem + fixed <= limit, "{name}: {smem} + {fixed} shared bytes, limit {limit}");
@@ -2402,7 +2434,8 @@ impl FastModel {
         let grid = self.sms * per_sm;
         // Token region: activations (bf16), logits, argmax partials and counter.
         let al = |b: usize| b.div_ceil(256) * 256;
-        let lens = [self.h.len(), self.h2.len(), self.tmp.len(), self.proj.len(), self.act.len()];
+        let gl = |f: fn(&GemmaState) -> usize| self.gemma.as_ref().map_or(0, f);
+        let lens = [self.h.len(), self.h2.len(), self.tmp.len(), self.proj.len(), self.act.len(), gl(|g| g.raw.len()), gl(|g| g.buf.len())];
         let mut offs = Vec::new();
         let mut r = 0usize;
         for &n in &lens {
@@ -2429,19 +2462,26 @@ impl FastModel {
                 logits: base + o_logits as u64,
                 tok: tb + 4 * i as u64,
                 pos: pb + 4 * i as u64,
-                raw: 0,
-                buf: 0,
+                raw: if self.gemma.is_some() { base + offs[5] as u64 } else { 0 },
+                buf: if self.gemma.is_some() { base + offs[6] as u64 } else { 0 },
             };
             let (tb, lb) = self.mega_ops(&ab, base + o_pv as u64, base + o_pi as u64, base + o_done as u64);
             tables.push(tb);
             labels0 = lb;
         }
-        ensure!(tables[0].iter().filter(|o| o.ty == OP_GEMV).all(|o| o.sp == 0), "split-K GEMVs are not supported");
+        // Split-K GEMVs (Huffman builds): per-token counters and partials (mega.cu SPLIT_PART).
+        let any_split = tables[0].iter().any(|o| o.ty == OP_GEMV && o.sp > 0);
+        // BF16 _sp builds sum in split-K order inside one warp (gemv_split_t): no partials.
+        let split_part = if any_split && self.hz { Some(s.alloc_zeros::<f32>(t * SPLIT_GMAX * (1 + SPLIT_CMAX * HZ_ROWS))?) } else { None };
+        let part = split_part.as_ref().map_or(0, |b| b.device_ptr(&s).0);
         // Attention split over idle blocks: as many parts as in a decode step (mega.cu ATTN_NS).
+        // Work items: heads, or with KVZ pairs of a kv head's q heads (attn_std_op_z, attn_g_op_z).
         let dgrid = m.grid as i32;
+        let kvz = self.kvz_on;
         for tb in tables.iter_mut() {
-            for o in tb.iter_mut().filter(|o| o.ty == OP_ATTN_STD && o.part != 0) {
-                o.sp_pad = o.sp.min(dgrid / o.i0).max(1);
+            for o in tb.iter_mut().filter(|o| o.part != 0 && (o.ty == OP_ATTN_STD || (kvz && (o.ty == OP_ATTN || o.ty == OP_ATTN_G)))) {
+                let n = if kvz { o.i1 * ((o.i0 / o.i1 + 1) / 2) } else { o.i0 };
+                o.sp_pad = o.sp.min(dgrid / n).max(1);
             }
         }
         // DeltaNet: one op for all tokens (delta_op_t) with its layer's snapshot buffers.
@@ -2462,7 +2502,8 @@ impl FastModel {
         let mut i = 0;
         while i < n0 {
             if tables[0][i].ty == OP_GEMV {
-                flat.push(Op { ts: ts as i64, sp: 0, part: 0, ..tables[0][i] });
+                let o = tables[0][i];
+                flat.push(Op { ts: ts as i64, part: if o.sp > 0 { part } else { 0 }, ..o });
                 labels.push(labels0[i]);
                 i += 1;
             } else if tables[0][i].ty == OP_DELTA {
@@ -2494,6 +2535,8 @@ impl FastModel {
             smem,
             cnts: s.alloc_zeros(flat.len())?,
             _region: region,
+            _split_part: split_part,
+            module,
             tok,
             pos,
             snaps,
@@ -2527,6 +2570,10 @@ impl FastModel {
         let s = self.stream.clone();
         s.memcpy_htod(&ids, &mut sp.tok)?;
         s.memcpy_htod(&posv, &mut sp.pos)?;
+        if let Some(k) = self.kvz.as_mut() {
+            k.reserve(&s, t * k.step)?;
+            k.copy_counters(&s, &k.mods[0].clone(), &sp.module)?;
+        }
         let m = self.mega.as_mut().unwrap();
         let cfg = LaunchConfig { grid_dim: (sp.grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: sp.smem };
         unsafe {
@@ -2541,6 +2588,10 @@ impl FastModel {
             b.launch_cooperative(cfg)?;
         }
         m.bar_base += (sp.nops as u64 - 1) * sp.grid as u64;
+        if let Some(k) = self.kvz.as_ref() {
+            // Rejected tokens' overflow rows stay allocated (the pool only grows).
+            k.copy_counters(&s, &sp.module, &k.mods[0])?;
+        }
         if let Some((tb, labels, acc, n)) = sp.prof.as_mut() {
             let tv = s.clone_dtoh(tb)?;
             for (i, a) in acc.iter_mut().enumerate() {
