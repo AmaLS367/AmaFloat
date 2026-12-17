@@ -348,6 +348,7 @@ fn args(model: &Path, engine: Engine, hz: bool) -> EngineArgs {
         expert_cache: false,
         reserve: 0,
         kv_host: false,
+        mtp: false,
     }
 }
 
