@@ -338,72 +338,26 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 
 ## 🚀 Quick Start
 
-### 1. Standalone Codec & Megakernel (`AmaFloat`)
-
-Requires Rust and the CUDA toolkit (`nvcc` and toolkit libraries are auto-detected from `CUDA_ROOT`, `CUDA_PATH`, `CUDA_HOME`, `PATH`, or standard paths; see [`.cargo/config.toml`](.cargo/config.toml) for `CUDA_COMPUTE_CAP`). The engine's own kernels do not depend on `CUDA_COMPUTE_CAP` (it only selects candle's kernels): they are built as PTX for the oldest architecture the toolkit supports, or for `AMAF_PTX_ARCH=<cap>`. The NVIDIA driver must be at least as new as the toolkit (`nvidia-smi` shows the CUDA version it supports).
-
-On Windows with CUDA 13+, `scripts/benchmark.py` sets up MSVC and CUDA automatically; when running `cargo build` directly, use a Visual Studio x64 Native Tools prompt (`vcvars64.bat`) with `NVCC_APPEND_FLAGS="-Xcompiler /Zc:preprocessor"` (needed by `candle-kernels`), and add `<CUDA>\bin\x64` to `PATH` if running the compiled `.exe` outside `cargo run`.
+Install [AmaFloat from PyPI](https://pypi.org/project/amafloat/) and start a terminal chat. The package runs on **Windows x64** and **Linux x86-64 (glibc 2.39+)** with a compatible Vulkan GPU driver. Downloads use `curl`. No Rust or CUDA toolkit is required.
 
 ```bash
-cargo build --release
-
-# Inspect entropy, compress & verify bit-exact roundtrip
-cargo run --release --bin amafloat -- analyze models/qwen3.5-0.8B
-cargo run --release --bin amafloat -- compress model.safetensors model.amaf   # or dir -> dir; --force to overwrite
-cargo run --release --bin amafloat -- verify model.safetensors model.amaf
-cargo run --release --bin amafloat -- check model.amaf      # CRC-32 of every tensor, no original needed
-cargo run --release --bin amafloat -- info model.amaf       # format, sizes, ratio per dtype (--tensors: per tensor)
-cargo run --release --bin amafloat -- decompress model.amaf model.safetensors
-
-# Run the persistent megakernel (compressed weights in VRAM)
-cargo run --release --bin amafloat-run -- --model models/qwen3.5-0.8B --hz --chat --prompt "Hi"
-
-# Llama-like models (Llama, Mistral, Qwen2/2.5, Qwen3): same flags, KV cache length via --ctx
-cargo run --release --bin amafloat-run -- --model models/qwen3-0.6b --hz --ctx 8192 --chat --prompt "Hi"
-# + lossless compressed KV cache
-cargo run --release --bin amafloat-run -- --model models/qwen3-0.6b --hz --kvz --ctx 8192 --chat --prompt "Hi"
-
-# candle reference and perplexity
-cargo run --release --bin amafloat-run -- --model models/qwen3-0.6b --engine candle --ppl wikitext2_test.txt --ppl-tokens 1024
+pip install amafloat
+amafloat run HuggingFaceTB/SmolLM2-135M-Instruct
 ```
 
-### 2. Running Any Model in `mistral.rs` (`--isq amaf`)
+Replace the example with **any compatible Hugging Face model ID or local model directory**. On the first Hub run, AmaFloat downloads ready-made `.amaf` weights if available. Otherwise it downloads BF16 `.safetensors` and compresses them losslessly, one shard at a time. Later runs use the local cache.
 
-In the `mistral.rs-amafloat` integration workspace (build with `--features cuda`, without `flash-attn`):
+Type a message at `>>>`. Use `/clear` to start a new conversation or `/exit` to quit.
+
+### Serve the same model
 
 ```bash
-cargo build --release -p mistralrs-cli --bin mistralrs --features cuda
-
-# Interactive / one-shot inference in lossless BF16 (~33% less weight VRAM)
-./target/release/mistralrs run --dtype bf16 --isq amaf -m models/qwen3.5-0.8B
-
-# Benchmark TTFT and decode throughput
-./target/release/mistralrs bench --dtype bf16 --isq amaf -m models/qwen3.5-0.8B --prompt-len 64,256 --gen-len 128
-
-# Force all 24 layers of a 1.7B model onto a 4 GB GPU
-./target/release/mistralrs bench --dtype bf16 --isq amaf -n 0:24 --max-model-len 512 --kv-cache 16MiB -m models/lfm3-1.7b
-
-# Run on CPU (requires `--dtype bf16`, saves ~46% steady-state RAM)
-./target/release/mistralrs run --cpu --dtype bf16 --isq amaf -m models/qwen3.5-0.8B
+amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
 ```
 
-### 3. OpenAI-Compatible Server (`amafloat-serve`), e.g. for Unsloth Studio
+Set your OpenAI client's base URL to `http://127.0.0.1:8080/v1` and the model ID to `HuggingFaceTB/SmolLM2-135M-Instruct`. The same server also accepts Ollama and Anthropic requests.
 
-`amafloat-serve` runs the megakernel behind three APIs at once: OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/models`), Ollama (`/api/chat`, `/api/generate`, `/api/tags`, ...) and Anthropic (`/v1/messages`), with streaming, plus `/health`, `/metrics`, `/tokenize`, `/detokenize` and `/apply-template`. It takes the same model flags as `amafloat-run` (`--hz`, `--ctx`, `--weights`, and for Qwen4 `--expert-vram` / `--expert-cache` / `--kv-host`).
-
-```bash
-cargo run --release --bin amafloat-serve -- --model models/qwen3.5-0.8B --weights qwen.amaf --hz --port 8080
-
-# Qwen4-35B-A3B: experts that do not fit in VRAM stay in host RAM
-# hf download AmaLS367/Qwen4-35B-A3B-AmaFloat --local-dir models/Qwen4-35B-A3B-AmaFloat
-cargo run --release --bin amafloat-serve -- --model models/Qwen4-35B-A3B-AmaFloat --weights models/Qwen4-35B-A3B-AmaFloat --hz --ctx 32768 --port 8080
-```
-
-Step-by-step guide (build, models, all options, Unsloth Studio, Open WebUI, Python, remote access, troubleshooting): **[docs/serving.md](docs/serving.md)**.
-
-Point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`, for example Unsloth Studio (Settings → Connections) or Open WebUI. Prompts use the model's own chat template (`chat_template.jinja` or `tokenizer_config.json`, rendered as in `transformers`). Template variables such as `enable_thinking` can be set with `--chat-template-kwargs '{"enable_thinking": true}'` or per request with `chat_template_kwargs`. Reasoning between `<think>` and `</think>` is returned in `reasoning_content`; pass `--reasoning-format none` to keep it in `content`. Sampling defaults come from `generation_config.json`. Requests support `temperature`, `top_p`, `top_k`, `min_p`, the repetition, presence and frequency penalties, `seed`, `stop`, `max_tokens`, `n`, `logprobs` / `top_logprobs`, `logit_bias`, and structured output (`response_format` JSON / JSON schema, Lark grammars) through [llguidance](https://github.com/guidance-ai/llguidance).
-
-Requests run one at a time. Only the part of a prompt the model has not processed yet is prefilled: the server reuses the longest shared prefix, and keeps up to 8 earlier conversations in host RAM (`--cache-slots`, `--cache-ram`), so switching between chats, regenerating an answer or the next turn of a Qwen3.5 chat skip the prefill ([details](docs/serving.md#conversation-cache)). Tool calls work with Qwen2.5/3/3.5/4 and Gemma 4, and `tool_choice: "required"` is enforced with a grammar ([docs/serving.md](docs/serving.md#tool-calls)); images are not supported yet. `--api-key` makes the server require `Authorization: Bearer <key>`; `--rate-limit`, `--max-queue`, `--cors-origin` and a TOML `--config` file are there for shared deployments, and `Ctrl-C` / `SIGTERM` let the requests in flight finish ([options](docs/serving.md#options)). `--engine mock` runs the whole server without a GPU or weights, with scripted answers, for testing clients ([details](docs/serving.md#mock-engine)).
+**[CLI package guide](docs/cli.md)** · [Standalone downloads](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Server settings](docs/serving.md) · [CUDA builds and mistral.rs](docs/cli.md#source-builds)
 
 ---
 

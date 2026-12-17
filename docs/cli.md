@@ -1,0 +1,133 @@
+# AmaFloat CLI
+
+The [amafloat package on PyPI](https://pypi.org/project/amafloat/) installs three native executables. Use `amafloat` for chat, model downloads, serving and compression. The lower-level commands `amafloat-run` and `amafloat-serve` expose the full inference and server settings.
+
+## Install and chat
+
+The 0.1.0 wheels support **Windows x64** and **Linux x86-64 with glibc 2.39 or newer**. Inference uses Vulkan. Install a compatible GPU driver and make sure `curl` is on your PATH for downloads. You do not need a Rust compiler or the CUDA toolkit.
+
+```bash
+pip install amafloat
+amafloat run HuggingFaceTB/SmolLM2-135M-Instruct
+```
+
+Wait for `>>>`, type a message and press Enter. The answer streams into the terminal. The model stays loaded between turns. Use `/clear` to forget the conversation or `/exit` to unload the model and quit. Chat history lasts for the session. Downloaded weights stay on disk.
+
+**Without Python**, download the ZIP for your platform from [GitHub Releases](https://github.com/AmaLS367/AmaFloat/releases/latest). Extract all three executables into the same folder. From that folder, use `./amafloat` on Linux or `.\amafloat.exe` in Windows PowerShell in place of `amafloat` below.
+
+## Choose a model
+
+The shortcuts printed by `amafloat models` are optional. You can use a compatible repository outside the [AmaFloat collection](https://hf.co/collections/AmaLS367/amafloat) without registering it first.
+
+| Input | Example |
+| --- | --- |
+| Hugging Face repository | `amafloat run HuggingFaceTB/SmolLM2-135M-Instruct` |
+| Hugging Face URL | `amafloat run https://huggingface.co/AmaLS367/LFM3-1.7B-AmaFloat` |
+| Shortcut | `amafloat run lfm3:1.7b` |
+| Local directory | `amafloat run ./models/my-model` |
+| Single weights file | `amafloat run ./models/my-model/model.amaf` |
+
+Use a directory for sharded checkpoints. A local directory needs `config.json`, `tokenizer.json` and the weights. A single `.amaf` or `.safetensors` file needs the same configuration and tokenizer beside it. Keep `tokenizer_config.json`, `chat_template.jinja` and `generation_config.json` when the model provides them.
+
+The engine supports configurations from the Llama, Mistral, Qwen2/2.5, Qwen3, Qwen3.5, Qwen4 MoE, LFM3, Gemma 4, Nanbeige and Phi-3 families, among others. See the [architecture dispatch](../crates/amafloat-engine/src/lib.rs) and [model types](../crates/amafloat-engine/src/llama.rs). Choose an instruction-tuned model for chat. The CLI needs full BF16 or AmaFloat weights. GGUF files, pre-quantized checkpoints and adapter-only repositories cannot be used directly.
+
+## Downloads and offline use
+
+```bash
+amafloat pull HuggingFaceTB/SmolLM2-135M-Instruct
+amafloat list
+```
+
+`pull` prepares a model without starting inference and prints its directory on the last line. Use the same model ID with `run`, `serve` or `benchmark` to reuse it offline.
+
+1. AmaFloat pins the Hub revision and checks the model configuration before downloading weights. The configuration, tokenizer and weights must be at the repository root.
+2. If the repository contains `.amaf` files, AmaFloat downloads them directly. Otherwise it downloads each BF16 `.safetensors` shard, writes a losslessly compressed `.amaf` file and removes the temporary source shard after compression succeeds.
+3. AmaFloat checks download sizes and verifies SHA-256 when the Hub provides a digest. If a transfer breaks, repeat the command to resume large files.
+
+Allow disk space for the compressed model plus the largest original shard during conversion. The first download of a BF16 checkpoint still transfers the original weights. A ready-made `.amaf` repository saves download bandwidth too.
+
+The default cache is `~/.amafloat/models` under your home directory. Set `AMAFLOAT_MODELS` before running the CLI to choose a different directory. For private or gated repositories, obtain access on Hugging Face and set `HF_TOKEN` in your environment.
+
+**Local inputs stay unchanged.** Running a local BF16 checkpoint keeps compressed weights in GPU memory without writing a new `.amaf` file beside the original. To save a compressed copy, use [the codec commands](#codec-commands).
+
+## Start a local API server
+
+Exit the terminal chat first to free GPU memory. Start the server and leave the terminal open.
+
+```bash
+amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
+```
+
+Use `http://127.0.0.1:8080/v1` as the OpenAI base URL. For a Hub model, the server uses the model argument you supplied, including a shortcut if you used one. Check the exact ID at `http://127.0.0.1:8080/v1/models`.
+
+From a second terminal, try this request in Bash or PowerShell 7.3+.
+
+```bash
+curl -sS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"HuggingFaceTB/SmolLM2-135M-Instruct","messages":[{"role":"user","content":"What is the capital of France?"}],"max_tokens":64}'
+```
+
+The same process serves Ollama at `/api/chat` and Anthropic at `/v1/messages`. Press Ctrl+C to stop it. For a custom port, use the bundled server directly with the directory printed by `amafloat pull`. Replace both paths below with that directory.
+
+```bash
+amafloat-serve --model ./models/my-model --weights ./models/my-model --hz --port 9000
+```
+
+For a local directory containing only original safetensors, omit `--weights`. See [the server guide](serving.md) for client setup, authentication, streaming and advanced options. The server executable is already included in the wheel and ZIP.
+
+## Commands and troubleshooting
+
+| Command | Purpose |
+| --- | --- |
+| `amafloat doctor` | Check the executable paths, curl and GPU. Show the cache location and available GPU memory when reported by the driver. |
+| `amafloat models` | List shortcuts and their Hub repositories. |
+| `amafloat list` | List complete models in the current cache. |
+| `amafloat pull owner/model` | Download and prepare a model without starting chat. |
+| `amafloat run owner/model` | Start a terminal conversation. |
+| `amafloat serve owner/model` | Serve the model on the local API. |
+| `amafloat benchmark owner/model` | Measure compressed GPU generation speed over 128 output tokens. |
+
+If you omit the model from `run`, `serve` or `benchmark`, version 0.1.0 uses `qwen3:0.6b`. Run `amafloat help` or `amafloat run --help` for usage.
+
+- **No matching distribution.** Check your OS and CPU architecture. On Linux, use `ldd --version` to check glibc. The [source builds](#source-builds) are an alternative for other environments.
+- **GPU check failed.** Run `amafloat doctor` and check your Vulkan driver. The PyPI wheels use Vulkan even on NVIDIA GPUs. The `--backend` flag can only select a backend compiled into the installed engine.
+- **Out of memory or context full.** The CLI estimates a context length from the available memory. Try `amafloat run owner/model --ctx 1024` to reduce memory use, or choose a smaller model. For a full conversation, use `/clear` or increase `--ctx` if memory allows. The same flag works with `serve` and `benchmark`.
+- **Missing executable.** Keep the three executables together. For a pip installation, activate the environment where you installed the package.
+
+## Codec commands
+
+These commands work directly on local files. Keep the original until you have verified the compressed copy.
+
+```bash
+amafloat analyze model.safetensors
+amafloat compress model.safetensors model.amaf
+amafloat verify model.safetensors model.amaf
+amafloat info model.amaf
+amafloat check model.amaf
+amafloat decompress model.amaf restored.safetensors
+```
+
+`verify` compares against the original. `check` decodes the file and checks any available tensor checksums. Use `amafloat bench model.safetensors` for the CPU GEMV comparison.
+
+## Source builds
+
+For a Vulkan build, install Rust and `glslc`, then run these commands from the repository root.
+
+```bash
+cargo build --release -p amafloat-cli -p amafloat-engine --no-default-features --features amafloat-engine/vulkan --bin amafloat --bin amafloat-run --bin amafloat-serve
+target/release/amafloat doctor
+```
+
+For the CUDA megakernel, install the CUDA toolkit and a driver that supports its version. See [CUDA build instructions](serving.md#2-build), including Windows setup. Build the CLI and engine with their default features.
+
+```bash
+cargo build --release -p amafloat-cli -p amafloat-engine
+target/release/amafloat run ./models/my-model
+```
+
+The separate [mistral.rs integration](../README.md#mistralrs) uses its own executable. In the `mistral.rs-amafloat` integration workspace, build with CUDA and without Flash Attention.
+
+```bash
+cargo build --release -p mistralrs-cli --bin mistralrs --features cuda
+./target/release/mistralrs run --dtype bf16 --isq amaf -m models/qwen3.5-0.8B
+./target/release/mistralrs run --cpu --dtype bf16 --isq amaf -m models/qwen3.5-0.8B
+```
