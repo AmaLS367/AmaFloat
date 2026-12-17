@@ -84,6 +84,8 @@ fn main() {
         ("mega_hz2_anyk_spec", "mega", "-DHZ -DHZ2 -DHZ_ANYK -DSPEC=4"),
         ("mega_sw_spec", "mega", "-DSW -DSPEC=4"),
         ("mega_sp_spec", "mega", "-DSPLIT -DSPEC=4"),
+        ("mega_q4_spec", "mega", "-DQ4 -DSPLIT -DSPEC=4"),
+        ("mega_hz_q4_spec", "mega", "-DHZ -DQ4 -DSPEC=4"),
         ("mega_sw_sp_spec", "mega", "-DSW -DSPLIT -DSPEC=4"),
         ("mega_hz_sw_spec", "mega", "-DHZ -DSW -DSPEC=4"),
         ("mega_hz_anyk_sw_spec", "mega", "-DHZ -DHZ_ANYK -DSW -DSPEC=4"),

@@ -552,8 +552,8 @@ pub(crate) struct Op {
 }
 
 /// mega.cu SPLIT_GMAX / SPLIT_CMAX: row groups and slices per group of a split-K GEMV.
-const SPLIT_GMAX: usize = 4096;
-const SPLIT_CMAX: usize = 64;
+pub(crate) const SPLIT_GMAX: usize = 4096;
+pub(crate) const SPLIT_CMAX: usize = 64;
 
 /// Split-K for a GEMV with fewer row groups than warps (wide GPUs: H100 has 2112 warps,
 /// a 4096-row matrix 1024 groups, half the warps idle): `factor * warps` equal slices of
@@ -626,7 +626,7 @@ pub(crate) struct KvzPool {
     /// Capacity and upper bound of use, in 16-byte units.
     cap: usize,
     pub(crate) used: usize,
-    mods: Vec<Arc<CudaModule>>,
+    pub(crate) mods: Vec<Arc<CudaModule>>,
     /// Most units one decode step can allocate (a prefill token: fewer).
     pub(crate) step: usize,
 }

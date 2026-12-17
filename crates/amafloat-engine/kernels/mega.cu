@@ -456,21 +456,26 @@ __device__ void stage_x(const Op& op, float* xs, float* red, int tk = 0) {
     if (IN == IN_HCMIX) {
         // Hyper-connection input mix: x = raw mix logits u [i0 streams][K], s0 = normed streams;
         // xs = bf16(sum_s bf16(bf16(sigmoid(u_s)) * xn_s) * f1); block 0 also stores it to s1.
-        const bf16* u = (const bf16*)op.x;
-        const bf16* xn = (const bf16*)op.s[0];
-        bf16* mo = (bf16*)op.s[1];
+        const bf16* u = TOKP(const bf16*, op.x, tk);
+        const bf16* xn = TOKP(const bf16*, op.s[0], tk);
+        bf16* mo = op.s[1] ? TOKP(bf16*, op.s[1], tk) : nullptr;
         for (int i = t; i < K; i += NT) {
             float a = 0.0f;
             for (int j = 0; j < op.i0; j++) a += bfr(bfr(sigm(ldf(u + (size_t)j * K + i))) * ldf(xn + (size_t)j * K + i));
             const float m = bfr(a * op.f1);
-            xs[i] = m;
+            if (PACKED(IN)) ((bf16*)xs)[i] = f2bf(m);  // verify builds
+            else xs[i] = m;
             if (mo && (ALL || blockIdx.x == 0)) mo[i] = f2bf(m);
         }
         __syncthreads();
         return;
     }
     if (IN == IN_HCUP) {  // xs = bf16(silu(bf16(x * f1)))
-        for (int i = t; i < K; i += NT) xs[i] = bfr(silu(bfr(ldf((const bf16*)op.x + i) * op.f1)));
+        for (int i = t; i < K; i += NT) {
+            const float v = bfr(silu(bfr(ldf(TOKP(const bf16*, op.x, tk) + i) * op.f1)));
+            if (PACKED(IN)) ((bf16*)xs)[i] = f2bf(v);  // verify builds
+            else xs[i] = v;
+        }
         __syncthreads();
         return;
     }
@@ -1165,7 +1170,12 @@ __device__ __forceinline__ void stage_all(const Op& op, float* xs, float* red) {
                 if (c < kc) {
                     float v[8];
 #pragma unroll
-                    for (int e = 0; e < 8; e++) v[e] = bfr(bfr(f[e] * inv) * w[(c * 8 + e) & 127] * silu(z[e]));
+                    for (int e = 0; e < 8; e++)
+#ifdef Q4  // as stage_x
+                        v[e] = bfr(bfr(bfr(f[e] * inv) * w[(c * 8 + e) & 127]) * sigm(z[e]));
+#else
+                        v[e] = bfr(bfr(f[e] * inv) * w[(c * 8 + e) & 127] * silu(z[e]));
+#endif
                     put8<true>(xs + tk * xst, c, v);
                 }
             }
@@ -1633,11 +1643,15 @@ __device__ void gemv_hz_t(const Op& op, float* xs, float* red, unsigned* cnt) {
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ float ring_at(float4 v, int i) { return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w; }
 
+// The 4-tap conv with its rounding pinned (delta_op_t must match it bit for bit).
+__device__ __forceinline__ float conv4(const float* w, float a, float b, float c, float x) {
+    return __fmaf_rn(w[3], x, __fmaf_rn(w[2], c, __fmaf_rn(w[1], b, __fmul_rn(w[0], a))));
+}
+
 // st: this channel's 4 slots (16-byte aligned), one vector load.
 __device__ __forceinline__ float conv_ring(float x, float* st, const float* w, int pos, bool write) {
     const float4 r = __ldcg(reinterpret_cast<const float4*>(st));
-    float o = w[0] * ring_at(r, (pos + 1) & 3) + w[1] * ring_at(r, (pos + 2) & 3) +
-              w[2] * ring_at(r, (pos + 3) & 3) + w[3] * x;
+    float o = conv4(w, ring_at(r, (pos + 1) & 3), ring_at(r, (pos + 2) & 3), ring_at(r, (pos + 3) & 3), x);
     if (write) st[pos & 3] = x;
     return bfr(silu(bfr(o)));
 }
@@ -1696,8 +1710,8 @@ __device__ void delta_op(const Op& op, float* sm, float* red) {
 #pragma unroll
         for (int r = 0; r < 16; r++) {
             int i = w * 16 + r;
-            s[r] *= decay;
-            kvp += s[r] * ks[i];
+            s[r] = __fmul_rn(s[r], decay);  // pinned: delta_op_t must round alike
+            kvp = __fmaf_rn(s[r], ks[i], kvp);
         }
         part[w * 32 + lane] = kvp;
         __syncthreads();
@@ -1710,9 +1724,9 @@ __device__ void delta_op(const Op& op, float* sm, float* red) {
 #pragma unroll
         for (int r = 0; r < 16; r++) {
             int i = w * 16 + r;
-            s[r] += ks[i] * delta;
+            s[r] = __fmaf_rn(ks[i], delta, s[r]);
             S[i * DH] = s[r];
-            op_ += s[r] * qs[i];
+            op_ = __fmaf_rn(s[r], qs[i], op_);
         }
         part[w * 32 + lane] = op_;
         __syncthreads();
@@ -1768,7 +1782,7 @@ __device__ void delta_op_t(const Op& op, float* sm, float* red) {
             const bf16* proj = TOKP(const bf16*, op.x, tk);
             const float* wq = cw + c * 4;
             const float xq = ldf(proj + c);
-            const float oq = wq[0] * hq[0] + wq[1] * hq[1] + wq[2] * hq[2] + wq[3] * xq;
+            const float oq = conv4(wq, hq[0], hq[1], hq[2], xq);
             const float val = bfr(silu(bfr(oq)));
             if (own) {  // the ring after this token: slot (p & 3) = input at p
                 float* rr = (float*)op.s[1] + tk * rst + c * 4;
@@ -1783,7 +1797,7 @@ __device__ void delta_op_t(const Op& op, float* sm, float* red) {
             if (t < 32) {
                 const float* wv = cw + cv * 4;
                 const float xv = ldf(proj + cv);
-                const float ov = wv[0] * hv[0] + wv[1] * hv[1] + wv[2] * hv[2] + wv[3] * xv;
+                const float ov = conv4(wv, hv[0], hv[1], hv[2], xv);
                 vs[t] = bfr(silu(bfr(ov)));
                 float* rr = (float*)op.s[1] + tk * rst + cv * 4;
                 rr[(pos - 3) & 3] = hv[0];
@@ -1811,8 +1825,8 @@ __device__ void delta_op_t(const Op& op, float* sm, float* red) {
 #pragma unroll
             for (int r = 0; r < 16; r++) {
                 int i = w * 16 + r;
-                s[r] *= decay;
-                kvp += s[r] * ks[i];
+                s[r] = __fmul_rn(s[r], decay);
+                kvp = __fmaf_rn(s[r], ks[i], kvp);
             }
             part[w * 32 + lane] = kvp;
             __syncthreads();
@@ -1825,9 +1839,9 @@ __device__ void delta_op_t(const Op& op, float* sm, float* red) {
 #pragma unroll
             for (int r = 0; r < 16; r++) {
                 int i = w * 16 + r;
-                s[r] += ks[i] * delta;
+                s[r] = __fmaf_rn(ks[i], delta, s[r]);
                 S[i * DH] = s[r];
-                op_ += s[r] * qs[i];
+                op_ = __fmaf_rn(s[r], qs[i], op_);
             }
             part[w * 32 + lane] = op_;
             __syncthreads();
@@ -3076,13 +3090,13 @@ extern "C" __global__ void __launch_bounds__(NT) pf_delta(const Op* ops, int T) 
         const Op& op = ops[tt];
         const bf16* proj = (const bf16*)op.x;
         float x = ldf(proj + c);
-        float val = bfr(silu(bfr(wq[0] * hq[0] + wq[1] * hq[1] + wq[2] * hq[2] + wq[3] * x)));
+        float val = bfr(silu(bfr(conv4(wq, hq[0], hq[1], hq[2], x))));
         hq[0] = hq[1]; hq[1] = hq[2]; hq[2] = x;
         float ss = warp_sum(val * val);
         if (lane == 0) part[w] = ss;
         if (t < 32) {
             float xv = ldf(proj + cv);
-            vs[t] = bfr(silu(bfr(wv[0] * hv[0] + wv[1] * hv[1] + wv[2] * hv[2] + wv[3] * xv)));
+            vs[t] = bfr(silu(bfr(conv4(wv, hv[0], hv[1], hv[2], xv))));
             hv[0] = hv[1]; hv[1] = hv[2]; hv[2] = xv;
         }
         if (t == 0) {

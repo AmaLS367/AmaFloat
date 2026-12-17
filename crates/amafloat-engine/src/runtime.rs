@@ -380,6 +380,8 @@ impl Runner {
         match self {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.spec_tokens(),
+            #[cfg(feature = "cuda")]
+            Runner::Q4(m) => m.spec_tokens(),
             _ => 0,
         }
     }
@@ -390,6 +392,8 @@ impl Runner {
         match self {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.verify(prev, drafts),
+            #[cfg(feature = "cuda")]
+            Runner::Q4(m) => m.verify(prev, drafts),
             _ => {
                 let _ = drafts;
                 Ok(vec![self.next(prev)?])

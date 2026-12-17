@@ -91,8 +91,9 @@ __device__ void hcnorm_op(const Op& op, float* sm, float* red) {
 // ---------------------------------------------------------------------------
 // PLE (one block per stream): x = [key (ns x H) | value (H)] projections of the token's
 // n-gram embedding; p0 = query-normed streams; p1 = hs (in/out); p2 / p3 = norm_key /
-// norm_conv weights 1 + w; p4 = conv weight f32 [ns H][4]; p5 = conv ring f32 [ns H][9]
-// (the normed gated values of the last 9 tokens, slot = pos % 9); p6 = pos; s0 = the next
+// norm_conv weights 1 + w; p4 = conv weight f32 [ns H][4]; p5 = conv ring f32 [ns H][16]
+// (the normed gated values of the last 16 tokens, slot = pos % 16: more than the 10 the taps
+// span, so a speculative verify's rejected tokens never overwrite one still read); p6 = pos; s0 = the next
 // hyper-connection's norm weight, y = its normed streams; i0 = H, i1 = ns; f0 = eps.
 // gate_s = signed sqrt(bf16(sum(norm(key_s) * q_s)) / sqrt(H)); g = sigmoid(gate_s) * value;
 // hs_s += g + silu(conv(norm(g), dilation 3)); then y = norm(hs).
@@ -129,13 +130,13 @@ __device__ void ple4_op(const Op& op, float* sm, float* red) {
         for (int i = t; i < H; i += NT) {
             const size_t ch = o + i;
             const float n = bfr(gv[i] * inv * nc[ch]);
-            float* rg = ring + ch * 9;
-            // taps t-9, t-6, t-3, t (slot pos % 9 holds t-9 until overwritten)
-            float acc = cw[ch * 4] * __ldcg(rg + pos % 9);
-            acc += cw[ch * 4 + 1] * __ldcg(rg + (pos + 3) % 9);
-            acc += cw[ch * 4 + 2] * __ldcg(rg + (pos + 6) % 9);
+            float* rg = ring + ch * 16;
+            // taps t-9, t-6, t-3, t (slots of positions < 0 are still zero)
+            float acc = cw[ch * 4] * __ldcg(rg + ((pos - 9) & 15));
+            acc += cw[ch * 4 + 1] * __ldcg(rg + ((pos - 6) & 15));
+            acc += cw[ch * 4 + 2] * __ldcg(rg + ((pos - 3) & 15));
             acc += cw[ch * 4 + 3] * n;
-            rg[pos % 9] = n;
+            rg[pos & 15] = n;
             const float out = bfr(gv[i] + bfr(silu(bfr(acc))));
             const float h = bfr(ldf(hs + ch) + out);
             hs[ch] = f2bf(h);
@@ -366,10 +367,13 @@ __device__ void moe_down_op(const Op& op, float* sm, float* red) {
 // ---------------------------------------------------------------------------
 // QSA. proj = [q | gate per head (nh x 2 hd) | k (nkv x hd) | v (nkv x hd) | iq (ni x di) | ik (di)].
 // Caches: kc / vc bf16 [nkv][maxt][hd]; icomp bf16 [maxt / R][di] compressed indexer keys;
-// itail bf16 [R][di] raw indexer keys of the open group; iscore f32 [maxt / R]; isel int
+// itail bf16 [QSA_TS(R)][di] raw indexer keys of the last positions (slot = pos % QSA_TS(R):
+// more than the open group, so a speculative verify's rejected tokens never overwrite one
+// of its keys); iscore f32 [maxt / R]; isel int
 // [B] selected groups (ascending). R = compress ratio, B = budget / R groups; only
 // complete groups are candidates; with at most B of them all are taken.
 // ---------------------------------------------------------------------------
+#define QSA_TS(R) ((R) + 8)
 struct QsaArgs {
     int nh, nkv, hd, ni, di, R, B, maxt, rd;
 };
@@ -436,12 +440,12 @@ __device__ void qsa_op(const Op& op, float* sm, float* red) {
         // the group's first position) and score it.
         const bf16* ik = kp + 2 * (size_t)a.nkv * a.hd + (size_t)a.ni * a.di;
         bf16* tail = (bf16*)op.p[6];
-        if (t < a.di) tail[(pos % a.R) * a.di + t] = ik[t];
+        if (t < a.di) tail[(pos % QSA_TS(a.R)) * a.di + t] = ik[t];
         __syncthreads();
         if (!done_group) continue;
         float m = 0.0f;
         if (t < a.di)
-            for (int j = 0; j < a.R; j++) m += ldf(tail + j * a.di + t);
+            for (int j = 0; j < a.R; j++) m += ldf(tail + ((nc - 1) * a.R + j) % QSA_TS(a.R) * a.di + t);
         m = t < a.di ? bfr(m / (float)a.R) : 0.0f;
         const int g = nc - 1;
         const float kv = q4_norm_rope(m, (const float*)op.s[1], op.f0, a.di, a.rd, (const float*)op.p[1], g * a.R, buf, red);
@@ -706,7 +710,8 @@ extern "C" __global__ void pf_q4_scatter(const Op* ops, const int* slot, int Tk,
 // = token tt's OP_QSA (+2: its OP_QSA_ATTN). pf_qsa_kv (grid kv heads x tokens): k and v
 // into the caches, as qsa_op. pf_qsa_comp (block = group g0 + blockIdx.x completed by these
 // tokens): its compressed indexer key, from the tokens' raw keys and the tail (earlier
-// positions). pf_qsa_tail: the tail gets the raw keys of the last min(T, R) tokens. No
+// positions). pf_qsa_tail: the tail gets the raw keys of the last min(T, R) tokens (all
+// a later group can read). No
 // scores: no token here selects. pf_qsa_attn (grid heads x tokens): qsa_attn_op.
 extern "C" __global__ void __launch_bounds__(NT) pf_qsa_kv(const Op* ops, int st) {
     extern __shared__ float sm[];
@@ -744,7 +749,7 @@ extern "C" __global__ void __launch_bounds__(NT) pf_qsa_comp(const Op* ops, int 
     if (t < a.di)
         for (int j = 0; j < a.R; j++) {
             const int q = g * a.R + j;
-            m += q >= pos0 ? ldf(qsa_ikey(ops[(size_t)(q - pos0) * st], a) + t) : ldf(tail + j * a.di + t);
+            m += q >= pos0 ? ldf(qsa_ikey(ops[(size_t)(q - pos0) * st], a) + t) : ldf(tail + q % QSA_TS(a.R) * a.di + t);
         }
     m = t < a.di ? bfr(m / (float)a.R) : 0.0f;
     const float kv = q4_norm_rope(m, (const float*)op0.s[1], op0.f0, a.di, a.rd, (const float*)op0.p[1], g * a.R, sm, red);
@@ -759,7 +764,7 @@ extern "C" __global__ void pf_qsa_tail(const Op* ops, int st, int T) {
     bf16* tail = (bf16*)op0.p[6];
     for (int tt = max(0, T - a.R); tt < T; tt++) {
         const Op& op = ops[(size_t)tt * st];
-        tail[(__ldcg((const int*)op.p[2]) % a.R) * a.di + t] = qsa_ikey(op, a)[t];
+        tail[(__ldcg((const int*)op.p[2]) % QSA_TS(a.R)) * a.di + t] = qsa_ikey(op, a)[t];
     }
 }
 
