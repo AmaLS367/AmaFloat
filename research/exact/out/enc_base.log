@@ -1,0 +1,7 @@
+hist ok model.language_model.embed_tokens.weight
+  model.language_model.embed_tokens.weight done
+  model.visual.patch_embed.proj.bias done
+  model.visual.patch_embed.proj.weight done
+  model.visual.pos_embed.weight done
+  mtp.pre_fc_norm_embedding.weight done
+{"mode": "base", "meta_bytes": 8444, "stream_bytes": 1159186591, "total": 1159195055, "sec": 73.5}

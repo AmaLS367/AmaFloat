@@ -1,0 +1,35 @@
+hist ok model.language_model.embed_tokens.weight
+  embed modes [214, 1609, 246497] est gain KB [638.8828563504533, 5506.342460145837]
+  model.language_model.embed_tokens.weight done
+  model.language_model.layers.11.self_attn.o_proj.weight done
+  model.language_model.layers.11.self_attn.q_proj.weight done
+  model.language_model.layers.15.self_attn.o_proj.weight done
+  model.language_model.layers.15.self_attn.q_proj.weight done
+  model.language_model.layers.19.self_attn.o_proj.weight done
+  model.language_model.layers.19.self_attn.q_proj.weight done
+  model.language_model.layers.23.self_attn.o_proj.weight done
+  model.language_model.layers.23.self_attn.q_proj.weight done
+  model.language_model.layers.3.self_attn.o_proj.weight done
+  model.language_model.layers.3.self_attn.q_proj.weight done
+  model.language_model.layers.7.self_attn.o_proj.weight done
+  model.language_model.layers.7.self_attn.q_proj.weight done
+  model.visual.blocks.0.attn.qkv.weight done
+  model.visual.blocks.1.attn.qkv.weight done
+  model.visual.blocks.10.attn.qkv.weight done
+  model.visual.blocks.11.attn.qkv.weight done
+  model.visual.blocks.2.attn.qkv.weight done
+  model.visual.blocks.3.attn.qkv.weight done
+  model.visual.blocks.4.attn.qkv.weight done
+  model.visual.blocks.5.attn.qkv.weight done
+  model.visual.blocks.6.attn.qkv.weight done
+  model.visual.blocks.7.attn.qkv.weight done
+  model.visual.blocks.8.attn.qkv.weight done
+  model.visual.blocks.9.attn.qkv.weight done
+  model.visual.merger.linear_fc1.weight done
+  model.visual.patch_embed.proj.bias done
+  model.visual.patch_embed.proj.weight done
+  model.visual.pos_embed.weight done
+  mtp.layers.0.self_attn.o_proj.weight done
+  mtp.layers.0.self_attn.q_proj.weight done
+  mtp.pre_fc_norm_embedding.weight done
+{"mode": "struct", "meta_bytes": 26544, "stream_bytes": 1146887654, "total": 1146914218, "sec": 407.3}
