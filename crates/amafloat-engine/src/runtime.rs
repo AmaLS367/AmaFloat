@@ -104,6 +104,10 @@ pub struct EngineArgs {
     /// Qwen4 fast engine: KV cache in host RAM (long contexts).
     #[arg(long)]
     pub kv_host: bool,
+    /// Qwen3.5 fast engine: load the multi-token-prediction head (`mtp.*`) and draft with it
+    /// under --spec (not with --kvz).
+    #[arg(long)]
+    pub mtp: bool,
 }
 
 /// One interface over the engines.
@@ -248,7 +252,15 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         }
         #[cfg(feature = "cuda")]
         Engine::Fast => {
-            let mut m = FastModel::new(&arch, a.hz, a.kvz, a.ctx, &loader::load_raw(&weights, prefix)?)?;
+            let mut w = loader::load_raw(&weights, prefix)?;
+            if a.mtp {
+                anyhow::ensure!(matches!(arch, Arch::Qwen35 { .. }) && !a.kvz, "--mtp: Qwen3.5 without --kvz only");
+                let m = loader::load_raw(&weights, "mtp.")?;
+                anyhow::ensure!(m.contains_key("mtp.fc.weight"), "--mtp: the weights have no mtp.* tensors");
+                w.extend(m);
+            }
+            let mut m = FastModel::new(&arch, a.hz, a.kvz, a.ctx, &w)?;
+            anyhow::ensure!(!a.mtp || !a.no_mega, "--mtp needs the megakernel");
             println!("GEMV weights in VRAM: {:.1} MiB", m.weight_bytes() as f64 / (1 << 20) as f64);
             anyhow::ensure!(!a.kvz || (!a.no_mega && !m.is_u8()), "--kvz needs the megakernel (BF16 or --hz weights)");
             if !a.no_mega && !m.is_u8() {
@@ -383,6 +395,27 @@ impl Runner {
             #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.spec_tokens(),
             _ => 0,
+        }
+    }
+
+    /// Whether `mtp_drafts` drafts (an MTP head is loaded: `--mtp`).
+    pub fn has_mtp(&self) -> bool {
+        match self {
+            #[cfg(feature = "cuda")]
+            Runner::Fast(m) => m.has_mtp(),
+            _ => false,
+        }
+    }
+
+    /// Draft tokens from the model's MTP head (empty without one).
+    pub fn mtp_drafts(&mut self, n: usize) -> Result<Vec<u32>> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Runner::Fast(m) if m.has_mtp() => m.mtp_drafts(n),
+            _ => {
+                let _ = n;
+                Ok(Vec::new())
+            }
         }
     }
 
@@ -595,6 +628,7 @@ mod tests {
             expert_cache: false,
             reserve: 1024,
             kv_host: false,
+            mtp: false,
         }
     }
 

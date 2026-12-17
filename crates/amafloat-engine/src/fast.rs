@@ -359,6 +359,41 @@ struct AttnLayer {
     n_in: i32,
 }
 
+/// Qwen3.5 multi-token-prediction head (`mtp.*`, loaded when the weights include it): drafts
+/// for `verify`. Its ops follow the lm_head in every table, fed the token the lm_head chose
+/// and the final-normed hidden state (prefill: the next prompt token), so its KV cache covers
+/// every position; entry i (hidden i, token i + 1) sits at slot i + 1. The draft lm_head is the
+/// embedding's first `vocab` rows (BPE ids are roughly in frequency order).
+struct MtpHead {
+    fc_e: Mat,
+    fc_h: Mat,
+    norm_e: CudaSlice<f32>,
+    norm_h: CudaSlice<f32>,
+    attn: AttnLayer,
+    ln1: CudaSlice<f32>,
+    ln2: CudaSlice<f32>,
+    w_gate_up: Mat,
+    w_down: Mat,
+    norm: CudaSlice<f32>,
+    head: Mat,
+    vocab: usize,
+    /// Draft after each token of a table (verify: SPEC_T), its throwaway position counters,
+    /// and the decode table's draft logits.
+    mtok: CudaSlice<u32>,
+    mpos: CudaSlice<i32>,
+    dlogits: CudaSlice<f32>,
+    /// Draft chain (decode build): steps from ctok[0] and the residual in `tmp`; ctok[k] is
+    /// draft k + 1, cpos the position of its MTP entry. Built on first use: (ops, nops, cnts).
+    ctok: CudaSlice<u32>,
+    cpos: CudaSlice<i32>,
+    chain: Option<(CudaSlice<u8>, i32, CudaSlice<u32>)>,
+    /// The last run's draft: (address of its MTP residual, index into mtok).
+    src: Option<(u64, usize)>,
+}
+
+/// Longest draft chain of `FastModel::mtp_drafts`.
+const MTP_CHAIN: usize = 3;
+
 enum Mixer {
     Delta(DeltaLayer),
     Attn(AttnLayer),
@@ -432,6 +467,7 @@ pub struct FastModel {
     spec: Option<Spec>,
     spec_tried: bool,
     gemma: Option<GemmaState>,
+    mtp: Option<MtpHead>,
     /// KVZ caches requested (`new`); the pool exists once the megakernel is loaded.
     kvz_on: bool,
     kvz: Option<KvzPool>,
@@ -455,6 +491,10 @@ struct Acts {
     pos: u64,
     raw: u64,
     buf: u64,
+    /// MTP head (`MtpHead`): draft output, its position counter, draft logits (0: no draft head).
+    mtok: u64,
+    mpos: u64,
+    dlog: u64,
 }
 
 impl Acts {
@@ -472,6 +512,9 @@ impl Acts {
             pos: m.pos.device_ptr(s).0,
             raw: m.gemma.as_ref().map_or(0, |g| p(&g.raw)),
             buf: m.gemma.as_ref().map_or(0, |g| p(&g.buf)),
+            mtok: m.mtp.as_ref().map_or(0, |t| t.mtok.device_ptr(s).0),
+            mpos: m.mtp.as_ref().map_or(0, |t| t.mpos.device_ptr(s).0),
+            dlog: m.mtp.as_ref().map_or(0, |t| t.dlogits.device_ptr(s).0),
         }
     }
 }
@@ -769,6 +812,8 @@ struct Spec {
     /// DeltaNet layers: (layer, states after tokens 0 .. t - 2, rings after tokens 0 .. t - 1);
     /// the last token's state is written to the layer's own.
     snaps: Vec<(usize, CudaSlice<f32>, CudaSlice<f32>)>,
+    /// Per token: its MTP residual (the region's tmp).
+    mtp_tmp: Vec<u64>,
     /// AMAF_SPEC_PROF: per-op timestamps and labels, summed over verifies.
     prof: Option<(CudaSlice<u64>, Vec<&'static str>, Vec<f64>, usize)>,
 }
@@ -929,60 +974,9 @@ impl FastModel {
             let want = (nw * ((g_cnt as f64 / (nw * gps) as f64).round() as usize).max(1)).min(g_cnt);
             amafloat_core::hgemv::best_slices(n, k, HZ_ROWS, want, nw)
         };
-        // BF16 matrices, columns zero-padded from k_dim to kd.
-        let load_mat_k = |names: &[String], k_dim: usize, kd: usize, rows: bool, part_rows: Option<usize>| -> Result<(Mat, usize)> {
-            let first = g(&names[0])?;
-            if let Some(dt) = u8_dtype(&first.dtype) {
-                ensure!(part_rows.is_none() && (!hz || k_dim.is_multiple_of(256)), "8-bit Huffman weights need K % 256 == 0");
-                let mut raw = Vec::new();
-                let mut scales = Vec::new();
-                for name in names {
-                    let t = g(name)?;
-                    ensure!(t.dtype == first.dtype, "mixed dtypes in concat: {} vs {}", t.dtype, first.dtype);
-                    let data = t.data()?;
-                    let n_part = data.len() / k_dim;
-                    raw.extend_from_slice(&data);
-                    let sc_name = format!("{name}_scale");
-                    if let Some(sc_t) = w.get(&sc_name) {
-                        scales.extend(sc_t.f32()?);
-                    } else {
-                        scales.extend(std::iter::repeat_n(1.0f32, n_part));
-                    }
-                }
-                let n = raw.len() / k_dim;
-                let g_cnt = n / HZ_ROWS;
-                let slices = (nw * ((g_cnt as f64 / (nw * gps) as f64).round() as usize).max(1)).min(g_cnt);
-                let val_lut_d = stream.clone_htod(&dt.lut_256().unwrap())?;
-                let scale_d = stream.clone_htod(&scales)?;
-                if !hz {
-                    let bytes = raw.len() + scales.len() * 4 + 256 * 4;
-                    return Ok((Mat::U8(U8Mat { data: stream.clone_htod(&raw)?, val_lut: val_lut_d, scale: scale_d, slices: slices as i32, bytes }), n));
-                }
-                let (l, go) = amafloat_core::hgemv::encode_u8_with_offsets(&raw, dt, n, k_dim, HZ_ROWS, slices, 0, if rows { HZ_EVERY } else { 0 })?;
-                let st = stream.clone_htod(&l.stream)?;
-                let off = stream.clone_htod(&l.slice_off)?;
-                let lut = stream.clone_htod(&l.lut)?;
-                let goff = if rows { Some(stream.clone_htod(&go)?) } else { None };
-                let bytes = l.bytes() + scales.len() * 4 + goff.as_ref().map_or(0, |g| g.len() * 2);
-                return Ok((Mat::Hz8(Hz8Mat { stream: st, off, lut, val_lut: val_lut_d, scale: scale_d, goff, slices: slices as i32, lb: l.lb, bytes }), n));
-            }
-            let mut v = Vec::new();
-            for name in names {
-                let part = g(name)?.bf16()?;
-                if kd == k_dim {
-                    v.extend(&part);
-                } else {
-                    for r in part.chunks_exact(k_dim) {
-                        v.extend(r);
-                        v.resize(v.len() + kd - k_dim, 0);
-                    }
-                }
-                if let Some(pr) = part_rows {
-                    let nr = part.len() / k_dim;
-                    ensure!(nr <= pr, "{name}: {nr} rows > {pr}");
-                    v.resize(v.len() + (pr - nr) * kd, 0);
-                }
-            }
+        // A BF16 matrix (row-major, K = kd) as uploaded: BF16, or Huffman-coded under --hz
+        // (`rows`: with row offsets for embedding lookups).
+        let from_bf16 = |v: Vec<u16>, kd: usize, rows: bool| -> Result<(Mat, usize)> {
             let n = v.len() / kd;
             if !hz {
                 return Ok((Mat::Bf(up16(&v)?), n));
@@ -1049,6 +1043,62 @@ impl FastModel {
                 n,
             ))
         };
+        // BF16 matrices, columns zero-padded from k_dim to kd.
+        let load_mat_k = |names: &[String], k_dim: usize, kd: usize, rows: bool, part_rows: Option<usize>| -> Result<(Mat, usize)> {
+            let first = g(&names[0])?;
+            if let Some(dt) = u8_dtype(&first.dtype) {
+                ensure!(part_rows.is_none() && (!hz || k_dim.is_multiple_of(256)), "8-bit Huffman weights need K % 256 == 0");
+                let mut raw = Vec::new();
+                let mut scales = Vec::new();
+                for name in names {
+                    let t = g(name)?;
+                    ensure!(t.dtype == first.dtype, "mixed dtypes in concat: {} vs {}", t.dtype, first.dtype);
+                    let data = t.data()?;
+                    let n_part = data.len() / k_dim;
+                    raw.extend_from_slice(&data);
+                    let sc_name = format!("{name}_scale");
+                    if let Some(sc_t) = w.get(&sc_name) {
+                        scales.extend(sc_t.f32()?);
+                    } else {
+                        scales.extend(std::iter::repeat_n(1.0f32, n_part));
+                    }
+                }
+                let n = raw.len() / k_dim;
+                let g_cnt = n / HZ_ROWS;
+                let slices = (nw * ((g_cnt as f64 / (nw * gps) as f64).round() as usize).max(1)).min(g_cnt);
+                let val_lut_d = stream.clone_htod(&dt.lut_256().unwrap())?;
+                let scale_d = stream.clone_htod(&scales)?;
+                if !hz {
+                    let bytes = raw.len() + scales.len() * 4 + 256 * 4;
+                    return Ok((Mat::U8(U8Mat { data: stream.clone_htod(&raw)?, val_lut: val_lut_d, scale: scale_d, slices: slices as i32, bytes }), n));
+                }
+                let (l, go) = amafloat_core::hgemv::encode_u8_with_offsets(&raw, dt, n, k_dim, HZ_ROWS, slices, 0, if rows { HZ_EVERY } else { 0 })?;
+                let st = stream.clone_htod(&l.stream)?;
+                let off = stream.clone_htod(&l.slice_off)?;
+                let lut = stream.clone_htod(&l.lut)?;
+                let goff = if rows { Some(stream.clone_htod(&go)?) } else { None };
+                let bytes = l.bytes() + scales.len() * 4 + goff.as_ref().map_or(0, |g| g.len() * 2);
+                return Ok((Mat::Hz8(Hz8Mat { stream: st, off, lut, val_lut: val_lut_d, scale: scale_d, goff, slices: slices as i32, lb: l.lb, bytes }), n));
+            }
+            let mut v = Vec::new();
+            for name in names {
+                let part = g(name)?.bf16()?;
+                if kd == k_dim {
+                    v.extend(&part);
+                } else {
+                    for r in part.chunks_exact(k_dim) {
+                        v.extend(r);
+                        v.resize(v.len() + kd - k_dim, 0);
+                    }
+                }
+                if let Some(pr) = part_rows {
+                    let nr = part.len() / k_dim;
+                    ensure!(nr <= pr, "{name}: {nr} rows > {pr}");
+                    v.resize(v.len() + (pr - nr) * kd, 0);
+                }
+            }
+            from_bf16(v, kd, rows)
+        };
         let load_mat = |names: &[String], k_dim: usize, rows: bool, part_rows: Option<usize>| load_mat_k(names, k_dim, k_dim, rows, part_rows);
         // Qwen3.5 zero-centred norm weights (1 + w); Llama-like weights as they are,
         // zero-padded to hp.
@@ -1064,6 +1114,7 @@ impl FastModel {
         let (embed, lm_head, final_norm, inv_freq, act_len);
         let mut ropes = Vec::new();
         let mut gemma = None;
+        let mut mtp = None;
         match arch {
             Arch::Qwen4(_) => unreachable!(),
             Arch::Qwen35 { cfg, tied } => {
@@ -1138,6 +1189,46 @@ impl FastModel {
                 embed = load_mat(&[format!("{p}.embed_tokens.weight")], cfg.hidden_size, true, None)?.0;
                 lm_head = if *tied { None } else { Some(load_mat(&["lm_head.weight".into()], cfg.hidden_size, false, None)?.0) };
                 final_norm = norm1(&format!("{p}.norm.weight"))?;
+                if w.contains_key("mtp.fc.weight") && !kvz {
+                    let h = cfg.hidden_size;
+                    // fc [h][2h] = [embedding half | hidden half].
+                    let fc = g("mtp.fc.weight")?.bf16()?;
+                    let half = |o: usize| fc.chunks_exact(2 * h).flat_map(|r| r[o..o + h].iter().copied()).collect::<Vec<u16>>();
+                    let a = "mtp.layers.0.self_attn";
+                    let (w_in, n_in) = load_mat(&[format!("{a}.q_proj.weight"), format!("{a}.k_proj.weight"), format!("{a}.v_proj.weight")], h, false, None)?;
+                    let vocab: usize = std::env::var("AMAF_MTP_VOCAB").ok().map(|v| v.parse()).transpose()?.unwrap_or(32768);
+                    let vocab = (vocab.min(cfg.vocab_size) / HZ_ROWS * HZ_ROWS).max(HZ_ROWS);
+                    let emb = g(if *tied { "model.language_model.embed_tokens.weight" } else { "lm_head.weight" })?.bf16()?;
+                    mtp = Some(MtpHead {
+                        fc_e: from_bf16(half(0), h, false)?.0,
+                        fc_h: from_bf16(half(h), h, false)?.0,
+                        norm_e: norm1("mtp.pre_fc_norm_embedding.weight")?,
+                        norm_h: norm1("mtp.pre_fc_norm_hidden.weight")?,
+                        attn: AttnLayer {
+                            w_in,
+                            w_out: load_mat(&[format!("{a}.o_proj.weight")], nh * hd, false, None)?.0,
+                            q_w1: norm1(&format!("{a}.q_norm.weight"))?,
+                            k_w1: norm1(&format!("{a}.k_norm.weight"))?,
+                            kc: stream.alloc_zeros(kv_len(nkv, MAX_CONTEXT, hd, false))?,
+                            vc: stream.alloc_zeros(kv_len(nkv, MAX_CONTEXT, hd, false))?,
+                            n_in: n_in as i32,
+                        },
+                        ln1: norm1("mtp.layers.0.input_layernorm.weight")?,
+                        ln2: norm1("mtp.layers.0.post_attention_layernorm.weight")?,
+                        w_gate_up: load_mat(&["mtp.layers.0.mlp.gate_proj.weight".into(), "mtp.layers.0.mlp.up_proj.weight".into()], h, false, None)?.0,
+                        w_down: load_mat(&["mtp.layers.0.mlp.down_proj.weight".into()], cfg.intermediate_size, false, None)?.0,
+                        norm: norm1("mtp.norm.weight")?,
+                        head: from_bf16(emb[..vocab * h].to_vec(), h, false)?.0,
+                        vocab,
+                        mtok: stream.alloc_zeros(SPEC_T)?,
+                        mpos: stream.alloc_zeros(SPEC_T)?,
+                        dlogits: stream.alloc_zeros(vocab)?,
+                        ctok: stream.alloc_zeros(MTP_CHAIN + 1)?,
+                        cpos: stream.alloc_zeros(1)?,
+                        chain: None,
+                        src: None,
+                    });
+                }
             }
             Arch::Llama(c) if c.family == Family::Gemma4 => {
                 let gm = c.gemma.as_ref().unwrap();
@@ -1384,6 +1475,7 @@ impl FastModel {
             spec: None,
             spec_tried: false,
             gemma,
+            mtp,
             kvz_on: kvz,
             kvz: None,
             host_pos: 0,
@@ -2141,6 +2233,12 @@ impl FastModel {
                 ..Default::default()
             });
             labels.push("lm_head");
+            if self.mtp.is_some() {
+                // After the lm_head: tok = the chosen token, pos = this token's + 1 (the entry's slot).
+                let (o, l) = self.mtp_ops(ab, ab.h, a!(self.final_norm), ab.tok, ab.pos, true, pv, pi, done);
+                ops.extend(o);
+                labels.extend(l);
+            }
         }
 
         if c.kpad {
@@ -2262,9 +2360,14 @@ impl FastModel {
         let grid = self.sms * per_sm;
         let bytes = unsafe { std::slice::from_raw_parts(ops.as_ptr() as *const u8, std::mem::size_of_val(ops.as_slice())) };
         let feed = s.alloc_zeros::<u32>(self.d.ctx + 1)?;
-        let head = ops.iter().rposition(|o| o.ty == OP_GEMV && o.out_mode == OUT_LOGITS).context("no lm_head op")?;
+        // The first logits op is the model's lm_head (an MTP draft head may follow).
+        let head = ops.iter().position(|o| o.ty == OP_GEMV && o.out_mode == OUT_LOGITS).context("no lm_head op")?;
         let mut pre = ops[..head].to_vec();
         pre.push(Op { ty: OP_FEED, i0: (self.d.ctx + 1) as i32, p: [a!(self.tok), a!(self.pos), feed.device_ptr(s).0, 0, 0, 0, 0], ..Default::default() });
+        if self.mtp.is_some() {
+            // After OP_FEED: tok = the next prompt token, pos = the entry's slot.
+            pre.extend(self.mtp_ops(&ab, ab.h, a!(self.final_norm), ab.tok, ab.pos, false, 0, 0, 0).0);
+        }
         let pre_bytes = unsafe { std::slice::from_raw_parts(pre.as_ptr() as *const u8, std::mem::size_of_val(pre.as_slice())) };
         let mega = Mega {
             build: name.clone(),
@@ -2337,7 +2440,121 @@ impl FastModel {
                 a.bytes() + b.bytes() + l.w_gate_up.bytes() + l.w_down.bytes()
             })
             .sum();
-        l + self.embed.bytes() + self.lm_head.as_ref().map_or(0, Mat::bytes)
+        let t =
+            self.mtp.as_ref().map_or(0, |t| [&t.fc_e, &t.fc_h, &t.attn.w_in, &t.attn.w_out, &t.w_gate_up, &t.w_down, &t.head].iter().map(|m| m.bytes()).sum());
+        l + t + self.embed.bytes() + self.lm_head.as_ref().map_or(0, Mat::bytes)
+    }
+
+    /// One MTP step (`MtpHead`) on the activation buffers of `ab`: hidden `h_in` normed with
+    /// `norm_in` (the final norm, or the head's own for chained drafts), token id at `tok`,
+    /// entry slot at `pos`. Scratch: h2, act, proj; the head's residual stream is `tmp`. With
+    /// `head`, the draft lm_head writes the draft to ab.mtok (and increments ab.mpos).
+    fn mtp_ops(&self, ab: &Acts, h_in: u64, norm_in: u64, tok: u64, pos: u64, head: bool, pv: u64, pi: u64, done: u64) -> (Vec<Op>, Vec<&'static str>) {
+        let t = self.mtp.as_ref().unwrap();
+        let s = &self.stream;
+        let c = &self.d;
+        let a = |x: &CudaSlice<f32>| x.device_ptr(s).0;
+        let (hidden, eps) = (c.hidden as i32, c.eps);
+        let norm = |x: u64, y: u64, w: u64| Op { ty: OP_NORM, k: hidden, f0: eps, x, y, p: [0, 0, w, 0, 0, 0, 0], ..Default::default() };
+        let mut ops = vec![
+            norm(h_in, ab.h2, norm_in),
+            norm(ab.h2, ab.act, a(&t.norm_h)),
+            Op {
+                ty: OP_GEMV,
+                in_mode: IN_EMBED,
+                out_mode: OUT_BF16,
+                n: hidden,
+                k: hidden,
+                f0: eps,
+                w: t.fc_e.ptr(s),
+                x: self.embed.ptr(s),
+                y: ab.tmp,
+                p: [tok, ab.proj, a(&t.norm_e), 0, 0, 0, 0],
+                ..Default::default()
+            },
+            Op { ty: OP_GEMV, in_mode: IN_PLAIN, out_mode: OUT_RES, n: hidden, k: hidden, w: t.fc_h.ptr(s), x: ab.act, y: ab.tmp, ..Default::default() },
+            Op {
+                ty: OP_GEMV,
+                in_mode: IN_RMS,
+                out_mode: OUT_BF16,
+                n: t.attn.n_in,
+                k: hidden,
+                f0: eps,
+                w: t.attn.w_in.ptr(s),
+                x: ab.tmp,
+                y: ab.proj,
+                p: [0, 0, a(&t.ln1), 0, 0, 0, 0],
+                ..Default::default()
+            },
+            Op {
+                ty: OP_ATTN,
+                n: MAX_CONTEXT as i32,
+                i0: c.nh as i32,
+                i1: c.nkv as i32,
+                i2: c.rd as i32,
+                f0: eps,
+                f1: 1.0 / (c.hd as f32).sqrt(),
+                x: ab.proj,
+                y: ab.act,
+                p: [a(&t.attn.q_w1), a(&t.attn.k_w1), a(&self.inv_freq), pos, t.attn.kc.device_ptr(s).0, t.attn.vc.device_ptr(s).0, 0],
+                sp: ATTN_PARTS as i32,
+                part: self.attn_part.as_ref().map_or(0, |b| b.device_ptr(s).0),
+                ..Default::default()
+            },
+            Op {
+                ty: OP_GEMV,
+                in_mode: IN_PLAIN,
+                out_mode: OUT_RES,
+                n: hidden,
+                k: (c.nh * c.hd) as i32,
+                w: t.attn.w_out.ptr(s),
+                x: ab.act,
+                y: ab.tmp,
+                ..Default::default()
+            },
+            Op {
+                ty: OP_GEMV,
+                in_mode: IN_RMS,
+                out_mode: OUT_BF16,
+                n: 2 * c.ip as i32,
+                k: hidden,
+                f0: eps,
+                w: t.w_gate_up.ptr(s),
+                x: ab.tmp,
+                y: ab.proj,
+                p: [0, 0, a(&t.ln2), 0, 0, 0, 0],
+                ..Default::default()
+            },
+            Op {
+                ty: OP_GEMV,
+                in_mode: IN_SWIGLU,
+                out_mode: OUT_RES,
+                n: hidden,
+                k: c.ip as i32,
+                w: t.w_down.ptr(s),
+                x: ab.proj,
+                y: ab.tmp,
+                ..Default::default()
+            },
+        ];
+        let mut labels = vec!["mtp.norm", "mtp.norm", "mtp.fc_e", "mtp.fc_h", "mtp.in_proj", "mtp.attn", "mtp.o_proj", "mtp.gate_up", "mtp.down"];
+        if head {
+            ops.push(Op {
+                ty: OP_GEMV,
+                in_mode: IN_RMS,
+                out_mode: OUT_LOGITS,
+                n: t.vocab as i32,
+                k: hidden,
+                f0: eps,
+                w: t.head.ptr(s),
+                x: ab.tmp,
+                y: ab.dlog,
+                p: [ab.mtok, ab.mpos, a(&t.norm), pv, pi, done, 0],
+                ..Default::default()
+            });
+            labels.push("mtp.lm_head");
+        }
+        (ops, labels)
     }
 
     /// Megakernel grid size and op count, if enabled.
@@ -2451,6 +2668,7 @@ impl FastModel {
         let (rb, tb, pb) = (region.device_ptr(&s).0, tok.device_ptr(&s).0, pos.device_ptr(&s).0);
         let mut tables = Vec::with_capacity(t);
         let mut labels0 = Vec::new();
+        let mut mtp_tmp = Vec::new();
         for i in 0..t {
             let base = rb + (i * ts) as u64;
             let ab = Acts {
@@ -2464,7 +2682,11 @@ impl FastModel {
                 pos: pb + 4 * i as u64,
                 raw: if self.gemma.is_some() { base + offs[5] as u64 } else { 0 },
                 buf: if self.gemma.is_some() { base + offs[6] as u64 } else { 0 },
+                mtok: self.mtp.as_ref().map_or(0, |m| m.mtok.device_ptr(&s).0 + 4 * i as u64),
+                mpos: self.mtp.as_ref().map_or(0, |m| m.mpos.device_ptr(&s).0 + 4 * i as u64),
+                dlog: base + o_logits as u64,
             };
+            mtp_tmp.push(ab.tmp);
             let (tb, lb) = self.mega_ops(&ab, base + o_pv as u64, base + o_pi as u64, base + o_done as u64);
             tables.push(tb);
             labels0 = lb;
@@ -2540,6 +2762,7 @@ impl FastModel {
             tok,
             pos,
             snaps,
+            mtp_tmp,
             prof: if std::env::var_os("AMAF_SPEC_PROF").is_some() {
                 Some((s.alloc_zeros(flat.len() + 1)?, labels.clone(), vec![0.0; flat.len()], 0))
             } else {
@@ -2629,7 +2852,83 @@ impl FastModel {
         self.host_pos = p0 + a;
         s.memcpy_htod(&[(p0 + a) as i32], &mut self.pos)?;
         s.memcpy_htod(&[out[a - 1]], &mut self.tok)?;
+        let src = sp.mtp_tmp[a - 1];
+        if let Some(m) = self.mtp.as_mut() {
+            m.src = Some((src, a - 1));
+        }
         Ok(out)
+    }
+
+    /// A decode step's table ran: its MTP draft is mtok[0], its residual in tmp.
+    fn mtp_after_step(&mut self) {
+        let tmp = self.tmp.device_ptr(&self.stream).0;
+        if let Some(m) = self.mtp.as_mut() {
+            m.src = Some((tmp, 0));
+        }
+    }
+
+    /// Whether this model drafts with an MTP head (`mtp_drafts`).
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some() && self.mega.is_some()
+    }
+
+    /// Up to `n` (at most `MTP_CHAIN`) draft tokens after the last returned token from the MTP
+    /// head: the last step's / verify's own draft, then chained head steps (one launch).
+    pub fn mtp_drafts(&mut self, n: usize) -> Result<Vec<u32>> {
+        let n = n.min(MTP_CHAIN);
+        let Some((src, mi)) = self.mtp.as_ref().and_then(|t| t.src) else { return Ok(Vec::new()) };
+        if n == 0 || self.mega.is_none() {
+            return Ok(Vec::new());
+        }
+        let s = self.stream.clone();
+        if n == 1 || self.host_pos + n > self.d.ctx {
+            let t = self.mtp.as_ref().unwrap();
+            return Ok(vec![s.clone_dtoh(&t.mtok.slice(mi..mi + 1))?[0]]);
+        }
+        if self.mtp.as_ref().unwrap().chain.is_none() {
+            let mut ab = Acts::of(self);
+            let m = self.mega.as_ref().unwrap();
+            let (pv, pi, done) = (m._pv.device_ptr(&s).0, m._pi.device_ptr(&s).0, m._done.device_ptr(&s).0);
+            let t = self.mtp.as_ref().unwrap();
+            let (ct, cp, tn) = (t.ctok.device_ptr(&s).0, t.cpos.device_ptr(&s).0, t.norm.device_ptr(&s).0);
+            let mut ops = Vec::new();
+            for k in 0..MTP_CHAIN - 1 {
+                ab.mtok = ct + 4 * (k as u64 + 1);
+                ab.mpos = cp;
+                ops.extend(self.mtp_ops(&ab, ab.tmp, tn, ct + 4 * k as u64, cp, true, pv, pi, done).0);
+            }
+            for op in ops.iter_mut().filter(|o| o.ty == OP_GEMV) {
+                op.sp = split_slices(op.n as usize, op.k as usize, self.nw, self.split) as i32;
+                if op.sp > 0 {
+                    op.part = self.split_part.as_ref().expect("split partials").device_ptr(&s).0;
+                }
+            }
+            // SAFETY: Op is repr(C) plain data.
+            let bytes = unsafe { std::slice::from_raw_parts(ops.as_ptr() as *const u8, std::mem::size_of_val(ops.as_slice())) };
+            let chain = (s.clone_htod(bytes)?, (ops.len() / (MTP_CHAIN - 1)) as i32, s.alloc_zeros::<u32>(ops.len())?);
+            self.mtp.as_mut().unwrap().chain = Some(chain);
+        }
+        let tmp = self.tmp.device_ptr(&s).0;
+        let t = self.mtp.as_mut().unwrap();
+        // SAFETY: device-to-device copies within live allocations, on this stream.
+        unsafe {
+            if src != tmp {
+                cudarc::driver::result::memcpy_dtod_async(tmp, src, self.d.hidden * 2, s.cu_stream())?;
+            }
+            cudarc::driver::result::memcpy_dtod_async(t.ctok.device_ptr(&s).0, t.mtok.device_ptr(&s).0 + 4 * mi as u64, 4, s.cu_stream())?;
+        }
+        s.memcpy_htod(&[(self.host_pos + 1) as i32], &mut t.cpos)?;
+        let m = self.mega.as_mut().unwrap();
+        // The whole chain always (the kernel resets op counters by the table's length).
+        let (ops, per, cnts) = t.chain.as_mut().unwrap();
+        let nops = *per * (MTP_CHAIN as i32 - 1);
+        let cfg = LaunchConfig { grid_dim: (m.grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: m.smem };
+        unsafe {
+            let null = 0u64;
+            s.launch_builder(&m.func).arg(&*ops).arg(&nops).arg(&mut m.bar).arg(&m.bar_base).arg(&null).arg(&mut *cnts).launch_cooperative(cfg)?;
+        }
+        m.bar_base += (nops as u64 - 1) * m.grid as u64;
+        Ok(s.clone_dtoh(&t.ctok.slice(0..n))?)
     }
 
     /// Whether `save` / `restore` work: the megakernel with plain (not KVZ) KV caches.
@@ -2672,6 +2971,9 @@ impl FastModel {
                 Mixer::Attn(a) => v.push((&mut a.kc, &mut a.vc, MAX_CONTEXT, hd)),
                 _ => {}
             }
+        }
+        if let Some(t) = &mut self.mtp {
+            v.push((&mut t.attn.kc, &mut t.attn.vc, MAX_CONTEXT, hd));
         }
         v
     }
@@ -2780,8 +3082,8 @@ impl FastModel {
         }
         if let Some(t) = self.prefill.as_ref().map(|p| p.t) {
             let (head, last) = ids.split_at(ids.len() - 1);
-            for c in head.chunks(t) {
-                self.prefill_chunk(c)?;
+            for (ci, c) in head.chunks(t).enumerate() {
+                self.prefill_chunk(c, ids[ci * t + c.len()])?;
             }
             return self.step(Some(last[0]));
         }
@@ -2804,6 +3106,7 @@ impl FastModel {
         }
         self.launch_mega()?;
         self.host_pos += ids.len();
+        self.mtp_after_step();
         Ok(self.stream.clone_dtoh(&self.tok)?[0])
     }
 
@@ -2839,6 +3142,11 @@ impl FastModel {
             }
             if let Some(g) = &self.gemma {
                 add(&g.proj);
+            }
+            if let Some(t) = &self.mtp {
+                for m in [&t.fc_e, &t.fc_h, &t.attn.w_in, &t.attn.w_out, &t.w_gate_up, &t.w_down] {
+                    add(m);
+                }
             }
             add(&self.embed);
         }
@@ -2880,8 +3188,9 @@ impl FastModel {
         for &n in &lens {
             acts.push(s.alloc_zeros::<u16>((n * t).max(1))?);
         }
-        let tok = s.alloc_zeros::<u32>(t)?;
-        let pos = s.alloc_zeros::<i32>(t)?;
+        // + the token after the chunk and its position (MTP ops read token i + 1's).
+        let tok = s.alloc_zeros::<u32>(t + 1)?;
+        let pos = s.alloc_zeros::<i32>(t + 1)?;
         let base: Vec<u64> = acts.iter().map(|a| a.device_ptr(&s).0).collect();
         let mut tables = Vec::with_capacity(t);
         for i in 0..t {
@@ -2897,10 +3206,19 @@ impl FastModel {
                 logits: 0,
                 tok: tok.device_ptr(&s).0 + 4 * i as u64,
                 pos: pos.device_ptr(&s).0 + 4 * i as u64,
+                ..Default::default()
             };
-            tables.push(self.mega_ops(&ab, 0, 0, 0).0);
+            let mut tb = self.mega_ops(&ab, 0, 0, 0).0;
+            let head = tb.iter().position(|o| o.ty == OP_GEMV && o.out_mode == OUT_LOGITS).context("no lm_head op")?;
+            tb.truncate(head);
+            if self.mtp.is_some() {
+                // The MTP entry of token i: the next prompt token, at the next position.
+                let fnorm = self.final_norm.device_ptr(&s).0;
+                tb.extend(self.mtp_ops(&ab, ab.h, fnorm, ab.tok + 4, ab.pos + 4, false, 0, 0, 0).0);
+            }
+            tables.push(tb);
         }
-        let head = tables[0].iter().rposition(|o| o.ty == OP_GEMV && o.out_mode == OUT_LOGITS).context("no lm_head op")?;
+        let head = tables[0].len();
         let (mut flat, mut steps) = (Vec::<Op>::new(), Vec::new());
         let mut seqmax = 0usize;
         let mut i = 0;
@@ -3037,8 +3355,9 @@ impl FastModel {
     }
 
     /// Run up to `prefill.t` prompt tokens batched (no logits): KV caches and states advance.
-    fn prefill_chunk(&mut self, ids: &[u32]) -> Result<()> {
-        let Some(k) = self.kvz.as_ref() else { return self.prefill_chunk_run(ids) };
+    /// `next`: the token after the chunk.
+    fn prefill_chunk(&mut self, ids: &[u32], next: u32) -> Result<()> {
+        let Some(k) = self.kvz.as_ref() else { return self.prefill_chunk_run(ids, next) };
         // KVZ: run, and if the overflow pool ran out, grow it and run the chunk again (it
         // rewrites the same cache rows; the recurrent state it advances, conv rings and
         // delta states, is restored first).
@@ -3056,7 +3375,7 @@ impl FastModel {
                 _ => {}
             }
         }
-        self.prefill_chunk_run(ids)?;
+        self.prefill_chunk_run(ids, next)?;
         let k = self.kvz.as_mut().unwrap();
         let (cnt, err) = k.counters(&s)?;
         if err != 0 {
@@ -3078,7 +3397,7 @@ impl FastModel {
                 }
             }
             self.host_pos -= ids.len();
-            self.prefill_chunk_run(ids)?;
+            self.prefill_chunk_run(ids, next)?;
             let k = self.kvz.as_mut().unwrap();
             let (cnt, err) = k.counters(&s)?;
             ensure!(err == 0, "KVZ overflow pool: a chunk needed more on its second run");
@@ -3089,16 +3408,18 @@ impl FastModel {
         Ok(())
     }
 
-    fn prefill_chunk_run(&mut self, ids: &[u32]) -> Result<()> {
+    fn prefill_chunk_run(&mut self, ids: &[u32], next: u32) -> Result<()> {
         use cudarc::cublas::sys::{cublasComputeType_t, cublasGemmAlgo_t, cublasOperation_t, cudaDataType};
         let n = ids.len();
         let p0 = self.host_pos;
         let pf = self.prefill.as_mut().unwrap();
         ensure!(n <= pf.t);
         let s = self.stream.clone();
-        s.memcpy_htod(ids, &mut pf.tok.slice_mut(0..n))?;
-        let posv: Vec<i32> = (0..n).map(|i| (p0 + i) as i32).collect();
-        s.memcpy_htod(&posv, &mut pf.pos.slice_mut(0..n))?;
+        let mut idv = ids.to_vec();
+        idv.push(next);
+        s.memcpy_htod(&idv, &mut pf.tok.slice_mut(0..n + 1))?;
+        let posv: Vec<i32> = (0..=n).map(|i| (p0 + i) as i32).collect();
+        s.memcpy_htod(&posv, &mut pf.pos.slice_mut(0..n + 1))?;
         let ops0 = pf.ops.device_ptr(&s).0;
         let osz = std::mem::size_of::<Op>() as u64;
         let m = self.mega.as_mut().unwrap();
@@ -3256,6 +3577,7 @@ impl FastModel {
             }
             self.launch_mega()?;
             self.host_pos += 1;
+            self.mtp_after_step();
             return Ok(self.stream.clone_dtoh(&self.tok)?[0]);
         }
         if self.graph.is_none() {

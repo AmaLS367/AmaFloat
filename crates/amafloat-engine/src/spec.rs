@@ -20,7 +20,8 @@ pub fn prompt_lookup(hist: &[u32], k: usize, max_n: usize, min_n: usize) -> Vec<
     Vec::new()
 }
 
-/// Greedy decoding with prompt-lookup speculation: drafts from the context, checked by
+/// Greedy decoding with speculation: prompt-lookup drafts from the context, or the model's MTP
+/// head's (`mtp`), checked by
 /// `Runner::verify`, used only while they pay. Per verify it tracks the tokens gained and the
 /// time against a plain step's (EMAs); when verifies produce fewer tokens per second than plain
 /// steps, it decodes plainly for a while (backoff doubles up to `MAX_BACKOFF` steps) and retries.
@@ -39,6 +40,8 @@ pub struct SpecDecoder {
     /// Verify calls and the tokens they produced.
     pub verifies: usize,
     pub verified: usize,
+    /// Draft with the model's MTP head (`Runner::mtp_drafts`) instead of prompt lookup.
+    pub mtp: bool,
 }
 
 const EMA: f64 = 0.15;
@@ -47,7 +50,20 @@ const MAX_BACKOFF: usize = 64;
 impl SpecDecoder {
     /// `t` = `Runner::spec_tokens()` (0 or 1: plain decoding); `hist` = the prompt.
     pub fn new(t: usize, hist: &[u32]) -> Self {
-        SpecDecoder { t, max_n: 3, min_n: 1, hist: hist.to_vec(), step_ms: None, verify_ms: None, gain: 2.0, skip: 0, backoff: 4, verifies: 0, verified: 0 }
+        SpecDecoder {
+            t,
+            max_n: 3,
+            min_n: 1,
+            hist: hist.to_vec(),
+            step_ms: None,
+            verify_ms: None,
+            gain: 2.0,
+            skip: 0,
+            backoff: 4,
+            verifies: 0,
+            verified: 0,
+            mtp: false,
+        }
     }
 
     /// Record tokens that entered the context outside `next` (e.g. the first sampled token).
@@ -58,8 +74,16 @@ impl SpecDecoder {
     /// The tokens after `prev` (already in the context via `push`): one, or more when drafts
     /// were confirmed.
     pub fn next(&mut self, r: &mut crate::runtime::Runner, prev: u32) -> anyhow::Result<Vec<u32>> {
-        let drafts = if self.t > 1 && self.skip == 0 { prompt_lookup(&self.hist, self.t - 1, self.max_n, self.min_n) } else { Vec::new() };
         let t0 = std::time::Instant::now();
+        let drafts = if self.t <= 1 || self.skip > 0 {
+            Vec::new()
+        } else if self.mtp {
+            // (Prompt lookup first when it matches was worse even on code edits: the head
+            // attends to the prompt too.)
+            r.mtp_drafts(self.t - 1)?
+        } else {
+            prompt_lookup(&self.hist, self.t - 1, self.max_n, self.min_n)
+        };
         let got = if drafts.is_empty() {
             let n = r.feed(&[prev])?;
             let ms = t0.elapsed().as_secs_f64() * 1e3;

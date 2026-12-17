@@ -403,6 +403,15 @@ impl Model {
     /// `all_logits`, else for the last position only (`[b, 1, vocab]`).
     pub fn forward(&self, ids: &Tensor, cache: &mut Cache, all_logits: bool) -> Result<Tensor> {
         let t = ids.dim(1)?;
+        let h = self.hidden(ids, cache)?;
+        let h = if all_logits { h } else { h.narrow(1, t - 1, 1)? };
+        let h = self.norm.forward(&h)?;
+        Ok(h.broadcast_matmul(&self.lm_head.t()?)?.to_dtype(DType::F32)?)
+    }
+
+    /// Last layer's output (before the final norm), `[b, t, hidden]`; advances the cache.
+    pub fn hidden(&self, ids: &Tensor, cache: &mut Cache) -> Result<Tensor> {
+        let t = ids.dim(1)?;
         let mut h = self.embed.forward(ids)?;
         for (layer, lc) in self.layers.iter().zip(cache.layers.iter_mut()) {
             let r = h.clone();
@@ -417,8 +426,73 @@ impl Model {
             h = (r + layer.mlp.forward(&layer.ln2.forward(&h)?)?)?;
         }
         cache.pos += t;
-        let h = if all_logits { h } else { h.narrow(1, t - 1, 1)? };
-        let h = self.norm.forward(&h)?;
-        Ok(h.broadcast_matmul(&self.lm_head.t()?)?.to_dtype(DType::F32)?)
+        Ok(h)
+    }
+
+    /// Final norm of `hidden`'s output.
+    pub fn final_norm(&self, h: &Tensor) -> Result<Tensor> {
+        self.norm.forward(h)
+    }
+
+    /// Logits (f32) of normed hidden states.
+    pub fn logits(&self, hn: &Tensor) -> Result<Tensor> {
+        Ok(hn.broadcast_matmul(&self.lm_head.t()?)?.to_dtype(DType::F32)?)
+    }
+
+    pub fn embed(&self, ids: &Tensor) -> Result<Tensor> {
+        Ok(self.embed.forward(ids)?)
+    }
+
+    pub fn rope(&self) -> &Rope {
+        &self.rope
+    }
+}
+
+/// Multi-token-prediction head (`mtp.*`): one gated-attention decoder layer fed
+/// `fc([norm_e(embed(token t+1)), norm_h(h_t)])`; its normed output goes through the shared
+/// lm_head and predicts token t+2. Mirrors vLLM's `qwen3_next_mtp.py`.
+pub struct Mtp {
+    fc: Linear,
+    norm_e: RmsNorm,
+    norm_h: RmsNorm,
+    attn: Attention,
+    mlp: Mlp,
+    ln1: RmsNorm,
+    ln2: RmsNorm,
+    norm: RmsNorm,
+}
+
+impl Mtp {
+    /// `vb` rooted at the checkpoint top level; `None` without `mtp.*` weights.
+    pub fn new(c: &Config, vb: VarBuilder) -> Result<Option<Self>> {
+        let m = vb.pp("mtp");
+        if !m.contains_tensor("fc.weight") {
+            return Ok(None);
+        }
+        let l = m.pp("layers.0");
+        let (h, eps) = (c.hidden_size, c.rms_norm_eps);
+        Ok(Some(Self {
+            fc: linear_no_bias(2 * h, h, m.pp("fc"))?,
+            norm_e: RmsNorm::new(h, eps, m.pp("pre_fc_norm_embedding"))?,
+            norm_h: RmsNorm::new(h, eps, m.pp("pre_fc_norm_hidden"))?,
+            attn: Attention::new(c, l.pp("self_attn"))?,
+            mlp: Mlp::new(c, l.pp("mlp"))?,
+            ln1: RmsNorm::new(h, eps, l.pp("input_layernorm"))?,
+            ln2: RmsNorm::new(h, eps, l.pp("post_attention_layernorm"))?,
+            norm: RmsNorm::new(h, eps, m.pp("norm"))?,
+        }))
+    }
+
+    /// ids `[b, t]` = tokens t+1, h `[b, t, hidden]` = hidden states at t (positions from
+    /// `pos`). Returns the head's normed output `[b, t, hidden]` (feed it back as `h` for the
+    /// next draft; logits via `Model::logits`).
+    pub fn forward(&self, model: &Model, ids: &Tensor, h: &Tensor, pos: usize, kv: &mut Option<(Tensor, Tensor)>) -> Result<Tensor> {
+        let e = self.norm_e.forward(&model.embed(ids)?)?;
+        let hn = self.norm_h.forward(h)?;
+        let x = self.fc.forward(&Tensor::cat(&[&e, &hn], D::Minus1)?)?;
+        let a = self.attn.forward(&self.ln1.forward(&x)?, model.rope(), pos, kv)?;
+        let x = (x + a)?;
+        let x = (&x + self.mlp.forward(&self.ln2.forward(&x)?)?)?;
+        self.norm.forward(&x)
     }
 }

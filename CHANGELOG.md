@@ -7,6 +7,18 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+### 🎯 2026-12-17 — MTP drafts for speculative decoding (Qwen3.5)
+- `--mtp` (`amafloat-run`, `amafloat-serve`; CUDA megakernel, BF16 and `--hz`, not `--kvz`): loads Qwen3.5's
+  multi-token-prediction head (`mtp.*`) and drafts with it instead of prompt lookup; implies `--spec`. Output stays
+  byte-identical to plain greedy decoding.
+- The head's ops (`fc` over the normed embedding and the final-normed hidden state, one gated-attention layer
+  with its own KV cache, a draft lm_head over the first 32768 vocabulary rows, `AMAF_MTP_VOCAB`) follow the lm_head
+  in the decode and verify tables and run in batched prefill on the next prompt token, so the head attends to the
+  whole context. Drafts 2–3 come from a short chained launch. No new kernels: existing ops only.
+- RTX 3050, Qwen3.5-0.8B, 400 tokens: story 102 → 129 tok/s, summary 102 → 133, code 102 → 189, code edit
+  101 → 234 (prompt lookup: 154); `--hz` 119 → 113 / 117 / 166 / 211. Drafts match a candle reference of the head
+  (`qwen35::Mtp`) on the same sequences.
+
 ### 🔷 2026-12-16 — Phi-3 / Phi-3.5 / Phi-4-mini
 - `model_type` `phi3` in the megakernel (CUDA) and the Vulkan / Metal engine: fused `qkv_proj` / `gate_up_proj`,
   RoPE on the first `head_dim × partial_rotary_factor` dims of a head (rotate-half within them; `OP_ATTN_STD`

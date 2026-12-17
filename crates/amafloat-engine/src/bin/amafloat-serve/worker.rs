@@ -293,6 +293,7 @@ impl Worker {
         let mut sd = (st > 1).then(|| SpecDecoder::new(st, &self.fed));
         if let Some(sd) = sd.as_mut() {
             sd.push(next);
+            sd.mtp = self.r.has_mtp();
         }
         let mut ahead: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
         let mut cur;

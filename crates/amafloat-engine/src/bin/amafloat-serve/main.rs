@@ -95,8 +95,8 @@ struct Args {
     /// Host RAM for those conversations, in MiB.
     #[arg(long, default_value_t = 4096)]
     cache_ram: usize,
-    /// Speculative decoding of greedy requests: drafts looked up in the context, checked
-    /// several tokens per step (CUDA megakernel; output identical).
+    /// Speculative decoding of greedy requests: drafts looked up in the context (or from the
+    /// MTP head with --mtp), checked several tokens per step (CUDA megakernel; output identical).
     #[arg(long)]
     spec: bool,
 }
@@ -190,7 +190,7 @@ fn main() -> Result<()> {
     let model_dir = engine.model.clone();
     let worker_dir = model_dir.clone();
     let wm = metrics.clone();
-    let (slots, slot_ram, spec) = (a.cache_slots, a.cache_ram << 20, a.spec);
+    let (slots, slot_ram, spec) = (a.cache_slots, a.cache_ram << 20, a.spec || engine.mtp);
     std::thread::spawn(move || {
         let t0 = Instant::now();
         let loaded = match runtime::load(&engine) {

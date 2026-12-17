@@ -44,7 +44,8 @@ struct Args {
     /// Fast engine: time every kernel of a decode step (after the prompt) and exit.
     #[arg(long)]
     profile: bool,
-    /// Speculative decoding with prompt-lookup drafts (greedy, output identical).
+    /// Speculative decoding with prompt-lookup drafts, or with --mtp the model's MTP head's
+    /// (greedy, output identical).
     #[arg(long)]
     spec: bool,
     /// Prompt lookup: longest suffix n-gram to match.
@@ -132,7 +133,8 @@ fn main() -> Result<()> {
         return profile(&mut r, next);
     }
 
-    ensure!(!(a.spec && a.dump_trace.is_some()), "--dump-trace does not work with --spec");
+    let spec = a.spec || a.engine.mtp;
+    ensure!(!(spec && a.dump_trace.is_some()), "--dump-trace does not work with --spec / --mtp");
     let mut trace = a.dump_trace.map(std::fs::File::create).transpose()?;
     let mut record = |r: &Runner, token: u32| -> Result<()> {
         use std::io::Write;
@@ -144,12 +146,13 @@ fn main() -> Result<()> {
     };
     record(&r, next)?;
     let mut out = vec![next];
-    let st = if a.spec { r.spec_tokens() } else { 0 };
-    if a.spec && st == 0 {
+    let st = if spec { r.spec_tokens() } else { 0 };
+    if spec && st == 0 {
         println!("--spec: not supported for this model / engine, decoding normally");
     }
     let mut sd = amafloat_engine::spec::SpecDecoder::new(st, &ids);
     sd.max_n = a.spec_ngram;
+    sd.mtp = a.engine.mtp;
     sd.push(next);
     let t2 = Instant::now();
     'decode: while out.len() < a.max_tokens && (a.ignore_eos || !eos.contains(&next)) {
