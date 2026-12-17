@@ -1,36 +1,36 @@
-# Совместное lossless-кодирование сопряжённых матриц (`Gate`, `Up`, `Down.T`, Attention, ViT) в Qwen3.5-0.8B
+# Joint lossless coding of conjugate matrices (`Gate`, `Up`, `Down.T`, Attention, ViT) in Qwen3.5-0.8B
 
 > [!NOTE]
-> **Главное итоговое число (452/452 BF16-тензора верифицированы независимым декодером побитово):**
-> **34.74% сжатия** (**`10.4416` бит/вес**, **`1 140 014 092` байт** вместо `1 746 872 384` байт исходного BF16).
-> Превзойдён целевой ориентир `34.7%`: дополнительно **−4 442 373 байт (−4.44 МБ)** сверх Фазы 13 (`34.49%`, `10.4823 bpw`) и **−36 941 177 байт (−36.94 МБ)** сверх AmaFloat `.amaf` (`32.63%`, `10.7800 bpw`).
+> **Headline number (452/452 BF16 tensors verified bit-exactly by an independent decoder):**
+> **34.74% compression** (**`10.4416` bits/weight**, **`1 140 014 092` bytes** instead of the `1 746 872 384` bytes of raw BF16).
+> The `34.7%` target is beaten: an extra **−4 442 373 bytes (−4.44 MB)** over Phase 13 (`34.49%`, `10.4823 bpw`) and **−36 941 177 bytes (−36.94 MB)** over AmaFloat `.amaf` (`32.63%`, `10.7800 bpw`).
 
 ---
 
-## 1. Открытие понейронной сопряжённой зависимости (Фаза 14)
+## 1. Discovery of per-neuron conjugate dependence (Phase 14)
 
-Ранее глобальная корреляция между `Gate`, `Up` и `Down.T` казалась нулевой (`r ≈ 0.000`) только потому, что разные нейроны `i ∈ [0..3583]` имеют **противоположные знаки** сонаправленности, которые взаимно обнуляются при усреднении по матрице.
+Earlier the global correlation between `Gate`, `Up` and `Down.T` looked like zero (`r ≈ 0.000`) only because different neurons `i ∈ [0..3583]` have **opposite signs** of co-direction, which cancel out when averaged over the matrix.
 
-В [14_mlp_conjugate_24layers.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/14_mlp_conjugate_24layers.py) на всех 24 слоях LM (и проверено строго out-of-sample: обучение коэффициентов на столбцах `0:512`, оценка на `512:1024`) обнаружено:
+[14_mlp_conjugate_24layers.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/14_mlp_conjugate_24layers.py), on all 24 LM layers (checked strictly out-of-sample: coefficients fitted on columns `0:512`, evaluated on `512:1024`), found:
 
-1. **Зависимость сохраняется на обычных весах (`bulk ≤ 2σ`, ~79.3% матрицы) ПОСЛЕ удаления масштабов строк и столбцов (`dual-norm`):**
-   - `r_aligned(G, D)` на обычных весах: `+0.075` (L0) → `+0.143` (L6) → `+0.156` (L12) → **`+0.259` (L23)**.
-   - `r_aligned(U, D)` на обычных весах: **`+0.306` (L0)** → `+0.289` (L6) → `+0.219` (L12) → **`+0.250` (L23)**.
-   - Согласие знака `b15` на обычных весах достигает **`0.5920`** (L23), давая **`+0.0460` бит/вес** только на знаке!
-   - При этом биты мантиссы `b6, b4, b0` по отдельности остаются `~0.0000 bpb`, поэтому выигрыш реализуется через **непрерывное условное распределение $P(w_B \mid \hat{\mu}_{i,c}, \hat{\sigma}_{i,c})$**, которое одновременно сжимает знак, экспоненту и верхние биты мантиссы.
-2. **Оптимальные порядки и величины по всей модели (out-of-sample, bpw):**
-   - **LM MLP (24 слоя):** оптимальный порядок `U -> G -> D` (`Down.T | Gate, Up` даёт в среднем **`+0.1475 bpw`** по всем 24 слоям, до `+0.2230 bpw` на L23).
-   - **LM LinearAttn (18 слоёв):** `K | Q` = **`+0.0787 bpw`**, `Z | V` = `+0.0340 bpw`, `O.T | V, Z` = **`+0.1264 bpw`**.
-   - **LM FullAttn (6 слоёв):** `O.T | Qh, Qgate` = `+0.0307 bpw`.
-   - **Visual ViT (12 блоков):** `fc2.T | fc1` = **`+0.1345 bpw`**, `proj.T | V` = **`+0.1870 bpw`**.
+1. **The dependence holds on ordinary weights (`bulk ≤ 2σ`, ~79.3% of the matrix) AFTER removing row and column scales (`dual-norm`):**
+   - `r_aligned(G, D)` on ordinary weights: `+0.075` (L0) → `+0.143` (L6) → `+0.156` (L12) → **`+0.259` (L23)**.
+   - `r_aligned(U, D)` on ordinary weights: **`+0.306` (L0)** → `+0.289` (L6) → `+0.219` (L12) → **`+0.250` (L23)**.
+   - Sign agreement of `b15` on ordinary weights reaches **`0.5920`** (L23), giving **`+0.0460` bits/weight** on the sign alone!
+   - Meanwhile the mantissa bits `b6, b4, b0` individually stay at `~0.0000 bpb`, so the gain is realised through the **continuous conditional distribution $P(w_B \mid \hat{\mu}_{i,c}, \hat{\sigma}_{i,c})$**, which compresses the sign, the exponent and the top mantissa bits at once.
+2. **Optimal orders and magnitudes across the model (out-of-sample, bpw):**
+   - **LM MLP (24 layers):** optimal order `U -> G -> D` (`Down.T | Gate, Up` gives on average **`+0.1475 bpw`** across all 24 layers, up to `+0.2230 bpw` on L23).
+   - **LM LinearAttn (18 layers):** `K | Q` = **`+0.0787 bpw`**, `Z | V` = `+0.0340 bpw`, `O.T | V, Z` = **`+0.1264 bpw`**.
+   - **LM FullAttn (6 layers):** `O.T | Qh, Qgate` = `+0.0307 bpw`.
+   - **Visual ViT (12 blocks):** `fc2.T | fc1` = **`+0.1345 bpw`**, `proj.T | V` = **`+0.1870 bpw`**.
 
 ---
 
-## 2. Моделирование условных распределений (Фаза 15)
+## 2. Modelling conditional distributions (Phase 15)
 
-В [15_conditional_dist_modeling.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/15_conditional_dist_modeling.py) измерена точная кросс-энтропия (по всем 65,536 бинам BF16, out-of-sample `512:1024`) для разных моделей условного распределения $P(w_B \mid \text{decoded } A)$:
+[15_conditional_dist_modeling.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/15_conditional_dist_modeling.py) measured the exact cross-entropy (over all 65,536 BF16 bins, out-of-sample `512:1024`) of several models of the conditional distribution $P(w_B \mid \text{decoded } A)$:
 
-| Цель | Однотензорная `EmpCDF` | Понейронное среднее + `EmpCDF` | + Гетероскед. масштаб | Чистый выигрыш (с коэф.) |
+| Target | Single-tensor `EmpCDF` | Per-neuron mean + `EmpCDF` | + Heteroscedastic scale | Net gain (with coefficients) |
 |---|---:|---:|---:|---:|
 | `L0.down_proj \| G, U` | 10.4715 | 10.3252 | 10.3254 | **+0.1149 bpw** |
 | `L6.down_proj \| G, U` | 10.4826 | 10.3177 | 10.3173 | **+0.1340 bpw** |
@@ -41,29 +41,29 @@
 | `vis6.fc2.T \| fc1` | 10.4799 | 10.2683 | 10.2677 | **+0.1914 bpw** |
 | `vis6.proj.T \| V` | 10.4790 | 10.3781 | 10.3775 | **+0.0807 bpw** |
 
-- **GPU MLP (RTX 3050)** поверх линейного условного среднего и двухосной L1-шкалы не добавил дополнительного выигрыша (`-0.0001 bpw` на переносе `L22 -> L23`).
-- **`embed_tokens` (`29.11%` модели):** переход на **`VQ K=64 + Empirical-CDF Range Coder`** с поканальной L1-шкалой снизил битрейт на отложенной выборке до `10.3326 bpw` (`+0.126 bpw` против однотензорной CDF).
+- **A GPU MLP (RTX 3050)** on top of the linear conditional mean and the two-axis L1 scale added no further gain (`-0.0001 bpw` on the `L22 -> L23` transfer).
+- **`embed_tokens` (`29.11%` of the model):** switching to **`VQ K=64 + Empirical-CDF Range Coder`** with a per-channel L1 scale lowered the held-out bitrate to `10.3326 bpw` (`+0.126 bpw` vs the single-tensor CDF).
 
 ---
 
-## 3. Автономный 64-битный C Range Coder и полная 452/452 верификация (Фаза 16)
+## 3. Standalone 64-bit C range coder and full 452/452 verification (Phase 16)
 
-В [fast_cdf_coder.c](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/fast_cdf_coder.c) реализован 64-битный carryless Range Encoder и **полностью независимый декодер** (выполняющий 16-шаговый бинарный поиск по кумулятивным частотам всех 65,536 бинов BF16 через 4096-точечную LUT).
+[fast_cdf_coder.c](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/fast_cdf_coder.c) implements a 64-bit carryless range encoder and a **fully independent decoder** (a 16-step binary search over the cumulative frequencies of all 65,536 BF16 bins through a 4096-point LUT).
 
-В [16_joint_codec_full_verify.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/16_joint_codec_full_verify.py) выполнен полный прогон по **всем 452/452 BF16-тензорам** с независимым декодированием и проверкой `SHA-256` / `np.array_equal`:
+[16_joint_codec_full_verify.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/16_joint_codec_full_verify.py) ran over **all 452/452 BF16 tensors** with independent decoding and `SHA-256` / `np.array_equal` checks:
 
-| Семейство / Этап | Веса | Фаза 13 (bpw) | Фаза 16 (bpw) | Экономия (Фаза 16) | Побед совместного режима |
+| Family / stage | Weights | Phase 13 (bpw) | Phase 16 (bpw) | Saving (Phase 16) | Joint-mode wins |
 |---|---:|---:|---:|---:|---|
-| **`lm_embed` (`VQ K=64 + EmpCDF`)** | 254.28M | 10.3967 | **10.3250** | **35.47%** | 266 дубл. + VQ64 |
-| **`lm_mlp_down` (`\| G, U`)** | 88.08M | 10.5097 | **10.4257** | **34.84%** | **24 / 24** слоёв |
-| **`lm_linattn_out_proj` (`\| V, Z`)** | 37.75M | 10.5406 | **10.4622** | **34.61%** | **17 / 18** слоёв |
-| **`lm_linattn_in_proj_qkv` (`K \| Q`)** | 113.25M | 10.5278 | **10.5111** | **34.31%** | **16 / 18** слоёв |
-| **`vis_mlp_fc2` (`\| fc1`)** | 28.32M | 10.5171 | **10.4168** | **34.90%** | **8 / 12** блоков |
-| **`vis_attn_proj` (`\| V`)** | 7.08M | 10.5280 | **10.4712** | **34.56%** | **7 / 12** блоков |
-| **Вся модель (452/452 BF16)** | **873.44M** | **10.4823** | **10.4416** | **34.74%** | **1 140 014 092 Б** |
+| **`lm_embed` (`VQ K=64 + EmpCDF`)** | 254.28M | 10.3967 | **10.3250** | **35.47%** | 266 dup. + VQ64 |
+| **`lm_mlp_down` (`\| G, U`)** | 88.08M | 10.5097 | **10.4257** | **34.84%** | **24 / 24** layers |
+| **`lm_linattn_out_proj` (`\| V, Z`)** | 37.75M | 10.5406 | **10.4622** | **34.61%** | **17 / 18** layers |
+| **`lm_linattn_in_proj_qkv` (`K \| Q`)** | 113.25M | 10.5278 | **10.5111** | **34.31%** | **16 / 18** layers |
+| **`vis_mlp_fc2` (`\| fc1`)** | 28.32M | 10.5171 | **10.4168** | **34.90%** | **8 / 12** blocks |
+| **`vis_attn_proj` (`\| V`)** | 7.08M | 10.5280 | **10.4712** | **34.56%** | **7 / 12** blocks |
+| **Whole model (452/452 BF16)** | **873.44M** | **10.4823** | **10.4416** | **34.74%** | **1 140 014 092 B** |
 
-## Артефакты
-- [scripts/fast_cdf_coder.c](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/fast_cdf_coder.c) — 64-битный C Range Encoder / Independent Decoder
+## Artifacts
+- [scripts/fast_cdf_coder.c](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/fast_cdf_coder.c) — 64-bit C range encoder / independent decoder
 - [scripts/14_mlp_conjugate_24layers.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/14_mlp_conjugate_24layers.py) → [results/phase14_mlp_conjugate.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase14_mlp_conjugate.json)
 - [scripts/15_conditional_dist_modeling.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/15_conditional_dist_modeling.py) → [results/phase15_conditional_dist.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase15_conditional_dist.json)
 - [scripts/16_joint_codec_full_verify.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/16_joint_codec_full_verify.py) → [results/phase16_joint_verified.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase16_joint_verified.json)

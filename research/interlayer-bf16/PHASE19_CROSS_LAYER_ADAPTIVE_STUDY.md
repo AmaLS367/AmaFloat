@@ -1,59 +1,59 @@
-# Фаза 19: Межслойные скользящие словари, унифицированный адаптивный OLS-OMP и преодоление порога 36%
+# Phase 19: cross-layer sliding dictionaries, unified adaptive OLS-OMP and crossing the 36% threshold
 
 > [!IMPORTANT]
-> **Итоговый верифицированный результат (Фаза 19, `AM19`):**
-> - **Фактический размер самодостаточного архива** [qwen3.5-0.8B.p19.bin](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/qwen3.5-0.8B.p19.bin): **`1 117 376 030 Б`** (**`10.23430 bpw`**, экономия **`36.036%`** от `1 746 872 384 Б`).
-> - **Выигрыш относительно Фазы 18 (`1 121 191 345 Б`, `35.817%`):** **`-3 815 315 Б`** (`+0.219 п.п.`, `-0.03495 bpw`).
-> - **Независимая побитовая верификация:** [19_decode_verify.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/19_decode_verify.py) в отдельном процессе (без импорта `safetensors` и доступа к `model.safetensors`) восстановил **452/452** BF16-тензора со 100% совпадением `SHA-256`, точным `EOF = 1 117 376 030 Б`, за `171.5 с` и при пиковом потреблении RAM `858.2 МБ`.
+> **Final verified result (Phase 19, `AM19`):**
+> - **Actual size of the standalone archive** [qwen3.5-0.8B.p19.bin](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/qwen3.5-0.8B.p19.bin): **`1 117 376 030 B`** (**`10.23430 bpw`**, **`36.036%`** saving from `1 746 872 384 B`).
+> - **Gain over Phase 18 (`1 121 191 345 B`, `35.817%`):** **`-3 815 315 B`** (`+0.219 pt`, `-0.03495 bpw`).
+> - **Independent bit-exact verification:** [19_decode_verify.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/19_decode_verify.py), in a separate process (no `safetensors` import, no access to `model.safetensors`), restored **452/452** BF16 tensors with a 100% `SHA-256` match and exact `EOF = 1 117 376 030 B`, in `171.5 s` with peak RAM `858.2 MB`.
 
 ---
 
-## 1. Ключевые результаты экспериментов Фазы 19
+## 1. Key Phase 19 experiments
 
-### 1.1. Оптимизация порядка `embed_tokens` (MST/BFS против естественного порядка) — Фаза 19A
-Проведена в [19a_embed_mst_and_adaptive_omp.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/19a_embed_mst_and_adaptive_omp.py) ([phase19a_embed.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase19a_embed.json)) в потоковом low-RAM режиме (`VmRSS ≤ 2162 МиБ`) на всех `248 320` строках `embed_tokens`:
+### 1.1. Ordering `embed_tokens` (MST/BFS vs natural order) — Phase 19A
+Run in [19a_embed_mst_and_adaptive_omp.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/19a_embed_mst_and_adaptive_omp.py) ([phase19a_embed.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase19a_embed.json)) in a streaming low-RAM mode (`VmRSS ≤ 2162 MiB`) on all `248 320` rows of `embed_tokens`:
 
-| Порядок строк (`B=256`, `K_max=12`, 1D MP) | Битрейт (без перестановки) | Размер (без перестановки) | С учётом перестановки (18 бит/стр.) | `avg_k` | Статус |
+| Row order (`B=256`, `K_max=12`, 1D MP) | Bitrate (no permutation) | Size (no permutation) | With permutation cost (18 bits/row) | `avg_k` | Status |
 |---|---:|---:|---:|---:|---|
-| **Естественный порядок (vocab ID)** | **10.05026 bpw** | **319 447 224 Б** | **10.05026 bpw** (0 бит) | 4.973 | **Лучший** |
-| Global MST/BFS (top-16 граф `\|cos\|`) | 10.05104 bpw | 319 471 890 Б | 10.06862 bpw (`+558 720 Б`) | 4.426 | Отрицательный |
-| Clustered MST (`K=64` + локальный MST) | 10.08240 bpw | 320 468 716 Б | 10.09998 bpw (`+558 720 Б`) | 4.774 | Отрицательный |
+| **Natural order (vocab ID)** | **10.05026 bpw** | **319 447 224 B** | **10.05026 bpw** (0 bits) | 4.973 | **Best** |
+| Global MST/BFS (top-16 `\|cos\|` graph) | 10.05104 bpw | 319 471 890 B | 10.06862 bpw (`+558 720 B`) | 4.426 | Negative |
+| Clustered MST (`K=64` + local MST) | 10.08240 bpw | 320 468 716 B | 10.09998 bpw (`+558 720 B`) | 4.774 | Negative |
 
-**Вывод:** Словарь `Qwen3.5` уже локально упорядочен по языковым диапазонам и BPE-мержам; перестановка по MST/BFS не только требует ~559 КБ на хранение самой перестановки, но и проигрывает естественному порядку даже без учёта её стоимости.
+**Conclusion:** the `Qwen3.5` vocabulary is already locally ordered by language ranges and BPE merges; an MST/BFS permutation not only costs ~559 KB to store the permutation itself but also loses to the natural order even before that cost.
 
-Для финального кодека `embed_tokens` в `AM19` я объединила:
-- дедупликацию `266` точных дубликатов строк из Фазы 18;
-- **адаптивный joint OLS-OMP** (`B_emb = 1024`, `K_max = 10`, штраф `pen_bits = 20.0` бит/предиктор по критерию `0.5·D·log₂(e_k) + k·pen_bits`);
-- **кодирование указателей `delta_class_sfx`** (`write_omp_indices_v2`).
+For the final `embed_tokens` codec in `AM19` I combined:
+- deduplication of the `266` exact duplicate rows from Phase 18;
+- **adaptive joint OLS-OMP** (`B_emb = 1024`, `K_max = 10`, penalty `pen_bits = 20.0` bits per predictor under the criterion `0.5·D·log₂(e_k) + k·pen_bits`);
+- **`delta_class_sfx` pointer coding** (`write_omp_indices_v2`).
 
-В результате `embed_tokens` впервые в проекте опустился ниже `10.0 bpw`: **`9.99695 bpw` (`317 752 513 Б`, `-261 566 Б` относительно Фазы 18)**.
-
----
-
-### 1.2. Межслойные скользящие словари (`W ∈ {0,1,2}`), блок-размеры и группировка мелких тензоров — Фаза 19B
-Проведено в [19b_crosslayer_and_adaptive_sweep.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/19b_crosslayer_and_adaptive_sweep.py) ([phase19b_crosslayer.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase19b_crosslayer.json)):
-- **Скользящее окно `W=2` предыдущих слоёв:** на `L12.lin.O.T` переход `W=0 -> W=1 -> W=2` снизил битрейт `10.4032 -> 10.3734 -> 10.3646 bpw` при 1D MP (`avg_k = 5.03`), а при переходе на **унифицированный совместный OLS-OMP + Sinkhorn + общий LUT** — до **`10.31088 bpw`** (`-0.194 bpw` к root-базе Фазы 18).
-- **Банк `embed_even` на глубоких слоях:** на `L23.down.T` добавление `embed_even` поверх `W=1` снизило битрейт с `10.3730` до **`10.2861 bpw`**.
-- **Группировка 241 мелкого тензора (`≤ 200 000` весов, `1 217 568` весов):** объединение с `zlib`-таблицей имён/форм (`887 Б`) и общим `joint_u16_rans` потоком сократило размер с `1 931 819 Б` до `1 761 425 Б` (**`-170 394 Б`**).
-- **Неравномерная `asinh`-LUT (`N=1024`)** — проверена на этапе разведки (`10.4860–10.4864 bpw` против `10.4856 bpw` у линейной `float32+Cauchy` LUT) — **отрицательный результат**.
+As a result `embed_tokens` dropped below `10.0 bpw` for the first time in the project: **`9.99695 bpw` (`317 752 513 B`, `-261 566 B` vs Phase 18)**.
 
 ---
 
-### 1.3. Почему первая сборка `AM19 v1` дала `35.908%` и как унификация довела её до `36.036%`
-Первая версия `AM19 v1` (`1 119 612 815 Б`, `35.908%`) использовала `write_cdf_matrix_adapt` (`rec_type = 8`) с 1D Matching Pursuit, частной 4-КБ LUT на каждую матрицу (`155 × 4096 Б = 635 КБ` накладных расходов) и без комбинирования с DAG-родителями Фазы 18.
-
-В финальной версии `AM19 v2` ([p19_codec_core.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/p19_codec_core.py), `write_cdf_matrix_unified`, `rec_type = 9`) были объединены все лучшие компоненты:
-1. **Совместный OLS-OMP (`torch.linalg.solve`)** по **объединённому базису**: DAG-родители текущего слоя + скользящее окно `W=2` декодированных `uint16`-матриц предыдущих слоёв + уже декодированные матрицы текущего слоя + `embed_even` (на `L17..23, MTP down.T`).
-2. **Адаптивный выбор `k_i ∈ {0..8}`** на каждую строку (`pen_bits = 20.0`).
-3. **Общие 4 `family_luts`** (0 байт на матрицу вместо 4096 байт).
-4. **Двухосная шкала `sinkhorn_l1(iters=4)` (`levels=24`) + условная гетероскедастичность `b_het`** (включается только при снижении Laplace NLL).
-5. **Построчный выбор меньшего по байтам варианта** между `p18_dag` (`rec_type=1`) и `p19_unified` (`rec_type=9`): **унифицированный кодек победил в `260` из `278` узлов (включая `200/200` узлов LM + MTP)**.
+### 1.2. Cross-layer sliding dictionaries (`W ∈ {0,1,2}`), block sizes and grouping of small tensors — Phase 19B
+Run in [19b_crosslayer_and_adaptive_sweep.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/19b_crosslayer_and_adaptive_sweep.py) ([phase19b_crosslayer.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase19b_crosslayer.json)):
+- **Sliding window of `W=2` previous layers:** on `L12.lin.O.T` going `W=0 -> W=1 -> W=2` lowered the bitrate `10.4032 -> 10.3734 -> 10.3646 bpw` with 1D MP (`avg_k = 5.03`), and with the **unified joint OLS-OMP + Sinkhorn + shared LUT** to **`10.31088 bpw`** (`-0.194 bpw` vs the Phase 18 root baseline).
+- **`embed_even` bank on deep layers:** on `L23.down.T` adding `embed_even` on top of `W=1` lowered the bitrate from `10.3730` to **`10.2861 bpw`**.
+- **Grouping 241 small tensors (`≤ 200 000` weights, `1 217 568` weights in total):** merging them with a `zlib` table of names/shapes (`887 B`) and one shared `joint_u16_rans` stream cut the size from `1 931 819 B` to `1 761 425 B` (**`-170 394 B`**).
+- **Non-uniform `asinh` LUT (`N=1024`)** — tested in exploration (`10.4860–10.4864 bpw` vs `10.4856 bpw` for the linear `float32+Cauchy` LUT) — **negative result**.
 
 ---
 
-## 2. Посемейная разбивка: Фаза 18 → Фаза 19
+### 1.3. Why the first `AM19 v1` build gave `35.908%` and how unification brought it to `36.036%`
+The first `AM19 v1` (`1 119 612 815 B`, `35.908%`) used `write_cdf_matrix_adapt` (`rec_type = 8`) with 1D matching pursuit, a private 4 KB LUT per matrix (`155 × 4096 B = 635 KB` of overhead) and no combination with the Phase 18 DAG parents.
 
-| Семейство | Тензоров | Весов | Фаза 18 (Б) | Фаза 19 (Б) | Разница (Б) | Фаза 19 bpw | Экономия |
+The final `AM19 v2` ([p19_codec_core.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/p19_codec_core.py), `write_cdf_matrix_unified`, `rec_type = 9`) combined all the best components:
+1. **Joint OLS-OMP (`torch.linalg.solve`)** over a **merged basis**: DAG parents of the current layer + a sliding window of `W=2` decoded `uint16` matrices of previous layers + already decoded matrices of the current layer + `embed_even` (on `L17..23, MTP down.T`).
+2. **Adaptive choice of `k_i ∈ {0..8}`** per row (`pen_bits = 20.0`).
+3. **4 shared `family_luts`** (0 bytes per matrix instead of 4096 bytes).
+4. **Two-axis `sinkhorn_l1(iters=4)` scale (`levels=24`) + conditional heteroscedasticity `b_het`** (enabled only when it lowers the Laplace NLL).
+5. **Per-record choice of the smaller of** `p18_dag` (`rec_type=1`) and `p19_unified` (`rec_type=9`): **the unified codec won in `260` of `278` nodes (including `200/200` LM + MTP nodes)**.
+
+---
+
+## 2. Per-family breakdown: Phase 18 → Phase 19
+
+| Family | Tensors | Weights | Phase 18 (B) | Phase 19 (B) | Difference (B) | Phase 19 bpw | Saving |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `lm_embed` | 1 | 254 279 680 | 318 014 079 | **317 752 513** | -261 566 | **9.99695** | 37.519% |
 | `lm_linattn_in_proj_qkv` | 18 | 113 246 208 | 147 099 083 | **146 328 417** | -770 666 | **10.33701** | 35.394% |
@@ -71,11 +71,11 @@
 | `mtp_mlp` | 3 | 11 010 048 | 14 275 949 | **14 181 383** | -94 566 | **10.30432** | 35.598% |
 | `mtp_attn` | 6 | 7 340 544 | 9 431 373 | **9 374 938** | -56 435 | **10.21716** | 36.143% |
 | `vis_attn_proj` | 24 | 7 087 104 | 9 156 644 | **9 134 964** | -21 680 | **10.31165** | 35.552% |
-| **Итого по модели** | **452** | **873 436 192** | **1 121 191 345** | **1 117 376 030** | **-3 815 315** | **10.23430** | **36.036%** |
+| **Model total** | **452** | **873 436 192** | **1 121 191 345** | **1 117 376 030** | **-3 815 315** | **10.23430** | **36.036%** |
 
 ---
 
-## 3. Перспективные нереализованные резервы для будущих фаз
-1. **Расширение окна словаря `W > 2` (или глобальный отбор «ключевых строк-хабов» из всех предыдущих слоёв):** в Фазе 19 использовалось `W=2` из-за ограничения RAM, однако `L12` на `W=2` ещё не насытился по сравнению с `W=1`.
-2. **Итеративное переобучение `embed_tokens` под `B=512` и `K_max=12` с `embed_even`-подобной индексацией:** адаптивный `K_max=10` уже дал `-261 КБ`, и кривая не вышла на плато.
-3. **Межслойная совместная оценка масштабов и контекстное моделирование знака/экспоненты** поверх остатка `OLS-OMP`.
+## 3. Promising unimplemented reserves for future phases
+1. **Widening the dictionary window `W > 2` (or a global selection of "hub rows" from all previous layers):** Phase 19 used `W=2` because of RAM limits, but `L12` had not saturated at `W=2` compared with `W=1`.
+2. **Re-tuning `embed_tokens` for `B=512` and `K_max=12` with `embed_even`-style indexing:** the adaptive `K_max=10` already gave `-261 KB`, and the curve had not plateaued.
+3. **Joint cross-layer scale estimation and context modelling of sign/exponent** on top of the `OLS-OMP` residual.

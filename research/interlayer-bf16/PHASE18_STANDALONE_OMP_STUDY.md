@@ -1,78 +1,78 @@
-# Фаза 18: Самодостаточный архив, Self-Dictionary OMP и прорыв к 35.817% (`10.26925 bpw`)
+# Phase 18: standalone archive, self-dictionary OMP and a breakthrough to 35.817% (`10.26925 bpw`)
 
 > [!NOTE]
-> **Единый итоговый результат Фазы 18 (полная независимая распаковка):**
-> - **Фактический файл архива на диске:** [qwen3.5-0.8B.p18.bin](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/qwen3.5-0.8B.p18.bin) — **`1 121 191 345 Б`** (вместо `1 746 872 384 Б` исходных BF16-весов).
-> - **Битрейт и сжатие по фактическому размеру архива:** **`10.26925 bpw`**, экономия **`35.817%`** (`+0.805 п.п.` к Фазе 17, **`-14 062 312 Б`** относительно Фазы 17 и **`-55 763 924 Б`** относительно AmaFloat `.amaf v1`).
-> - **Независимая распаковка в отдельном процессе:** [18_decode_verify.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/18_decode_verify.py) (без импорта `safetensors` и без доступа к `model.safetensors`, за `168.4 с`, пик RSS `1037 МБ`) восстановил **452 / 452** BF16-тензоров с **100% совпадением `SHA-256`** ([ref_sha256_452.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/ref_sha256_452.json)) и точным достижением EOF.
+> **Single final Phase 18 result (fully independent decompression):**
+> - **Actual archive file on disk:** [qwen3.5-0.8B.p18.bin](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/qwen3.5-0.8B.p18.bin) — **`1 121 191 345 B`** (instead of the `1 746 872 384 B` of the original BF16 weights).
+> - **Bitrate and compression by actual archive size:** **`10.26925 bpw`**, **`35.817%`** saving (`+0.805 pt` over Phase 17, **`-14 062 312 B`** vs Phase 17 and **`-55 763 924 B`** vs AmaFloat `.amaf v1`).
+> - **Independent decompression in a separate process:** [18_decode_verify.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/18_decode_verify.py) (no `safetensors` import, no access to `model.safetensors`, `168.4 s`, peak RSS `1037 MB`) restored **452 / 452** BF16 tensors with a **100% `SHA-256` match** ([ref_sha256_452.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/ref_sha256_452.json)) and reached EOF exactly.
 
 ---
 
-## 1. Вклад каждого направления в байтах (Фаза 17 → Фаза 18)
+## 1. Contribution of each direction in bytes (Phase 17 → Phase 18)
 
-| Направление и семейства тензоров | Фаза 17 (Байт) | Фаза 18 (Байт) | Экономия (Байт) | Фаза 17 `bpw` | Фаза 18 `bpw` |
+| Direction and tensor families | Phase 17 (bytes) | Phase 18 (bytes) | Saving (bytes) | Phase 17 `bpw` | Phase 18 `bpw` |
 |---|---:|---:|---:|---:|---:|
-| **1. `lm_embed`** (Block-Causal OMP `k=6, B=2048`) | 327 102 039 | **318 014 079** | **+9 087 960** | 10.29109 | **10.00517** |
-| **2. `lm_linattn_*`** (120 порядков + Joint OMP + `b_het`) | 246 634 906 | **245 192 067** | **+1 442 839** | 10.35869 | **10.29809** |
-| **3. `lm_mlp_*` + `mtp_mlp`** (6 порядков + Joint OMP + `embed->L17..23`) | 359 389 721 | **358 203 911** | **+1 185 810** | 10.44545 | **10.41099** |
-| **4. `lm_fullattn_*` + `mtp_attn`** (GQA DAG + Joint OMP) | 67 056 101 | **65 984 412** | **+1 071 689** | 10.43667 | **10.26987** |
-| **5. `vis_merger`** (`fc1` 2×2 Patch-Phase DAG + OMP) | 16 487 656 | **15 851 154** | **+636 502** | 10.47788 | **10.07338** |
-| **6. `vis_mlp_*`** (`fc2.T -> fc1` в 10/12 блоках + OMP) | 73 962 087 | **73 334 903** | **+627 184** | 10.44123 | **10.35269** |
-| **7. `vis_attn_*`** (24 порядка DAG + OMP) | 36 940 360 | **36 825 277** | **+115 083** | 10.42561 | **10.39313** |
-| Мелкие тензоры, заголовок `AM18`, LUT и имена 452 тензоров | 7 680 787 | 7 785 542 | -104 755 | — | — |
-| **ИТОГО (фактический архив `qwen3.5-0.8B.p18.bin`)** | **1 135 253 657** | **1 121 191 345** | **+14 062 312** | **10.39805** | **10.26925** |
+| **1. `lm_embed`** (block-causal OMP `k=6, B=2048`) | 327 102 039 | **318 014 079** | **+9 087 960** | 10.29109 | **10.00517** |
+| **2. `lm_linattn_*`** (120 orders + joint OMP + `b_het`) | 246 634 906 | **245 192 067** | **+1 442 839** | 10.35869 | **10.29809** |
+| **3. `lm_mlp_*` + `mtp_mlp`** (6 orders + joint OMP + `embed->L17..23`) | 359 389 721 | **358 203 911** | **+1 185 810** | 10.44545 | **10.41099** |
+| **4. `lm_fullattn_*` + `mtp_attn`** (GQA DAG + joint OMP) | 67 056 101 | **65 984 412** | **+1 071 689** | 10.43667 | **10.26987** |
+| **5. `vis_merger`** (`fc1` 2×2 patch-phase DAG + OMP) | 16 487 656 | **15 851 154** | **+636 502** | 10.47788 | **10.07338** |
+| **6. `vis_mlp_*`** (`fc2.T -> fc1` in 10/12 blocks + OMP) | 73 962 087 | **73 334 903** | **+627 184** | 10.44123 | **10.35269** |
+| **7. `vis_attn_*`** (24 DAG orders + OMP) | 36 940 360 | **36 825 277** | **+115 083** | 10.42561 | **10.39313** |
+| Small tensors, `AM18` header, LUTs and the names of 452 tensors | 7 680 787 | 7 785 542 | -104 755 | — | — |
+| **TOTAL (actual archive `qwen3.5-0.8B.p18.bin`)** | **1 135 253 657** | **1 121 191 345** | **+14 062 312** | **10.39805** | **10.26925** |
 
 ---
 
-## 2. Исследование по направлениям (положительные и отрицательные результаты)
+## 2. Study by direction (positive and negative results)
 
-### Направление 1: `embed_tokens` (29.11% модели) — RD-VQ против Self-Dictionary OMP
-Скрипт: [18a_embed_rd_vq_vs_omp.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/18a_embed_rd_vq_vs_omp.py), результаты: [phase18a_embed.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase18a_embed.json).
+### Direction 1: `embed_tokens` (29.11% of the model) — RD-VQ vs self-dictionary OMP
+Script: [18a_embed_rd_vq_vs_omp.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/18a_embed_rd_vq_vs_omp.py), results: [phase18a_embed.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase18a_embed.json).
 
-1. **Оптимизация VQ по критерию битрейта (RD-VQ, 6 итераций IRLS + NLL-назначение):**
-   - На сплите `32 768 / 16 384` строк перебор `K ∈ {32, 64, 128, 256}` показал, что RD-VQ и L2-VQ практически совпадают: `K=32` (`10.27256` vs `10.27267`), `K=64` (`10.27230` vs `10.27253`), `K=128` (`10.27519` vs `10.27956`).
-   - **Причина:** при `D = 1024` стоимость индекса `-log2 p(k)` (`~0.003 bpw`) пренебрежимо мала по сравнению с суммой по 1024 координатам, а минимизация битрейта остатков при фиксированной `col_sig` почти эквивалентна взвешенному L1/L2 расстоянию. Крупное снижение битрейта упирается не в выбор из 64 центроидов, а в ограниченную выразительность фиксированного кодбука.
-2. **Self-Dictionary Block-Causal OMP (`B_emb = 2048`, `k_omp = 6`, без кодбука):**
-   - Каждая новая строка предсказывается линейной комбинацией `k=6` наиболее коррелированных ранее декодированных строк словаря (`coef_q` 24 уровня + `omp_idx` byte-split rANS / bitpack).
-   - На трёх срезах словаря (`40k`, `140k`, `220k`) битрейт упал до **`9.958–9.982 bpw`**, а на всём тензоре в реальном архиве составил **`10.00517 bpw`** (`318 014 079 Б`, экономия **`+9 087 960 Б`**).
-3. **Отрицательный эксперимент — Dyadic Strided Whitened OMP (`k=5,6,6,7,7`):**
-   - При диадическом разреженном обходе (`idx % 16 == 0`, `% 16 == 8`, `% 8 == 4`, `% 4 == 2`, `% 2 == 1`) битрейт `embed_tokens` ухудшился до `10.04609 bpw` (`319 314 511 Б`, **`-1 300 432 Б`** относительно последовательного обхода).
-   - **Причина:** токены в словаре `Qwen3.5` локально кластеризованы по языковым/BPE-диапазонам; при диадическом обходе первые 50% словаря имеют пул лишь `15k–62k` строк вместо `124k–246k` в последовательном порядке, а `k=7` добавляет лишние биты указателей и коэффициентов.
+1. **Rate-optimised VQ (RD-VQ, 6 IRLS iterations + NLL assignment):**
+   - On a `32 768 / 16 384` row split, sweeping `K ∈ {32, 64, 128, 256}` showed that RD-VQ and L2-VQ practically coincide: `K=32` (`10.27256` vs `10.27267`), `K=64` (`10.27230` vs `10.27253`), `K=128` (`10.27519` vs `10.27956`).
+   - **Reason:** at `D = 1024` the index cost `-log2 p(k)` (`~0.003 bpw`) is negligible compared with the sum over 1024 coordinates, and minimising the residual bitrate at fixed `col_sig` is almost equivalent to a weighted L1/L2 distance. A large bitrate reduction is limited not by the choice among 64 centroids but by the limited expressiveness of a fixed codebook.
+2. **Self-dictionary block-causal OMP (`B_emb = 2048`, `k_omp = 6`, no codebook):**
+   - Every new row is predicted as a linear combination of the `k=6` most correlated previously decoded rows of the vocabulary (`coef_q` 24 levels + `omp_idx` byte-split rANS / bitpack).
+   - On three vocabulary slices (`40k`, `140k`, `220k`) the bitrate dropped to **`9.958–9.982 bpw`**, and over the whole tensor in the real archive it was **`10.00517 bpw`** (`318 014 079 B`, saving **`+9 087 960 B`**).
+3. **Negative experiment — dyadic strided whitened OMP (`k=5,6,6,7,7`):**
+   - With a dyadic sparse traversal (`idx % 16 == 0`, `% 16 == 8`, `% 8 == 4`, `% 4 == 2`, `% 2 == 1`) the `embed_tokens` bitrate worsened to `10.04609 bpw` (`319 314 511 B`, **`-1 300 432 B`** vs sequential traversal).
+   - **Reason:** tokens in the `Qwen3.5` vocabulary are locally clustered by language/BPE ranges; with a dyadic traversal the first 50% of the vocabulary has a pool of only `15k–62k` rows instead of `124k–246k` in sequential order, and `k=7` adds extra pointer and coefficient bits.
 
-### Направление 2: 18 слоёв Gated DeltaNet — все 120 порядков и Joint-Pool OMP
-Скрипт: [18b_deltanet_120_orders.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/18b_deltanet_120_orders.py), результаты: [phase18b_deltanet.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase18b_deltanet.json).
+### Direction 2: 18 Gated DeltaNet layers — all 120 orders and joint-pool OMP
+Script: [18b_deltanet_120_orders.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/18b_deltanet_120_orders.py), results: [phase18b_deltanet.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase18b_deltanet.json).
 
-- Индивидуальный перебор всех `5! = 120` порядков и всех `5 × 16 = 80` подмножеств родителей показал, что порядок слоя №12 (`O.T -> Z -> V -> Q -> K`) **не универсален**: оптимальные порядки меняются по глубине (например, `['O.T', 'V', 'Z', 'K', 'Q']` в L00, `['K', 'Q', 'V', 'O.T', 'Z']` в L01, `['K', 'O.T', 'V', 'Z', 'Q']` в L10..L16), что даёт **`+33 960 Б`** экономии.
-- Добавление блочно-каузального OMP поверх сопряжённых родителей дало **`+1 289 669 Б`** (`L00`: `+146 129 Б`, `L10`: `+120 479 Б`, `L14`: `+108 825 Б`), а расширение на совместный кросс-матричный пул + `b_het` в архиве довело суммарный выигрыш DeltaNet до **`+1 442 839 Б`**.
+- An individual sweep of all `5! = 120` orders and all `5 × 16 = 80` parent subsets showed that the order of layer 12 (`O.T -> Z -> V -> Q -> K`) is **not universal**: optimal orders change with depth (e.g. `['O.T', 'V', 'Z', 'K', 'Q']` in L00, `['K', 'Q', 'V', 'O.T', 'Z']` in L01, `['K', 'O.T', 'V', 'Z', 'Q']` in L10..L16), giving **`+33 960 B`**.
+- Adding block-causal OMP on top of the conjugate parents gave **`+1 289 669 B`** (`L00`: `+146 129 B`, `L10`: `+120 479 B`, `L14`: `+108 825 B`), and extending it to a joint cross-matrix pool + `b_het` in the archive brought the total DeltaNet gain to **`+1 442 839 B`**.
 
-### Направление 3: Vision Transformer (12 блоков + `vis_merger`)
-Скрипт: [18c_vit_and_mlp_orders.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/18c_vit_and_mlp_orders.py), результаты: [phase18c_vit_mlp.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase18c_vit_mlp.json).
+### Direction 3: Vision Transformer (12 blocks + `vis_merger`)
+Script: [18c_vit_and_mlp_orders.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/18c_vit_and_mlp_orders.py), results: [phase18c_vit_mlp.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase18c_vit_mlp.json).
 
-- **ViT Attention (все 24 порядка на блок):** в блоках B00–B01 оптимальны `['V', 'Q', 'K', 'P.T']` и `['V', 'K', 'Q', 'P.T']`, в большинстве остальных — `['K', 'Q', 'V', 'P.T']`. Вместе с OMP экономия составила **`+115 083 Б`**.
-- **ViT MLP (оба направления):** в **10 из 12 блоков** (кроме B00 и B08) оптимальным оказался обратный порядок **`fc2.T -> fc1`** (а не `fc1 -> fc2.T`), что вместе с OMP принесло **`+627 184 Б`**.
-- **Открытие `vis_merger.linear_fc1` (`[3072, 3072]`):** перегруппировка столбцов в 4 пространственные фазы патча 2×2 (`[4, 768, 3072]`, с косинусным сходством `0.60–0.78`) позволила построить 4-узловой DAG `P0 -> P1 -> P2 -> P3` с нулевой стоимостью указателей + OMP, сэкономив **`+636 502 Б`** на одном тензоре (`10.07338 bpw` по `vis_merger`).
+- **ViT attention (all 24 orders per block):** blocks B00–B01 prefer `['V', 'Q', 'K', 'P.T']` and `['V', 'K', 'Q', 'P.T']`, most others `['K', 'Q', 'V', 'P.T']`. Together with OMP the saving was **`+115 083 B`**.
+- **ViT MLP (both directions):** in **10 of 12 blocks** (all but B00 and B08) the reverse order **`fc2.T -> fc1`** (not `fc1 -> fc2.T`) was optimal, which with OMP brought **`+627 184 B`**.
+- **Discovery in `vis_merger.linear_fc1` (`[3072, 3072]`):** regrouping the columns into the 4 spatial phases of a 2×2 patch (`[4, 768, 3072]`, cosine similarity `0.60–0.78`) allowed a 4-node DAG `P0 -> P1 -> P2 -> P3` with zero pointer cost + OMP, saving **`+636 502 B`** on one tensor (`10.07338 bpw` for `vis_merger`).
 
-### Направление 4: 25 MLP + 7 FullAttn + кросс-слойный перенос `embed -> MLP`
-- **25 MLP (6 порядков на слой):** глобальный порядок `D.T -> G -> U` уступил индивидуальным (`G -> D.T -> U` в L00..L02 и L14..L21, `D.T -> U -> G` в L05..L13 и L23, `G -> U -> D.T` в MTP).
-- **Кросс-слойный OMP `embed_tokens -> late MLP down_proj.T`:** обнаружена сильная однонаправленная зависимость выходных проекций поздних слоёв от пространства токенов `embed_tokens`: на `L0..L12` выигрыш отрицательный (`-0.02 .. -0.06 bpw`), а начиная с `L18` (`+0.062 bpw`), `L23` (`+0.160 bpw`) и `MTP` (`+0.037 bpw`) кросс-слойный словарь `embed_even` даёт чистую экономию, доведя суммарный выигрыш по 25 MLP до **`+1 185 810 Б`**.
-- **7 FullAttn (GQA 4:1 + Joint OMP):** `q_proj` (`10.22558 bpw`), `o_proj` (`10.26351 bpw`) и `mtp_attn` (`10.27866 bpw`) принесли **`+1 071 689 Б`**.
-
----
-
-## 3. Наиболее перспективные обнаруженные, но ещё не реализованные закономерности
-
-1. **Глобальная перестановка строк `embed_tokens` (MST / жадный путь ближайших соседей):**
-   В последовательном обходе первые блоки имеют малый пул, а далёкие языковые кластеры разорваны. Упорядочивание строк по минимальному остовному дереву (или иерархическим кластерам) позволяет передавать индекс родителя как короткое смещение (дельта-указатель) и потенциально даёт ещё `~1.5–2.5 МБ` на `embed_tokens`.
-2. **Адаптивное `k_i ∈ {0..10}` на уровне каждой строки и сжатие дельта-указателей:**
-   Разные строки в `embed_tokens`, `FullAttn` и `DeltaNet` имеют разную степень вырожденности: для простых строк оптимально `k=1..2`, для сложных `k=8..10`. Адаптивный выбор `k_i` по R-D порогу снимет избыточные `0.02–0.05 bpw` на указателях и коэффициентах.
-3. **Кросс-слойный банк словарей `L_{l-k}..L_{l-1}` для root-матриц:**
-   Экспериментально подтверждено на паре `L11.MLP -> L12.down.T` (`+0.0332 bpw`) и `L22.MLP -> L23.down.T` (`+0.0822 bpw`). Хранение скользящего окна декодированных матриц предыдущих 1–2 слоёв в качестве пула OMP для `down_proj.T` и `out_proj.T` способно дополнительно сжать все root-узлы средних и верхних слоёв.
-4. **Неравномерная сетка `asinh`-LUT для CDF-кодера и группировка мелких тензоров:**
-   Расширение `fast_cdf_coder.c` неравномерной сеткой (`asinh`) повысит плотность узлов в центре распределения, а упаковка 146 мелких norm/bias-тензоров в единый поток устранит `~105 КБ` заголовочных накладных расходов.
+### Direction 4: 25 MLPs + 7 FullAttn + cross-layer transfer `embed -> MLP`
+- **25 MLPs (6 orders per layer):** the global order `D.T -> G -> U` lost to per-layer orders (`G -> D.T -> U` in L00..L02 and L14..L21, `D.T -> U -> G` in L05..L13 and L23, `G -> U -> D.T` in MTP).
+- **Cross-layer OMP `embed_tokens -> late MLP down_proj.T`:** a strong one-way dependence of the output projections of late layers on the `embed_tokens` token space was found: on `L0..L12` the gain is negative (`-0.02 .. -0.06 bpw`), but from `L18` (`+0.062 bpw`), `L23` (`+0.160 bpw`) and `MTP` (`+0.037 bpw`) the cross-layer `embed_even` dictionary gives a net saving, bringing the total over 25 MLPs to **`+1 185 810 B`**.
+- **7 FullAttn (GQA 4:1 + joint OMP):** `q_proj` (`10.22558 bpw`), `o_proj` (`10.26351 bpw`) and `mtp_attn` (`10.27866 bpw`) brought **`+1 071 689 B`**.
 
 ---
 
-## 4. Артефакты Фазы 18
-- Архив и эталонные хэши: [qwen3.5-0.8B.p18.bin](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/qwen3.5-0.8B.p18.bin), [ref_sha256_452.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/ref_sha256_452.json)
-- Детерминированное ядро, кодировщик и независимый декодер: [p18_codec_core.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/p18_codec_core.py), [18_encode_archive.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/18_encode_archive.py), [18_decode_verify.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/18_decode_verify.py)
-- Скрипты и результаты по направлениям: [18a_embed_rd_vq_vs_omp.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/18a_embed_rd_vq_vs_omp.py), [18b_deltanet_120_orders.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/18b_deltanet_120_orders.py), [18c_vit_and_mlp_orders.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/18c_vit_and_mlp_orders.py), [phase18_archive_verified.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase18_archive_verified.json)
+## 3. Most promising patterns found but not yet implemented
+
+1. **Global permutation of `embed_tokens` rows (MST / greedy nearest-neighbour path):**
+   In sequential traversal the first blocks have a small pool, and distant language clusters are split apart. Ordering the rows by a minimum spanning tree (or hierarchical clusters) lets the parent index be sent as a short offset (delta pointer) and could give another `~1.5–2.5 MB` on `embed_tokens`.
+2. **Adaptive `k_i ∈ {0..10}` per row and delta-pointer compression:**
+   Different rows in `embed_tokens`, `FullAttn` and `DeltaNet` have different degrees of degeneracy: simple rows want `k=1..2`, complex ones `k=8..10`. An adaptive R-D choice of `k_i` would remove the excess `0.02–0.05 bpw` spent on pointers and coefficients.
+3. **Cross-layer dictionary bank `L_{l-k}..L_{l-1}` for root matrices:**
+   Confirmed experimentally on the pairs `L11.MLP -> L12.down.T` (`+0.0332 bpw`) and `L22.MLP -> L23.down.T` (`+0.0822 bpw`). Keeping a sliding window of the decoded matrices of the previous 1–2 layers as an OMP pool for `down_proj.T` and `out_proj.T` could further compress all root nodes of the middle and upper layers.
+4. **Non-uniform `asinh` LUT grid for the CDF coder and grouping of small tensors:**
+   Extending `fast_cdf_coder.c` with a non-uniform (`asinh`) grid would increase node density at the centre of the distribution, and packing the 146 small norm/bias tensors into one stream would remove `~105 KB` of header overhead.
+
+---
+
+## 4. Phase 18 artifacts
+- Archive and reference hashes: [qwen3.5-0.8B.p18.bin](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/qwen3.5-0.8B.p18.bin), [ref_sha256_452.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/ref_sha256_452.json)
+- Deterministic core, encoder and independent decoder: [p18_codec_core.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/p18_codec_core.py), [18_encode_archive.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/18_encode_archive.py), [18_decode_verify.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/18_decode_verify.py)
+- Per-direction scripts and results: [18a_embed_rd_vq_vs_omp.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/18a_embed_rd_vq_vs_omp.py), [18b_deltanet_120_orders.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/18b_deltanet_120_orders.py), [18c_vit_and_mlp_orders.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/18c_vit_and_mlp_orders.py), [phase18_archive_verified.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase18_archive_verified.json)

@@ -42,6 +42,7 @@ static inline int dec_bit(AC *a, uint32_t p16) {
 
 double g_poscost[16];
 const float *g_rowS = 0, *g_colS = 0;
+const uint8_t *g_gmax = 0; int g_G = 64; void set_gmax(const uint8_t *g, int G) { g_gmax = g; g_G = G; }
 long g_hist[400]; int g_persist = 0; static void *g_Mv = 0;
 void set_persist(int v) { g_persist = v; }
 void set_side(const float *r, const float *c) { g_rowS = r; g_colS = c; }
@@ -115,7 +116,7 @@ static void run(int mode, uint16_t *u, int rows, int cols, const Params *P, AC *
     const int NI = NM + 1;
     for (int r = 0; r < rows; r++) {
         float rowRes = 0; int rowN = 0; float rowL = 0;
-        uint16_t left = 0, left2 = 0;
+        uint16_t left = 0, left2 = 0; int seen = 0;
         for (int c = 0; c < cols; c++) {
             size_t idx = (size_t)r * cols + c;
             // causal features
@@ -133,6 +134,8 @@ static void run(int mode, uint16_t *u, int rows, int cols, const Params *P, AC *
               int a = le ? le - (int)pred + 4 : 0; int b = ae ? ae - (int)pred + 4 : 0;
               a = a < 0 ? 0 : (a > 7 ? 7 : a); b = b < 0 ? 0 : (b > 7 ? 7 : b); ctx[3] = a * 8 + b; }
             ctx[4] = rowN ? 1 + qb(rl, 96.f, 0.5f) % (NB - 1) : 0;
+            if (g_gmax) { if (c % g_G == 0) seen = 0; int gm = g_gmax[idx]; int rel = gm - 106; rel = rel < 0 ? 0 : (rel > 20 ? 20 : rel);
+                int last = (c % g_G == g_G - 1) || (c == cols - 1); int stt = seen ? 0 : (last ? 2 : 1); ctx[4] = rel * 3 + stt; }
             { int b = (M.colN[c] || rowN || g_rowS) ? qb(pred, 96.f, 0.125f) : 0; ctx[5] = b; }
             int msel = (M.colN[c] || rowN || g_rowS) ? qb(pred, 108.f, 0.5f) : 0;   // mixer/APM set
             uint16_t v = mode == 0 ? u[idx] : 0;
@@ -183,6 +186,7 @@ static void run(int mode, uint16_t *u, int rows, int cols, const Params *P, AC *
                 node = (node << 1) | bit;
             }
             if (mode == 1) u[idx] = outv;
+            if (g_gmax && ((outv >> 7) & 0xff) == g_gmax[idx]) seen = 1;
             { int hb = (int)(wcost * 10); g_hist[hb > 399 ? 399 : hb]++; }
             float L = levelof(outv);
             if (((outv >> 7) & 0xff) == 0) L = cm ? cm : 100.f;

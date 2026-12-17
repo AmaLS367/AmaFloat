@@ -1,138 +1,138 @@
-# Глубокое экспериментальное исследование межслойных зависимостей BF16-весов Qwen3.5-0.8B для lossless-сжатия
+# In-depth experimental study of cross-layer dependencies of Qwen3.5-0.8B BF16 weights for lossless compression
 
 > [!NOTE]
-> **Обновления:**
-> - **Канальные RMS-профили:** [CHANNEL_RMS_STUDY.md](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/CHANNEL_RMS_STUDY.md) — **10.4851 bpw (34.47%)**.
-> - **Концентрация энергии и выбросы:** [OUTLIER_ENERGY_STUDY.md](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/OUTLIER_ENERGY_STUDY.md) — **10.4823 bpw (34.49%)**.
-> - **Совместное кодирование сопряжённых матриц (`Gate, Up, Down.T` + VQ64 EmpCDF):** [CONJUGATE_JOINT_STUDY.md](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/CONJUGATE_JOINT_STUDY.md) — **10.44165 bpw (34.74%, 1 140 014 092 Б)**, 452/452 побитово верифицированы независимым декодером.
-> - **Фаза 17 — Прорыв за 35% (`embed` + `D->G->U` + DeltaNet/FullAttn/ViT DAG + float32 Cauchy LUT + Sinkhorn):** [PHASE17_BREAKTHROUGH_STUDY.md](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/PHASE17_BREAKTHROUGH_STUDY.md) — **10.39805 bpw (35.012%, 1 135 253 657 Б)**, 452/452 побитово верифицированы независимым C-декодером (`SHA-256` 100%, `-4 760 435 Б` относительно Фазы 16).
-> - **Фаза 18 — Самодостаточный архив + Self-Dictionary OMP + 2×2 Patch-Phase DAG:** [PHASE18_STANDALONE_OMP_STUDY.md](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/PHASE18_STANDALONE_OMP_STUDY.md) — **10.26925 bpw (35.817%, 1 121 191 345 Б по фактическому файлу [qwen3.5-0.8B.p18.bin](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/qwen3.5-0.8B.p18.bin))**, 452/452 восстановлены в отдельном процессе [18_decode_verify.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/18_decode_verify.py) (`SHA-256` 100%, `-14 062 312 Б` относительно Фазы 17).
-> - **Фаза 19 — Межслойные скользящие словари (`W=2`) + Унифицированный адаптивный OLS-OMP + Порог >36%:** [PHASE19_CROSS_LAYER_ADAPTIVE_STUDY.md](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/PHASE19_CROSS_LAYER_ADAPTIVE_STUDY.md) — **10.23430 bpw (36.036%, 1 117 376 030 Б по фактическому файлу [qwen3.5-0.8B.p19.bin](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/qwen3.5-0.8B.p19.bin))**, 452/452 восстановлены в отдельном процессе [19_decode_verify.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/19_decode_verify.py) (`SHA-256` 100%, `EOF` точный, `171.5 с`, `RSS=858 МБ`, `-3 815 315 Б` относительно Фазы 18).
-> - **Фаза 20 — Потоковый 64-битный CDF + Нулевой 2D Block-Cholesky (`ColChol`) + Whitened-IRLS OMP + `SortedGaps` + ViT `even_bias`:** [PHASE20_2D_CHOLESKY_IRLS_STUDY.md](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/PHASE20_2D_CHOLESKY_IRLS_STUDY.md) — **10.19865 bpw (36.258%, 1 113 483 429 Б по фактическому файлу [qwen3.5-0.8B.p20.bin](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/qwen3.5-0.8B.p20.bin))**, 452/452 восстановлены в отдельном процессе [20_decode_verify.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/20_decode_verify.py) (`SHA-256` 100%, `EOF` точный, `378.1 с`, `RSS=1130.2 МБ`, `-3 892 601 Б` относительно Фазы 19).
-> - **Фаза 21 — Перенос AM20 на другие модели (Qwen3-0.6B/-Base, Qwen2.5-0.5B, LFM3-1.7B, Gemma-3-1B, Llama-3.2-1B) с фиксированными настройками:** [PHASE21_CROSS_MODEL_TRANSFER_STUDY.md](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/PHASE21_CROSS_MODEL_TRANSFER_STUDY.md) — **35.71–35.94%** на всех моделях, −4.5…−5.2% к AmaFloat v1, все тензоры восстановлены по SHA-256 отдельным процессом с замаскированными исходными весами.
+> **Updates:**
+> - **Channel RMS profiles:** [CHANNEL_RMS_STUDY.md](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/CHANNEL_RMS_STUDY.md) — **10.4851 bpw (34.47%)**.
+> - **Energy concentration and outliers:** [OUTLIER_ENERGY_STUDY.md](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/OUTLIER_ENERGY_STUDY.md) — **10.4823 bpw (34.49%)**.
+> - **Joint coding of conjugate matrices (`Gate, Up, Down.T` + VQ64 EmpCDF):** [CONJUGATE_JOINT_STUDY.md](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/CONJUGATE_JOINT_STUDY.md) — **10.44165 bpw (34.74%, 1 140 014 092 B)**, 452/452 verified bit-exactly by an independent decoder.
+> - **Phase 17 — breaking 35% (`embed` + `D->G->U` + DeltaNet/FullAttn/ViT DAG + float32 Cauchy LUT + Sinkhorn):** [PHASE17_BREAKTHROUGH_STUDY.md](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/PHASE17_BREAKTHROUGH_STUDY.md) — **10.39805 bpw (35.012%, 1 135 253 657 B)**, 452/452 verified bit-exactly by an independent C decoder (`SHA-256` 100%, `-4 760 435 B` vs Phase 16).
+> - **Phase 18 — standalone archive + self-dictionary OMP + 2×2 patch-phase DAG:** [PHASE18_STANDALONE_OMP_STUDY.md](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/PHASE18_STANDALONE_OMP_STUDY.md) — **10.26925 bpw (35.817%, 1 121 191 345 B by the actual file [qwen3.5-0.8B.p18.bin](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/qwen3.5-0.8B.p18.bin))**, 452/452 restored in a separate process by [18_decode_verify.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/18_decode_verify.py) (`SHA-256` 100%, `-14 062 312 B` vs Phase 17).
+> - **Phase 19 — cross-layer sliding dictionaries (`W=2`) + unified adaptive OLS-OMP + crossing 36%:** [PHASE19_CROSS_LAYER_ADAPTIVE_STUDY.md](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/PHASE19_CROSS_LAYER_ADAPTIVE_STUDY.md) — **10.23430 bpw (36.036%, 1 117 376 030 B by the actual file [qwen3.5-0.8B.p19.bin](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/qwen3.5-0.8B.p19.bin))**, 452/452 restored in a separate process by [19_decode_verify.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/19_decode_verify.py) (`SHA-256` 100%, exact `EOF`, `171.5 s`, `RSS=858 MB`, `-3 815 315 B` vs Phase 18).
+> - **Phase 20 — streaming 64-bit CDF + zero-overhead 2D block Cholesky (`ColChol`) + whitened IRLS OMP + `SortedGaps` + ViT `even_bias`:** [PHASE20_2D_CHOLESKY_IRLS_STUDY.md](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/PHASE20_2D_CHOLESKY_IRLS_STUDY.md) — **10.19865 bpw (36.258%, 1 113 483 429 B by the actual file [qwen3.5-0.8B.p20.bin](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/qwen3.5-0.8B.p20.bin))**, 452/452 restored in a separate process by [20_decode_verify.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/20_decode_verify.py) (`SHA-256` 100%, exact `EOF`, `378.1 s`, `RSS=1130.2 MB`, `-3 892 601 B` vs Phase 19).
+> - **Phase 21 — transferring AM20 to other models (Qwen3-0.6B/-Base, Qwen2.5-0.5B, LFM3-1.7B, Gemma-3-1B, Llama-3.2-1B) with fixed settings:** [PHASE21_CROSS_MODEL_TRANSFER_STUDY.md](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/PHASE21_CROSS_MODEL_TRANSFER_STUDY.md) — **35.71–35.94%** on all models, −4.5…−5.2% vs AmaFloat v1, all tensors restored by SHA-256 in a separate process with the source weights masked.
 
 > [!NOTE]
-> **Главный вывод исследования:**
-> - **Цель >33% достигнута и побитово верифицирована на всей модели (452/452 BF16-тензора, SHA-256 100% совпадает):**
->   реальный C-rANS кодек сжёг **1 746 872 384 Б → 1 153 117 207 Б** (**10.5617 бит/вес**, экономия **33.99%**), что на **23.84 МБ** (+1.36 п.п.) меньше текущего `.amaf` (`10.780 bpw`, `32.63%`).
-> - **Амбициозная цель ≥50% (≤8.00 бит/вес) математически недостижима** через межслойные или структурные зависимости BF16-весов Qwen3.5-0.8B: знак (`0.9999` бит) и 7 бит мантиссы (`6.9716` бит, из которых `b3..b0` имеют энтропию `0.9997..1.0000` бит/бит) практически статистически независимы как внутри слоя, так и между слоями при любых линейных, подпространственных, перестановочных и нелинейных нейросетевых предикторах. С учётом всех обнаруженных межслойных и структурных закономерностей (VQ на `embed_tokens`, гетероскедастичность каналов, 2D/временные предикторы в `visual`, `layernorm` и `in_proj_a/b`) информационный предел по всей модели составляет **~10.45–10.47 bpw (~34.6–34.7% экономии)**.
+> **Main conclusion of the study (written at Phase 6; later phases went further, see the updates above):**
+> - **The >33% target is reached and verified bit-exactly on the whole model (452/452 BF16 tensors, SHA-256 100% match):**
+>   the real C-rANS codec turned **1 746 872 384 B → 1 153 117 207 B** (**10.5617 bits/weight**, **33.99%** saving), **23.84 MB** (+1.36 pt) smaller than the current `.amaf` (`10.780 bpw`, `32.63%`).
+> - **The ambitious ≥50% target (≤8.00 bits/weight) is mathematically unreachable** through cross-layer or structural dependencies of Qwen3.5-0.8B BF16 weights: the sign (`0.9999` bits) and the 7 mantissa bits (`6.9716` bits, of which `b3..b0` have entropy `0.9997..1.0000` bits/bit) are practically statistically independent both within a layer and across layers under any linear, subspace, permutation or non-linear neural predictor. Taking into account all cross-layer and structural patterns found at that stage (VQ on `embed_tokens`, channel heteroscedasticity, 2D/temporal predictors in `visual`, `layernorm` and `in_proj_a/b`), the information limit for the whole model was estimated at **~10.45–10.47 bpw (~34.6–34.7% saving)**.
 
 ---
 
-## 1. Архитектура Qwen3.5-0.8B и базовая битовая анатомия (Фаза 1)
+## 1. Qwen3.5-0.8B architecture and basic bit anatomy (Phase 1)
 
-Модель (`model.safetensors-00001-of-00001.safetensors`) содержит **488 тензоров**, из них **452 BF16-тензора** (**873 436 192** весов = **1 746 872 384 байт**) и 36 мелких F32-тензоров (2 592 элемента = 0.01 МБ).
+The model (`model.safetensors-00001-of-00001.safetensors`) contains **488 tensors**, of which **452 are BF16** (**873 436 192** weights = **1 746 872 384 bytes**) and 36 are small F32 tensors (2 592 elements = 0.01 MB).
 
-| Блок архитектуры | Тензоры | Параметры (BF16) | Доля модели | Идеал `H(hi)+8` | `H(se)+CE(mant\|exp)` |
+| Architecture block | Tensors | Parameters (BF16) | Share of model | Ideal `H(hi)+8` | `H(se)+CE(mant\|exp)` |
 |---|---|---:|---:|---:|---:|
 | **`lm_embed`** (`embed_tokens [248320, 1024]`, tied `lm_head`) | 1 | 254 279 680 | **29.11%** | 10.6867 bpw | 10.5001 bpw |
-| **`lm_mlp`** (24 слоя × `gate`, `up`, `down`) | 72 | 264 241 152 | **30.25%** | 10.7315 bpw | 10.5538 bpw |
-| **`lm_linattn`** (18 слоёв Gated DeltaNet: `in_proj_qkv/z/a/b`, `out_proj`, `conv1d`, `dt_bias`) | 126 | 190 480 416 | **21.81%** | 10.7582 bpw | 10.6186 bpw |
-| **`lm_fullattn`** (6 слоёв `3,7,11,15,19,23`: `q/k/v/o_proj`, `q/k_norm`) | 36 | 44 046 336 | **5.04%** | 10.7773 bpw | 10.6433 bpw |
-| **`lm_norm`** (48 слоёвых + 1 финальный RMSNorm) | 49 | 50 176 | 0.01% | 8.8668 bpw | 7.9107 bpw |
-| **`model.visual`** (12 ViT-блоков, `patch_embed`, `pos_embed`, `merger`) | 153 | 100 592 896 | **11.52%** | 10.6929 bpw | 10.5453 bpw |
-| **`mtp`** (Multi-Token Prediction: `fc` + `layers.0` + нормы) | 15 | 20 451 328 | **2.34%** | 10.7852 bpw | 10.6464 bpw |
-| **Вся модель (взвешенно по 452 тензорам)** | **452** | **873 436 192** | **100.00%** | **10.7236 bpw** | **10.5580 bpw** |
+| **`lm_mlp`** (24 layers × `gate`, `up`, `down`) | 72 | 264 241 152 | **30.25%** | 10.7315 bpw | 10.5538 bpw |
+| **`lm_linattn`** (18 Gated DeltaNet layers: `in_proj_qkv/z/a/b`, `out_proj`, `conv1d`, `dt_bias`) | 126 | 190 480 416 | **21.81%** | 10.7582 bpw | 10.6186 bpw |
+| **`lm_fullattn`** (6 layers `3,7,11,15,19,23`: `q/k/v/o_proj`, `q/k_norm`) | 36 | 44 046 336 | **5.04%** | 10.7773 bpw | 10.6433 bpw |
+| **`lm_norm`** (48 per-layer + 1 final RMSNorm) | 49 | 50 176 | 0.01% | 8.8668 bpw | 7.9107 bpw |
+| **`model.visual`** (12 ViT blocks, `patch_embed`, `pos_embed`, `merger`) | 153 | 100 592 896 | **11.52%** | 10.6929 bpw | 10.5453 bpw |
+| **`mtp`** (multi-token prediction: `fc` + `layers.0` + norms) | 15 | 20 451 328 | **2.34%** | 10.7852 bpw | 10.6464 bpw |
+| **Whole model (weighted over 452 tensors)** | **452** | **873 436 192** | **100.00%** | **10.7236 bpw** | **10.5580 bpw** |
 
-### Побитовая энтропия BF16 (`b15..b0`) по всей модели
+### Per-bit BF16 entropy (`b15..b0`) over the whole model
 
-- **Знак `b15`:** `H = 0.9999` бит (`p1 ≈ 0.500`)
-- **Экспонента `b14..b7` (`exp8`):** `[0.0004, 0.0006, 0.0006, 0.0214, 0.9935, 0.9835, 0.9783, 0.9999]` (в сумме совместная `H(exp8) = 2.6271` бит/вес)
-- **Мантисса `b6..b0` (`mant7`):** `[0.9798, 0.9947, 0.9988, 0.9997, 1.0000, 1.0000, 0.9999]` (`H(mant7) = 6.9716` бит/вес)
-- **Внутри-весовая связка:** `H(u16) = 10.5555 bpw`, `H(sign, exp8) + CE_oot(mant7 | exp8) = 10.5580 bpw`.
+- **Sign `b15`:** `H = 0.9999` bits (`p1 ≈ 0.500`)
+- **Exponent `b14..b7` (`exp8`):** `[0.0004, 0.0006, 0.0006, 0.0214, 0.9935, 0.9835, 0.9783, 0.9999]` (joint `H(exp8) = 2.6271` bits/weight)
+- **Mantissa `b6..b0` (`mant7`):** `[0.9798, 0.9947, 0.9988, 0.9997, 1.0000, 1.0000, 0.9999]` (`H(mant7) = 6.9716` bits/weight)
+- **Intra-weight coupling:** `H(u16) = 10.5555 bpw`, `H(sign, exp8) + CE_oot(mant7 | exp8) = 10.5580 bpw`.
 
 > [!IMPORTANT]
-> **Почему `H(mant7) = 6.9716 < 7.000`?** Внутри каждой экспоненты значения распределены неравномерно (плотность $\propto 2^{-e}(1+m/128)^{-(\nu+1)}$ убывает с ростом мантиссы на хвостах и имеет форму колокола около нуля), давая `~0.028 bpw` на `b6..b4`. Младшие биты `b3..b0` имеют энтропию ровно `1.0000` бит/бит (в LM-части `b0_p1 = 0.5001`).
+> **Why `H(mant7) = 6.9716 < 7.000`?** Inside each exponent the values are not uniformly distributed (the density $\propto 2^{-e}(1+m/128)^{-(\nu+1)}$ decreases with the mantissa in the tails and is bell-shaped near zero), giving `~0.028 bpw` on `b6..b4`. The low bits `b3..b0` have entropy of exactly `1.0000` bits/bit (`b0_p1 = 0.5001` in the LM part).
 
 ---
 
-## 2. Методическое открытие: почему наивный ULP-остаток ломается и как Continuous-CDF это исправляет
+## 2. Methodological finding: why a naive ULP residual breaks and how continuous CDF fixes it
 
-На первых этапах эксперимента мы использовали биективную порядковую разность BF16: `ord(w_true) - ord(w_pred)`. Она давала **отрицательный** выигрыш (`-0.39 .. -1.48 bpw`) даже при сильных корреляциях ($r = 0.91$ в `conv1d`, $R^2 = 0.24$ в VQ на `embed_tokens`).
+In the first stages we used the bijective BF16 ordinal difference `ord(w_true) - ord(w_pred)`. It gave a **negative** gain (`-0.39 .. -1.48 bpw`) even with strong correlations ($r = 0.91$ in `conv1d`, $R^2 = 0.24$ for VQ on `embed_tokens`).
 
-**Причина:** в BF16 между `+0.0` и типичными весами `~1e-4` лежат ~126 неиспользуемых экспонент (~16 000 «мёртвых» ULP-кодов по обе стороны от нуля). Когда знак предсказания `w_pred` отличается от знака `w_true`, разность `ord` скачет через `~32 000` мёртвых кодов, взрывая энтропию остатка.
+**Reason:** in BF16, ~126 unused exponents (~16 000 "dead" ULP codes on each side of zero) lie between `+0.0` and typical weights `~1e-4`. When the sign of the prediction `w_pred` differs from the sign of `w_true`, the `ord` difference jumps across `~32 000` dead codes and blows up the residual entropy.
 
-**Решение (Фаза 5B):** **Continuous-CDF Bin-Integral Lossless Coding** — для каждого конечного кода BF16 $u$ задаётся точный интервал $[a_u, b_u] \subset \mathbb{R}$, и его точная lossless-вероятность при непрерывном прогнозе $(\hat{w}, \sigma, \nu)$ равна:
+**Solution (Phase 5B):** **continuous-CDF bin-integral lossless coding** — every finite BF16 code $u$ gets an exact interval $[a_u, b_u] \subset \mathbb{R}$, and its exact lossless probability under a continuous forecast $(\hat{w}, \sigma, \nu)$ is:
 $$P(u \mid \hat{w}, \sigma) = (1 - \varepsilon)\bigl[F_\nu((b_u - \hat{w})/\sigma) - F_\nu((a_u - \hat{w})/\sigma)\bigr] + \frac{\varepsilon}{65536}, \quad \sum_{u=0}^{65535} P(u) = 1.$$
-Это сразу перевело ряд гипотез (`embed_tokens` VQ, `in_proj_b`, `Git Re-Basin`, `down_proj` масштабы каналов) из глубокого минуса в честный статистически значимый плюс.
+This immediately moved several hypotheses (`embed_tokens` VQ, `in_proj_b`, `Git Re-Basin`, `down_proj` channel scales) from deeply negative to an honest, statistically significant positive.
 
 ---
 
-## 3. Сводная таблица всех проверенных гипотез (положительных и отрицательных)
+## 3. Summary of all tested hypotheses (positive and negative)
 
-Все оценки приведены на отложенных срезах (`out-of-sample`) с полным учётом стоимости предикторов, матриц, кодовых книг, перестановок и таблиц частот.
+All estimates are on held-out (`out-of-sample`) slices, counting the full cost of predictors, matrices, codebooks, permutations and frequency tables.
 
-| ID | Гипотеза и область | База (bpw) | Held-out (bpw) | Накладные (bpw) | Чистый выигрыш | Статус |
+| ID | Hypothesis and scope | Base (bpw) | Held-out (bpw) | Overhead (bpw) | Net gain | Status |
 |---|---|---:|---:|---:|---:|---|
-| **P1** | Отказ от `H(hi)+8` в пользу `H(sign, exp8) + CE(mant7\|exp8)` (вся модель) | 10.780 | 10.558 | 0.000 | **+0.222 bpw** | **Успех** |
-| **P2-lin** | Координатная линейная регрессия $W_B \approx \alpha W_A + \beta$ (MLP, LinAttn, FullAttn, ViT, MTP) | 10.56–10.65 | `R² ≈ 0.000` | 0.000 | **≤ 0.000 bpw** | **Неудача** |
-| **P2-gauss** | Многослойный гауссовский потолок (24 слоя MLP / 18 LinAttn / 6 FullAttn / 12 ViT) | 10.56 | — | 0.000 | **0.0000–0.0018** | **Неудача** |
-| **P2-ln** | Межслойный AR на `layernorm` (`L11 -> L12`, $r = 0.9905$) с CDF (Фаза 5B) | 9.224 | 5.981 | ~0.01 | **+3.242 bpw** | **Успех** (0.01% модели) |
-| **P2-ab** | Межслойная регрессия `in_proj_b` (`L12 -> L13`, $r = 0.5444$) с CDF (Фаза 5B) | 10.653 | 10.551 | ~0.00 | **+0.103 bpw** | **Успех** (0.03% модели) |
-| **P3-op** | Матричные операторы $W_B \approx W_A M$ ($r \in \{32..1024\}$) на отложенных строках | 10.58 | `R²_oot < 0` | 1.27–4.00 | **-1.27..-1.60** | **Неудача** |
-| **P3-perm** | Выравнивание нейронов MLP + знак (Git Re-Basin, `L22 -> L23`) с CDF (Фаза 5B) | 10.572 | 10.525 | 0.0039 | **+0.043 bpw** | **Маргинально** |
-| **P3-klt** | Общий канальный базис KLT (`L0..11 -> L12..23`, `gate_proj`) сверх масштабирования каналов | 10.58 | — | — | **+0.005 bpw** | **Неудача** |
-| **P4-nn** | GPU MLP (значения, экспоненты, отдельные биты `b15, b6, b3, b0`) | 10.58 | `R²_te < 0` | 0.000 | **0.0000 bpb** (биты) | **Неудача** |
-| **P5B-het-qkv** | Гетероскедастичная шкала строк+столбцов $\sigma_{i,j}$ с CDF (`L12.in_proj_qkv`) | 10.667 | 10.518 | 0.018 | **+0.131 bpw** | **Успех** |
-| **P5B-het-dp** | Канальный масштаб `down_proj` из предыдущего слоя ($R^2_{\text{oot}} = 0.9855$) с CDF | 10.645 | 10.554 | ~0.00 | **+0.091 bpw** | **Успех** |
-| **P5B-emb-dup** | Точная дедупликация **266 строк** в `embed_tokens` (ID 177..248319) | 10.500 | 10.498 | 0.0002 | **+0.011 bpw** (на тензор) | **Успех** (29.1% модели) |
-| **P5B-emb-vq** | VQ `K=64` на `embed_tokens` с **CDF** (оценка на 16k held-out строк) | 10.504 | 10.337 | 0.010 | **+0.157 bpw** | **Успех** (29.1% модели) |
-| **P5B-emb-svd** | Низкоранговый SVD `embed_tokens` (`r=64, 128, 256`) с CDF | 10.504 | 10.00–10.24 | 1.00–4.02 | **-0.74..-3.52** | **Неудача** |
-| **P5B-pos** | 2D пространственный AR (`left, top, topleft`) на `visual.pos_embed [48,48,768]` с CDF | 10.767 | 7.739 | ~0.00 | **+3.029 bpw** | **Успех** (0.20% модели) |
-| **P5B-patch** | Временной предиктор `t0 -> t1` (`r=0.931`) на `visual.patch_embed` с CDF | 10.864 (`t1`) | 9.445 (`t1`) | ~0.00 | **+1.419 bpw** (`t1`) | **Успех** (0.14% модели) |
-| **P5B-conv1d** | Каузальный AR по тапам `linear_attn.conv1d` с CDF | 13.067 | 13.362 | ~0.00 | **-0.295 bpw** | **Неудача** |
-| **P6-verified** | **Полный реальный C-rANS кодек (все 452 тензора, SHA-256 452/452)** | **10.780** | **10.5617** | учтены | **+0.218 bpw** | **Верифицировано** |
+| **P1** | Replace `H(hi)+8` with `H(sign, exp8) + CE(mant7\|exp8)` (whole model) | 10.780 | 10.558 | 0.000 | **+0.222 bpw** | **Success** |
+| **P2-lin** | Coordinate-wise linear regression $W_B \approx \alpha W_A + \beta$ (MLP, LinAttn, FullAttn, ViT, MTP) | 10.56–10.65 | `R² ≈ 0.000` | 0.000 | **≤ 0.000 bpw** | **Failure** |
+| **P2-gauss** | Multi-layer Gaussian ceiling (24 MLP / 18 LinAttn / 6 FullAttn / 12 ViT layers) | 10.56 | — | 0.000 | **0.0000–0.0018** | **Failure** |
+| **P2-ln** | Cross-layer AR on `layernorm` (`L11 -> L12`, $r = 0.9905$) with CDF (Phase 5B) | 9.224 | 5.981 | ~0.01 | **+3.242 bpw** | **Success** (0.01% of model) |
+| **P2-ab** | Cross-layer regression of `in_proj_b` (`L12 -> L13`, $r = 0.5444$) with CDF (Phase 5B) | 10.653 | 10.551 | ~0.00 | **+0.103 bpw** | **Success** (0.03% of model) |
+| **P3-op** | Matrix operators $W_B \approx W_A M$ ($r \in \{32..1024\}$) on held-out rows | 10.58 | `R²_oot < 0` | 1.27–4.00 | **-1.27..-1.60** | **Failure** |
+| **P3-perm** | MLP neuron + sign alignment (Git Re-Basin, `L22 -> L23`) with CDF (Phase 5B) | 10.572 | 10.525 | 0.0039 | **+0.043 bpw** | **Marginal** |
+| **P3-klt** | Shared channel KLT basis (`L0..11 -> L12..23`, `gate_proj`) on top of channel scaling | 10.58 | — | — | **+0.005 bpw** | **Failure** |
+| **P4-nn** | GPU MLP (values, exponents, individual bits `b15, b6, b3, b0`) | 10.58 | `R²_te < 0` | 0.000 | **0.0000 bpb** (bits) | **Failure** |
+| **P5B-het-qkv** | Heteroscedastic row+column scale $\sigma_{i,j}$ with CDF (`L12.in_proj_qkv`) | 10.667 | 10.518 | 0.018 | **+0.131 bpw** | **Success** |
+| **P5B-het-dp** | `down_proj` channel scale from the previous layer ($R^2_{\text{oot}} = 0.9855$) with CDF | 10.645 | 10.554 | ~0.00 | **+0.091 bpw** | **Success** |
+| **P5B-emb-dup** | Exact deduplication of **266 rows** in `embed_tokens` (IDs 177..248319) | 10.500 | 10.498 | 0.0002 | **+0.011 bpw** (per tensor) | **Success** (29.1% of model) |
+| **P5B-emb-vq** | VQ `K=64` on `embed_tokens` with **CDF** (evaluated on 16k held-out rows) | 10.504 | 10.337 | 0.010 | **+0.157 bpw** | **Success** (29.1% of model) |
+| **P5B-emb-svd** | Low-rank SVD of `embed_tokens` (`r=64, 128, 256`) with CDF | 10.504 | 10.00–10.24 | 1.00–4.02 | **-0.74..-3.52** | **Failure** |
+| **P5B-pos** | 2D spatial AR (`left, top, topleft`) on `visual.pos_embed [48,48,768]` with CDF | 10.767 | 7.739 | ~0.00 | **+3.029 bpw** | **Success** (0.20% of model) |
+| **P5B-patch** | Temporal predictor `t0 -> t1` (`r=0.931`) on `visual.patch_embed` with CDF | 10.864 (`t1`) | 9.445 (`t1`) | ~0.00 | **+1.419 bpw** (`t1`) | **Success** (0.14% of model) |
+| **P5B-conv1d** | Causal AR over the taps of `linear_attn.conv1d` with CDF | 13.067 | 13.362 | ~0.00 | **-0.295 bpw** | **Failure** |
+| **P6-verified** | **Full real C-rANS codec (all 452 tensors, SHA-256 452/452)** | **10.780** | **10.5617** | counted | **+0.218 bpw** | **Verified** |
 
 ---
 
-## 4. Ключевые научные находки по структуре весов Qwen3.5-0.8B
+## 4. Key scientific findings about the structure of Qwen3.5-0.8B weights
 
-1. **Остаточный поток и канальная гетероскедастичность ($r = 0.98 - 0.996$):**
-   В отличие от самих значений весов (которые практически ортогональны/некоррелированы между слоями), **RMS-профили каналов остаточного потока (`d=1024`) сильно скоррелированы по всей глубине модели**: для `mlp.down_proj` корреляция соседних слоёв достигает `0.98–0.996` (средняя внедиагональная по всем 24 слоям `0.7805`), а межслойное предсказание масштаба канала даёт $R^2_{\text{oot}} = 0.9855$ и реальный выигрыш `+0.091 bpw` при нулевых затратах на столбцовые масштабы. В `linear_attn.in_proj_qkv` строчно-столбцовая шкала даёт `+0.131 bpw`.
-2. **Анатомия `embed_tokens` (`29.11%` всей модели):**
-   - Матрица `[248320, 1024]` имеет эффективный ранг всего **370.2 из 1024**, содержит **266 точных дубликатов строк** (в диапазоне ID `177..248319` — неиспользуемые/резервные токены) и правые сингулярные векторы, заметно пересекающиеся с выходным подпространством 23-го слоя (`mean_cos = 0.309`).
-   - 1-NN косинусное сходство по 12 000 случайных строк имеет медиану `0.631` (90-й перцентиль `0.775`, только `0.59%` пар > `0.9`). При этом VQ всего с `K=64` центроидами в связке с CDF даёт **+0.157 bpw** чистой экономии на всём `embed_tokens`.
-3. **Криминалистика визуального энкодера (`model.visual`, `11.52%` модели):**
-   - В отличие от языковой части (где младший бит мантиссы строго равномерен: `b0_p1 = 0.5001`), во **всех** визуальных слоях наблюдается систематический сдвиг `b0` в сторону `0`: `vis_attn_qkv` (`0.4613`), `vis_attn_proj` (`0.4636`), `vis_mlp_fc1/fc2` (`0.477–0.478`), `vis_patch_embed` (`0.4667`). Это характерный след обучения/конвертации через FP16 с округлением к чётному (round-to-nearest-even).
-   - `visual.pos_embed` (`[48, 48, 768]`) обладает сильной 2D пространственной гладкостью ($r_x = 0.9847$, $r_y = 0.9855$), снижая битрейт до **8.6972 bpw** в реальном C-rANS (и до **7.739 bpw** с 2D AR + CDF).
-   - `visual.patch_embed.proj` (`[768, 3, 2, 16, 16]`) имеет высокую временную корреляцию между кадрами `t=0` и `t=1` ($r = 0.9308$).
-4. **Пики 2D FFT (`q_proj`, `embed_tokens`):**
-   Высокий пик-к-среднему в 2D FFT (`427.85x` в `q_proj`, `302.81x` в `embed_tokens`) частично вызван строчными/столбцовыми средними (`ky=0` полосы), а после их вычитания остаётся структурированный спектр по `kx=51` в `q_proj` (`195.66x`) — однако его амплитуда недостаточна для сжатия мантисс, так как основная энергия остаётся равномерным шумом в `b3..b0`.
-5. **Информационно-теоретический предел для цели 50% (≤8.00 bpw):**
-   - Знак (`1.000` бит) и младшие 4 бита мантиссы (`4.000` бит) дают **5.000 бит** практически чистого шума (GPU-предикторы дали `0.0000` бит/бит выигрыша), ещё `~2.97` бит несут старшие 3 бита мантиссы (`b6..b4`), и `~2.55–2.63` бит — экспонента `exp8`.
-   - Сумма условной энтропии при любых проверенных межслойных предикторах никогда не опускается ниже **~10.45 bpw** (~34.7% сжатия). Чтобы достичь 50% (8.00 bpw) lossless, потребовалось бы угадывать не только всю экспоненту и знак, но и ~2.5 бита мантиссы на каждый вес — что противоречит измеренной энтропии и статистической независимости весов между слоями.
+1. **Residual stream and channel heteroscedasticity ($r = 0.98 - 0.996$):**
+   Unlike the weight values themselves (practically orthogonal/uncorrelated across layers), **the RMS profiles of residual-stream channels (`d=1024`) are strongly correlated across the whole depth of the model**: for `mlp.down_proj` the correlation of adjacent layers reaches `0.98–0.996` (mean off-diagonal over all 24 layers `0.7805`), and cross-layer prediction of the channel scale gives $R^2_{\text{oot}} = 0.9855$ and a real gain of `+0.091 bpw` at zero cost for column scales. In `linear_attn.in_proj_qkv` the row-column scale gives `+0.131 bpw`.
+2. **Anatomy of `embed_tokens` (`29.11%` of the whole model):**
+   - The `[248320, 1024]` matrix has an effective rank of only **370.2 out of 1024**, contains **266 exact duplicate rows** (in the ID range `177..248319` — unused/reserved tokens) and right singular vectors that noticeably overlap with the output subspace of layer 23 (`mean_cos = 0.309`).
+   - The 1-NN cosine similarity over 12 000 random rows has a median of `0.631` (90th percentile `0.775`, only `0.59%` of pairs > `0.9`). Yet VQ with only `K=64` centroids combined with CDF gives **+0.157 bpw** of net saving on the whole `embed_tokens`.
+3. **Forensics of the vision encoder (`model.visual`, `11.52%` of the model):**
+   - Unlike the language part (where the lowest mantissa bit is strictly uniform: `b0_p1 = 0.5001`), **all** vision layers show a systematic shift of `b0` towards `0`: `vis_attn_qkv` (`0.4613`), `vis_attn_proj` (`0.4636`), `vis_mlp_fc1/fc2` (`0.477–0.478`), `vis_patch_embed` (`0.4667`). This is the typical trace of training/conversion through FP16 with round-to-nearest-even.
+   - `visual.pos_embed` (`[48, 48, 768]`) has strong 2D spatial smoothness ($r_x = 0.9847$, $r_y = 0.9855$), lowering the bitrate to **8.6972 bpw** in the real C-rANS (and to **7.739 bpw** with 2D AR + CDF).
+   - `visual.patch_embed.proj` (`[768, 3, 2, 16, 16]`) has a high temporal correlation between frames `t=0` and `t=1` ($r = 0.9308$).
+4. **2D FFT peaks (`q_proj`, `embed_tokens`):**
+   The high peak-to-mean ratio of the 2D FFT (`427.85x` in `q_proj`, `302.81x` in `embed_tokens`) is partly caused by row/column means (`ky=0` bands); after subtracting them a structured spectrum remains at `kx=51` in `q_proj` (`195.66x`) — but its amplitude is not enough to compress mantissas, since most of the energy stays as uniform noise in `b3..b0`.
+5. **Information-theoretic limit for the 50% target (≤8.00 bpw):**
+   - The sign (`1.000` bit) and the low 4 mantissa bits (`4.000` bits) give **5.000 bits** of practically pure noise (GPU predictors gained `0.0000` bits/bit), the top 3 mantissa bits (`b6..b4`) carry another `~2.97` bits, and the exponent `exp8` `~2.55–2.63` bits.
+   - The total conditional entropy under any tested cross-layer predictor never dropped below **~10.45 bpw** (~34.7% compression) at this stage. Reaching 50% (8.00 bpw) losslessly would require guessing not only the whole exponent and sign but also ~2.5 mantissa bits of every weight — which contradicts the measured entropy and the statistical independence of weights across layers.
 
 ---
 
-## 5. Побитово точная верификация всей модели (Фаза 6)
+## 5. Bit-exact verification of the whole model (Phase 6)
 
-Реализован быстрый C-кодек `fast_rans.c` (`libfast_rans.so`, 32-битный rANS, $M=16384$) с потоковым чанкованием (`<=4M` элементов), побитовым сравнением каждого чанка и проверкой **SHA-256 для всех 452/452 BF16-тензоров** (включая все таблицы частот, заголовки, битовую маску дубликатов `embed_tokens` и метаданные предикторов):
+A fast C codec `fast_rans.c` (`libfast_rans.so`, 32-bit rANS, $M=16384$) was implemented with streaming chunking (`<=4M` elements), bit-exact comparison of every chunk and a **SHA-256 check of all 452/452 BF16 tensors** (including all frequency tables, headers, the `embed_tokens` duplicate bitmask and predictor metadata):
 
-| Вариант | Размер (байт) | Бит/вес (bpw) | Экономия vs BF16 | Верификация |
+| Variant | Size (bytes) | Bits/weight (bpw) | Saving vs BF16 | Verification |
 |---|---:|---:|---:|---|
-| Сырой BF16 (`.safetensors`) | 1 746 872 384 | 16.0000 | 0.00% | эталон |
-| AmaFloat `.amaf` v1 (текущий) | ~1 176 955 268 | 10.7800 | 32.63% | SHA-256 |
-| AmaFloat v1 идеал `H(hi)+8` | — | 10.7236 | 32.98% | энтропия |
-| **Наш верифицированный C-rANS кодек** | **1 153 117 207** | **10.5617** | **33.99%** | **452/452 SHA-256 OK** |
-| *Оценка потолка с CDF-VQ (`embed_tokens`) + канальными масштабами* | *~1 141 000 000* | *~10.45* | *~34.7%* | *out-of-sample CDF* |
+| Raw BF16 (`.safetensors`) | 1 746 872 384 | 16.0000 | 0.00% | reference |
+| AmaFloat `.amaf` v1 (current) | ~1 176 955 268 | 10.7800 | 32.63% | SHA-256 |
+| AmaFloat v1 ideal `H(hi)+8` | — | 10.7236 | 32.98% | entropy |
+| **Our verified C-rANS codec** | **1 153 117 207** | **10.5617** | **33.99%** | **452/452 SHA-256 OK** |
+| *Ceiling estimate with CDF-VQ (`embed_tokens`) + channel scales* | *~1 141 000 000* | *~10.45* | *~34.7%* | *out-of-sample CDF* |
 
-### Ключевые верифицированные компоненты C-rANS:
-- `embed_tokens` (254.28M): **10.4981 bpw** (`34.39%` экономии, 266 дубликатов удалено, SHA-256 OK)
+### Key verified C-rANS components:
+- `embed_tokens` (254.28M): **10.4981 bpw** (`34.39%` saving, 266 duplicates removed, SHA-256 OK)
 - `lm_mlp_up` (88.08M): **10.5269 bpw** (`34.21%`)
 - `vis_mlp_fc1/fc2` (56.67M): **10.5528–10.5593 bpw** (`34.00–34.05%`)
 - `lm_mlp_down` (88.08M): **10.5708 bpw** (`33.93%`)
 - `lm_mlp_gate` (88.08M): **10.5911 bpw** (`33.81%`)
 - `lm_linattn_in_proj_qkv` (113.25M): **10.6099 bpw** (`33.69%`)
-- `visual.pos_embed` (1.77M): **8.6972 bpw** (`45.64%`, 2D left ULP + Class+Suffix C-rANS, SHA-256 OK)
-- `visual.patch_embed.proj` (1.18M): **10.6818 bpw** (`33.24%`, `t0 -> t1` + Class+Suffix C-rANS, SHA-256 OK)
+- `visual.pos_embed` (1.77M): **8.6972 bpw** (`45.64%`, 2D left ULP + class+suffix C-rANS, SHA-256 OK)
+- `visual.patch_embed.proj` (1.18M): **10.6818 bpw** (`33.24%`, `t0 -> t1` + class+suffix C-rANS, SHA-256 OK)
 
 ---
 
-## 6. Воспроизведение и артефакты
+## 6. Reproduction and artifacts
 
-Все скрипты и сырые результаты сохранены в `research/interlayer-bf16/`:
-- [scripts/common.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/common.py) — базовые утилиты, биекция `bf16_to_ord`, rANS, логгер.
-- [scripts/fast_rans.c](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/fast_rans.c) — C99-ядро rANS.
+All scripts and raw results live in `research/interlayer-bf16/`:
+- [scripts/common.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/common.py) — basic utilities, the `bf16_to_ord` bijection, rANS, logger.
+- [scripts/fast_rans.c](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/fast_rans.c) — C99 rANS core.
 - [scripts/01_inventory_baseline.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/01_inventory_baseline.py) → [results/phase1_inventory.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase1_inventory.json)
 - [scripts/02_direct_interlayer_scan.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/02_direct_interlayer_scan.py) → [results/phase2_interlayer_scan.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase2_interlayer_scan.json)
 - [scripts/03_subspace_alignment.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/03_subspace_alignment.py) → [results/phase3_subspace_alignment.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase3_subspace_alignment.json)
@@ -140,4 +140,4 @@ $$P(u \mid \hat{w}, \sigma) = (1 - \varepsilon)\bigl[F_\nu((b_u - \hat{w})/\sigm
 - [scripts/05_special_structures.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/05_special_structures.py) → [results/phase5_special_structures.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase5_special_structures.json)
 - [scripts/05b_deep_forensics_and_cdf.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/05b_deep_forensics_and_cdf.py) → [results/phase5b_deep_forensics.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase5b_deep_forensics.json)
 - [scripts/06_deep_dive_and_codec.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/06_deep_dive_and_codec.py) → [results/phase6_codec_verification.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase6_codec_verification.json)
-- Журнал всех экспериментов: [results/experiments.jsonl](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/experiments.jsonl)
+- Log of all experiments: [results/experiments.jsonl](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/experiments.jsonl)

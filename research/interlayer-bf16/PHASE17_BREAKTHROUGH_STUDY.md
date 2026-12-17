@@ -1,89 +1,89 @@
-# Фаза 17: Прорыв за 35.00% lossless-сжатия BF16-весов Qwen3.5-0.8B (`10.39805 bpw`)
+# Phase 17: breaking 35.00% lossless compression of Qwen3.5-0.8B BF16 weights (`10.39805 bpw`)
 
 > [!NOTE]
-> **Главный верифицированный результат:**
-> - **Побитовая верификация:** **452 / 452** BF16-тензоров (`873 436 192` весов, `1 746 872 384 Б`) восстановлены **побитово точно** (`np.array_equal` и `SHA-256` 100%) независимым 64-битным C Range Decoder'ом (`libfast_cdf_coder.so`) и C rANS декодером (`libfast_rans.so`).
-> - **Итоговый размер потока Фазы 17:** **`1 135 253 657 Б`** (**`10.39805 bpw`**, экономия **`35.012%`**).
-> - **Прогресс относительно предыдущих баз:**
->   - AmaFloat `.amaf v1`: `10.7800 bpw` (`32.63%`) → **экономия `41 701 612 Б`** (`+2.38 п.п.`).
->   - Фаза 16 ([phase16_joint_verified.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase16_joint_verified.json)): `10.44165 bpw` (`34.74%`, `1 140 014 092 Б`) → **дополнительно сэкономлено `4 760 435 Б`** (`+0.04360 bpw`, цель `≥ 35.00% / ≥ 4 547 043 Б` превзойдена на `213 392 Б`).
+> **Main verified result:**
+> - **Bit-exact verification:** **452 / 452** BF16 tensors (`873 436 192` weights, `1 746 872 384 B`) restored **bit-exactly** (`np.array_equal` and `SHA-256` 100%) by an independent 64-bit C range decoder (`libfast_cdf_coder.so`) and C rANS decoder (`libfast_rans.so`).
+> - **Final Phase 17 stream size:** **`1 135 253 657 B`** (**`10.39805 bpw`**, **`35.012%`** saving).
+> - **Progress against previous baselines:**
+>   - AmaFloat `.amaf v1`: `10.7800 bpw` (`32.63%`) → **`41 701 612 B` saved** (`+2.38 pt`).
+>   - Phase 16 ([phase16_joint_verified.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase16_joint_verified.json)): `10.44165 bpw` (`34.74%`, `1 140 014 092 B`) → **another `4 760 435 B` saved** (`+0.04360 bpw`; the `≥ 35.00% / ≥ 4 547 043 B` target is beaten by `213 392 B`).
 
 ---
 
-## 1. Направление A — `lm_embed` (`embed_tokens [248320, 1024]`, 29.11% модели)
+## 1. Direction A — `lm_embed` (`embed_tokens [248320, 1024]`, 29.11% of the model)
 
-Исходная база Фазы 16: `10.32496 bpw` (`328 178 324 Б`).  
-Верифицированный результат Фазы 17: **`10.29109 bpw`** (`327 102 039 Б`, экономия **`35.681%`**, **`-1 076 285 Б`** по сравнению с Фазой 16).
+Phase 16 baseline: `10.32496 bpw` (`328 178 324 B`).
+Verified Phase 17 result: **`10.29109 bpw`** (`327 102 039 B`, **`35.681%`** saving, **`-1 076 285 B`** vs Phase 16).
 
-### Проверенные гипотезы (строго out-of-sample, с учётом всех кодбуков, индексов и шкал)
-1. **Product Quantization (PQ) и 2-ступенчатый Residual VQ (`17a_embed_pq_rvq.py`, [phase17a_embed_pq_rvq.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase17a_embed_pq_rvq.json)):**
-   - Разбиение `1024` столбцов на `M ∈ {2, 4, 8, 16}` подпространств (`K ∈ {64, 128, 256, 512}`) действительно снижает чистую энтропию остатков `cdf_bpw` с `10.31429` (`M=1, K=64`) до `10.22391 bpw` (`M=16, K=512`), однако стоимость индексов `idx_bpw` (`0.13244 bpw`) и кодбука (`0.03303 bpw`) перевешивает выигрыш (`total_bpw = 10.3895`).
-   - 2-ступенчатый RVQ (`1×64 + 4×64`, `1×64 + 8×256`) также проигрывает однопространственному VQ (`10.32567` и `10.34342` против `10.32255 bpw`).
-   - Добавление 1-скалярной построчной шкалы остатков (`M=1, K=64 + row_scale`) на held-out дало **`10.30774 bpw`** (`cdf_bpw=10.29388`, `idx_bpw=0.00374`, `cb_bpw=0.00413`, `row_scale_bpw=0.00586`).
-2. **Water-Filling Quantized Low-Rank PCA и Hybrid VQ64+PCA (`17d_embed_waterfill_pca.py`, [phase17d_embed_pca.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase17d_embed_pca.json)):**
-   - При `r ∈ {32, 64, 128, 256, 512}` и `step_mult ∈ {0.5..1.5} * sigma_noise` квантованные проекции `q` снижают `data_bpw` до `9.684–10.233 bpw`, но энтропия `q_bpw` (`0.063–1.666 bpw`) делает итоговый битрейт выше бейзлайна: лучший `PCA (r=32, step=1.5, rs=True)` = `10.30260 bpw`, лучший `Hybrid VQ64+PCA` = `10.30950 bpw` (против `10.27684 bpw` на том же сплите).
-3. **Shape-Gain VQ (`17f_embed_shapegain_test.py`):**
-   - L2-нормализация строк перед VQ (`K=64..512`) разрушает общие поканальные сдвиги (`10.43727..10.44963 bpw`, отрицательный результат).
-4. **Что дало выигрыш в полном прогоне (`10.32496 → 10.29109 bpw`):**
-   - Случайная инициализация центроидов K-means по `65 536` уникальным строкам (`30` итераций) вместо `f_tr[:64]` (которая смещала кодбук в ASCII-токены).
-   - **Исправление схлопывания `log2`-шкал:** в `embed_tokens` одна почти нулевая строка (`log2 = -13.29`) растягивала диапазон `min..max` так, что 99% строк попадали в несколько уровней квантования. Перцентильный клиппинг (`clip_p=0.2`, `levels=24`, rANS) устранил эту деградацию.
-   - `float32 + 0.001*Cauchy(z/2)` 1024-точечная LUT (устранение зануления вероятности в хвостах при `uint16`-квантовании LUT).
+### Tested hypotheses (strictly out-of-sample, counting all codebooks, indices and scales)
+1. **Product Quantization (PQ) and 2-stage Residual VQ (`17a_embed_pq_rvq.py`, [phase17a_embed_pq_rvq.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase17a_embed_pq_rvq.json)):**
+   - Splitting the `1024` columns into `M ∈ {2, 4, 8, 16}` subspaces (`K ∈ {64, 128, 256, 512}`) does lower the net residual entropy `cdf_bpw` from `10.31429` (`M=1, K=64`) to `10.22391 bpw` (`M=16, K=512`), but the index cost `idx_bpw` (`0.13244 bpw`) and the codebook (`0.03303 bpw`) outweigh the gain (`total_bpw = 10.3895`).
+   - 2-stage RVQ (`1×64 + 4×64`, `1×64 + 8×256`) also loses to single-space VQ (`10.32567` and `10.34342` vs `10.32255 bpw`).
+   - Adding a 1-scalar per-row residual scale (`M=1, K=64 + row_scale`) gave **`10.30774 bpw`** held-out (`cdf_bpw=10.29388`, `idx_bpw=0.00374`, `cb_bpw=0.00413`, `row_scale_bpw=0.00586`).
+2. **Water-filling quantised low-rank PCA and hybrid VQ64+PCA (`17d_embed_waterfill_pca.py`, [phase17d_embed_pca.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase17d_embed_pca.json)):**
+   - With `r ∈ {32, 64, 128, 256, 512}` and `step_mult ∈ {0.5..1.5} * sigma_noise` the quantised projections `q` lower `data_bpw` to `9.684–10.233 bpw`, but the entropy `q_bpw` (`0.063–1.666 bpw`) puts the total above the baseline: best `PCA (r=32, step=1.5, rs=True)` = `10.30260 bpw`, best `Hybrid VQ64+PCA` = `10.30950 bpw` (vs `10.27684 bpw` on the same split).
+3. **Shape-gain VQ (`17f_embed_shapegain_test.py`):**
+   - L2-normalising rows before VQ (`K=64..512`) destroys the shared per-channel shifts (`10.43727..10.44963 bpw`, negative result).
+4. **What gave the gain in the full run (`10.32496 → 10.29109 bpw`):**
+   - Random K-means centroid initialisation over `65 536` unique rows (`30` iterations) instead of `f_tr[:64]` (which biased the codebook towards ASCII tokens).
+   - **Fixing the collapse of `log2` scales:** in `embed_tokens` one almost-zero row (`log2 = -13.29`) stretched the `min..max` range so that 99% of rows fell into a few quantisation levels. Percentile clipping (`clip_p=0.2`, `levels=24`, rANS) removed this degradation.
+   - A `float32 + 0.001*Cauchy(z/2)` 1024-point LUT (no more zero tail probabilities under `uint16` LUT quantisation).
 
 ---
 
-## 2. Направление B — Сопряжённая триада MLP (`24 LM + MTP + 12 ViT`)
+## 2. Direction B — the conjugate MLP triad (`24 LM + MTP + 12 ViT`)
 
-Исследование всех 6 порядков декодирования триады (`50/50` OOT по столбцам, `17b_mlp_triad_orders.py`, [phase17b_mlp_triad.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase17b_mlp_triad.json)):
+All 6 decoding orders of the triad were studied (`50/50` column OOT, `17b_mlp_triad_orders.py`, [phase17b_mlp_triad.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase17b_mlp_triad.json)):
 
-| Порядок декодирования триады | Средний `bpw` по 24 слоям LM MLP (OOT) | Комментарий |
+| Triad decoding order | Mean `bpw` over 24 LM MLP layers (OOT) | Comment |
 |---|---:|---|
-| **`D.T -> G\|D.T -> U\|D.T,G`** | **10.45093** | **Победитель:** оба крупных узла (`G` и `U`) получают контекст, а `U\|D.T,G` даёт максимальный условный выигрыш (до `-0.16 bpw` на слой) |
-| `D.T -> U\|D.T -> G\|D.T,U` | 10.45094 | Практически эквивалентно, чуть хуже на большинстве слоёв |
+| **`D.T -> G\|D.T -> U\|D.T,G`** | **10.45093** | **Winner:** both large nodes (`G` and `U`) get context, and `U\|D.T,G` gives the largest conditional gain (up to `-0.16 bpw` per layer) |
+| `D.T -> U\|D.T -> G\|D.T,U` | 10.45094 | Practically equivalent, slightly worse on most layers |
 | `G -> D.T\|G -> U\|D.T,G` | 10.45129 | — |
-| `G -> U\|G -> D.T\|G,U` | 10.45470 | Порядок с независимыми `G, U` |
-| `U -> G\|U -> D.T\|G,U` | 10.45479 | Базовый порядок Фазы 16 (`U` и `G` без контекста) |
+| `G -> U\|G -> D.T\|G,U` | 10.45470 | Order with independent `G, U` |
+| `U -> G\|U -> D.T\|G,U` | 10.45479 | Phase 16 baseline order (`U` and `G` without context) |
 | `U -> D.T\|U -> G\|D.T,U` | 10.45484 | — |
 
-Дополнительно в полном кодеке (`17_phase17_full_verify.py`) применены:
-- **5-итерационный Sinkhorn L1 dual-scaling** (0 лишних бит метаданных, `-0.00047 .. -0.00089 bpw`).
-- **Гетероскедастичная модуляция шкалы** $\sigma_{r,c} = \sigma_{\text{base}} \cdot \text{clip}(1 + \sum_s \beta_s (|X_{r,c,s}|/\bar{X}_{r,s} - 1), 0.35, 4.0)$ (всего `2·S` байт в `float16` на матрицу).
-- **Rate-distortion оптимальное квантование метаданных** (`levels=16` для условных шкал/коэффициентов, `levels=24` для безусловных шкал, разреженный заголовок таблицы частот rANS).
+The full codec (`17_phase17_full_verify.py`) additionally uses:
+- **5-iteration Sinkhorn L1 dual scaling** (0 extra metadata bits, `-0.00047 .. -0.00089 bpw`).
+- **Heteroscedastic scale modulation** $\sigma_{r,c} = \sigma_{\text{base}} \cdot \text{clip}(1 + \sum_s \beta_s (|X_{r,c,s}|/\bar{X}_{r,s} - 1), 0.35, 4.0)$ (only `2·S` bytes of `float16` per matrix).
+- **Rate-distortion optimal quantisation of metadata** (`levels=16` for conditional scales/coefficients, `levels=24` for unconditional scales, a sparse rANS frequency-table header).
 
-В результате по LM MLP (264.24M весов) общий битрейт снизился с `10.48243 bpw` (Фаза 16) до **`10.44441 bpw`** (`-1 255 772 Б`), на `mtp_mlp` — с `10.50817` до **`10.46988 bpw`**, а на `vis_mlp_fc2` — с `10.41815` до **`10.37074 bpw`**.
-
----
-
-## 3. Направление C — Полный граф зависимостей Gated DeltaNet, FullAttn и ViT
-
-В `17c_deltanet_and_attn_graph.py` ([phase17c_attn_graph.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase17c_attn_graph.json)) построены матрицы попарных и многопеременных условных выигрышей:
-1. **18 слоёв Gated DeltaNet (`lm_linattn_*`, 190.48M весов):**
-   - Подсистема распадается на два слабо связанных кластера с мостом через `O.T, Z, V`: `{Q, K}` (`Q -> K` даёт `+0.1041 bpw`, `K -> Q` `+0.0985 bpw`) и `{O.T, Z, V}` (`O.T -> Z` `+0.0281 bpw`, `O.T -> V` `+0.0237 bpw`).
-   - В полном прогоне реализован граф **`O.T -> Z|O.T -> V|O.T,Z -> Q|O.T,Z,V -> K|Q[,O.T,Z,V]`**:
-     - `lm_linattn_in_proj_qkv`: `10.51111 → 10.43904 bpw` (**`-1 020 133 Б`**!).
-     - `lm_linattn_in_proj_z`: `10.52146 → 10.44490 bpw` (**`-361 260 Б`**).
-     - `lm_linattn_out_proj` (root вместо цели): `10.46218 → 10.50672 bpw` (`+210 158 Б`), суммарно по трём крупным матрицам DeltaNet чистая экономия **`-1 171 235 Б`**.
-2. **7 блоков FullAttn с 4:1 GQA (`6 LM + MTP`):**
-   - Выравнивание 8 голов `Q/O` на 2 головы `K/V` (4-кратное повторение `K_rep, V_rep`) и граф `K, V -> Qh|K_rep -> Qg|Qh,K_rep -> O.T|V_rep,Qh,Qg`:
-     - `lm_fullattn_q_proj`: `10.52249 → 10.44195 bpw` (`-253 376 Б`).
-     - `lm_fullattn_o_proj`: `10.53495 → 10.39838 bpw` (`-214 804 Б`).
-     - `mtp_attn`: `10.53573 → 10.42096 bpw` (`-105 317 Б`).
-3. **12 блоков ViT (`model.visual.blocks.*`):**
-   - Граф `Q -> K|Q -> V|Q,K -> P.T|V,Q,K`:
-     - `vis_attn_qkv`: `10.54177 → 10.45648 bpw` (`-226 673 Б`).
-     - `vis_attn_proj`: `10.46129 → 10.32923 bpw` (`-116 994 Б`).
+As a result, LM MLP (264.24M weights) went from `10.48243 bpw` (Phase 16) to **`10.44441 bpw`** (`-1 255 772 B`), `mtp_mlp` from `10.50817` to **`10.46988 bpw`**, and `vis_mlp_fc2` from `10.41815` to **`10.37074 bpw`**.
 
 ---
 
-## 4. Инженерные прорывы в C-кодеке (`17e`, `17g`, `17_phase17_full_verify.py`)
+## 3. Direction C — the full dependency graph of Gated DeltaNet, FullAttn and ViT
 
-1. **Устранение хвостового штрафа `uint16` LUT (`build_emp_lut_f32`):** квантование LUT в `uint16` обнуляло приращения CDF на редких хвостах, вызывая 28-битный fallback в `fast_cdf_coder.c`. Переход на общую по семейству `1024`-точечную **`float32` LUT (`4 100 Б` раз на семейство)** со смесью `0.001 * Cauchy(z/2)` сэкономил `0.0023–0.0049 bpw` на матрицу.
-2. **Перцентильный клиппинг и RD-оптимальные уровни квантования:** переход с `min..max` и `levels=64/128` на `clip_p=0.1/0.2` и `levels=16/24` сэкономил до `0.0084 bpw` на условных матрицах за счёт сжатия метаданных почти без потери точности модели распределения.
+`17c_deltanet_and_attn_graph.py` ([phase17c_attn_graph.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase17c_attn_graph.json)) built matrices of pairwise and multivariate conditional gains:
+1. **18 Gated DeltaNet layers (`lm_linattn_*`, 190.48M weights):**
+   - The subsystem splits into two weakly connected clusters bridged through `O.T, Z, V`: `{Q, K}` (`Q -> K` gives `+0.1041 bpw`, `K -> Q` `+0.0985 bpw`) and `{O.T, Z, V}` (`O.T -> Z` `+0.0281 bpw`, `O.T -> V` `+0.0237 bpw`).
+   - The full run implements the graph **`O.T -> Z|O.T -> V|O.T,Z -> Q|O.T,Z,V -> K|Q[,O.T,Z,V]`**:
+     - `lm_linattn_in_proj_qkv`: `10.51111 → 10.43904 bpw` (**`-1 020 133 B`**!).
+     - `lm_linattn_in_proj_z`: `10.52146 → 10.44490 bpw` (**`-361 260 B`**).
+     - `lm_linattn_out_proj` (root instead of target): `10.46218 → 10.50672 bpw` (`+210 158 B`); net saving over the three large DeltaNet matrices **`-1 171 235 B`**.
+2. **7 FullAttn blocks with 4:1 GQA (`6 LM + MTP`):**
+   - Aligning 8 `Q/O` heads to 2 `K/V` heads (4-fold repetition `K_rep, V_rep`) and the graph `K, V -> Qh|K_rep -> Qg|Qh,K_rep -> O.T|V_rep,Qh,Qg`:
+     - `lm_fullattn_q_proj`: `10.52249 → 10.44195 bpw` (`-253 376 B`).
+     - `lm_fullattn_o_proj`: `10.53495 → 10.39838 bpw` (`-214 804 B`).
+     - `mtp_attn`: `10.53573 → 10.42096 bpw` (`-105 317 B`).
+3. **12 ViT blocks (`model.visual.blocks.*`):**
+   - Graph `Q -> K|Q -> V|Q,K -> P.T|V,Q,K`:
+     - `vis_attn_qkv`: `10.54177 → 10.45648 bpw` (`-226 673 B`).
+     - `vis_attn_proj`: `10.46129 → 10.32923 bpw` (`-116 994 B`).
 
 ---
 
-## 5. Сравнительная разбивка по всем семействам тензоров (452/452 верифицировано)
+## 4. Engineering breakthroughs in the C codec (`17e`, `17g`, `17_phase17_full_verify.py`)
 
-| Семейство тензоров | Тензоры | Параметры | Доля | Фаза 16 `bpw` | Фаза 17 `bpw` | Фаза 17 Байт | Экономия |
+1. **Removing the tail penalty of the `uint16` LUT (`build_emp_lut_f32`):** quantising the LUT to `uint16` zeroed CDF increments in rare tails, triggering the 28-bit fallback in `fast_cdf_coder.c`. Switching to a per-family `1024`-point **`float32` LUT (`4 100 B` once per family)** mixed with `0.001 * Cauchy(z/2)` saved `0.0023–0.0049 bpw` per matrix.
+2. **Percentile clipping and RD-optimal quantisation levels:** moving from `min..max` and `levels=64/128` to `clip_p=0.1/0.2` and `levels=16/24` saved up to `0.0084 bpw` on conditional matrices by compressing metadata with almost no loss in the accuracy of the distribution model.
+
+---
+
+## 5. Per-family breakdown (452/452 verified)
+
+| Tensor family | Tensors | Parameters | Share | Phase 16 `bpw` | Phase 17 `bpw` | Phase 17 bytes | Saving |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `lm_embed` | 1 | 254 279 680 | 29.11% | 10.32496 | **10.29109** | 327 102 039 | **35.681%** |
 | `lm_linattn_in_proj_qkv` | 18 | 113 246 208 | 12.97% | 10.51111 | **10.43904** | 147 772 737 | **34.756%** |
@@ -115,14 +115,14 @@
 | `lm_fullattn_k_norm` | 6 | 1 536 | 0.00% | 16.03125 | 16.03125 | 3 078 | -0.195% |
 | `lm_fullattn_q_norm` | 6 | 1 536 | 0.00% | 16.03125 | 16.03125 | 3 078 | -0.195% |
 | `lm_linattn_dt_bias` | 18 | 288 | 0.00% | 16.50000 | 16.50000 | 594 | -3.125% |
-| **ИТОГО (вся модель)** | **452** | **873 436 192** | **100.00%** | **10.44165** | **10.39805** | **1 135 253 657** | **35.012%** |
+| **TOTAL (whole model)** | **452** | **873 436 192** | **100.00%** | **10.44165** | **10.39805** | **1 135 253 657** | **35.012%** |
 
 ---
 
-## 6. Скрипты и артефакты Фазы 17
+## 6. Phase 17 scripts and artifacts
 - [17a_embed_pq_rvq.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/17a_embed_pq_rvq.py) → [phase17a_embed_pq_rvq.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase17a_embed_pq_rvq.json)
 - [17b_mlp_triad_orders.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/17b_mlp_triad_orders.py) → [phase17b_mlp_triad.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase17b_mlp_triad.json)
 - [17c_deltanet_and_attn_graph.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/17c_deltanet_and_attn_graph.py) → [phase17c_attn_graph.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase17c_attn_graph.json)
 - [17d_embed_waterfill_pca.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/17d_embed_waterfill_pca.py) → [phase17d_embed_pca.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase17d_embed_pca.json)
 - [17_phase17_full_verify.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/17_phase17_full_verify.py) → [phase17_full_verified.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase17_full_verified.json)
-- Журнал всех экспериментов: [experiments.jsonl](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/experiments.jsonl)
+- Log of all experiments: [experiments.jsonl](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/experiments.jsonl)

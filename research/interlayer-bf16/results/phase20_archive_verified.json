@@ -1,6 +1,6 @@
 {
   "phase": 20,
-  "archive_path": "/home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/qwen3.5-0.8B.p20.bin",
+  "archive_path": "../interlayer-bf16/results/qwen3.5-0.8B.p20.bin",
   "archive_bytes": 1113483429,
   "raw_bytes": 1746872384,
   "total_weights": 873436192,
@@ -9,8 +9,8 @@
   "tensors_verified": 452,
   "sha256_match": "452/452",
   "eof_exact": true,
-  "decode_time_s": 378.1,
-  "peak_rss_mb": 1130.2,
+  "decode_time_s": 1816.24,
+  "peak_rss_mb": 1552.0,
   "mode_counts": {
     "p18_dag": 2,
     "p20_v20": 276
