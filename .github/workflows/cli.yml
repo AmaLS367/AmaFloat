@@ -1,0 +1,62 @@
+name: CLI packages
+on: workflow_dispatch
+permissions:
+  contents: read
+
+jobs:
+  vulkan:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y glslc
+          python -m pip install auditwheel patchelf
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          curl.exe -fL https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe -o sdk.exe
+          if ((Get-AuthenticodeSignature .\sdk.exe).Status -ne 'Valid') { throw 'Invalid SDK signature' }
+          Start-Process .\sdk.exe -Wait -ArgumentList '--root C:\VulkanSDK\cli --accept-licenses --default-answer --confirm-command install'
+          'C:\VulkanSDK\cli\Bin' >> $env:GITHUB_PATH
+      - run: cargo build --release --locked -p amafloat-cli -p amafloat-engine --no-default-features --features amafloat-engine/vulkan --bin amafloat --bin amafloat-run --bin amafloat-serve
+      - run: python -m pip install wheel
+      - run: python scripts/package_cli.py
+      - if: runner.os == 'Linux'
+        run: |
+          auditwheel repair target/dist/*linux_x86_64.whl -w target/repaired
+          mv target/dist/*.whl target/
+          mv target/repaired/*.whl target/dist/
+      - name: Test installed commands
+        shell: bash
+        run: |
+          python -m pip install target/dist/*.whl
+          amafloat models
+          amafloat-run --help
+          amafloat-serve --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: amafloat-${{ runner.os }}
+          path: target/dist/*
+          if-no-files-found: error
+
+  colab:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          bash scripts/build_colab.sh
+          mv target/colab/amafloat-*.tar.gz target/amafloat-colab.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: amafloat-colab
+          path: target/amafloat-colab.tar.gz

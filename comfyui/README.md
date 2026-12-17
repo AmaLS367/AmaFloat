@@ -13,7 +13,7 @@ Huffman-coded on the GPU (~69 % of BF16) and are decoded right before each use.
 # 1. the amafloat package, into ComfyUI's Python (needs nvcc, CUDA 12 or 13)
 cd AmaFloat/crates/amafloat-torch
 /path/to/ComfyUI/python -m pip install maturin && /path/to/ComfyUI/python -m maturin build --release
-/path/to/ComfyUI/python -m pip install ../../target/wheels/amafloat-*.whl
+/path/to/ComfyUI/python -m pip install ../../target/wheels/amafloat_torch-*.whl
 # 2. the nodes
 ln -s "$PWD/../../comfyui" /path/to/ComfyUI/custom_nodes/ComfyUI-AmaFloat
 ```

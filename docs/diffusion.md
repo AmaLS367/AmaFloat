@@ -84,7 +84,7 @@ Three nodes in [`comfyui/`](../comfyui), category **AmaFloat**:
 # the amafloat package, into ComfyUI's Python
 cd AmaFloat/crates/amafloat-torch
 /path/to/ComfyUI/python -m pip install maturin && /path/to/ComfyUI/python -m maturin build --release
-/path/to/ComfyUI/python -m pip install ../../target/wheels/amafloat-*.whl
+/path/to/ComfyUI/python -m pip install ../../target/wheels/amafloat_torch-*.whl
 # the nodes
 ln -s "$PWD/../../comfyui" /path/to/ComfyUI/custom_nodes/ComfyUI-AmaFloat
 ```

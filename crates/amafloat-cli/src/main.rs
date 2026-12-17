@@ -11,14 +11,17 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 
 mod bench;
+mod catalog;
+mod hub;
 mod info;
+mod launch;
 
 #[derive(Parser)]
 #[command(
     name = "amafloat",
     version,
-    about = "Lossless compression of LLM weights",
-    after_help = "Examples:\n  amafloat compress models/qwen3-0.6b out/qwen3-0.6b   # every .safetensors in a directory\n  amafloat info out/qwen3-0.6b/model.amaf\n  amafloat check out/qwen3-0.6b                        # integrity, no original needed\n  amafloat decompress out/qwen3-0.6b restored/         # byte-identical .safetensors"
+    about = "Run and compress LLMs losslessly",
+    after_help = "Examples:\n  amafloat run owner/model\n  amafloat models\n  amafloat compress models/qwen3-0.6b out/qwen3-0.6b   # every .safetensors in a directory\n  amafloat info out/qwen3-0.6b/model.amaf\n  amafloat check out/qwen3-0.6b                        # integrity, no original needed\n  amafloat decompress out/qwen3-0.6b restored/         # byte-identical .safetensors"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -27,6 +30,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Download if needed and chat in the terminal.
+    Run(launch::Options),
+    /// Start the local OpenAI / Ollama / Anthropic API server.
+    Serve(launch::Options),
+    /// Measure compressed GPU generation speed.
+    Benchmark(launch::Options),
+    /// Show optional model shortcuts. Any compatible Hub repository ID also works.
+    Models,
+    /// List installed models.
+    List,
+    /// Download and cache a model without starting it.
+    Pull { model: String },
+    /// Check installation and detect the GPU.
+    Doctor,
     /// Entropy of tensor weights across all dtypes: what lossless coding can save.
     Analyze {
         /// A .safetensors file or a directory of them.
@@ -86,6 +103,16 @@ enum Cmd {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
+        Cmd::Run(o) => launch::start(o, launch::Mode::Chat),
+        Cmd::Serve(o) => launch::start(o, launch::Mode::Serve),
+        Cmd::Benchmark(o) => launch::start(o, launch::Mode::Benchmark),
+        Cmd::Models => hub::list(false),
+        Cmd::List => hub::list(true),
+        Cmd::Doctor => launch::doctor(),
+        Cmd::Pull { model } => {
+            println!("{}", hub::lookup(&model)?.pull(&catalog::root()?, launch::validate)?.display());
+            Ok(())
+        }
         Cmd::Analyze { path, per_tensor } => analyze(&path, per_tensor),
         Cmd::Compress { input, output, block_size, force } => {
             ensure!(block_size > 0, "--block-size must be > 0");

@@ -3,7 +3,7 @@ requires = ["maturin>=1.7,<2"]
 build-backend = "maturin"
 
 [project]
-name = "amafloat"
+name = "amafloat-torch"
 version = "0.1.0"
 description = "Lossless Huffman-coded BF16 weights in VRAM for PyTorch / diffusers (decoded per layer, bit-exact)"
 license = { text = "Apache-2.0" }

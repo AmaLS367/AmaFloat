@@ -191,7 +191,7 @@ fn main() -> Result<()> {
     let worker_dir = model_dir.clone();
     let wm = metrics.clone();
     let (slots, slot_ram, spec) = (a.cache_slots, a.cache_ram << 20, a.spec || engine.mtp);
-    std::thread::spawn(move || {
+    let worker = std::thread::spawn(move || {
         let t0 = Instant::now();
         let loaded = match runtime::load(&engine) {
             Ok(l) => l,
@@ -294,13 +294,19 @@ fn main() -> Result<()> {
 
     let addr = format!("{}:{}", a.host, a.port);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    rt.block_on(async move {
+    let result = rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("bind {addr}"))?;
         println!("listening on http://{addr}/v1");
         axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown_signal(state)).await?;
-        println!("stopped");
         anyhow::Ok(())
-    })
+    });
+    // Release all job senders, then let the worker destroy its GPU resources
+    // before process teardown unloads the driver.
+    drop(rt);
+    worker.join().map_err(|_| anyhow::anyhow!("model worker panicked"))?;
+    result?;
+    println!("stopped");
+    Ok(())
 }
 
 /// Ctrl-C or SIGTERM: stop accepting connections; requests in flight finish first.

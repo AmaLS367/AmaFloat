@@ -1,0 +1,12 @@
+{
+  "smollm2:360m": "AmaLS367/SmolLM2-360M-Instruct-AmaFloat",
+  "qwen2.5:0.5b": "AmaLS367/Qwen2.5-0.5B-Instruct-AmaFloat",
+  "qwen3:0.6b": "AmaLS367/Qwen3-0.6B-AmaFloat",
+  "qwen3.5:0.8b": "AmaLS367/Qwen3.5-0.8B-AmaFloat",
+  "lfm3:1.7b": "AmaLS367/LFM3-1.7B-AmaFloat",
+  "gemma4:e2b": "AmaLS367/gemma-4-E2B-it-AmaFloat",
+  "nanbeige4.3:3b": "AmaLS367/Nanbeige4.3-3B-AmaFloat",
+  "qwen3:4b": "Qwen/Qwen3-4B",
+  "qwen3:8b": "AmaLS367/Qwen3-8B-AmaFloat",
+  "qwen3.5:9b": "AmaLS367/Qwen3.5-9B-AmaFloat"
+}

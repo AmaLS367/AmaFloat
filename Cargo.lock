@@ -38,7 +38,12 @@ dependencies = [
  "amafloat-core",
  "anyhow",
  "clap",
+ "fs2",
  "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]

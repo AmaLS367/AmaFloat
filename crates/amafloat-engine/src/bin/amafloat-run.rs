@@ -12,6 +12,15 @@ use tokenizers::Tokenizer;
 #[derive(Parser)]
 #[command(about = "Qwen3.5 / Llama-like inference")]
 struct Args {
+    /// Check the GPU before downloading weights (used by the CLI).
+    #[arg(long, hide = true)]
+    probe: bool,
+    /// Validate a downloaded config before fetching the weights.
+    #[arg(long, hide = true)]
+    check_model: bool,
+    /// Stream a terminal conversation using the model chat template.
+    #[arg(long)]
+    interactive: bool,
     #[command(flatten)]
     engine: EngineArgs,
     #[arg(long, default_value = "The capital of France is")]
@@ -76,9 +85,21 @@ fn vram_mib() -> String {
 
 fn main() -> Result<()> {
     let a = Args::parse();
+    if a.check_model {
+        amafloat_engine::Arch::from_dir(&a.engine.model)?;
+        let config: serde_json::Value = serde_json::from_slice(&std::fs::read(a.engine.model.join("config.json"))?)?;
+        ensure!(config["quantization_config"].is_null(), "Pre-quantized weights are unsupported. Use the BF16 model.");
+        return Ok(());
+    }
+    if a.probe {
+        return probe(a.engine.backend);
+    }
     let t0 = Instant::now();
     let runtime::Loaded { runner: mut r, tok, model_type, weights, .. } = runtime::load(&a.engine)?;
     r.sync()?;
+    if a.interactive {
+        return conversation(&a, &mut r, &tok, &model_type);
+    }
     println!("weights: {}", weights.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
     println!("load: {:.2}s, VRAM: {}", t0.elapsed().as_secs_f64(), vram_mib());
 
@@ -303,4 +324,88 @@ fn perplexity(r: &mut Runner, tok: &Tokenizer, text: &str, max: usize, prefill: 
     let nll = nll / n as f64;
     println!("perplexity over {n} tokens: {:.4} (mean NLL {nll:.4}), {:.2}s", nll.exp(), t.elapsed().as_secs_f64());
     Ok(())
+}
+
+// Machine-readable handshake with the launcher. Probe the same device as runtime::load.
+fn probe(requested: Option<runtime::Backend>) -> Result<()> {
+    use runtime::Backend;
+    let backend = requested.unwrap_or_else(Backend::default_for_build);
+    #[cfg(feature = "cuda")]
+    if backend == Backend::Cuda {
+        match cudarc::driver::CudaContext::new(0) {
+            Ok(ctx) => {
+                println!("{}", serde_json::json!({"backend":"cuda","name":ctx.name()?,"free_mib":ctx.mem_get_info()?.0 >> 20}));
+                return Ok(());
+            }
+            #[cfg(feature = "vulkan")]
+            Err(_) if requested.is_none() => return probe(Some(Backend::Vulkan)),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    #[cfg(feature = "gpu")]
+    if backend != Backend::Cuda {
+        use amafloat_gpu::device::{Api, Gpu};
+        let api = if backend == Backend::Vulkan { Api::Vulkan } else { Api::Metal };
+        let gpu = Gpu::new(api, None)?;
+        ensure!(gpu.ops, "{} lacks required GPU features", gpu.name);
+        let free = gpu.device_budget().map(|(used, budget)| budget.saturating_sub(used) >> 20);
+        println!("{}", serde_json::json!({"backend":api.name().to_lowercase(),"name":gpu.name,"free_mib":free}));
+        return Ok(());
+    }
+    anyhow::bail!("{backend:?} unavailable in this build")
+}
+
+fn conversation(a: &Args, r: &mut Runner, tok: &Tokenizer, model_type: &str) -> Result<()> {
+    use serde_json::json;
+    use std::io::{self, Write};
+    let template = amafloat_engine::chat::ChatTemplate::from_dir(&a.engine.model, tok, model_type)?;
+    let eos = runtime::eos_ids(tok, &a.engine.model);
+    let mut options = serde_json::Map::new();
+    options.insert("enable_thinking".into(), json!(false));
+    let mut history = Vec::new();
+    println!("Ready. /clear resets the conversation. /exit quits.");
+    loop {
+        print!(">>> ");
+        io::stdout().flush()?;
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line)? == 0 {
+            return Ok(());
+        }
+        match line.trim() {
+            "" => continue,
+            "/exit" | "/quit" => return Ok(()),
+            "/clear" => {
+                history.clear();
+                continue;
+            }
+            prompt => history.push(json!({"role":"user","content":prompt})),
+        }
+        let text = template.render(&json!(history), None, &options)?;
+        let ids = runtime::encode_with(tok, &text, model_type, false)?;
+        let limit = r.context().saturating_sub(ids.len()).min(a.max_tokens);
+        if limit == 0 || ids.is_empty() {
+            history.pop();
+            eprintln!("Prompt exceeds context. Use /clear or shorten the message.");
+            continue;
+        }
+        r.reset()?;
+        let mut token = r.feed(&ids)?;
+        let mut stream = tok.decode_stream(true);
+        let mut answer = String::new();
+        for i in 0..limit {
+            if eos.contains(&token) {
+                break;
+            }
+            if let Some(chunk) = stream.step(token).map_err(anyhow::Error::msg)? {
+                print!("{chunk}");
+                io::stdout().flush()?;
+                answer.push_str(&chunk);
+            }
+            if i + 1 < limit {
+                token = r.next(token)?;
+            }
+        }
+        println!();
+        history.push(json!({"role":"assistant","content":answer}));
+    }
 }

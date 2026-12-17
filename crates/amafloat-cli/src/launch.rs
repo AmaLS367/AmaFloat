@@ -1,0 +1,136 @@
+use crate::catalog;
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use std::{env, path::PathBuf, process::Command};
+
+#[derive(clap::Args)]
+pub struct Options {
+    /// Hugging Face owner/model, local directory, weights file or shortcut.
+    #[arg(default_value = "qwen3:0.6b")]
+    model: String,
+    /// Override automatic backend selection.
+    #[arg(long, value_parser = ["cuda", "vulkan", "metal"])]
+    backend: Option<String>,
+    /// Override automatic context length.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    ctx: Option<u32>,
+}
+
+pub enum Mode {
+    Chat,
+    Serve,
+    Benchmark,
+}
+
+fn binary(name: &str) -> Result<PathBuf> {
+    let path = env::current_exe()?.with_file_name(format!("amafloat-{name}{}", env::consts::EXE_SUFFIX));
+    ensure!(path.is_file(), "Missing {}. Install the complete AmaFloat bundle or build amafloat-engine.", path.display());
+    Ok(path)
+}
+
+#[derive(Deserialize)]
+struct Device {
+    backend: String,
+    name: String,
+    free_mib: Option<u64>,
+}
+
+fn probe(backend: Option<&str>) -> Result<Device> {
+    let mut cmd = Command::new(binary("run")?);
+    cmd.args(["--model", ".", "--probe"]);
+    if let Some(b) = backend {
+        cmd.args(["--backend", b]);
+    }
+    let out = cmd.output().context("Cannot start amafloat-run. Check your GPU driver and runtime libraries.")?;
+    ensure!(out.status.success(), "GPU check failed. Check your graphics driver and installed backend.\n{}", String::from_utf8_lossy(&out.stderr));
+    let device: Device = serde_json::from_slice(&out.stdout).context("Install matching versions of amafloat and amafloat-run")?;
+    eprintln!("{} ({}){}", device.name, device.backend, device.free_mib.map(|m| format!(" · {m} MiB available")).unwrap_or_default());
+    Ok(device)
+}
+
+pub fn doctor() -> Result<()> {
+    println!("Model cache: {}", catalog::root()?.display());
+    for program in ["run", "serve"] {
+        println!("{}", binary(program)?.display());
+    }
+    ensure!(Command::new("curl").args(["-q", "--version"]).output().is_ok_and(|o| o.status.success()), "Install curl for model downloads");
+    probe(None)?;
+    Ok(())
+}
+
+fn context(free: Option<u64>, weights: u64) -> u32 {
+    match free.map(|n| n.saturating_sub(weights)) {
+        Some(0..=511) => 1024,
+        Some(512..=1023) => 2048,
+        _ => 4096,
+    }
+}
+
+pub fn start(options: Options, mode: Mode) -> Result<()> {
+    let mut cmd = Command::new(binary(if matches!(mode, Mode::Serve) { "serve" } else { "run" })?);
+    let path = PathBuf::from(&options.model);
+    let single = path.is_file();
+    if single {
+        ensure!(
+            matches!(path.extension().and_then(|s| s.to_str()), Some("amaf" | "safetensors")),
+            "Expected .amaf or .safetensors weights alongside config.json and tokenizer.json"
+        );
+    }
+    let model = if path.exists() { None } else { Some(crate::hub::lookup(&options.model)?) };
+    let device = probe(options.backend.as_deref())?;
+    let estimate = model.as_ref().map_or(0, |m| m.weights_mib);
+    let ctx = options.ctx.unwrap_or_else(|| context(device.free_mib, estimate));
+    let dir = if let Some(m) = model {
+        if let Some(free) = device.free_mib
+            && free < estimate
+        {
+            eprintln!("Estimated compressed weights: {estimate} MiB, available: {free} MiB. The model may not fit.");
+        }
+        if matches!(mode, Mode::Serve) {
+            cmd.arg("--alias").arg(&options.model);
+        }
+        m.pull(&catalog::root()?, validate)?
+    } else if single {
+        let parent = path.canonicalize()?.parent().context("Weights need a model directory")?.to_path_buf();
+        cmd.arg("--weights").arg(&path);
+        parent
+    } else {
+        path
+    };
+    cmd.arg("--model").arg(&dir).args(["--backend", &device.backend, "--hz", "--ctx", &ctx.to_string()]);
+    if !single && std::fs::read_dir(&dir)?.flatten().any(|e| e.path().extension().is_some_and(|s| s == "amaf")) {
+        cmd.arg("--weights").arg(&dir);
+    }
+    match mode {
+        Mode::Chat => {
+            cmd.args(["--interactive", "--max-tokens", "1024"]);
+        }
+        Mode::Benchmark => {
+            cmd.args(["--ignore-eos", "--max-tokens", "128"]);
+        }
+        Mode::Serve => {}
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(cmd.exec().into())
+    }
+    #[cfg(not(unix))]
+    {
+        ensure!(cmd.status()?.success(), "AmaFloat engine stopped with an error");
+        Ok(())
+    }
+}
+
+#[test]
+fn context_scales_with_headroom() {
+    assert_eq!(context(Some(3000), 3100), 1024);
+    assert_eq!(context(Some(3800), 3100), 2048);
+    assert_eq!(context(Some(8000), 3100), 4096);
+    assert_eq!(context(None, 3100), 4096);
+}
+
+pub fn validate(dir: &std::path::Path) -> Result<()> {
+    ensure!(Command::new(binary("run")?).arg("--model").arg(dir).arg("--check-model").status()?.success(), "Unsupported model. Weight download skipped.");
+    Ok(())
+}
