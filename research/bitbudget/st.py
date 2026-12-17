@@ -1,5 +1,6 @@
 import json, struct, numpy as np
-MODEL = "/home/ama/Coding_projects/wip/AmaFloat/models/qwen3.5-0.8B/model.safetensors-00001-of-00001.safetensors"
+import os
+MODEL = os.environ.get("AMAF_MODEL", "/home/ama/Coding_projects/wip/AmaFloat/models/qwen3.5-0.8B/model.safetensors-00001-of-00001.safetensors")
 def load_index(path=MODEL):
     with open(path, "rb") as f:
         n = struct.unpack("<Q", f.read(8))[0]
