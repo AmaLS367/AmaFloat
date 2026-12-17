@@ -16,19 +16,6 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square" alt="Apache-2.0 License"></a>
 </p>
 
-### Chat with a model
-
-Download the wheel for your platform from [GitHub Releases](https://github.com/AmaLS367/AmaFloat/releases/latest), or extract the ZIP and keep the three executables together. The Vulkan build needs a compatible GPU driver and `curl`. No Rust or CUDA toolkit is required.
-
-```bash
-python -m pip install --no-index --find-links . amafloat  # from the wheel folder
-amafloat run HuggingFaceTB/SmolLM2-135M-Instruct
-```
-
-Replace the example with **any compatible Hugging Face repository ID**, its URL, a local model directory, or a weights file alongside its config and tokenizer. The CLI downloads ready-made `.amaf` weights when present. Otherwise it downloads BF16 `.safetensors` and compresses each shard locally. Use `/clear` to reset the chat and `/exit` to quit.
-
-[CLI details and supported models](#cli-usage) · [Build from source](#quick-start)
-
 <p align="center">
   <a href="https://hf.co/collections/AmaLS367/amafloat"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Ready--to--run%20.amaf%20models-FFD21E?style=for-the-badge" alt="AmaFloat models on Hugging Face"></a>
   <br>
@@ -346,31 +333,6 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 </details>
 
 ---
-
-<a id="cli-usage"></a>
-
-## Terminal commands
-
-```bash
-amafloat doctor                           # Check the installation and GPU
-amafloat models                           # Optional shortcuts
-amafloat pull owner/model                 # Download without starting inference
-amafloat list                             # Show cached models
-amafloat run ./models/my-model            # Use local files directly
-amafloat serve owner/model                # Local API on 127.0.0.1:8080
-amafloat benchmark owner/model            # Time compressed GPU generation
-```
-
-Use a model supported by the [engine](crates/amafloat-engine/src/lib.rs) with `config.json`, `tokenizer.json` and full BF16 or AmaFloat weights in the repository root. Chat uses the model's template or a built-in ChatML / Llama 3 template. GGUF, quantized checkpoints and adapter-only repositories are unsupported. For gated models, obtain access and set `HF_TOKEN`.
-
-The first download pins a Hub revision under `~/.amafloat/models` (override with `AMAFLOAT_MODELS`). Retry the same command to resume. Subsequent runs use the cache offline. Leave space for the compressed weights plus one uncompressed shard during conversion. Context selection uses an estimated memory budget. Override with `--ctx 2048` or select an available backend with `--backend vulkan`, `cuda` or `metal`.
-
-To build the CLI bundle locally with Rust and `glslc`:
-
-```bash
-cargo build --release --locked -p amafloat-cli -p amafloat-engine --no-default-features --features amafloat-engine/vulkan --bin amafloat --bin amafloat-run --bin amafloat-serve
-target/release/amafloat doctor
-```
 
 <a id="quick-start"></a>
 
