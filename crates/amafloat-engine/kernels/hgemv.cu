@@ -557,10 +557,14 @@ __device__ __forceinline__ void hgemv8_impl(
     int N, int K, int S, int mode) {
     constexpr int T_GS = 32 / T_LB;
     extern __shared__ float xs[];
-    __shared__ __align__(16) unsigned short lut[1 << T_LB];
-    __shared__ __align__(16) float val_lut[256];
-    for (int i = threadIdx.x; i < (1 << T_LB) / 2; i += NT) ((unsigned*)lut)[i] = __ldg((const unsigned*)lutg + i);
-    for (int i = threadIdx.x; i < 256; i += NT) val_lut[i] = __ldg(val_lutg + i);
+    // Fused LUT: entry = bf16 bits of the decoded value << 16 | code length, so each weight
+    // costs one shared load instead of lut -> val_lut. Exact: every 8-bit value
+    // (E4M3, E5M2, I8, U8) is representable in bf16.
+    __shared__ __align__(16) unsigned clut[1 << T_LB];
+    for (int i = threadIdx.x; i < (1 << T_LB); i += NT) {
+        const unsigned e = __ldg(lutg + i);
+        clut[i] = (__float_as_uint(__ldg(val_lutg + (e >> 8))) & 0xffff0000u) | (e & 0xffu);
+    }
     stage_x(x, xs, K);
     __syncthreads();
     const int w0 = blockIdx.x * WPB + (threadIdx.x >> 5), lane = threadIdx.x & 31;
@@ -618,11 +622,11 @@ __device__ __forceinline__ void hgemv8_impl(
                     const int ee = e + h;
 #pragma unroll
                     for (int r = 0; r < R; r++) {
-                        const unsigned en = lut[hi[r] >> (32 - T_LB)];
+                        const unsigned en = clut[hi[r] >> (32 - T_LB)];
                         hi[r] = __funnelshift_l(lo_[r], hi[r], en);
                         lo_[r] = __funnelshift_l(0u, lo_[r], en);
                         used[r] += en;
-                        const float wv = val_lut[en >> 8];
+                        const float wv = __uint_as_float(en & 0xffff0000u);
                         acc[r] = fmaf(wv, xv[ee], acc[r]);
                     }
                 }

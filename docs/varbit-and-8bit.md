@@ -105,13 +105,16 @@ Prompt `"The capital of France is"`, greedy, 64 tokens, per-op CUDA Graphs path 
   with **0 mismatches** on every matrix.
 - 💾 **VRAM.** On `FP8 E4M3` AmaFloat saves **96 MiB** of live VRAM on a 0.8B model (~0.5–0.9 GiB on
   4B–7B FP8 models), with no loss beyond FP8 itself.
-- 🐢 **Why `hgemv8_lb12` is slower than plain 8-bit today:**
+- 🐢 **Why `hgemv8_lb12` is slower than plain 8-bit:**
   1. Plain 8-bit (`pgemv8`) already halves the memory traffic of BF16 (~151 tok/s).
   2. With `LB = 12` refills happen twice as often (`GS = 32 / 12 = 2` symbols, vs 4 for `LB = 8`).
-  3. Each decoded weight does **two dependent shared-memory lookups** (`lut[hi >> 20]` → `val_lut[sym]`),
-     so the kernel is ALU / shared-memory bound (~56–61 GB/s effective).
-- 🚀 **Planned speedup.** Putting the decoded `bf16` value directly into one `u32` LUT entry
-  (`len | bf16_bits << 16`) removes the second dependent load (`val_lut`) and cuts the per-weight latency.
+  3. The decode is ALU / shared-memory bound: even `LB = 8` (4 symbols per refill, no size gain)
+     reaches only x0.77–0.87 of `pgemv8`.
+- ⚡ **Fused LUT (done).** Each `u32` LUT entry now holds the decoded value and the code length
+  (`bf16_bits << 16 | len`, exact for every 8-bit format), so a weight costs one shared-memory load
+  instead of two dependent ones (`lut` → `val_lut`). Kernel speed vs `pgemv8` went from x0.50–0.60 to
+  **x0.59–0.67** (0 mismatches); Qwen3.5-0.8B FP8 `--hz` decodes at 111 tok/s vs 163 tok/s plain.
+  The tables above predate this change.
 
 The charts are drawn from [`assets/benchmarks.json`](assets/benchmarks.json) by
 `python3 scripts/render_benchmarks.py`; CI runs it with `--check`, which fails when a chart or a
