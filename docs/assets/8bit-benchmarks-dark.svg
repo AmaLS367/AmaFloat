@@ -1,64 +1,64 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1440" height="530" viewBox="0 0 1440 530" role="img" aria-labelledby="title desc">
-<title id="title">Qwen3.5-0.8B on an RTX 3050 · BF16, FP8 and INT8, plain vs --hz</title><desc id="desc">greedy · 64 tokens · gray: plain weights · teal: AmaFloat --hz. All axes start at zero; exact values are printed beside the bars.</desc>
+<title id="title">Qwen3.5-0.8B on an RTX 3050 · BF16, FP8 and INT8, plain vs --hz</title><desc id="desc">greedy · 64 tokens · BF16: megakernel, 8-bit: per-op graph · gray: plain · teal: AmaFloat --hz. All axes start at zero; exact values are printed beside the bars.</desc>
 <g font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Noto Sans, Helvetica, Arial, sans-serif">
 <text x="30.0" y="40.0" font-size="28" fill="#e6edf3" font-weight="700" text-anchor="start">Qwen3.5-0.8B on an RTX 3050 · BF16, FP8 and INT8, plain vs --hz</text>
-<text x="30.0" y="70.0" font-size="19" fill="#9198a1" font-weight="400" text-anchor="start">greedy · 64 tokens · gray: plain weights · teal: AmaFloat --hz</text>
+<text x="30.0" y="70.0" font-size="19" fill="#9198a1" font-weight="400" text-anchor="start">greedy · 64 tokens · BF16: megakernel, 8-bit: per-op graph · gray: plain · teal: AmaFloat --hz</text>
 <text x="30.0" y="122.0" font-size="22" fill="#e6edf3" font-weight="700" text-anchor="start">GEMV weights in VRAM, MiB · lower is better</text>
-<line x1="210.0" y1="148" x2="210.0" y2="486" stroke="#30363d"/>
-<text x="210.0" y="510.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">0</text>
-<line x1="315.0" y1="148" x2="315.0" y2="486" stroke="#30363d"/>
-<text x="315.0" y="510.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">400</text>
-<line x1="420.0" y1="148" x2="420.0" y2="486" stroke="#30363d"/>
-<text x="420.0" y="510.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">800</text>
-<line x1="525.0" y1="148" x2="525.0" y2="486" stroke="#30363d"/>
-<text x="525.0" y="510.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">1 200</text>
+<line x1="230.0" y1="148" x2="230.0" y2="486" stroke="#30363d"/>
+<text x="230.0" y="510.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">0</text>
+<line x1="330.0" y1="148" x2="330.0" y2="486" stroke="#30363d"/>
+<text x="330.0" y="510.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">400</text>
+<line x1="430.0" y1="148" x2="430.0" y2="486" stroke="#30363d"/>
+<text x="430.0" y="510.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">800</text>
+<line x1="530.0" y1="148" x2="530.0" y2="486" stroke="#30363d"/>
+<text x="530.0" y="510.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">1 200</text>
 <line x1="630.0" y1="148" x2="630.0" y2="486" stroke="#30363d"/>
 <text x="630.0" y="510.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">1 600</text>
-<text x="196.0" y="178.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">BF16</text>
-<rect x="210" y="160" width="376.45" height="24" rx="3" fill="#768390"/>
-<text x="594.5" y="180.0" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">1 434.1</text>
-<text x="196.0" y="234.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">BF16 --hz</text>
-<rect x="210" y="216" width="264.13" height="24" rx="3" fill="#19b6a2"/>
-<text x="482.1" y="236.0" font-size="18" fill="#e6edf3" font-weight="700" text-anchor="start">1 006.2</text>
-<text x="196.0" y="290.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">FP8 E4M3</text>
-<rect x="210" y="272" width="188.90" height="24" rx="3" fill="#768390"/>
-<text x="406.9" y="292.0" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">719.6</text>
-<text x="196.0" y="346.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">FP8 E4M3 --hz</text>
-<rect x="210" y="328" width="164.59" height="24" rx="3" fill="#19b6a2"/>
-<text x="382.6" y="348.0" font-size="18" fill="#e6edf3" font-weight="700" text-anchor="start">627.0</text>
-<text x="196.0" y="402.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">INT8</text>
-<rect x="210" y="384" width="188.90" height="24" rx="3" fill="#768390"/>
-<text x="406.9" y="404.0" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">719.6</text>
-<text x="196.0" y="458.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">INT8 --hz</text>
-<rect x="210" y="440" width="178.92" height="24" rx="3" fill="#19b6a2"/>
-<text x="396.9" y="460.0" font-size="18" fill="#e6edf3" font-weight="700" text-anchor="start">681.6</text>
+<text x="216.0" y="178.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">BF16 (megakernel)</text>
+<rect x="230" y="160" width="358.52" height="24" rx="3" fill="#768390"/>
+<text x="596.5" y="180.0" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">1 434.1</text>
+<text x="216.0" y="234.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">BF16 --hz (megakernel)</text>
+<rect x="230" y="216" width="247.15" height="24" rx="3" fill="#19b6a2"/>
+<text x="485.2" y="236.0" font-size="18" fill="#e6edf3" font-weight="700" text-anchor="start">988.6</text>
+<text x="216.0" y="290.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">FP8 E4M3</text>
+<rect x="230" y="272" width="179.90" height="24" rx="3" fill="#768390"/>
+<text x="417.9" y="292.0" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">719.6</text>
+<text x="216.0" y="346.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">FP8 E4M3 --hz</text>
+<rect x="230" y="328" width="158.72" height="24" rx="3" fill="#19b6a2"/>
+<text x="396.7" y="348.0" font-size="18" fill="#e6edf3" font-weight="700" text-anchor="start">634.9</text>
+<text x="216.0" y="402.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">INT8</text>
+<rect x="230" y="384" width="179.90" height="24" rx="3" fill="#768390"/>
+<text x="417.9" y="404.0" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">719.6</text>
+<text x="216.0" y="458.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">INT8 --hz</text>
+<rect x="230" y="440" width="170.75" height="24" rx="3" fill="#19b6a2"/>
+<text x="408.8" y="460.0" font-size="18" fill="#e6edf3" font-weight="700" text-anchor="start">683.0</text>
 <text x="750.0" y="122.0" font-size="22" fill="#e6edf3" font-weight="700" text-anchor="start">Decode, tok/s · higher is better</text>
-<line x1="930.0" y1="148" x2="930.0" y2="486" stroke="#30363d"/>
-<text x="930.0" y="510.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">0</text>
-<line x1="1035.0" y1="148" x2="1035.0" y2="486" stroke="#30363d"/>
-<text x="1035.0" y="510.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">40</text>
-<line x1="1140.0" y1="148" x2="1140.0" y2="486" stroke="#30363d"/>
-<text x="1140.0" y="510.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">80</text>
-<line x1="1245.0" y1="148" x2="1245.0" y2="486" stroke="#30363d"/>
-<text x="1245.0" y="510.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">120</text>
+<line x1="950.0" y1="148" x2="950.0" y2="486" stroke="#30363d"/>
+<text x="950.0" y="510.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">0</text>
+<line x1="1050.0" y1="148" x2="1050.0" y2="486" stroke="#30363d"/>
+<text x="1050.0" y="510.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">50</text>
+<line x1="1150.0" y1="148" x2="1150.0" y2="486" stroke="#30363d"/>
+<text x="1150.0" y="510.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">100</text>
+<line x1="1250.0" y1="148" x2="1250.0" y2="486" stroke="#30363d"/>
+<text x="1250.0" y="510.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">150</text>
 <line x1="1350.0" y1="148" x2="1350.0" y2="486" stroke="#30363d"/>
-<text x="1350.0" y="510.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">160</text>
-<text x="916.0" y="178.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">BF16</text>
-<rect x="930" y="160" width="246.15" height="24" rx="3" fill="#768390"/>
-<text x="1184.1" y="180.0" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">93.77</text>
-<text x="916.0" y="234.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">BF16 --hz</text>
-<rect x="930" y="216" width="266.75" height="24" rx="3" fill="#19b6a2"/>
-<text x="1204.8" y="236.0" font-size="18" fill="#e6edf3" font-weight="700" text-anchor="start">101.62</text>
-<text x="916.0" y="290.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">FP8 E4M3</text>
-<rect x="930" y="272" width="395.95" height="24" rx="3" fill="#768390"/>
-<text x="1334.0" y="292.0" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">150.84</text>
-<text x="916.0" y="346.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">FP8 E4M3 --hz</text>
-<rect x="930" y="328" width="216.69" height="24" rx="3" fill="#19b6a2"/>
-<text x="1154.7" y="348.0" font-size="18" fill="#e6edf3" font-weight="700" text-anchor="start">82.55</text>
-<text x="916.0" y="402.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">INT8</text>
-<rect x="930" y="384" width="387.16" height="24" rx="3" fill="#768390"/>
-<text x="1325.2" y="404.0" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">147.49</text>
-<text x="916.0" y="458.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">INT8 --hz</text>
-<rect x="930" y="440" width="207.14" height="24" rx="3" fill="#19b6a2"/>
-<text x="1145.1" y="460.0" font-size="18" fill="#e6edf3" font-weight="700" text-anchor="start">78.91</text>
+<text x="1350.0" y="510.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">200</text>
+<text x="936.0" y="178.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">BF16 (megakernel)</text>
+<rect x="950" y="160" width="206.04" height="24" rx="3" fill="#768390"/>
+<text x="1164.0" y="180.0" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">103.02</text>
+<text x="936.0" y="234.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">BF16 --hz (megakernel)</text>
+<rect x="950" y="216" width="252.60" height="24" rx="3" fill="#19b6a2"/>
+<text x="1210.6" y="236.0" font-size="18" fill="#e6edf3" font-weight="700" text-anchor="start">126.30</text>
+<text x="936.0" y="290.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">FP8 E4M3</text>
+<rect x="950" y="272" width="334.30" height="24" rx="3" fill="#768390"/>
+<text x="1292.3" y="292.0" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">167.15</text>
+<text x="936.0" y="346.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">FP8 E4M3 --hz</text>
+<rect x="950" y="328" width="250.42" height="24" rx="3" fill="#19b6a2"/>
+<text x="1208.4" y="348.0" font-size="18" fill="#e6edf3" font-weight="700" text-anchor="start">125.21</text>
+<text x="936.0" y="402.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">INT8</text>
+<rect x="950" y="384" width="330.80" height="24" rx="3" fill="#768390"/>
+<text x="1288.8" y="404.0" font-size="18" fill="#e6edf3" font-weight="400" text-anchor="start">165.40</text>
+<text x="936.0" y="458.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">INT8 --hz</text>
+<rect x="950" y="440" width="249.32" height="24" rx="3" fill="#19b6a2"/>
+<text x="1207.3" y="460.0" font-size="18" fill="#e6edf3" font-weight="700" text-anchor="start">124.66</text>
 </g></svg>

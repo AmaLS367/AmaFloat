@@ -75,42 +75,45 @@ The 8-bit models were made from the original BF16 weights with per-row symmetric
   <img src="assets/8bit-benchmarks-light.svg" alt="Qwen3.5-0.8B on an RTX 3050: GEMV weight VRAM and decode speed for BF16, FP8 E4M3 and INT8, plain and with AmaFloat --hz" width="900">
 </picture>
 
-Prompt `"The capital of France is"`, greedy, 64 tokens, per-op CUDA Graphs path (`--no-mega`, where 8-bit weights run; for BF16 `--hz` in the persistent megakernel, see [model-benchmarks.md](model-benchmarks.md#rtx-3050)).
+Prompt `"The capital of France is"`, greedy, 64 tokens, mean of 3 interleaved rounds (2026-12-18). 8-bit
+weights run on the per-op CUDA Graphs path (`--no-mega`); BF16 `--hz` runs only in the persistent megakernel,
+so the BF16 rows show both paths.
 
 | Mode | GEMV weights | Process VRAM | Free VRAM | Decode | Output |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| **BF16** | 1434.1 MiB | 1638 MiB | 2140 / 4096 MiB | 93.77 tok/s (10.67 ms/tok) | `Paris.` (identical) |
-| **BF16 + `--hz`** (`lb=8`) | 1006.2 MiB (**−428 MiB**) | 1222 MiB (**−416 MiB**) | 2556 / 4096 MiB | **101.62 tok/s** (**+8.4 %**) | `Paris.` (identical) |
-| **FP8 E4M3** | 719.6 MiB | 934 MiB | 2844 / 4096 MiB | 150.84 tok/s (6.63 ms/tok) | `Paris.` (identical) |
-| **FP8 E4M3 + `--hz`** (`lb=12`) | 627.0 MiB (**−92.6 MiB / −12.9 %**) | 838 MiB (**−96 MiB**) | 2940 / 4096 MiB | 82.55 tok/s (12.11 ms/tok) | `Paris.` (identical) |
-| **INT8** | 719.6 MiB | 934 MiB | 2844 / 4096 MiB | 147.49 tok/s (6.78 ms/tok) | `Paris.` (identical) |
-| **INT8 + `--hz`** (`lb=12`) | 681.6 MiB (**−38.0 MiB / −5.3 %**) | 902 MiB (**−32 MiB**) | 2876 / 4096 MiB | 78.91 tok/s (12.67 ms/tok) | `Paris.` (identical) |
+| **BF16** (per-op) | 1434.1 MiB | 1638 MiB | 2139 / 4096 MiB | 94.47 tok/s (10.59 ms/tok) | `Paris.` (identical) |
+| **BF16** (megakernel) | 1434.1 MiB | 1640 MiB | 2137 / 4096 MiB | 103.02 tok/s (9.71 ms/tok) | `Paris.` (identical) |
+| **BF16 + `--hz`** (megakernel, `lb=8`) | 988.6 MiB (**−446 MiB**) | 1192 MiB (**−448 MiB**) | 2585 / 4096 MiB | **126.30 tok/s** (**+22.6 %**) | `Paris.` (identical) |
+| **FP8 E4M3** | 719.6 MiB | 934 MiB | 2843 / 4096 MiB | 167.15 tok/s (5.98 ms/tok) | `Paris.` (identical) |
+| **FP8 E4M3 + `--hz`** (`lb=10`) | 634.9 MiB (**−84.7 MiB / −11.8 %**) | 838 MiB (**−96 MiB**) | 2939 / 4096 MiB | 125.21 tok/s (7.99 ms/tok) | `Paris.` (identical) |
+| **INT8** | 719.6 MiB | 934 MiB | 2843 / 4096 MiB | 165.40 tok/s (6.05 ms/tok) | `Paris.` (identical) |
+| **INT8 + `--hz`** (`lb=10`) | 683.0 MiB (**−36.6 MiB / −5.1 %**) | 902 MiB (**−32 MiB**) | 2875 / 4096 MiB | 124.66 tok/s (8.02 ms/tok) | `Paris.` (identical) |
 
 <a id="kernel-microbenchmark"></a>
 
 ### 🔬 3. Per-matrix CUDA kernel microbenchmark
 
-`gemv-bench hg8`, Qwen3.5-0.8B `F8_E4M3`, `lb=12`:
+`gemv-bench hg8`, Qwen3.5-0.8B `F8_E4M3`, `lb=10` (the default):
 
-| Matrix | Shape | Compressed | `pgemv8` (plain) | `hgemv8_lb12` (Huffman) | Mismatches |
+| Matrix | Shape | Compressed | `pgemv8` (plain) | `hgemv8_lb10` (Huffman) | Mismatches |
 | :--- | :---: | ---: | ---: | ---: | ---: |
-| `embed_tokens.weight` | 248320 × 1024 | 84.4 % | 1891.0 µs (134.5 GB/s) | 3833.6 µs (56.0 GB/s eff.) | 0 |
-| `layers.0.linear_attn.in_proj_qkv` | 6144 × 1024 | 88.3 % | 48.4 µs (130.1 GB/s) | 96.6 µs (57.5 GB/s eff.) | 0 |
-| `layers.0.linear_attn.in_proj_z` | 2048 × 1024 | 95.4 % | 19.5 µs (107.4 GB/s) | 36.4 µs (55.0 GB/s eff.) | 0 |
-| `layers.0.linear_attn.out_proj` | 1024 × 2048 | 95.0 % | 18.6 µs (112.7 GB/s) | 32.6 µs (61.1 GB/s eff.) | 0 |
-| `layers.0.mlp.down_proj` | 1024 × 3584 | 88.7 % | 30.7 µs (119.6 GB/s) | 56.4 µs (57.8 GB/s eff.) | 0 |
+| `embed_tokens.weight` | 248320 × 1024 | 85.7 % | 1580.3 µs (160.9 GB/s) | 2362.1 µs (92.3 GB/s eff.) | 0 |
+| `layers.0.linear_attn.in_proj_qkv` | 6144 × 1024 | 88.9 % | 43.2 µs (145.7 GB/s) | 56.6 µs (98.9 GB/s eff.) | 0 |
+| `layers.0.linear_attn.in_proj_z` | 2048 × 1024 | 96.3 % | 17.6 µs (119.5 GB/s) | 25.0 µs (80.8 GB/s eff.) | 0 |
+| `layers.0.linear_attn.out_proj` | 1024 × 2048 | 95.9 % | 16.6 µs (126.7 GB/s) | 20.9 µs (96.1 GB/s eff.) | 0 |
+| `layers.0.mlp.down_proj` | 1024 × 3584 | 89.8 % | 26.5 µs (138.8 GB/s) | 32.7 µs (100.7 GB/s eff.) | 0 |
 
 <a id="analysis"></a>
 
 ## 🧠 Analysis and next step
 
-- ✅ **Exact.** All 6 end-to-end modes give the same greedy output, and `hgemv8_lb12` matches `pgemv8`
+- ✅ **Exact.** All 7 end-to-end runs give the same greedy output, and `hgemv8_lb10` matches `pgemv8`
   with **0 mismatches** on every matrix.
 - 💾 **VRAM.** On `FP8 E4M3` AmaFloat saves **96 MiB** of live VRAM on a 0.8B model (~0.5–0.9 GiB on
   4B–7B FP8 models), with no loss beyond FP8 itself.
-- 🐢 **Why `hgemv8_lb12` is slower than plain 8-bit:**
-  1. Plain 8-bit (`pgemv8`) already halves the memory traffic of BF16 (~151 tok/s).
-  2. With `LB = 12` refills happen twice as often (`GS = 32 / 12 = 2` symbols, vs 4 for `LB = 8`).
+- 🐢 **Why Huffman 8-bit is slower than plain 8-bit:**
+  1. Plain 8-bit (`pgemv8`) already halves the memory traffic of BF16 (~167 tok/s).
+  2. Longer codes mean more refills: `LB = 12` checks every 2 symbols, `LB = 10` every 3, `LB = 8` every 4.
   3. The decode is ALU / shared-memory bound: even `LB = 8` (4 symbols per refill, no size gain)
      reaches only x0.77–0.87 of `pgemv8`.
 - ⚡ **Fused LUT (done).** Each `u32` LUT entry now holds the decoded value and the code length
@@ -119,8 +122,9 @@ Prompt `"The capital of France is"`, greedy, 64 tokens, per-op CUDA Graphs path 
   **x0.59–0.67** (0 mismatches); Qwen3.5-0.8B FP8 `--hz` decodes at 111 tok/s vs 163 tok/s plain.
 - 🚀 **`LB = 10` (done).** 3 symbols per refill check instead of 2: kernel speed x0.67–0.79 of `pgemv8`
   (CUDA, fused LUT included), x0.58–0.62 on Vulkan (was x0.45 at `LB = 12`); Qwen3.5-0.8B `--hz` decodes at
-  **127 tok/s** (FP8) / 125 tok/s (INT8), vs 173 / 170 tok/s plain, with the same output and VRAM.
-  The tables above predate both changes.
+  **125 tok/s** (FP8 and INT8), vs 167 / 165 tok/s plain, with the same output. `LB = 10` gives up a
+  little size (FP8 `627.0 → 634.9 MiB` of GEMV weights vs `LB = 12`). The tables above include both
+  changes.
 
 The charts are drawn from [`assets/benchmarks.json`](assets/benchmarks.json) by
 `python3 scripts/render_benchmarks.py`; CI runs it with `--check`, which fails when a chart or a

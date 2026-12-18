@@ -25,7 +25,7 @@ JSON attached. Curated maintainer runs: [model-benchmarks.md](model-benchmarks.m
 
 - **4B–7B models in VRAM (RTX 5080 16 GB):** `--hz` speeds up decode by **+16.8% to +27.2%** (`Qwen3-4B` +21.0%, `Gemma 4 E4B` +16.8%, `Mistral-7B-v0.2` +27.2%) while saving **2.0–3.7 GiB** VRAM.
 - **8B–9B models on 16 GB cards:** BF16 weights + KV cache spill into host RAM on Windows WDDM (`2.6–5.3 tok/s`); `--hz` keeps everything in VRAM for **70.6–79.4 tok/s** (**×15.0 to ×27.1** faster).
-- **Tiny 0.6B models & CPUs:** on `Qwen3-0.6B`, fixed kernel / Huffman overhead dominates on fast or low-ALU GPUs (`+13.3%` on RTX 3050 ref, `+2.0%` on RTX 4080 Laptop, `−8.3%` on RTX 5080, `−34.8%` on RTX 2050). On CPU GEMV, AmaFloat trades speed (`−79% to −84%`) for `~31%` RAM savings. Every run verified bit-identical `.amaf` compression (`67.0–67.7%` of BF16 size).
+- **Tiny 0.6B models & CPUs:** on `Qwen3-0.6B`, fixed kernel / Huffman overhead dominates on fast or low-ALU GPUs (`+15.9%` on RTX 3050 ref, `+2.0%` on RTX 4080 Laptop, `−8.3%` on RTX 5080, `−34.8%` on RTX 2050). On CPU GEMV, AmaFloat trades speed (`−79% to −84%`) for `~31%` RAM savings. Every run verified bit-identical `.amaf` compression (`67.0–67.7%` of BF16 size).
 
 <a id="gpu-results"></a>
 

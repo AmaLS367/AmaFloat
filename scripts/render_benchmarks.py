@@ -127,13 +127,13 @@ def render(theme):
 
     eb = data["eightbit"]
     c = Chart(theme, "Qwen3.5-0.8B on an RTX 3050 · BF16, FP8 and INT8, plain vs --hz",
-              "greedy · 64 tokens · gray: plain weights · teal: AmaFloat --hz", 530)
+              "greedy · 64 tokens · BF16: megakernel, 8-bit: per-op graph · gray: plain · teal: AmaFloat --hz", 530)
     c.panel(30, "GEMV weights in VRAM, MiB · lower is better",
             [(r["mode"], [(r["gemv"], fmt(r["gemv"], 1), r["hz"])]) for r in eb],
-            1600, [0, 400, 800, 1200, 1600], label_w=180, width=420, step=56)
+            1600, [0, 400, 800, 1200, 1600], label_w=200, width=400, step=56)
     c.panel(750, "Decode, tok/s · higher is better",
             [(r["mode"], [(r["tps"], fmt(r["tps"], 2), r["hz"])]) for r in eb],
-            160, [0, 40, 80, 120, 160], label_w=180, width=420, step=56)
+            200, [0, 50, 100, 150, 200], label_w=200, width=400, step=56)
     c.save("8bit-benchmarks" + sfx)
 
     df = data["diffusion"]
@@ -170,7 +170,7 @@ def missing_from_docs(data):
             for field, value in record.items():
                 if isinstance(value, bool) or not isinstance(value, (int, float)):
                     continue
-                if not re.search(rf"(?<![\d.]){re.escape(repr(value))}(?![\d.])", text):
+                if not re.search(rf"(?<![\d.]){re.escape(repr(value))}0*(?![\d.])", text):
                     problems.append(f"docs/{doc}: {key} {record.get('model') or record.get('variant') or record.get('mode')}"
                                     f" {field} = {value!r} is not in the tables")
     return problems
