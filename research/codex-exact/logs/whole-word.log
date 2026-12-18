@@ -1,0 +1,83 @@
+Running as unit: run-p21253-i14335.service
+
+=== pilot1-plain ===
+sparse E [(56, 51), (211, 0), (1, 5), (1, 26)] retained 248051
+pilot rows 15504 test words 238128128 K 1 column rotation 0 hits 442766 mask 573233 side all 575291 remaining 237685362
+pilot1 plain header 67912 source header 59848 metadata b64 7928 side tensor 0 bytes 1746089511
+work/check-pilot1-plain/input.safetensors -> work/pilot1-plain.amaf
+  file     1.746 GB -> 1.177 GB (67.40%)
+  BF16     1.745 GB -> 1.176 GB (67.37%, 10.779 bits/weight)
+  F32      0.000 GB -> 0.000 GB (83.33%, 26.667 bits/weight)
+  U8       0.001 GB -> 0.001 GB (100.00%, 8.000 bits/weight)
+  1.06s, 1.64 GB/s
+work/pilot1-plain.amaf archive bytes=1176893253
+d46d4a1d6ac460f10b00aecc46263318ee5f4813519a096538fbf7f3cad8780a  work/pilot1-plain.amaf
+isolated app: amafloat anchor.py dictionary.py mask.so only.amaf restore.py, /home absent
+only.amaf -> /out/encoded.safetensors: 1.746 GB in 1.08s
+restored 488 tensors, 1746942600 bytes
+cmp all bytes = 0
+04b1c301231dd422b8860db31311ab2721511346a32cb1e079c4c4e5f1fe4696  work/check-pilot1-plain/out.safetensors
+tensor SHA256 passes 488
+
+=== swap1-plain ===
+sparse E [(56, 51), (211, 0), (1, 5), (1, 26)] retained 248051
+pilot rows 15504 test words 238128128 K 1 column rotation 513 hits 277920 mask 376046 side all 378104 remaining 237850208
+swap1 plain header 67896 source header 59848 metadata b64 7912 side tensor 0 bytes 1746222000
+work/check-swap1-plain/input.safetensors -> work/swap1-plain.amaf
+  file     1.746 GB -> 1.177 GB (67.40%)
+  BF16     1.746 GB -> 1.176 GB (67.37%, 10.779 bits/weight)
+  F32      0.000 GB -> 0.000 GB (83.33%, 26.667 bits/weight)
+  U8       0.000 GB -> 0.000 GB (100.00%, 8.000 bits/weight)
+  1.02s, 1.71 GB/s
+work/swap1-plain.amaf archive bytes=1176944117
+9f35163cfaf5ff3d7644d740651b603c17a42da2c7760ed779277c866b81387a  work/swap1-plain.amaf
+isolated app: amafloat anchor.py dictionary.py mask.so only.amaf restore.py, /home absent
+only.amaf -> /out/encoded.safetensors: 1.746 GB in 1.09s
+restored 488 tensors, 1746942600 bytes
+cmp all bytes = 0
+04b1c301231dd422b8860db31311ab2721511346a32cb1e079c4c4e5f1fe4696  work/check-swap1-plain/out.safetensors
+tensor SHA256 passes 488
+
+=== pilot128-plain ===
+sparse E [(56, 51), (211, 0), (1, 5), (1, 26)] retained 248051
+pilot rows 15504 test words 238128128 K 128 column rotation 0 hits 22959107 mask 12916171 side all 33007448 remaining 215169021
+pilot128 plain header 67888 source header 59848 metadata b64 7928 side tensor 0 bytes 1733488962
+work/check-pilot128-plain/input.safetensors -> work/pilot128-plain.amaf
+  file     1.733 GB -> 1.174 GB (67.72%)
+  BF16     1.700 GB -> 1.140 GB (67.07%, 10.731 bits/weight)
+  F32      0.000 GB -> 0.000 GB (83.33%, 26.667 bits/weight)
+  U8       0.033 GB -> 0.033 GB (99.89%, 7.991 bits/weight)
+  1.03s, 1.68 GB/s
+work/pilot128-plain.amaf archive bytes=1173906650
+3ef88c39a0603629bea8f5b14254eb099ee099e90d03301b6ef32b3a2e034ca1  work/pilot128-plain.amaf
+isolated app: amafloat anchor.py dictionary.py mask.so only.amaf restore.py, /home absent
+only.amaf -> /out/encoded.safetensors: 1.733 GB in 1.10s
+restored 488 tensors, 1746942600 bytes
+cmp all bytes = 0
+04b1c301231dd422b8860db31311ab2721511346a32cb1e079c4c4e5f1fe4696  work/check-pilot128-plain/out.safetensors
+tensor SHA256 passes 488
+
+=== swap128-plain ===
+sparse E [(56, 51), (211, 0), (1, 5), (1, 26)] retained 248051
+pilot rows 15504 test words 238128128 K 128 column rotation 513 hits 18539501 mask 11282632 side all 27506754 remaining 219588627
+swap128 plain header 67872 source header 59848 metadata b64 7912 side tensor 0 bytes 1736827464
+work/check-swap128-plain/input.safetensors -> work/swap128-plain.amaf
+  file     1.737 GB -> 1.176 GB (67.72%)
+  BF16     1.709 GB -> 1.148 GB (67.17%, 10.748 bits/weight)
+  F32      0.000 GB -> 0.000 GB (83.33%, 26.667 bits/weight)
+  U8       0.028 GB -> 0.028 GB (100.00%, 8.000 bits/weight)
+  1.03s, 1.69 GB/s
+work/swap128-plain.amaf archive bytes=1176107976
+c256003424f6c0e5f31d73050e77706002cabafcaed2e21980acfea4d4c9cc26  work/swap128-plain.amaf
+isolated app: amafloat anchor.py dictionary.py mask.so only.amaf restore.py, /home absent
+only.amaf -> /out/encoded.safetensors: 1.737 GB in 0.98s
+restored 488 tensors, 1746942600 bytes
+cmp all bytes = 0
+04b1c301231dd422b8860db31311ab2721511346a32cb1e079c4c4e5f1fe4696  work/check-swap128-plain/out.safetensors
+tensor SHA256 passes 488
+archive.sh: line 51: unexpected EOF while looking for matching `"'
+          Finished with result: exit-code
+Main processes terminated with: code=exited, status=2/INVALIDARGUMENT
+               Service runtime: 49.076s
+             CPU time consumed: 1min 8.568s
+                   Memory peak: 5.9G (swap: 0B)

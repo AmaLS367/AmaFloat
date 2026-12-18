@@ -1,0 +1,33 @@
+Running as unit: run-p21066-i5512.service
+stride= 0 K=  1 hit=   329484 mask=0.44693 MB  est L12 gain +0.047291 MB  L8 +0.067440 MB
+stride= 0 K=  2 hit=   818020 mask=0.97766 MB  est L12 gain +0.147115 MB  L8 +0.197124 MB
+stride= 0 K=  4 hit=  1772355 mask=1.87158 MB  est L12 gain +0.343863 MB  L8 +0.452307 MB
+stride= 0 K=  8 hit=  3577276 mask=3.32031 MB  est L12 gain +0.704128 MB  L8 +0.922878 MB
+stride= 0 K= 16 hit=  6791155 mask=5.49857 MB  est L12 gain +1.292587 MB  L8 +1.827476 MB
+stride= 0 K= 32 hit= 11814774 mask=8.31903 MB  est L12 gain +2.018900 MB  L8 +3.181741 MB
+stride= 0 K= 64 hit= 17720077 mask=11.00668 MB  est L12 gain +2.726511 MB  L8 +4.184385 MB
+stride= 0 K=128 hit= 21502786 mask=12.31583 MB  est L12 gain +2.334274 MB  L8 +3.681819 MB
+stride= 0 K=256 hit= 22340006 mask=12.43854 MB  est L12 gain +0.151623 MB  L8 +1.499169 MB
+stride=16 K=  1 hit=   442030 mask=0.57162 MB  est L12 gain +0.091426 MB  L8 +0.118143 MB
+stride=16 K=  2 hit=   874079 mask=1.02351 MB  est L12 gain +0.178352 MB  L8 +0.231252 MB
+stride=16 K=  4 hit=  1718220 mask=1.80194 MB  est L12 gain +0.345840 MB  L8 +0.450183 MB
+stride=16 K=  8 hit=  3334915 mask=3.09468 MB  est L12 gain +0.657101 MB  L8 +0.859486 MB
+stride=16 K= 16 hit=  6292432 mask=5.10532 MB  est L12 gain +1.187108 MB  L8 +1.659657 MB
+stride=16 K= 32 hit= 11145913 mask=7.84656 MB  est L12 gain +1.906110 MB  L8 +2.985344 MB
+stride=16 K= 64 hit= 17400397 mask=10.75276 MB  est L12 gain +2.700712 MB  L8 +4.158585 MB
+stride=16 K=128 hit= 22967328 mask=12.91800 MB  est L12 gain +3.013573 MB  L8 +4.361118 MB
+stride=16 K=256 hit= 25284779 mask=13.68924 MB  est L12 gain +1.280872 MB  L8 +2.625796 MB
+stride= 8 K=  1 hit=   419252 mask=0.54133 MB  est L12 gain +0.087549 MB  L8 +0.113041 MB
+stride= 8 K=  2 hit=   831149 mask=0.97082 MB  est L12 gain +0.172012 MB  L8 +0.222491 MB
+stride= 8 K=  4 hit=  1638872 mask=1.71345 MB  est L12 gain +0.335137 MB  L8 +0.434537 MB
+stride= 8 K=  8 hit=  3181798 mask=2.94211 MB  est L12 gain +0.637416 MB  L8 +0.830760 MB
+stride= 8 K= 16 hit=  5994387 mask=4.84492 MB  est L12 gain +1.149470 MB  L8 +1.584763 MB
+stride= 8 K= 32 hit= 10564673 mask=7.41422 MB  est L12 gain +1.829870 MB  L8 +2.836449 MB
+stride= 8 K= 64 hit= 16412628 mask=10.11867 MB  est L12 gain +2.470505 MB  L8 +3.928378 MB
+stride= 8 K=128 hit= 21607003 mask=12.12928 MB  est L12 gain +2.612010 MB  L8 +3.959555 MB
+stride= 8 K=256 hit= 23962409 mask=12.92711 MB  est L12 gain +0.886757 MB  L8 +2.230850 MB
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 3.534s
+             CPU time consumed: 4.114s
+                   Memory peak: 656.3M (swap: 0B)

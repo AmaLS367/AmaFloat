@@ -1,0 +1,95 @@
+Running as unit: run-p20409-i38410.service
+support 5874 shape (248050, 1024)
+stride 64               K=   1 p=0.002190 hits=   547499 est net MB global=+0.00255 col=+0.00785 L8col=+0.01351
+stride 64               K=   2 p=0.004336 hits=  1084170 est net MB global=+0.00349 col=+0.01236 L8col=+0.02286
+stride 64               K=   4 p=0.008527 hits=  2132051 est net MB global=+0.00103 col=+0.01750 L8col=+0.03750
+stride 64               K=   8 p=0.016597 hits=  4149786 est net MB global=-0.01529 col=+0.01596 L8col=+0.05499
+stride 64               K=  16 p=0.031992 hits=  7999214 est net MB global=-0.08234 col=-0.02280 L8col=+0.04954
+stride 64               K=  32 p=0.060923 hits= 15232735 est net MB global=-0.26057 col=-0.14416 L8col=-0.01153
+stride 64               K=  64 p=0.114382 hits= 28599495 est net MB global=-0.71088 col=-0.48706 L8col=-0.25355
+stride 64               K= 128 p=0.209094 hits= 52280699 est net MB global=-1.61473 col=-1.17271 L8col=-0.60413
+stride 64               K= 256 p=0.365536 hits= 91396385 est net MB global=-3.42524 col=-2.76009 L8col=-1.68567
+stride 64               K= 512 p=0.570272 hits=142587366 est net MB global=-5.25471 col=-4.78392 L8col=-2.68432
+stride 64               K=1024 p=0.790950 hits=197764624 est net MB global=-8.93654 col=-8.79965 L8col=-5.99855
+stride 16               K=   1 p=0.002355 hits=   560833 est net MB global=+0.01442 col=+0.01867 L8col=+0.02517
+stride 16               K=   2 p=0.004693 hits=  1117622 est net MB global=+0.02921 col=+0.03680 L8col=+0.05035
+stride 16               K=   4 p=0.009275 hits=  2208592 est net MB global=+0.04963 col=+0.06380 L8col=+0.08876
+stride 16               K=   8 p=0.018251 hits=  4346132 est net MB global=+0.08132 col=+0.10845 L8col=+0.15669
+stride 16               K=  16 p=0.035601 hits=  8477565 est net MB global=+0.11555 col=+0.16723 L8col=+0.25485
+stride 16               K=  32 p=0.068229 hits= 16247119 est net MB global=+0.09847 col=+0.20003 L8col=+0.35418
+stride 16               K=  64 p=0.127291 hits= 30311414 est net MB global=-0.11437 col=+0.08482 L8col=+0.34831
+stride 16               K= 128 p=0.229860 hits= 54735896 est net MB global=-0.76977 col=-0.37274 L8col=+0.25672
+stride 16               K= 256 p=0.396753 hits= 94477683 est net MB global=-2.05459 col=-1.45290 L8col=-0.13372
+stride 16               K= 512 p=0.615816 hits=146642405 est net MB global=-1.14063 col=-0.74619 L8col=+1.19984
+stride 16               K=1024 p=0.858416 hits=204412092 est net MB global=-1.41865 col=-1.35268 L8col=+1.57288
+stride 8                K=   1 p=0.002385 hits=   530168 est net MB global=+0.01765 col=+0.02148 L8col=+0.02858
+stride 8                K=   2 p=0.004757 hits=  1057276 est net MB global=+0.03397 col=+0.04094 L8col=+0.05466
+stride 8                K=   4 p=0.009450 hits=  2100301 est net MB global=+0.06295 col=+0.07581 L8col=+0.10143
+stride 8                K=   8 p=0.018708 hits=  4157869 est net MB global=+0.10965 col=+0.13426 L8col=+0.18292
+stride 8                K=  16 p=0.036635 hits=  8142185 est net MB global=+0.16874 col=+0.21544 L8col=+0.30302
+stride 8                K=  32 p=0.070505 hits= 15669785 est net MB global=+0.20196 col=+0.29133 L8col=+0.44287
+stride 8                K=  64 p=0.131136 hits= 29145247 est net MB global=+0.06051 col=+0.23778 L8col=+0.49321
+stride 8                K= 128 p=0.234660 hits= 52153751 est net MB global=-0.49844 col=-0.13655 L8col=+0.47908
+stride 8                K= 256 p=0.403834 hits= 89752973 est net MB global=-1.35200 col=-0.82319 L8col=+0.36423
+stride 8                K= 512 p=0.624001 hits=138685429 est net MB global=-0.13219 col=+0.22059 L8col=+2.21629
+stride 8                K=1024 p=0.867552 hits=192815124 est net MB global=-0.02613 col=+0.03693 L8col=+2.72244
+misaligned              K=   1 p=0.001610 hits=   357883 est net MB global=-0.02322 col=-0.01531 L8col=-0.01268
+misaligned              K=   2 p=0.003207 hits=   712743 est net MB global=-0.04714 col=-0.03294 L8col=-0.02786
+misaligned              K=   4 p=0.006380 hits=  1417876 est net MB global=-0.09611 col=-0.06943 L8col=-0.06020
+misaligned              K=   8 p=0.012629 hits=  2806727 est net MB global=-0.19812 col=-0.14740 L8col=-0.13015
+misaligned              K=  16 p=0.024892 hits=  5532353 est net MB global=-0.40813 col=-0.31141 L8col=-0.28041
+misaligned              K=  32 p=0.048078 hits= 10685501 est net MB global=-0.85121 col=-0.66658 L8col=-0.61260
+misaligned              K=  64 p=0.090044 hits= 20012414 est net MB global=-1.74611 col=-1.40502 L8col=-1.30572
+misaligned              K= 128 p=0.162724 hits= 36165749 est net MB global=-3.54382 col=-2.94873 L8col=-2.77133
+misaligned              K= 256 p=0.296380 hits= 65871084 est net MB global=-6.72020 col=-5.78117 L8col=-5.37997
+misaligned              K= 512 p=0.529611 hits=117707092 est net MB global=-7.97165 col=-7.24539 L8col=-5.36428
+misaligned              K=1024 p=0.830305 hits=184537034 est net MB global=-4.56840 col=-4.19634 L8col=-1.56291
+global modes            K=   1 p=0.001781 hits=   395919 est net MB global=-0.02842 col=-0.02250 L8col=-0.02250
+global modes            K=   2 p=0.003558 hits=   790829 est net MB global=-0.05681 col=-0.04558 L8col=-0.04558
+global modes            K=   4 p=0.007089 hits=  1575580 est net MB global=-0.11378 col=-0.10700 L8col=-0.10700
+global modes            K=   8 p=0.014109 hits=  3135761 est net MB global=-0.22723 col=-0.22180 L8col=-0.22180
+global modes            K=  16 p=0.027989 hits=  6220531 est net MB global=-0.45202 col=-0.44562 L8col=-0.44562
+global modes            K=  32 p=0.054793 hits= 12177819 est net MB global=-0.90161 col=-0.89226 L8col=-0.89226
+global modes            K=  64 p=0.104553 hits= 23237156 est net MB global=-1.80724 col=-1.79231 L8col=-1.79231
+global modes            K= 128 p=0.189456 hits= 42107012 est net MB global=-3.18157 col=-3.15588 L8col=-3.05272
+global modes            K= 256 p=0.334641 hits= 74374593 est net MB global=-5.83533 col=-5.79555 L8col=-4.84654
+global modes            K= 512 p=0.585118 hits=130043717 est net MB global=-1.23542 col=-1.15613 L8col=+0.92303
+global modes            K=1024 p=0.857105 hits=190493311 est net MB global=-0.62541 col=-0.50326 L8col=+2.12666
+near reference          K=   1 p=0.001141 hits=   253623 est net MB global=-0.02727 col=-0.01381 L8col=-0.01264
+near reference          K=   2 p=0.002267 hits=   503953 est net MB global=-0.05468 col=-0.02864 L8col=-0.02632
+near reference          K=   4 p=0.004519 hits=  1004362 est net MB global=-0.10925 col=-0.05792 L8col=-0.05324
+near reference          K=   8 p=0.008949 hits=  1988831 est net MB global=-0.21855 col=-0.11761 L8col=-0.10825
+near reference          K=  16 p=0.017671 hits=  3927429 est net MB global=-0.43558 col=-0.23592 L8col=-0.21695
+near reference          K=  32 p=0.034692 hits=  7710393 est net MB global=-0.86581 col=-0.47526 L8col=-0.43655
+near reference          K=  64 p=0.067509 hits= 15004052 est net MB global=-1.69909 col=-0.93899 L8col=-0.86261
+near reference          K= 128 p=0.129953 hits= 28882214 est net MB global=-3.21613 col=-1.70818 L8col=-1.55209
+near reference          K= 256 p=0.228522 hits= 50789437 est net MB global=-5.86884 col=-2.96837 L8col=-2.50398
+near reference          K= 512 p=0.321968 hits= 71558133 est net MB global=-10.75403 col=-6.48327 L8col=-5.32175
+near reference          K=1024 p=0.370193 hits= 82276119 est net MB global=-18.29153 col=-14.42876 L8col=-13.03657
+stride 4                K=   1 p=0.002419 hits=   460838 est net MB global=+0.01853 col=+0.02200 L8col=+0.02851
+stride 4                K=   2 p=0.004820 hits=   918185 est net MB global=+0.03577 col=+0.04198 L8col=+0.05484
+stride 4                K=   4 p=0.009585 hits=  1825903 est net MB global=+0.06583 col=+0.07718 L8col=+0.10132
+stride 4                K=   8 p=0.018983 hits=  3616206 est net MB global=+0.11792 col=+0.13933 L8col=+0.18504
+stride 4                K=  16 p=0.037250 hits=  7096257 est net MB global=+0.18483 col=+0.22507 L8col=+0.30660
+stride 4                K=  32 p=0.071899 hits= 13696876 est net MB global=+0.23107 col=+0.30555 L8col=+0.44048
+stride 4                K=  64 p=0.133440 hits= 25420629 est net MB global=+0.14055 col=+0.28776 L8col=+0.51620
+stride 4                K= 128 p=0.237264 hits= 45199259 est net MB global=-0.30496 col=+0.00053 L8col=+0.54952
+stride 4                K= 256 p=0.407147 hits= 77562351 est net MB global=-0.95327 col=-0.51460 L8col=+0.49770
+stride 4                K= 512 p=0.628298 hits=119692002 est net MB global=+0.35765 col=+0.65584 L8col=+2.47816
+stride 4                K=1024 p=0.871471 hits=166016888 est net MB global=+0.54005 col=+0.59829 L8col=+2.89128
+stride 2                K=   1 p=0.002439 hits=   309718 est net MB global=+0.01407 col=+0.01663 L8col=+0.02106
+stride 2                K=   2 p=0.004863 hits=   617620 est net MB global=+0.02674 col=+0.03110 L8col=+0.03998
+stride 2                K=   4 p=0.009682 hits=  1229570 est net MB global=+0.05146 col=+0.05931 L8col=+0.07706
+stride 2                K=   8 p=0.019182 hits=  2436089 est net MB global=+0.08934 col=+0.10384 L8col=+0.13596
+stride 2                K=  16 p=0.037647 hits=  4781174 est net MB global=+0.13669 col=+0.16347 L8col=+0.21904
+stride 2                K=  32 p=0.072593 hits=  9219369 est net MB global=+0.17314 col=+0.22256 L8col=+0.31350
+stride 2                K=  64 p=0.134649 hits= 17100634 est net MB global=+0.12394 col=+0.22068 L8col=+0.37145
+stride 2                K= 128 p=0.238724 hits= 30318360 est net MB global=-0.15799 col=+0.04367 L8col=+0.29488
+stride 2                K= 256 p=0.408875 hits= 51927834 est net MB global=-0.57446 col=-0.28702 L8col=+0.20921
+stride 2                K= 512 p=0.630580 hits= 80084680 est net MB global=+0.44830 col=+0.64610 L8col=+1.68045
+stride 2                K=1024 p=0.872859 hits=110854551 est net MB global=+0.48452 col=+0.52598 L8col=+1.86384
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 6.161s
+             CPU time consumed: 6.730s
+                   Memory peak: 864M (swap: 0B)

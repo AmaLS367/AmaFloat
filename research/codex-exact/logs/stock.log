@@ -1,0 +1,27 @@
+Running as unit: run-p16864-i34240.service
+GEMV weights in VRAM: 988.6 MiB
+megakernel: 32 blocks, 121 ops, context 8192, KV cache 96.0 MiB
+weights: ../../models/qwen3.5-0.8B/model.safetensors-00001-of-00001.safetensors
+load: 8.22s, VRAM: 1192 MiB (free 2586 / 4096 MiB)
+
+--- prompt ---
+The capital of France is
+--- output ---
+ Paris.
+The capital of France is Paris.
+The capital of France is Paris.
+The capital of France is Paris.
+The capital of France is Paris.
+The capital of France is Paris.
+The capital of France is Paris.
+The capital of France is Paris.
+The capital of France is
+---
+prefill: 5 tokens in 0.034s (149.0 tok/s)
+decode : 63 tokens in 0.617s (102.13 tok/s, 9.792 ms/token)
+VRAM   : 1334 MiB (free 2444 / 4096 MiB)
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 10.999s
+             CPU time consumed: 13.095s
+                   Memory peak: 1.5G (swap: 0B)

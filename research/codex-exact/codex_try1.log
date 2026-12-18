@@ -1,0 +1,1856 @@
+Reading additional input from stdin. Close stdin to start the turn.
+2026-12-18T01:29:20.035273Z ERROR codex_core::session::session: failed to load skill /home/ama/.codex/skills/documentation-writer/SKILL.md: missing YAML frontmatter delimited by ---
+WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively and immediately rejects approval requests it receives.
+- To review requests yourself, run this turn from the TUI.
+- To change the thread's saved reviewer, pass `--config 'approvals_reviewer="auto_review"'` to `codex exec resume`.
+- To disable approval prompts for this and future turns, pass `--config 'approval_policy="never"'` to `codex exec resume`.
+OpenAI Codex v0.178.0
+--------
+workdir: /home/ama/Coding_projects/wip/AmaFloat
+model: gpt-6.3-astra
+provider: openai
+approval: on-request
+sandbox: workspace-write [workdir, /tmp, $TMPDIR]
+reasoning effort: persistent
+reasoning summaries: none
+session id: 01a286c4-9572-7f62-979e-38438d7ac6b4
+--------
+user
+У меня для тебя исследовательская задача.
+
+Изучи все веса Qwen3.5-0.8B (файл: /home/ama/Coding_projects/wip/AmaFloat/models/qwen3.5-0.8B/model.safetensors-00001-of-00001.safetensors) и попробуй обнаружить скрытые математические закономерности, которые позволят побитово точно восстанавливать часть весов из остальных, исключив необходимость их хранения.
+
+Даже если получится восстанавливать лишь небольшую долю весов — это уже интересно.
+
+Ты полностью свободна в выборе математических методов, алгоритмов и инструментов. Не ограничивайся существующими подходами к сжатию. Исследуй, экспериментируй и выдвигай собственные гипотезы.
+
+Главное условие — найденная формула вместе со всей необходимой для восстановления информацией должна занимать меньше памяти, чем заменяемые ею сжатые веса. Восстановление должно быть возможным без внешних моделей и исходного файла.
+
+Дополнительное условие: метод должен быть переносим в VRAM — веса хранятся в VRAM в сжатом виде и декодируются на GPU на лету при инференсе (batch=1, RTX 3050 4 GB, Ampere sm_86) без существенной потери скорости. Оцени и, по возможности, проверь эту переносимость.
+
+Проверяй гипотезы экспериментально. Исключай случайные совпадения. Покажи фактическую чистую экономию памяти и докажи побитовую идентичность восстановленных весов.
+
+Организационное:
+- Рабочая папка репозитория: /home/ama/Coding_projects/wip/AmaFloat. Всю свою работу (скрипты, логи, итоговый README.md с результатами) клади в research/codex-exact/. Не меняй другие папки, не коммить и не пушь.
+- Машина: 15 GB RAM, 4 GB VRAM. Тяжёлые процессы запускай через `systemd-run --user --collect -p MemoryMax=8G -p MemorySwapMax=1G -p Nice=10 ...`, чтобы нехватка памяти не убила терминал. Диск /home ~33 GB свободно, большие временные файлы удаляй.
+- Работай автономно до конца, пользователь недоступен. Отвечай по-русски.
+2026-12-18T01:29:20.280339Z ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed, when AuthRequired(AuthRequiredError { www_authenticate_header: "Bearer realm=\"OAuth\", resource_metadata=\"https://mcp.cloudflare.com/.well-known/oauth-protected-resource/mcp\", scope=\"user:read account:read\"" })
+2026-12-18T01:29:20.280454Z  WARN codex_mcp_startup: MCP server unavailable server_name="cloudflare" reason="authentication required; sign in to the MCP server"
+2026-12-18T01:29:20.395354Z ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed, when AuthRequired(AuthRequiredError { www_authenticate_header: "Bearer error=\"invalid_token\", error_description=\"No authorization provided\", resource_metadata=\"https://mcp.vercel.com/.well-known/oauth-protected-resource\"" })
+2026-12-18T01:29:20.395465Z  WARN codex_mcp_startup: MCP server unavailable server_name="vercel" reason="authentication required; sign in to the MCP server"
+2026-12-18T01:29:20.653382Z ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed, when AuthRequired(AuthRequiredError { www_authenticate_header: "Bearer resource_metadata=\"https://mcp.context7.com/.well-known/oauth-protected-resource/mcp\"" })
+2026-12-18T01:29:20.653481Z  WARN codex_mcp_startup: MCP server unavailable server_name="context7" reason="authentication required; sign in to the MCP server"
+2026-12-18T01:29:21.084616Z  WARN codex_mcp_startup: MCP server unavailable server_name="browseros-neo" reason="startup still pending; omitted from this turn"
+2026-12-18T01:29:21.089618Z  WARN codex_mcp_startup: MCP server unavailable server_name="stitch" reason="startup still pending; omitted from this turn"
+warning: clamping SessionEnd hook timeout to 3s in /home/ama/.codex/plugins/cache/openai-codex/codex/1.0.6/hooks/hooks.json
+warning: clamping SessionEnd hook timeout to 3s in /home/ama/.codex/plugins/cache/claude-plugins-official/vercel/0.56.0/hooks/hooks.json
+2026-12-18T01:29:21.476807Z ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed, when AuthRequired(AuthRequiredError { www_authenticate_header: "Bearer realm=\"OAuth\", resource_metadata=\"https://mcp.cloudflare.com/.well-known/oauth-protected-resource/mcp\", scope=\"user:read account:read\"" })
+2026-12-18T01:29:21.476901Z  WARN codex_mcp_startup: MCP server unavailable server_name="cloudflare" reason="authentication required; sign in to the MCP server"
+2026-12-18T01:29:21.575162Z ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed, when AuthRequired(AuthRequiredError { www_authenticate_header: "Bearer error=\"invalid_token\", error_description=\"No authorization provided\", resource_metadata=\"https://mcp.vercel.com/.well-known/oauth-protected-resource\"" })
+2026-12-18T01:29:21.575248Z  WARN codex_mcp_startup: MCP server unavailable server_name="vercel" reason="authentication required; sign in to the MCP server"
+2026-12-18T01:29:21.799474Z ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed, when AuthRequired(AuthRequiredError { www_authenticate_header: "Bearer resource_metadata=\"https://mcp.context7.com/.well-known/oauth-protected-resource/mcp\"" })
+2026-12-18T01:29:21.799554Z  WARN codex_mcp_startup: MCP server unavailable server_name="context7" reason="authentication required; sign in to the MCP server"
+warning: Exceeded skills context budget. All skill descriptions were removed and 237 additional skills were not included in the model-visible skills list.
+hook: SessionStart
+hook: SessionStart
+hook: SessionStart
+hook: SessionStart
+hook: SessionStart
+hook: SessionStart
+hook: SessionStart
+hook: SessionStart
+hook: SessionStart Completed
+hook: SessionStart Failed
+hook: SessionStart Failed
+hook: SessionStart Completed
+hook: SessionStart Completed
+hook: SessionStart Completed
+hook: SessionStart Completed
+hook: SessionStart Completed
+hook: UserPromptSubmit
+hook: UserPromptSubmit Completed
+codex
+Сначала проверю файл, доступ к GPU и формат сжатия AmaFloat. Для каждой гипотезы буду считать экономию после вычета всех данных, нужных декодеру.
+hook: PreToolUse
+hook: PreToolUse Completed
+exec
+/usr/bin/bash -lc 'pwd; git status --short --branch; ls -la; ls -la research; ls -lh models/qwen3.5-0.8B/; ls -lah /home/ama/Coding_projects/wip/AmaFloat/models/qwen3.5-0.8B/model.safetensors-00001-of-00001.safetensors; df -h .; free -h; nproc; command -v systemd-run; command -v nvcc; command -v nvidia-smi; nvidia-smi; systemctl --user is-system-running; find . -name AGENTS.md -print' in /home/ama/Coding_projects/wip/AmaFloat
+ succeeded in 460ms:
+/home/ama/Coding_projects/wip/AmaFloat
+## master...origin/master [ahead 5]
+?? research/codex-exact/
+?? research/delta/
+total 172
+drwxr-xr-x 1 ama ama   458 Dec 18 05:29 .
+drwxr-xr-x 1 ama ama   338 Dec  9 19:23 ..
+dr-xr-xr-x 2 ama ama    40 Dec 18 05:29 .agents
+dr-xr-xr-x 2 ama ama    40 Dec 18 05:29 .aws
+drwxr-xr-x 1 ama ama    22 Dec 15 14:03 .cargo
+drwxr-xr-x 1 ama ama     0 Dec 17 17:57 .claude
+dr-xr-xr-x 2 ama ama    40 Dec 18 05:29 .codex
+drwxr-xr-x 1 ama ama   206 Dec 18 01:48 .git
+drwxr-xr-x 1 ama ama   122 Dec 11 12:30 .github
+-rw-r--r-- 1 ama ama   233 Dec 16 09:20 .gitignore
+drwxr-xr-x 1 ama ama   106 Dec 10 14:00 .venv
+-rw-r--r-- 1 ama ama 10728 Dec 17 20:46 CHANGELOG.md
+-rw-r--r-- 1 ama ama  5114 Dec  8 11:22 CODE_OF_CONDUCT.md
+-rw-r--r-- 1 ama ama  7659 Dec 15 14:03 CONTRIBUTING.md
+-rw-r--r-- 1 ama ama 69847 Dec 17 18:24 Cargo.lock
+-rw-r--r-- 1 ama ama  1247 Dec 11 12:53 Cargo.toml
+-rw-r--r-- 1 ama ama 11358 Dec  7 03:05 LICENSE
+-rw-r--r-- 1 ama ama 44593 Dec 17 20:46 README.md
+-rw-r--r-- 1 ama ama  3184 Dec  8 11:21 SECURITY.md
+drwxr-xr-x 1 ama ama  1246 Dec 15 12:03 bench-results
+drwxr-xr-x 1 ama ama    78 Dec 17 18:23 comfyui
+drwxr-xr-x 1 ama ama   132 Dec 10 13:21 crates
+drwxr-xr-x 1 ama ama   200 Dec 17 19:14 docs
+drwxr-xr-x 1 ama ama   296 Dec 18 00:02 models
+drwxr-xr-x 1 ama ama    82 Dec 17 18:30 notebooks
+drwxr-xr-x 1 ama ama   350 Dec 12 21:18 out
+drwxr-xr-x 1 ama ama   164 Dec 18 05:29 research
+-rw-r--r-- 1 ama ama    45 Dec 11 12:12 rustfmt.toml
+drwxr-xr-x 1 ama ama   360 Dec 17 18:25 scripts
+drwxr-xr-x 1 ama ama   254 Dec 17 18:56 target
+total 0
+drwxr-xr-x 1 ama ama 164 Dec 18 05:29 .
+drwxr-xr-x 1 ama ama 458 Dec 18 05:29 ..
+drwxr-xr-x 1 ama ama 646 Dec 17 23:27 bitbudget
+drwxr-xr-x 1 ama ama  66 Dec 18 05:29 codex-exact
+drwxr-xr-x 1 ama ama  42 Dec 17 12:57 context-coding
+drwxr-xr-x 1 ama ama  28 Dec 18 00:15 delta
+drwxr-xr-x 1 ama ama 580 Dec 18 01:48 exact
+drwxr-xr-x 1 ama ama  22 Dec 16 12:11 gpu-resident
+drwxr-xr-x 1 ama ama  82 Dec 17 12:57 hz2
+drwxr-xr-x 1 ama ama 514 Dec 17 23:10 interlayer-bf16
+drwxr-xr-x 1 ama ama   0 Dec 17 00:01 mantissa
+total 1.7G
+-rw-r--r-- 1 ama ama  12K Dec 12 18:18 LICENSE
+-rw-r--r-- 1 ama ama  61K Dec 12 18:18 README.md
+-rw-r--r-- 1 ama ama 7.6K Dec 12 18:18 chat_template.jinja
+-rw-r--r-- 1 ama ama 2.9K Dec 12 18:18 config.json
+-rw-r--r-- 1 ama ama 3.2M Dec 12 18:18 merges.txt
+-rw-r--r-- 1 ama ama 1.7G Dec 12 18:26 model.safetensors-00001-of-00001.safetensors
+-rw-r--r-- 1 ama ama  50K Dec 12 18:18 model.safetensors.index.json
+-rw-r--r-- 1 ama ama  390 Dec 12 18:18 preprocessor_config.json
+-rw-r--r-- 1 ama ama  13M Dec 12 18:22 tokenizer.json
+-rw-r--r-- 1 ama ama  17K Dec 12 18:18 tokenizer_config.json
+-rw-r--r-- 1 ama ama  385 Dec 12 18:18 video_preprocessor_config.json
+-rw-r--r-- 1 ama ama 6.5M Dec 12 18:18 vocab.json
+-rw-r--r-- 1 ama ama 1.7G Dec 12 18:26 /home/ama/Coding_projects/wip/AmaFloat/models/qwen3.5-0.8B/model.safetensors-00001-of-00001.safetensors
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/nvme0n1p6  193G  158G   33G  83% /home/ama/Coding_projects/wip/AmaFloat
+               total        used        free      shared  buff/cache   available
+Mem:            15Gi       4.4Gi       8.0Gi       630Mi       3.8Gi        10Gi
+Swap:           15Gi          0B        15Gi
+12
+/usr/bin/systemd-run
+/opt/cuda/bin/nvcc
+/usr/bin/nvidia-smi
+NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver. Make sure that the latest NVIDIA driver is installed and running.
+
+Failed to connect to user scope bus via local transport: $DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined (consider using --machine=<user>@.host --user to connect to bus of other user)
+
+hook: PostToolUse
+hook: PostToolUse
+hook: PostToolUse
+hook: PostToolUse Completed
+hook: PostToolUse Failed
+hook: PostToolUse Completed
+hook: PreToolUse
+hook: PreToolUse Completed
+exec
+/usr/bin/bash -lc 'ls -la research/codex-exact; ls -l research/{exact,bitbudget,interlayer-bf16,delta}; cat research/codex-exact/*.md; ls /run/user/; id; ls -l /dev/nvidia*; cat /proc/1/comm; ls -l /run/user/$(id -u)/bus; command -v python3; .venv/bin/python -c '"'import importlib.util as util; print([(name,bool(util.find_spec(name))) for name in (\"numpy\",\"scipy\",\"cupy\",\"torch\",\"safetensors\",\"numba\")])'; ls crates; rg -il 'huffman|hz2' crates | head -80" in /home/ama/Coding_projects/wip/AmaFloat
+ succeeded in 0ms:
+total 20
+drwxr-xr-x 1 ama ama    66 Dec 18 05:29 .
+drwxr-xr-x 1 ama ama   164 Dec 18 05:29 ..
+-rw-r--r-- 1 ama ama     0 Dec 18 05:29 LAST_MESSAGE.md
+-rw-r--r-- 1 ama ama  3092 Dec 18 05:29 PROMPT.md
+-rw-r--r-- 1 ama ama 12741 Dec 18 05:29 codex.log
+research/bitbudget:
+total 364
+-rw-r--r-- 1 ama ama   8863 Dec 17 23:27 README.md
+drwxr-xr-x 1 ama ama    286 Dec 17 22:37 __pycache__
+-rw-r--r-- 1 ama ama   3393 Dec 17 20:57 a1_bitbudget.py
+-rw-r--r-- 1 ama ama   1074 Dec 17 21:18 a2_huffvariants.py
+-rw-r--r-- 1 ama ama   6583 Dec 17 22:04 am20hook.py
+-rw-r--r-- 1 ama ama  10556 Dec 17 22:06 cm.c
+-rw-r--r-- 1 ama ama   9183 Dec 17 22:04 cm2.c
+-rw-r--r-- 1 ama ama   2191 Dec 17 22:04 cm2run.py
+-rw-r--r-- 1 ama ama   1362 Dec 17 21:00 cmrun.py
+-rw-r--r-- 1 ama ama    767 Dec 17 21:00 ent.py
+-rw-r--r-- 1 ama ama    954 Dec 17 22:06 gmax.py
+-rw-r--r-- 1 ama ama   3328 Dec 17 21:23 hist_persist0.npy
+-rw-r--r-- 1 ama ama   3328 Dec 17 21:24 hist_persist1.npy
+-rw-r--r-- 1 ama ama   4504 Dec 17 22:06 l1_lz.py
+-rw-r--r-- 1 ama ama   1764 Dec 17 22:01 l2_group.py
+-rwxr-xr-x 1 ama ama  36664 Dec 17 22:06 libcm.so
+-rwxr-xr-x 1 ama ama  24096 Dec 17 22:04 libcm2.so
+-rwxr-xr-x 1 ama ama  23784 Dec 17 22:29 liblz.so
+drwxr-xr-x 1 ama ama    438 Dec 17 22:59 logs
+-rw-r--r-- 1 ama ama   3970 Dec 17 22:28 lz.c
+-rw-r--r-- 1 ama ama   5480 Dec 17 22:37 lzpack.py
+drwxr-xr-x 1 ama ama    258 Dec 17 22:59 out
+-rw-r--r-- 1 ama ama   2145 Dec 17 21:09 pack.py
+-rw-r--r-- 1 ama ama    543 Dec 17 21:22 persist.py
+-rw-r--r-- 1 ama ama    488 Dec 17 21:02 poscost.py
+-rw-r--r-- 1 ama ama 136837 Dec 17 20:58 results_a1.json
+-rw-r--r-- 1 ama ama   2829 Dec 17 22:04 results_l1.json
+-rwxr-xr-x 1 ama ama    503 Dec 17 21:36 run_model.sh
+-rw-r--r-- 1 ama ama   1238 Dec 17 21:04 side.py
+-rw-r--r-- 1 ama ama    706 Dec 17 21:36 st.py
+-rw-r--r-- 1 ama ama   1349 Dec 17 21:00 tune.py
+-rw-r--r-- 1 ama ama   1537 Dec 17 22:24 tune2.py
+-rw-r--r-- 1 ama ama   2218 Dec 17 21:09 unpack.py
+-rw-r--r-- 1 ama ama   1163 Dec 17 22:27 zdep.py
+
+research/delta:
+total 12
+-rw-r--r-- 1 ama ama 8412 Dec 18 00:15 delta_study.py
+
+research/exact:
+total 2160
+-rw-r--r-- 1 ama ama   12530 Dec 18 01:47 README.md
+drwxr-xr-x 1 ama ama     152 Dec 18 01:30 __pycache__
+-rw-r--r-- 1 ama ama    1637 Dec 18 00:35 attr1.py
+-rw-r--r-- 1 ama ama    1217 Dec 18 00:37 attr2.py
+-rw-r--r-- 1 ama ama     633 Dec 18 00:42 blk1.py
+-rw-r--r-- 1 ama ama     811 Dec 18 00:42 blk2.py
+-rw-r--r-- 1 ama ama   17777 Dec 18 01:16 codec.py
+-rw-r--r-- 1 ama ama     504 Dec 18 00:41 conv1.py
+-rw-r--r-- 1 ama ama     983 Dec 18 00:44 corr3.py
+-rw-r--r-- 1 ama ama    1780 Dec 18 00:44 est.py
+-rw-r--r-- 1 ama ama    1810 Dec 18 00:44 est2.py
+-rwxr-xr-x 1 ama ama   20448 Dec 18 01:16 librc.so
+-rw-r--r-- 1 ama ama    1713 Dec 18 00:33 look2.py
+-rw-r--r-- 1 ama ama     455 Dec 18 00:34 look3.py
+-rw-r--r-- 1 ama ama     932 Dec 18 00:34 look4.py
+-rw-r--r-- 1 ama ama     597 Dec 18 00:35 look5.py
+-rw-r--r-- 1 ama ama    1427 Dec 18 00:36 look6.py
+-rw-r--r-- 1 ama ama    1074 Dec 18 00:37 look7.py
+-rw-r--r-- 1 ama ama     561 Dec 18 00:40 look8.py
+-rw-r--r-- 1 ama ama    1128 Dec 18 01:12 meanscan.py
+-rw-r--r-- 1 ama ama    2399 Dec 18 01:17 measure.py
+-rw-r--r-- 1 ama ama     569 Dec 18 00:41 merg1.py
+-rw-r--r-- 1 ama ama 1986688 Dec 18 00:34 near_idx.npy
+-rw-r--r-- 1 ama ama   37808 Dec 18 00:37 nearpairs.npy
+-rw-r--r-- 1 ama ama    1146 Dec 18 00:37 nn1.py
+drwxr-xr-x 1 ama ama     252 Dec 18 01:48 out
+-rw-r--r-- 1 ama ama    1630 Dec 18 00:41 patch1.py
+-rw-r--r-- 1 ama ama    1617 Dec 18 01:11 perrow.py
+-rw-r--r-- 1 ama ama    1418 Dec 18 00:40 pos1.py
+-rw-r--r-- 1 ama ama    1629 Dec 18 00:41 pos2.py
+-rw-r--r-- 1 ama ama     334 Dec 18 00:42 qh.py
+-rw-r--r-- 1 ama ama    6215 Dec 18 01:16 rc.c
+-rw-r--r-- 1 ama ama    1414 Dec 18 00:31 scan1.py
+-rw-r--r-- 1 ama ama    5616 Dec 18 00:35 sel_rows.npy
+-rw-r--r-- 1 ama ama     561 Dec 18 00:31 st.py
+
+research/interlayer-bf16:
+total 112
+-rw-r--r-- 1 ama ama 10173 Dec 17 23:05 CHANNEL_RMS_STUDY.md
+-rw-r--r-- 1 ama ama  6541 Dec 17 23:04 CONJUGATE_JOINT_STUDY.md
+-rw-r--r-- 1 ama ama  5992 Dec 17 23:04 OUTLIER_ENERGY_STUDY.md
+-rw-r--r-- 1 ama ama 12423 Dec 17 23:06 PHASE17_BREAKTHROUGH_STUDY.md
+-rw-r--r-- 1 ama ama 10461 Dec 17 23:06 PHASE18_STANDALONE_OMP_STUDY.md
+-rw-r--r-- 1 ama ama  7864 Dec 17 23:07 PHASE19_CROSS_LAYER_ADAPTIVE_STUDY.md
+-rw-r--r-- 1 ama ama  9489 Dec 17 23:08 PHASE20_2D_CHOLESKY_IRLS_STUDY.md
+-rw-r--r-- 1 ama ama 14387 Dec 17 23:08 PHASE21_CROSS_MODEL_TRANSFER_STUDY.md
+-rw-r--r-- 1 ama ama 19299 Dec 17 23:10 README.md
+drwxr-xr-x 1 ama ama  2040 Dec 17 22:19 results
+drwxr-xr-x 1 ama ama  2786 Dec 17 20:55 scripts
+У меня для тебя исследовательская задача.
+
+Изучи все веса Qwen3.5-0.8B (файл: /home/ama/Coding_projects/wip/AmaFloat/models/qwen3.5-0.8B/model.safetensors-00001-of-00001.safetensors) и попробуй обнаружить скрытые математические закономерности, которые позволят побитово точно восстанавливать часть весов из остальных, исключив необходимость их хранения.
+
+Даже если получится восстанавливать лишь небольшую долю весов — это уже интересно.
+
+Ты полностью свободна в выборе математических методов, алгоритмов и инструментов. Не ограничивайся существующими подходами к сжатию. Исследуй, экспериментируй и выдвигай собственные гипотезы.
+
+Главное условие — найденная формула вместе со всей необходимой для восстановления информацией должна занимать меньше памяти, чем заменяемые ею сжатые веса. Восстановление должно быть возможным без внешних моделей и исходного файла.
+
+Дополнительное условие: метод должен быть переносим в VRAM — веса хранятся в VRAM в сжатом виде и декодируются на GPU на лету при инференсе (batch=1, RTX 3050 4 GB, Ampere sm_86) без существенной потери скорости. Оцени и, по возможности, проверь эту переносимость.
+
+Проверяй гипотезы экспериментально. Исключай случайные совпадения. Покажи фактическую чистую экономию памяти и докажи побитовую идентичность восстановленных весов.
+
+Организационное:
+- Рабочая папка репозитория: /home/ama/Coding_projects/wip/AmaFloat. Всю свою работу (скрипты, логи, итоговый README.md с результатами) клади в research/codex-exact/. Не меняй другие папки, не коммить и не пушь.
+- Машина: 15 GB RAM, 4 GB VRAM. Тяжёлые процессы запускай через `systemd-run --user --collect -p MemoryMax=8G -p MemorySwapMax=1G -p Nice=10 ...`, чтобы нехватка памяти не убила терминал. Диск /home ~33 GB свободно, большие временные файлы удаляй.
+- Работай автономно до конца, пользователь недоступен. Отвечай по-русски.
+1000
+uid=1000(ama) gid=1000(ama) groups=1000(ama),65534(nobody)
+ls: cannot access '/dev/nvidia*': No such file or directory
+codex
+srw-rw-rw- 1 ama ama 0 Dec 18 05:17 /run/user/1000/bus
+/usr/bin/python3
+[('numpy', True), ('scipy', True), ('cupy', False), ('torch', True), ('safetensors', True), ('numba', False)]
+amafloat-cli
+amafloat-core
+amafloat-engine
+amafloat-gpu
+amafloat-torch
+crates/amafloat-torch/pyproject.toml
+crates/amafloat-torch/Cargo.toml
+crates/amafloat-gpu/Cargo.toml
+crates/amafloat-torch/kernels/flat.cu
+crates/amafloat-torch/python/amafloat/__init__.py
+crates/amafloat-torch/src/lib.rs
+crates/amafloat-gpu/shaders/hz_stream.glsl
+crates/amafloat-gpu/shaders/ops.comp
+crates/amafloat-engine/build.rs
+crates/amafloat-core/Cargo.toml
+crates/amafloat-core/README.md
+crates/amafloat-gpu/shaders/amafloat.comp
+crates/amafloat-core/examples/hz2_audit.rs
+crates/amafloat-gpu/src/emu.rs
+crates/amafloat-cli/src/main.rs
+crates/amafloat-gpu/shaders/amafloat.metal
+crates/amafloat-engine/tests/vulkan_synthetic.rs
+crates/amafloat-cli/src/bench.rs
+crates/amafloat-core/tests/robustness.rs
+crates/amafloat-gpu/src/device.rs
+crates/amafloat-core/src/hgemv.rs
+crates/amafloat-gpu/src/lib.rs
+crates/amafloat-engine/kernels/hgemv.cu
+crates/amafloat-gpu/src/bin/gpu-bench.rs
+crates/amafloat-engine/src/runtime.rs
+crates/amafloat-core/src/lib.rs
+crates/amafloat-gpu/src/vulkan.rs
+crates/amafloat-core/src/varbit.rs
+crates/amafloat-core/src/hgemv2.rs
+crates/amafloat-engine/src/vkq4.rs
+crates/amafloat-core/src/stats.rs
+crates/amafloat-engine/src/fast.rs
+crates/amafloat-core/src/hgemv_cb.rs
+crates/amafloat-engine/src/bin/gemv-bench.rs
+crates/amafloat-engine/src/qwen4.rs
+crates/amafloat-engine/kernels/mega.cu
+crates/amafloat-engine/kernels/common.cuh
+crates/amafloat-engine/src/vkfast.rs
+crates/amafloat-core/src/huffman.rs
+crates/amafloat-core/src/codec.rs
+crates/amafloat-engine/src/bin/qwen4-check.rs
+crates/amafloat-engine/src/vkprefill.rs
+crates/amafloat-core/src/container.rs
+crates/amafloat-engine/src/fast_q4.rs
+crates/amafloat-engine/kernels/q4.cuh
+
+hook: PostToolUse
+hook: PostToolUse
+hook: PostToolUse
+hook: PostToolUse Completed
+hook: PostToolUse Failed
+hook: PostToolUse Completed
+hook: PreToolUse
+hook: PreToolUse Completed
+exec
+/usr/bin/bash -lc 'XDG_RUNTIME_DIR=/run/user/1000 systemd-run --user --collect -p MemoryMax=8G -p MemorySwapMax=1G -p Nice=10 --wait --pipe --working-directory="$PWD/research/codex-exact" /usr/bin/nvidia-smi; cat research/exact/README.md; cat research/bitbudget/README.md' in /home/ama/Coding_projects/wip/AmaFloat
+ succeeded in 0ms:
+Failed to connect to user scope bus via local transport: Operation not permitted (consider using --machine=<user>@.host --user to connect to bus of other user)
+# 🧬 Hidden structure: rebuilding weights from other weights (Qwen3.5-0.8B)
+
+**Question.** Are there mathematical regularities inside the weights that let some weights be
+rebuilt bit-exactly from other weights, so that they need not be stored, with the formula and
+all its side information taking less space than the compressed weights it replaces?
+
+> [!TIP]
+> **Yes. 12.26 MB net saving, bit-exact.** The structure-aware container is **1 146 914 218 B**
+> against **1 159 195 055 B** for the same coder without the structure (−12 280 837 B, −1.06 %).
+> The decoder ran under `bwrap` with `models/` hidden. SHA-256 of the rebuilt safetensors file:
+> `04b1c301…4696`, identical to the original, and `cmp` agrees.
+> On the tensors where the structure lives, it also beats the project's best per-number coder
+> BBCM1 (34.43 %) by **6.31 MB**. Best per tensor of the two gives **34.79 %**.
+
+[Findings](#-findings) · [Result](#-result) · [Controls](#-controls-is-it-chance) · [Negative results](#-what-is-not-there) · [Codec](#-how-the-codec-works) · [Reproduce](#-reproduce)
+
+---
+
+## 🔎 Findings
+
+| # | Regularity | Where | Exact? | Mechanism (our reading) |
+|---|---|---|---|---|
+| 1 | **Untrained-token attractor**: 268 embedding rows are bit-identical to one of two vectors A (row 124) and B; A and B differ in 51 of 1024 elements by ≤ 4 ULP. 211 rows equal A exactly. 1 609 more rows sit a few ULP from A | `embed_tokens` (tied with `lm_head`) | **yes**: 211 rows cost only their mode flag | Tokens never seen in training (13 invalid UTF-8 byte tokens `0xC0 0xC1 0xF5…0xFF`, the 250 padding rows ≥ 248 070) get identical gradients through the tied output head, so they converge to the same fixed point |
+| 2 | **Shared mean direction**: each embedding row ≈ M + q·v (M = mean row, v = first principal direction, q = an 8-bit coefficient per row), with a per-column noise scale τ. A is close to M (corr 0.94) | `embed_tokens`, 246 497 rows | residual | Embedding anisotropy: a common offset all tokens share. The attractor of #1 is that offset |
+| 3 | **Clamped dead channels**: 7 q dims and the *same* 7 k dims of DeltaNet head 3 (dims 13 39 54 69 86 92 95), plus their conv1d taps: every \|w\| equals exactly 10·FLT_MIN (bf16 `0x0220`) | layer 0 `in_proj_qkv`, `conv1d` | **yes**: only the 14 392 sign bits are information | A `sign(w)·max(\|w\|, 10·tiny)` clamp. The signs are random (q/k agreement 0.48–0.51) |
+| 4 | **GQA head groups**: the 4 query heads that share one KV head are correlated (ρ up to 0.69 in layer 19); their gate halves too (≈ 0.35); and so are the matching `o_proj` column blocks | full-attention `q_proj`, `o_proj` (6 layers + MTP) | residual | Heads that read the same keys learn similar queries |
+| 5 | **Smooth position field**: `pos_embed` is a smooth 48×48 field of 768-vectors | vision tower | residual | Spatial smoothness. A low-resolution grid does not fit exactly, so it is not a stored interpolation |
+| 6 | **2×2 sub-patch blocks**: the 4 column blocks of the merger (one per merged patch) correlate at ρ 0.60–0.78 | `visual.merger.linear_fc1` | residual | Neighbouring patches carry similar features |
+| 7 | **Temporal kernel pair**: the t=1 slice of the 3-D patch kernel is predictable from t=0 | `visual.patch_embed` | residual | Frames are duplicated for still images |
+| 8 | q↔k↔v row blocks of the vision attention | `visual.blocks.*.attn.qkv` | residual | weak, mostly a row-scale effect (see controls) |
+
+"Exact" means the weights are rebuilt with no residual. "Residual" means a deterministic
+prediction from already decoded weights plus an entropy-coded correction. Either way the rebuild
+is bit-exact; only the amount of side information differs.
+
+## 📊 Result
+
+Real coded sizes. The range coder is restarted for each tensor, and the side information
+(coefficients, scales, flags, mode streams, raw-JSON meta) is counted.
+The baseline is the **same** coder with structure off: adaptive order-0 over the whole 16-bit
+symbol, which is the v1/Huffman family.
+
+| Group | Tensors | Weights | Baseline (B) | **Structure (B)** | Saving (B) | of which structural¹ | BBCM1 (B) | Structure vs BBCM1 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Embedding (#1 + #2) | 1 | 254 279 680 | 336 837 220 | **327 273 134** | 9 564 086 | 8 762 597 | 332 352 158 | **−5 079 024** |
+| GQA `q_proj` (#4) | 7 | 29 360 128 | 39 014 343 | **38 315 022** | 699 321 | 396 087 | 38 508 777 | −193 755 |
+| GQA `o_proj` (#4) | 7 | 14 680 064 | 19 600 093 | **19 352 567** | 247 526 | 145 163 | 19 315 796 | +36 771 |
+| Vision merger (#6) | 1 | 9 437 184 | 12 487 586 | **11 758 152** | 729 434 | 729 434 | 12 366 303 | **−608 151** |
+| Vision `pos_embed` (#5) | 1 | 1 769 472 | 2 402 974 | **1 716 672** | 686 302 | 227 925 | 1 998 554 | **−281 882** |
+| Vision patch kernel (#7) | 1 | 1 179 648 | 1 563 748 | **1 466 658** | 97 090 | 90 434 | 1 552 671 | −86 013 |
+| Vision qkv (#8) | 12 | 21 233 664 | 28 187 165 | **27 949 864** | 237 301 | 90 498 | 27 878 736 | +71 128 |
+| Dead channels (#3) | 2 | 6 316 032 | 8 361 576 | **8 360 489** | 1 087 | 1 087 | 8 246 623 | +113 866 |
+| **Total** | 32 | 338 255 872 | 448 454 705 | **436 192 558** | **12 262 147** | **10 443 225** | 442 219 618 | **−6 027 060** |
+
+¹ Saving minus the saving on the structure-destroyed control copy (next section).
+
+**Whole file, one container:** baseline 1 159 195 055 B → structure 1 146 914 218 B (meta 26 544 B
+lzma, stream 1 146 887 654 B). Encode 407 s, decode 332–354 s on CPU.
+
+**Reading the numbers**
+- 🥇 **Embedding is where the structure is.** One mean vector and one principal direction save
+  0.30 bits/weight over 254 M weights. The attractor rows and exact duplicates come on top.
+- 🧩 **Exact formulas are real but small.** 211 rows are free copies of row 124, and 14 336 + 56
+  layer-0 weights are "sign × 10·FLT_MIN". The adaptive baseline already learns the clamp value
+  locally, so #3 is worth only 1.1 KB over it (≈ 15 KB over a static order-0 table). Against BBCM1
+  it even loses, because BBCM1 codes that tensor better as a whole.
+- 🖼️ **The vision tower is full of geometry.** Patch neighbourhoods (merger, pos field, temporal
+  kernel) give 1.0 MB of structural saving on 12 M weights.
+- ⚖️ **Against the strongest coder.** Per tensor, BBCM1 (bitwise context mixing) and the structure
+  coder can be swapped. Taking the better one per tensor: BBCM1 archive 1 145 480 556 B − 6 308 506 B
+  = **1 139 172 050 B (34.79 % vs 34.43 %)**. This figure is assembled from two verified parts (the
+  BBCM1 per-tensor payloads of its SHA-checked archive, and this coder's per-tensor sizes). It was
+  not packed as one archive.
+
+## 🧪 Controls: is it chance?
+
+For every structured tensor, the same coder ran on a **control copy** that keeps each block's
+values and each row's statistics but destroys the claimed relation:
+
+| Structure | Control transformation | Saving on real | Saving on control |
+|---|---|---:|---:|
+| Embedding mean/attractor | every row's 1024 values permuted independently | 9 564 086 | 801 489 |
+| GQA / qkv / merger / patch blocks | rows (row blocks) or columns (column blocks) permuted inside each block, which breaks the element alignment between blocks | 2 010 672 | 558 030 |
+| `pos_embed` | the 2 304 grid cells shuffled | 686 302 | 458 377 |
+
+- The control saving comes from the **per-row / per-dimension noise scale** that the conditional
+  model sends. It is a modelling gain, not a relation between weights, and it is subtracted in the
+  "structural" column.
+- Merger (−1 KB on control) and embedding attractor rows are **purely structural**.
+  `pos_embed` is ⅔ scale modelling and ⅓ spatial smoothness.
+- 268 bit-identical 2 KB rows, or 14 392 weights all equal to `0x0220`, cannot happen by chance:
+  the typical equality between random embedding rows is 1.2 / 1024 elements (max 31 in 2 000 rows).
+- No cross-tensor duplicates: elementwise equality between same-shape tensors is ≤ 0.002, which
+  is chance level for this value distribution.
+
+## 🚫 What is not there
+
+Measured and rejected (scripts in this directory):
+- **Text MLP and DeltaNet blocks**: gate↔up, gate↔downᵀ, q↔k, v↔z, v↔outᵀ, head↔head all |ρ| ≤ 0.05.
+  No exploitable cross-block structure.
+- **Copies**: no duplicated rows across tensors, no MTP layer copied from a backbone layer, no
+  layer copied from another layer.
+- **Column / row means outside the embedding**: ≤ 9 KB per tensor (137 KB over the whole model). Not used.
+- **More principal directions** for the embedding: rank 2 gives +0.01 MB; rank ≥ 4 loses to the coefficient cost.
+- **Per-row regression coefficients** instead of one per block: ±5 %, not worth the side information.
+- **Exact interpolation grid** behind `pos_embed` (12…32² bilinear, align-corners on/off): error falls smoothly with grid size, so no exact source grid exists.
+- **Vision double rounding**: P(lsb = 0) = 0.545 in the vision blocks (not in the merger). This is
+  statistical only, worth ≈ 0.007 bit/weight, and was already known from the mantissa study.
+- `conv1d` taps, spatial neighbours inside the 16×16 patch kernel, pairs of merger heads: no gain.
+- Permutation/sign symmetries (MLP neuron order, q/k sign flips) carry information, but the original
+  file fixes one choice, so a bit-exact rebuild must still store it.
+
+## ⚙️ How the codec works
+
+- **One binary range coder** (`rc.c`, LZMA-style carry, 16-bit probabilities).
+- **Baseline path**: adaptive order-0 bit tree over all 16 bits, one model per tensor. F32 tensors
+  are coded as two 16-bit halves.
+- **Conditional path** for a weight with prediction μ and scale σ: the 65 536 bf16 codes are ordered
+  by value, and the code is found by 16 bisection steps. Each step's probability is the mass of
+  `(1−ε)·N(μ, σ) + ε·N(0, σ₀)` over the bf16 rounding cells of the left half, so there are no tables.
+  Tail-accurate `erfc`; probabilities clamped to [16, 65520]/65536.
+- **Predictions** are deterministic float64 sums `Σ cⱼ·Pⱼ` in a fixed order. The coefficients are
+  float32 values stored in the meta. Scales are 8-bit log₂/8 indices coded with an adaptive byte tree.
+- **Embedding**: row 124 first; a 2-bit mode per row (order-0 / attractor / mean model); 8-bit
+  coefficient q and 8-bit σ per mean-model row; M, v, τ (3 × 1024 float32) in the meta.
+  Final split: 214 / 1 609 / 246 497 rows.
+- **Blocks**: block 0 order-0, block j predicted from blocks 0…j−1 by least squares. The encoder
+  keeps a block on the conditional path only if the estimate wins by more than 64 bits.
+- **`pos_embed`**: coarse 24×24 grid (left/up), then midpoints from the mean of left and right,
+  then rows from the mean of up and down; one σ per dimension per level.
+- **Dead rows**: a row whose every magnitude equals one tiny value is stored as its sign bits plus
+  the magnitude and the row index (in the meta).
+- Encoder and decoder are **one function** (`process`) driven in two modes, so the decoder gets
+  exactly what is counted.
+
+## 🔁 Reproduce
+
+```bash
+uv venv ~/.cache/amaf-exact && VIRTUAL_ENV=~/.cache/amaf-exact uv pip install numpy scipy
+gcc -O2 -fPIC -shared -o librc.so rc.c -lm
+PY=~/.cache/amaf-exact/bin/python
+$PY codec.py enc base   out/base.amex      # 1 159 195 055 B
+$PY codec.py enc struct out/struct.amex    # 1 146 914 218 B
+bash out/bwrap_dec.sh                      # decode with models/ hidden (edit paths inside)
+sha256sum rec.safetensors                  # 04b1c301…4696
+$PY measure.py                             # per-tensor real vs control -> out/measure.json
+```
+
+Memory peaks: encode 7.7 GB, measure 4.8 GB. Run it under `systemd-run -p MemoryMax=9G`.
+
+Logs: `out/enc_struct.log`, `out/enc_base.log`, `out/dec_struct.log`, `out/dec_bwrap.log`,
+`out/sha256.txt`, `out/measure.json` (real + control per tensor), `out/bbcm1_sizes.json`
+(per-tensor payloads of the BBCM1 archive), `out/meanscan.log`.
+
+## ⚠️ Limitations
+
+- The decoder is a CPU research tool, about 1 µs per conditionally coded weight. It has no GPU path, and
+  random access inside the embedding is lost.
+- The hybrid with BBCM1 is computed from verified parts, not packed into one archive. A CM coder
+  that *also* uses μ/σ as contexts should beat both. Not tried.
+- Only Qwen3.5-0.8B was examined. #1–#2 should exist in any model with tied embeddings and unused
+  tokens, #4 in any GQA model, and #5–#7 in Qwen-VL-style vision towers. Not checked.
+# 🔬 Bit budget: how many bits does each BF16 weight really need? (Qwen3.5-0.8B)
+
+Idea: give every number exactly the bits it needs; boundaries without separators (like Huffman);
+re-coding; dynamic bit width; code the tail of a number conditioned on its already decoded head.
+Cross-layer prediction (AM20, 36.26%) is **not** used in part 1: every number is coded only from its own
+bits and the already decoded neighbours in the same tensor.
+
+## Result (whole file, all metadata, bit-exact check)
+
+| Codec | Size (B) | bpw | Saving vs whole file |
+|---|---:|---:|---:|
+| safetensors | 1 746 942 600 | 16 | — |
+| AmaFloat v1 `.amaf` (hi-byte Huffman L12 + 8 raw bits) | 1 177 352 293 | 10.78 | 32.60% |
+| **BBCM1: bitwise CM coder (this directory)** | **1 145 480 556** | **10.492** | **34.43%** |
+
+- The archive holds the original safetensors JSON header (xz, 4 652 B), the 36 F32 tensors (xz, 4 620 B), parameters and 452 streams.
+- `unpack.py`, run as a separate process under `bwrap` with `models/` hidden, rebuilt the whole file:
+  SHA-256 `04b1c301…4696` matches the original (decode 307 s, 10 processes).
+
+## Other models (same settings, `run_model.sh`)
+
+| Model | safetensors | v1 `.amaf` | BBCM1 | bpw | Saving v1 → BBCM1 | SHA-256 |
+|---|---:|---:|---:|---:|---:|---|
+| Qwen3.5-0.8B | 1 746 942 600 | 1 177 352 293 | 1 145 480 556 | 10.492 | 32.60% → **34.43%** | ✅ |
+| Qwen3-0.6B | 1 503 300 328 | 1 015 047 182 | 984 798 984 | 10.482 | 32.48% → **34.49%** | ✅ |
+| LFM3-1.7B | 3 457 635 448 | 2 324 712 941 | 2 264 345 595 | 10.478 | 32.77% → **34.51%** | ✅ |
+
+LFM3: the source file was rebuilt from `out/lfm3/model.amaf`; v1 was re-compressed with the current `amafloat compress`.
+The decoder always ran under `bwrap` with the source directory hidden.
+
+## How a number is coded
+16 binary decisions, MSB first: `e7..e0, m6..m0, sign`. Each bit is predicted from
+- the already decoded prefix of the same number (tree node, 65 536 nodes);
+- the same node × causal column scale (mean log2|w| above), × row+column scale, × exponents of the left/upper neighbours;
+- a logistic mixer (bit position × scale level) → 32-bit binary arithmetic coder.
+No tables in the archive: the model is adaptive and is reset for every tensor.
+
+## Answers (51 M-weight sample, then the whole file)
+
+**Cost of each bit of the number** (bits/weight, best coder):
+```
+e7..e4 0.025 | e3 0.908 e2 0.173 e1 0.580 e0 0.889   (exponent ≈ 2.58)
+m6 0.946  m5 0.985  m4 0.997 | m3 m2 m1 m0 sign = 1.000
+```
+5 of 16 bits (m3..m0, sign) are noise and cannot be compressed by anything. All headroom is in the exponent and m6/m5.
+
+**Bits each number needs after compression** (−log2 p, share of weights):
+`<9: 0.3% | 9–10: 43.5% | 10–11: 33.8% | 11–12: 11.6% | 12–13: 5.6% | 13–16: 4.5% | >16: 0.7%`,
+median 10.2, p99 15.4, p99.9 19.1. v1: 10 bits — 54.6%, 11 — 28.1%, 12 — 10.0%, ≥13 — 7.3%.
+"50% of weights need 16 bits" in raw BF16 is just the sign bit being set.
+
+**Dynamic bit width / short numbers:** trailing zeros of the mantissa are distributed like random numbers
+(0.496 / 0.252 / 0.126 … vs 0.5 / 0.25 / 0.125) — there are no "short" numbers, the gain is zero.
+
+**Huffman-delimited fields** (prefix of the top k magnitude bits Huffman-coded per tensor with L16, rest raw, table counted):
+k=8 10.665, k=9 10.617, k=10 10.597, k=11 10.594, k=12 10.594 bpw. Static "whole number" limit: 10.555.
+
+**Using the already decoded part of the number:** mantissa given the exponent is 6.929 bits instead of 7
+(−0.071); the main step is coding the whole exponent (in v1 bit e0 sits in the raw low byte: −0.17).
+
+**Re-coding:** v1 output (200 MB chunk of `.amaf`) → zstd -19: +0.001%, xz -9e: +0.004%. Zero.
+
+**What contexts add beyond the number's own bits:** adaptive order-0 10.513 → all contexts 10.503 (−0.01).
+Row/column scales as metadata (two passes): −0.0025. Keeping the model across tensors: −0.003.
+SSE made it worse (+0.008).
+
+## Conclusion
+Within this idea (each number independent, context = itself and neighbours) the ceiling is ≈ 10.49 bpw ≈ 34.4–34.5%.
+It is bounded by the 6 noise bits of mantissa/sign and by ≈ 2.6 bits of exponent at known scale.
+Going further requires predicting the **value** of a weight (not only its scale) — that is the cross-layer AM20 path.
+
+## Files
+`a1_bitbudget.py` (bit budget, v1, entropies, trailing zeros) · `a2_huffvariants.py` · `cm.c` + `cmrun.py`
+(coder) · `tune.py`, `poscost.py`, `side.py`, `persist.py`, `gmax.py` (sample experiments) · `pack.py` / `unpack.py`
+(full archive and independent decoder) · `run_model.sh` · `results_a1.json`.
+
+---
+
+# 🧮 Part 2: number length (leading zeros) — can it be restored for less than the removed bits?
+
+Theory: for a field X with length L = bit_length(X) and payload bits after the implicit leading one,
+`H(L|ctx) + E[payload] ≥ H(X|ctx)` (chain rule). On uniform 8-bit values the gain is exactly 0:
+≈2 bits are removed and the length costs ≈2 bits. The gain equals the non-uniformity of the field that the context sees.
+Note: the BF16 exponent itself *is* the "length" (leading zeros of a fixed-point value + implicit one).
+
+## L1: conditional entropy of lengths (`l1_lz.py`, layers 3 and 18, 37 M weights, bits/weight, model cost not counted)
+
+| Field | bits removed | H(L) | H(L\|hi byte) | H(L\|exponent+neighbour) | H(L\|prev. layer) | net gain (best) | limit H(field\|ctx) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| v1 low byte (8 raw bits) | 2.114 | 2.101 | **1.985** | 1.086* | 2.104 | **+0.129** (ctx = hi) | 7.830 (+0.170) |
+| mantissa, 7 bits | 2.215 | 2.190 | 2.164 | 2.154 | 2.190 | +0.061 | 6.931 (+0.069) |
+| residual to left / upper neighbour | 4.71 | 2.35 | — | 2.34 | — | — | 11.65–11.73 (1.2 worse than direct) |
+| residual to same position in previous layer | 4.71 | 2.35 | — | — | 2.25 | — | 11.29 (worse than direct) |
+
+\* the exponent contains e0, the top bit of the low byte, i.e. this is already a "decoded part of the number".
+Neighbours, rows, columns and the previous layer change H(L) by ≤ 0.007.
+
+## L2: group variants (`l2_group.py`)
+- Shared length per group (shared max L, low byte): 8.20 / 8.02 / 8.00 bits at g = 2 / 4 / ≥ 8 — worse than 8 raw bits.
+- Max L per group + lengths given the max: 8.04 (g=2) → 7.871 (g ≥ 16) = per-weight LZ. Grouping adds nothing.
+- Block exponent (max per group + differences): 2.609 (g=64) vs H(e)=2.650 — but inside the CM coder it
+  loses: G=16 10.519, G=64 10.506 vs 10.503 without it (metadata eats the gain; the adaptive context already sees the local scale).
+- Bitmask of e0 + remainder = exactly H(lo|hi) (7.830): a mask is the same chain.
+
+## Implemented codecs (whole Qwen3.5-0.8B file, header and F32 included)
+
+| Codec | Bytes | bpw | Saving | Check |
+|---|---:|---:|---:|---|
+| v1 `.amaf` | 1 177 352 293 | 10.784 | 32.605% | — |
+| **LZ** (`lz.c`, `lzpack.py`): Huffman hi + Huffman of the low-byte length conditioned on hi + payload without the leading one, all tables in the stream | 1 165 552 493 | 10.676 | **33.280%** | SHA-256 of the whole file ✅ |
+| BBCM1 (part 1, bitwise CM from own bits and neighbours) | 1 145 480 556 | 10.492 | 34.429% | SHA-256 of the whole file ✅ |
+| AM20 (cross-layer) + header/F32 (9 280 B) | 1 113 492 709 | 10.199 | 36.260% | 452/452 tensor SHA-256 ✅ |
+| **AM20 + CM2** (`cm2.c`, `am20hook.py`): AM20 values re-coded with a bitwise CM on top of its (mu, σ) | 1 113 353 014 | 10.198 | **36.268%** | ✅ SHA (bwrap) |
+
+AM20 + CM2: MSB-first binary decomposition of ord; every prefix is an interval, so P(bit) comes from the AM20 CDF and is
+corrected by adaptive counters (AM20 confidence, split position in σ units, absolute prefix × scale) + a mixer;
+one model state for the whole archive. AM20 side info is untouched; only the 307 value streams are replaced (−139 695 B).
+
+Why so little: AM20 residuals are white — corr(z, z_neighbour) < 0.001, corr(|z|, |z_neighbour|) < 0.006,
+H(qz | qz_neighbour) = H(qz) on embed, LM and ViT (`zdep.py`). The AM20 model is almost perfectly calibrated (CM2 vs its
+ideal length: −0.0013 bits/weight). Lengths/LZ on top of AM20 add nothing: it is the same chain with the same context.
+
+## Part 2 conclusion
+- Removing leading zeros pays exactly the non-uniformity of the field: +0.13 bits/weight on the v1 low byte
+  (+0.68 pt of the file in practice), the limit for this context is +0.17. That is less than coding the whole number (BBCM1, +1.8 pt).
+- Neither groups, masks, block exponents nor neighbours/rows/columns/previous layer let the length be restored cheaper —
+  except the high byte itself (i.e. the already decoded part of the number).
+- Cross-layer information only helps as a prediction of the value (AM20), not of the length.
+- Best verified result: AM20 + CM2 = 36.268% (+0.008 pt over AM20).
+
+hook: PostToolUse
+hook: PostToolUse
+hook: PostToolUse
+hook: PostToolUse Completed
+hook: PostToolUse Failed
+hook: PostToolUse Completed
+hook: PreToolUse
+hook: PreToolUse Completed
+hook: PermissionRequest
+hook: PermissionRequest Completed
+exec
+/usr/bin/bash -lc 'XDG_RUNTIME_DIR=/run/user/1000 systemd-run --user --collect -p MemoryMax=8G -p MemorySwapMax=1G -p Nice=10 --wait --pipe --working-directory="$PWD/research/codex-exact" /usr/bin/nvidia-smi' in /home/ama/Coding_projects/wip/AmaFloat
+2026-12-18T01:29:36.891777Z ERROR codex_app_server::bespoke_event_handling: client approval request failed
+ exited 1:
+2026-12-18T01:29:36.892581Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: "Rejected(\"approval request failed\")" }
+hook: PreToolUse
+hook: PreToolUse Completed
+hook: PermissionRequest
+hook: PermissionRequest Completed
+exec
+/usr/bin/bash -lc 'systemd-run --user --collect -p MemoryMax=8G -p MemorySwapMax=1G -p Nice=10 --wait --pipe /usr/bin/nvidia-smi' in /home/ama/Coding_projects/wip/AmaFloat
+2026-12-18T01:29:41.155563Z ERROR codex_app_server::bespoke_event_handling: client approval request failed
+ exited 1:
+2026-12-18T01:29:41.158441Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: "Rejected(\"approval request failed\")" }
+hook: PreToolUse
+hook: PreToolUse Completed
+exec
+/usr/bin/bash -lc "pwd; stat -c \"%s bytes %b blocks %n\" models/qwen3.5-0.8B/*safetensors; cat /sys/fs/cgroup/{memory.max,memory.swap.max,cpu.max} 2>/dev/null; cat /proc/self/cgroup; ls -la /run/user/1000/systemd; command -v prlimit; nvcc --version; ls -la /opt/cuda; command -v bwrap; command -v g++; command -v rustc; command -v cargo; ls target/release | head -80; git log -1 --oneline; python3 -B - <<'PY'
+import struct, json, glob, collections
+with open(glob.glob('models/qwen3.5-0.8B/*safetensors')[0],'rb') as f:
+ n=struct.unpack('<Q',f.read(8))[0]; h=json.loads(f.read(n)); h.pop('__metadata__',None)
+ print(n,len(h),collections.Counter((v[\"dtype\"],tuple(v[\"shape\"])) for v in h.values()))
+ for i,(k,v) in enumerate(h.items()):
+  if not any(x.isdigit() for x in k.replace(\"conv1d\",\"\")) or \".0.\" in k or \".3.\" in k: print(k,v['shape'],v[\"dtype\"],v[\"data_offsets\"])
+PY" in /home/ama/Coding_projects/wip/AmaFloat
+ succeeded in 0ms:
+/home/ama/Coding_projects/wip/AmaFloat
+1746942600 bytes 3412000 blocks models/qwen3.5-0.8B/model.safetensors-00001-of-00001.safetensors
+0::/user.slice/user-1000.slice/user@1000.service/app.slice/codex-exact.service
+total 0
+drwxr-xr-x 11 ama ama 340 Dec 18 05:17 .
+drwx------ 16 ama ama 540 Dec 18 05:18 ..
+drwxr-xr-x  3 ama ama  60 Dec 18 05:17 generator
+drwxr-xr-x  3 ama ama 400 Dec 18 05:17 generator.late
+dr-xr-xr-x  3 ama ama 140 Dec 18 05:17 inaccessible
+srw-------  1 ama ama   0 Dec 18 05:17 io.systemd.AskPassword
+srw-------  1 ama ama   0 Dec 18 05:17 io.systemd.Import
+srw-------  1 ama ama   0 Dec 18 05:17 io.systemd.JournalAccess
+srw-rw-rw-  1 ama ama   0 Dec 18 05:17 io.systemd.Manager
+drwxr-xr-x  2 ama ama  60 Dec 18 05:17 io.systemd.StorageProvider
+drwxr-xr-x  2 ama ama  80 Dec 18 05:17 machine
+srwxr-xr-x  1 ama ama   0 Dec 18 05:17 notify
+srwx------  1 ama ama   0 Dec 18 05:17 private
+drwxr-xr-x  3 ama ama  60 Dec 18 05:17 propagate
+drwxr-xr-x  2 ama ama  60 Dec 18 05:17 report
+drwxr-xr-x  2 ama ama 120 Dec 18 05:29 transient
+drwxr-xr-x  2 ama ama 460 Dec 18 05:29 units
+/usr/bin/prlimit
+nvcc: NVIDIA (R) Cuda compiler driver
+Copyright (c) 2005-2026 NVIDIA Corporation
+Built on Thu_Nov_26_13:04:48_PST_2026
+Cuda compilation tools, release 13.5, V13.5.79
+Build cuda_13.5.r13.5/compiler.39514324_0
+total 164
+drwxr-xr-x 1 nobody nobody   282 Dec 12 08:15 .
+drwxr-xr-x 1 nobody nobody   454 Dec 16 20:45 ..
+-rw-r--r-- 1 nobody nobody 62551 Dec  8 04:58 EULA.txt
+-rw-r--r-- 1 nobody nobody 82497 Dec  8 04:58 LICENSE
+drwxr-xr-x 1 nobody nobody   692 Dec 12 08:15 bin
+drwxr-xr-x 1 nobody nobody   546 Dec 12 08:15 compute-sanitizer
+-rw-r--r-- 1 nobody nobody    26 Dec  8 04:58 cublas_version.txt
+drwxr-xr-x 1 nobody nobody    80 Dec 12 08:15 extras
+drwxr-xr-x 1 nobody nobody    98 Dec 12 08:15 gds
+drwxr-xr-x 1 nobody nobody    36 Dec 12 08:15 gds-13.5
+drwxr-xr-x 1 nobody nobody     6 Dec  7 02:57 gds-tools
+lrwxrwxrwx 1 nobody nobody    28 Dec  8 04:58 include -> targets/x86_64-linux/include
+lrwxrwxrwx 1 nobody nobody     5 Dec  8 04:58 lib -> lib64
+lrwxrwxrwx 1 nobody nobody    24 Dec  8 04:58 lib64 -> targets/x86_64-linux/lib
+drwxr-xr-x 1 nobody nobody    50 Dec 12 08:15 libxml2
+drwxr-xr-x 1 nobody nobody    20 Dec  7 02:57 nvml
+drwxr-xr-x 1 nobody nobody    48 Dec  7 02:57 nvvm
+drwxr-xr-x 1 nobody nobody    66 Dec 12 08:15 pkg-config
+drwxr-xr-x 1 nobody nobody     6 Dec  7 02:57 share
+drwxr-xr-x 1 nobody nobody   262 Dec 12 08:15 src
+drwxr-xr-x 1 nobody nobody    24 Dec  7 02:57 targets
+drwxr-xr-x 1 nobody nobody    20 Dec  7 02:57 usr
+drwxr-xr-x 1 nobody nobody    50 Dec 12 08:16 zstd
+/usr/bin/bwrap
+/usr/bin/g++
+/usr/bin/rustc
+/usr/bin/cargo
+amafloat
+amafloat-run
+amafloat-run.d
+amafloat-serve
+amafloat-serve.d
+amafloat.d
+build
+examples
+gemv-bench
+gemv-bench.d
+gpu-bench
+incremental
+vk-check
+c0eeeda feat(research): exact weight structure study, -12.3 MB bit-exact on Qwen3.5-0.8B
+59840 488 Counter({('BF16', (768,)): 75, ('BF16', (1024,)): 55, ('BF16', (3584, 1024)): 50, ('BF16', (16, 1024)): 36, ('BF16', (1024, 2048)): 26, ('BF16', (1024, 3584)): 25, ('F32', (16,)): 18, ('F32', (128,)): 18, ('BF16', (6144, 1, 4)): 18, ('BF16', (16,)): 18, ('BF16', (6144, 1024)): 18, ('BF16', (2048, 1024)): 18, ('BF16', (256,)): 14, ('BF16', (512, 1024)): 14, ('BF16', (2304, 768)): 13, ('BF16', (3072,)): 13, ('BF16', (768, 768)): 12, ('BF16', (2304,)): 12, ('BF16', (3072, 768)): 12, ('BF16', (768, 3072)): 12, ('BF16', (4096, 1024)): 7, ('BF16', (248320, 1024)): 1, ('BF16', (3072, 3072)): 1, ('BF16', (1024, 3072)): 1, ('BF16', (768, 3, 2, 16, 16)): 1})
+model.language_model.layers.0.linear_attn.A_log [16] F32 [0, 64]
+model.language_model.layers.0.linear_attn.norm.weight [128] F32 [64, 576]
+model.language_model.embed_tokens.weight [248320, 1024] BF16 [10368, 508569728]
+model.language_model.layers.0.input_layernorm.weight [1024] BF16 [508569728, 508571776]
+model.language_model.layers.0.linear_attn.conv1d.weight [6144, 1, 4] BF16 [508571776, 508620928]
+model.language_model.layers.0.linear_attn.dt_bias [16] BF16 [508620928, 508620960]
+model.language_model.layers.0.linear_attn.in_proj_a.weight [16, 1024] BF16 [508620960, 508653728]
+model.language_model.layers.0.linear_attn.in_proj_b.weight [16, 1024] BF16 [508653728, 508686496]
+model.language_model.layers.0.linear_attn.in_proj_qkv.weight [6144, 1024] BF16 [508686496, 521269408]
+model.language_model.layers.0.linear_attn.in_proj_z.weight [2048, 1024] BF16 [521269408, 525463712]
+model.language_model.layers.0.linear_attn.out_proj.weight [1024, 2048] BF16 [525463712, 529658016]
+model.language_model.layers.0.mlp.down_proj.weight [1024, 3584] BF16 [529658016, 536998048]
+model.language_model.layers.0.mlp.gate_proj.weight [3584, 1024] BF16 [536998048, 544338080]
+model.language_model.layers.0.mlp.up_proj.weight [3584, 1024] BF16 [544338080, 551678112]
+model.language_model.layers.0.post_attention_layernorm.weight [1024] BF16 [551678112, 551680160]
+model.language_model.layers.3.input_layernorm.weight [1024] BF16 [1215826464, 1215828512]
+model.language_model.layers.3.mlp.down_proj.weight [1024, 3584] BF16 [1215828512, 1223168544]
+model.language_model.layers.3.mlp.gate_proj.weight [3584, 1024] BF16 [1223168544, 1230508576]
+model.language_model.layers.3.mlp.up_proj.weight [3584, 1024] BF16 [1230508576, 1237848608]
+model.language_model.layers.3.post_attention_layernorm.weight [1024] BF16 [1237848608, 1237850656]
+model.language_model.layers.3.self_attn.k_norm.weight [256] BF16 [1237850656, 1237851168]
+model.language_model.layers.3.self_attn.k_proj.weight [512, 1024] BF16 [1237851168, 1238899744]
+model.language_model.layers.3.self_attn.o_proj.weight [1024, 2048] BF16 [1238899744, 1243094048]
+model.language_model.layers.3.self_attn.q_norm.weight [256] BF16 [1243094048, 1243094560]
+model.language_model.layers.3.self_attn.q_proj.weight [4096, 1024] BF16 [1243094560, 1251483168]
+model.language_model.layers.3.self_attn.v_proj.weight [512, 1024] BF16 [1251483168, 1252531744]
+model.language_model.norm.weight [1024] BF16 [1504789184, 1504791232]
+model.visual.blocks.0.attn.proj.bias [768] BF16 [1504791232, 1504792768]
+model.visual.blocks.0.attn.proj.weight [768, 768] BF16 [1504792768, 1505972416]
+model.visual.blocks.0.attn.qkv.bias [2304] BF16 [1505972416, 1505977024]
+model.visual.blocks.0.attn.qkv.weight [2304, 768] BF16 [1505977024, 1509515968]
+model.visual.blocks.0.mlp.linear_fc1.bias [3072] BF16 [1509515968, 1509522112]
+model.visual.blocks.0.mlp.linear_fc1.weight [3072, 768] BF16 [1509522112, 1514240704]
+model.visual.blocks.0.mlp.linear_fc2.bias [768] BF16 [1514240704, 1514242240]
+model.visual.blocks.0.mlp.linear_fc2.weight [768, 3072] BF16 [1514242240, 1518960832]
+model.visual.blocks.0.norm1.bias [768] BF16 [1518960832, 1518962368]
+model.visual.blocks.0.norm1.weight [768] BF16 [1518962368, 1518963904]
+model.visual.blocks.0.norm2.bias [768] BF16 [1518963904, 1518965440]
+model.visual.blocks.0.norm2.weight [768] BF16 [1518965440, 1518966976]
+model.visual.blocks.3.attn.proj.bias [768] BF16 [1575669952, 1575671488]
+model.visual.blocks.3.attn.proj.weight [768, 768] BF16 [1575671488, 1576851136]
+model.visual.blocks.3.attn.qkv.bias [2304] BF16 [1576851136, 1576855744]
+model.visual.blocks.3.attn.qkv.weight [2304, 768] BF16 [1576855744, 1580394688]
+model.visual.blocks.3.mlp.linear_fc1.bias [3072] BF16 [1580394688, 1580400832]
+model.visual.blocks.3.mlp.linear_fc1.weight [3072, 768] BF16 [1580400832, 1585119424]
+model.visual.blocks.3.mlp.linear_fc2.bias [768] BF16 [1585119424, 1585120960]
+model.visual.blocks.3.mlp.linear_fc2.weight [768, 3072] BF16 [1585120960, 1589839552]
+model.visual.blocks.3.norm1.bias [768] BF16 [1589839552, 1589841088]
+model.visual.blocks.3.norm1.weight [768] BF16 [1589841088, 1589842624]
+model.visual.blocks.3.norm2.bias [768] BF16 [1589842624, 1589844160]
+model.visual.blocks.3.norm2.weight [768] BF16 [1589844160, 1589845696]
+model.visual.merger.norm.bias [768] BF16 [1700074176, 1700075712]
+model.visual.merger.norm.weight [768] BF16 [1700075712, 1700077248]
+model.visual.patch_embed.proj.bias [768] BF16 [1700077248, 1700078784]
+model.visual.patch_embed.proj.weight [768, 3, 2, 16, 16] BF16 [1700078784, 1702438080]
+model.visual.pos_embed.weight [2304, 768] BF16 [1702438080, 1705977024]
+mtp.fc.weight [1024, 2048] BF16 [1705977024, 1710171328]
+mtp.layers.0.input_layernorm.weight [1024] BF16 [1710171328, 1710173376]
+mtp.layers.0.mlp.down_proj.weight [1024, 3584] BF16 [1710173376, 1717513408]
+mtp.layers.0.mlp.gate_proj.weight [3584, 1024] BF16 [1717513408, 1724853440]
+mtp.layers.0.mlp.up_proj.weight [3584, 1024] BF16 [1724853440, 1732193472]
+mtp.layers.0.post_attention_layernorm.weight [1024] BF16 [1732193472, 1732195520]
+mtp.layers.0.self_attn.k_norm.weight [256] BF16 [1732195520, 1732196032]
+mtp.layers.0.self_attn.k_proj.weight [512, 1024] BF16 [1732196032, 1733244608]
+mtp.layers.0.self_attn.o_proj.weight [1024, 2048] BF16 [1733244608, 1737438912]
+mtp.layers.0.self_attn.q_norm.weight [256] BF16 [1737438912, 1737439424]
+mtp.layers.0.self_attn.q_proj.weight [4096, 1024] BF16 [1737439424, 1745828032]
+mtp.layers.0.self_attn.v_proj.weight [512, 1024] BF16 [1745828032, 1746876608]
+mtp.norm.weight [1024] BF16 [1746876608, 1746878656]
+mtp.pre_fc_norm_embedding.weight [1024] BF16 [1746878656, 1746880704]
+mtp.pre_fc_norm_hidden.weight [1024] BF16 [1746880704, 1746882752]
+
+hook: PostToolUse
+hook: PostToolUse
+hook: PostToolUse
+hook: PostToolUse Completed
+hook: PostToolUse Failed
+hook: PostToolUse Completed
+hook: PreToolUse
+hook: PreToolUse Completed
+exec
+/usr/bin/bash -lc 'CG=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); ls -ld "$CG"; cat "$CG"/{memory.max,memory.swap.max,memory.current,cpu.max} /run/user/1000/systemd/transient/codex-exact.service | grep -E '"'"'^[0-9]|''^max|Memory|Nice|''^Description'"'; ps -o ni,comm -p "'$$; cat /proc/self/status | grep Cap; ls -la /sys/fs/cgroup | head; rg -n '"'pub (struct|fn|const)|"'^//!'"' crates/amafloat-core/src/hgemv{,_cb,2}.rs; rg -n 'hgemv|hz_|HZ|Wbits|CB' crates/amafloat-engine/src/{runtime,fast}.rs | head -100; cat research/gpu-resident/README.md | head -100" in /home/ama/Coding_projects/wip/AmaFloat
+ succeeded in 0ms:
+drwxr-xr-x 2 ama ama 0 Dec 18 05:29 /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/codex-exact.service
+max
+max
+706908160
+max 100000
+Description=[systemd-run] /usr/bin/bash -c "codex exec -m gpt-6.3-astra -c model_reasoning_effort=persistent -s workspace-write -C /home/ama/Coding_projects/wip/AmaFloat -o research/codex-exact/LAST_MESSAGE.md \"\$(cat research/codex-exact/PROMPT.md)\" < /dev/null > research/codex-exact/codex.log 2>&1"
+ NI COMMAND
+  0 bash
+CapInh:	0000000000000000
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	0000000000000000
+CapAmb:	0000000000000000
+total 0
+dr-xr-xr-x 15 nobody nobody 0 Dec 18 05:17 .
+drwxr-xr-x 11 nobody nobody 0 Dec 18 05:17 ..
+-r--r--r--  1 nobody nobody 0 Dec 18 05:17 cgroup.controllers
+-rw-r--r--  1 nobody nobody 0 Dec 18 05:29 cgroup.max.depth
+-rw-r--r--  1 nobody nobody 0 Dec 18 05:29 cgroup.max.descendants
+-rw-r--r--  1 nobody nobody 0 Dec 18 05:29 cgroup.pressure
+-rw-r--r--  1 nobody nobody 0 Dec 18 05:17 cgroup.procs
+-r--r--r--  1 nobody nobody 0 Dec 18 05:29 cgroup.stat
+-rw-r--r--  1 nobody nobody 0 Dec 18 05:17 cgroup.subtree_control
+crates/amafloat-core/src/hgemv2.rs:1://! Experimental GPU layout v2 for the Huffman GEMV (see `hgemv.rs` for v1): less padding
+crates/amafloat-core/src/hgemv2.rs:2://! and a better code, same decode loop shape.
+crates/amafloat-core/src/hgemv2.rs:3://!
+crates/amafloat-core/src/hgemv2.rs:4://! Work split as v1 (including native K and split-K, see hgemv.rs). For aligned K: slices of row groups of 4 rows, lane `l` owns the
+crates/amafloat-core/src/hgemv2.rs:5://! 8-value chunks `l + 32 u` of every row and keeps one stream per row `r` of the group.
+crates/amafloat-core/src/hgemv2.rs:6://!
+crates/amafloat-core/src/hgemv2.rs:7://! * **Paired streams.** Slice `s` is two regions of 32 word columns, words
+crates/amafloat-core/src/hgemv2.rs:8://!   `off[s] .. off[s + 1]`: pair 0 (height `H0`) then pair 1 (height `H1`). In pair `p`
+crates/amafloat-core/src/hgemv2.rs:9://!   the stream of row `2p` (A) of lane `l` reads column `l` top-down; the stream of row
+crates/amafloat-core/src/hgemv2.rs:10://!   `2p + 1` (B) of lane `l` reads column `(l + rot_p) & 31` bottom-up, its words
+crates/amafloat-core/src/hgemv2.rs:11://!   bit-reversed, so the word where A and B meet holds A's last bits in its high bits and
+crates/amafloat-core/src/hgemv2.rs:12://!   B's last bits in its low bits. `H_p` = max over columns of `ceil((bits_A + bits_B) /
+crates/amafloat-core/src/hgemv2.rs:13://!   32)`; `rot_p` is chosen per pair to minimise it. `H1 - H0` is stored in 5 bits
+crates/amafloat-core/src/hgemv2.rs:14://!   (-16..=15): the lower height is raised when the gap is larger. Each pair reads rows of
+crates/amafloat-core/src/hgemv2.rs:15://!   128 bytes from two fronts.
+crates/amafloat-core/src/hgemv2.rs:16://! * **Alphabets.** `Hi`: the code is the high byte (sign + 7 exponent bits), raw low
+crates/amafloat-core/src/hgemv2.rs:17://!   byte as v1. `Exp8`: the code is the full exponent (bits 14..7), the raw byte is
+crates/amafloat-core/src/hgemv2.rs:18://!   `sign << 7 | mantissa`.
+crates/amafloat-core/src/hgemv2.rs:19://! * **Code length limit `lb` in 8..=10, groups of 4 codes <= 32 bits.** The decoder refills
+crates/amafloat-core/src/hgemv2.rs:20://!   before every group of 4 codes (elements 0..3 and 4..7 of a chunk) when fewer than 32
+crates/amafloat-core/src/hgemv2.rs:21://!   bits are buffered. With `lb > 8` a group could need more: a slice where any group
+crates/amafloat-core/src/hgemv2.rs:22://!   would is coded with the fallback table instead (limit 8), flag bit 5 of `rot`.
+crates/amafloat-core/src/hgemv2.rs:23://!
+crates/amafloat-core/src/hgemv2.rs:24://! * **Per-slice codebooks** (`lb == 8`): up to 4 tables; slices are clustered by their
+crates/amafloat-core/src/hgemv2.rs:25://!   symbol histograms (Lloyd, exact code costs) and each slice picks one.
+crates/amafloat-core/src/hgemv2.rs:26://!
+crates/amafloat-core/src/hgemv2.rs:27://! LUT: tables of `1 << lb` u32 entries, indexed by the next `lb` bits: `len | sym << 8`
+crates/amafloat-core/src/hgemv2.rs:28://! (`Hi`) or `len | sym << 23` (`Exp8`). `rot` bits 5..7 = the slice's table (with
+crates/amafloat-core/src/hgemv2.rs:29://! `lb > 8`: 0 = main, 1 = fallback).
+crates/amafloat-core/src/hgemv2.rs:44:    pub fn sym(self, w: u16) -> u8 {
+crates/amafloat-core/src/hgemv2.rs:51:    pub fn raw(self, w: u16) -> u8 {
+crates/amafloat-core/src/hgemv2.rs:58:    pub fn join(self, sym: u8, raw: u8) -> u16 {
+crates/amafloat-core/src/hgemv2.rs:66:pub const ROWS: usize = 4;
+crates/amafloat-core/src/hgemv2.rs:68:pub const PRE: usize = 256;
+crates/amafloat-core/src/hgemv2.rs:70:pub const POST: usize = 512;
+crates/amafloat-core/src/hgemv2.rs:72:pub struct Hg2Layout {
+crates/amafloat-core/src/hgemv2.rs:98:    pub fn meta(&self) -> Vec<u32> {
+crates/amafloat-core/src/hgemv2.rs:110:    pub fn lut_u16(&self) -> Vec<u16> {
+crates/amafloat-core/src/hgemv2.rs:116:    pub fn lut_u16_rev(&self) -> Vec<u16> {
+crates/amafloat-core/src/hgemv2.rs:123:    pub fn bytes(&self) -> usize {
+crates/amafloat-core/src/hgemv2.rs:129:pub fn meta_heights(m: u32) -> (u32, u32) {
+crates/amafloat-core/src/hgemv2.rs:135:pub const PACKED_ANCHORS: u32 = 1 << 21;
+crates/amafloat-core/src/hgemv2.rs:139:pub fn pack_anchors(offsets: &[u16]) -> Option<Vec<u16>> {
+crates/amafloat-core/src/hgemv2.rs:165:pub fn unpack_anchor(data: &[u16], rows: usize, i: usize) -> u16 {
+crates/amafloat-core/src/hgemv2.rs:171:pub fn slice_groups(n: usize, slices: usize, s: usize) -> (usize, usize) {
+crates/amafloat-core/src/hgemv2.rs:206:pub fn cluster_books(hists: &[[u64; 256]], books: usize) -> (Vec<[u8; 256]>, Vec<u8>) {
+crates/amafloat-core/src/hgemv2.rs:260:pub fn encode(w: &[u16], n: usize, k: usize, slices: usize, alpha: Alpha, lb: u32, books: usize) -> Result<Hg2Layout> {
+crates/amafloat-core/src/hgemv2.rs:268:pub fn encode_with_offsets(w: &[u16], n: usize, k: usize, slices: usize, alpha: Alpha, lb: u32, books: usize, every: usize) -> Result<(Hg2Layout, Vec<u16>)> {
+crates/amafloat-core/src/hgemv2.rs:273:pub fn encode_split(w: &[u16], n: usize, k: usize, slices: usize) -> Result<Hg2Layout> {
+crates/amafloat-core/src/hgemv2.rs:439:pub fn decode(h: &Hg2Layout) -> Vec<u16> {
+crates/amafloat-core/src/hgemv_cb.rs:1://! Experimental: block-context Huffman for the GEMV layout of [`crate::hgemv`].
+crates/amafloat-core/src/hgemv_cb.rs:2://!
+crates/amafloat-core/src/hgemv_cb.rs:3://! The high bytes of each row are cut into blocks of `block` consecutive values
+crates/amafloat-core/src/hgemv_cb.rs:4://! (`block` a power of two, 8..=K). Every block picks one of `books` shared
+crates/amafloat-core/src/hgemv_cb.rs:5://! canonical codebooks (chosen by the encoder: Lloyd clustering of block
+crates/amafloat-core/src/hgemv_cb.rs:6://! histograms, then exact code costs); its id is stored once per block in `ids`
+crates/amafloat-core/src/hgemv_cb.rs:7://! (`[N][K / block]`, u8). The decoder looks the id up once per 8-value chunk and
+crates/amafloat-core/src/hgemv_cb.rs:8://! offsets its LUT by `id << lb`: symbols stay independent, streams and low bytes
+crates/amafloat-core/src/hgemv_cb.rs:9://! keep the plain layout (K % 256 == 0 only).
+crates/amafloat-core/src/hgemv_cb.rs:28:    pub fn sym(self, v: u16) -> u8 {
+crates/amafloat-core/src/hgemv_cb.rs:34:    pub fn raw(self, v: u16) -> u8 {
+crates/amafloat-core/src/hgemv_cb.rs:42:pub struct HgemvCbLayout {
+crates/amafloat-core/src/hgemv_cb.rs:64:    pub fn lut_e8(&self) -> Vec<u32> {
+crates/amafloat-core/src/hgemv_cb.rs:67:    pub fn bytes(&self) -> usize {
+crates/amafloat-core/src/hgemv_cb.rs:71:    pub fn id_bits(&self) -> usize {
+crates/amafloat-core/src/hgemv_cb.rs:75:    pub fn code_bits(&self, w: &[u16]) -> u64 {
+crates/amafloat-core/src/hgemv_cb.rs:97:pub fn cluster(w: &[u16], alpha: Alpha, block: usize, books: usize, lb: u32) -> (Vec<[u8; 256]>, Vec<u8>) {
+crates/amafloat-core/src/hgemv_cb.rs:192:pub fn encode(
+crates/amafloat-core/src/hgemv.rs:1://! GPU layout for a GEMV that decodes Huffman-coded BF16 weights on the fly.
+crates/amafloat-core/src/hgemv.rs:2://!
+crates/amafloat-core/src/hgemv.rs:3://! The matrix `W[N][K]` (K % 8 == 0, K >= 256, N % R == 0) is split into `slices`
+crates/amafloat-core/src/hgemv.rs:4://! of consecutive row groups of `R` rows; a warp decodes a slice. Number the
+crates/amafloat-core/src/hgemv.rs:5://! 8-value chunks of row `r` of every group `g` as `j = g * K / 8 + p` (`p` = chunk
+crates/amafloat-core/src/hgemv.rs:6://! in the row): lane `j % 32` owns chunk `j`, and keeps, for each row `r` of the
+crates/amafloat-core/src/hgemv.rs:7://! group, a separate bit stream (canonical Huffman, MSB-first) of the high bytes
+crates/amafloat-core/src/hgemv.rs:8://! of its chunks in increasing `j` (then the chunk's 8 values), so each lane
+crates/amafloat-core/src/hgemv.rs:9://! decodes `R` independent streams in parallel. A warp walks a slice in 32-chunk
+crates/amafloat-core/src/hgemv.rs:10://! windows from `j0 = g0 * K / 8` rounded down to a multiple of 32; a lane whose
+crates/amafloat-core/src/hgemv.rs:11://! first-window chunk lies before `j0` starts its streams with 8 dummy symbols
+crates/amafloat-core/src/hgemv.rs:12://! ([`dummy_sym`], decoded and dropped). With K % 256 == 0 there are none and a
+crates/amafloat-core/src/hgemv.rs:13://! lane holds chunks `p = l + 32 u` of every row. Low bytes stay raw in `lo`, in
+crates/amafloat-core/src/hgemv.rs:14://! natural row-major order.
+crates/amafloat-core/src/hgemv.rs:15://!
+crates/amafloat-core/src/hgemv.rs:16://! The `32 R` streams of a slice are stored as columns: word `i` of stream
+crates/amafloat-core/src/hgemv.rs:17://! `r * 32 + l` is at `slice_off[s] + 32 R i + 32 r + l`, every stream zero-padded
+crates/amafloat-core/src/hgemv.rs:18://! to the longest. A stream refills from its own column:
+crates/amafloat-core/src/hgemv.rs:19://!
+crates/amafloat-core/src/hgemv.rs:20://! * a left-aligned 64-bit buffer with `cnt` valid bits, starting with words 0, 1;
+crates/amafloat-core/src/hgemv.rs:21://! * codes are at most `lb` bits (8, 10 or 12); before every group of `32 / lb`
+crates/amafloat-core/src/hgemv.rs:22://!   symbols (4, 3 or 2), if `cnt < 32 / lb * lb` it appends its next word. A group
+crates/amafloat-core/src/hgemv.rs:23://!   needs at most that many bits, and `cnt` stays < 64. Groups restart at every
+crates/amafloat-core/src/hgemv.rs:24://!   8-weight chunk (`lb = 10`: 3, 3, 2); the stream itself does not depend on it.
+crates/amafloat-core/src/hgemv.rs:25://!
+crates/amafloat-core/src/hgemv.rs:26://! LUT entries (`1 << lb`, by the next `lb` bits) are `len | sym << 8`.
+crates/amafloat-core/src/hgemv.rs:27://!
+crates/amafloat-core/src/hgemv.rs:28://! Split layout ([`encode_split`], K % 256 == 0): number the 256-wide column blocks of
+crates/amafloat-core/src/hgemv.rs:29://! every row group `v = g * K / 256 + u`; slice `s` covers `v` in [`split_range`] (equal
+crates/amafloat-core/src/hgemv.rs:30://! shares), so a row group may be spread over several slices (split-K, for matrices with
+crates/amafloat-core/src/hgemv.rs:31://! fewer row groups than warps). Lane `l` owns chunks `l + 32 u`; its streams list the
+crates/amafloat-core/src/hgemv.rs:32://! chunks of the slice in increasing `v`.
+crates/amafloat-core/src/hgemv.rs:61:    pub fn bit_width(self) -> u8 {
+crates/amafloat-core/src/hgemv.rs:70:    pub fn lut_256(self) -> Option<[f32; 256]> {
+crates/amafloat-core/src/hgemv.rs:88:pub fn f8_e4m3_to_f32(b: u8) -> f32 {
+crates/amafloat-core/src/hgemv.rs:108:pub fn f8_e5m2_to_f32(b: u8) -> f32 {
+crates/amafloat-core/src/hgemv.rs:131:pub fn f16_to_f32(bits: u16) -> f32 {
+crates/amafloat-core/src/hgemv.rs:153:pub fn bf16_to_f32(bits: u16) -> f32 {
+crates/amafloat-core/src/hgemv.rs:158:pub fn group(lb: u32) -> usize {
+crates/amafloat-core/src/hgemv.rs:170:pub fn choose_lb(hist: &[u64; 256]) -> u32 {
+crates/amafloat-core/src/hgemv.rs:190:pub const STREAM_PAD: usize = 512;
+crates/amafloat-core/src/hgemv.rs:193:pub fn stream_pad(rows: usize) -> usize {
+crates/amafloat-core/src/hgemv.rs:197:pub struct HgemvLayout {
+crates/amafloat-core/src/hgemv.rs:218:    pub fn bytes(&self) -> usize {
+crates/amafloat-core/src/hgemv.rs:224:pub fn split_range(n: usize, k: usize, rows: usize, slices: usize, s: usize) -> (usize, usize) {
+crates/amafloat-core/src/hgemv.rs:243:pub fn slice_groups(n: usize, rows: usize, slices: usize, s: usize) -> (usize, usize) {
+crates/amafloat-core/src/hgemv.rs:249:pub fn dummy_sym(lengths: &[u8; 256]) -> u8 {
+crates/amafloat-core/src/hgemv.rs:254:pub fn slice_window0(k: usize, g0: usize) -> usize {
+crates/amafloat-core/src/hgemv.rs:260:pub fn gemv_windows(n: usize, k: usize, rows: usize, slices: usize, warps: usize) -> usize {
+crates/amafloat-core/src/hgemv.rs:271:pub fn best_slices(n: usize, k: usize, rows: usize, want: usize, warps: usize) -> usize {
+crates/amafloat-core/src/hgemv.rs:279:pub fn lane_chunks(x: usize, lane: usize) -> usize {
+crates/amafloat-core/src/hgemv.rs:285:pub fn stream_chunks(k: usize, rows: usize, g0: usize, g1: usize, c: usize) -> impl Iterator<Item = Option<usize>> {
+crates/amafloat-core/src/hgemv.rs:296:pub fn row_chunks(k: usize, g: usize, lane: usize) -> impl Iterator<Item = usize> {
+crates/amafloat-core/src/hgemv.rs:302:pub fn encode(w: &[u16], n: usize, k: usize, rows: usize, slices: usize, lb: u32) -> Result<HgemvLayout> {
+crates/amafloat-core/src/hgemv.rs:308:pub fn encode_split(w: &[u16], n: usize, k: usize, rows: usize, slices: usize, lb: u32) -> Result<HgemvLayout> {
+crates/amafloat-core/src/hgemv.rs:321:pub fn encode_with_offsets(w: &[u16], n: usize, k: usize, rows: usize, slices: usize, lb: u32, every: usize) -> Result<(HgemvLayout, Vec<u16>)> {
+crates/amafloat-core/src/hgemv.rs:336:pub fn decode(h: &HgemvLayout) -> Vec<u16> {
+crates/amafloat-core/src/hgemv.rs:378:pub fn group_offsets(w: &[u16], h: &HgemvLayout, every: usize) -> Result<Vec<u16>> {
+crates/amafloat-core/src/hgemv.rs:415:pub fn decode_row(h: &HgemvLayout, goff: &[u16], every: usize, t: usize) -> Vec<u16> {
+crates/amafloat-core/src/hgemv.rs:635:pub struct Hgemv8Layout {
+crates/amafloat-core/src/hgemv.rs:652:    pub fn bytes(&self) -> usize {
+crates/amafloat-core/src/hgemv.rs:657:    pub fn value_lut(&self) -> [f32; 256] {
+crates/amafloat-core/src/hgemv.rs:663:pub fn encode_u8(w: &[u8], dtype: WeightDtype, n: usize, k: usize, rows: usize, slices: usize, lb: u32) -> Result<Hgemv8Layout> {
+crates/amafloat-core/src/hgemv.rs:670:pub fn encode_u8_with_offsets(
+crates/amafloat-core/src/hgemv.rs:703:pub fn decode_u8(h: &Hgemv8Layout) -> Vec<u8> {
+crates/amafloat-core/src/hgemv.rs:737:pub fn group_offsets_u8(w: &[u8], h: &Hgemv8Layout, every: usize) -> Result<Vec<u16>> {
+crates/amafloat-core/src/hgemv.rs:743:pub fn decode_row_u8(h: &Hgemv8Layout, goff: &[u16], every: usize, t: usize) -> Vec<u8> {
+crates/amafloat-core/src/hgemv.rs:779:pub struct Hgemv32Layout {
+crates/amafloat-core/src/hgemv.rs:794:    pub fn bytes(&self) -> usize {
+crates/amafloat-core/src/hgemv.rs:800:pub fn encode_f32(w: &[f32], n: usize, k: usize, rows: usize, slices: usize, lb: u32) -> Result<Hgemv32Layout> {
+crates/amafloat-core/src/hgemv.rs:829:pub fn decode_f32(h: &Hgemv32Layout) -> Vec<f32> {
+crates/amafloat-core/src/hgemv.rs:864:pub fn group_offsets_f32(w: &[f32], h: &Hgemv32Layout, every: usize) -> Result<Vec<u16>> {
+crates/amafloat-core/src/hgemv.rs:870:pub fn decode_row_f32(h: &Hgemv32Layout, goff: &[u16], every: usize, t: usize) -> Vec<f32> {
+crates/amafloat-engine/src/fast.rs:54:const HG_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/hgemv.ptx"));
+crates/amafloat-engine/src/fast.rs:65:pub(crate) const HZ_ROWS: usize = 4;
+crates/amafloat-engine/src/fast.rs:66:pub(crate) const HZ_LB: u32 = 8;
+crates/amafloat-engine/src/fast.rs:67:/// Group offsets of the embedding for random row access: HZ_EVERY in mega.cu.
+crates/amafloat-engine/src/fast.rs:68:pub(crate) const HZ_EVERY: usize = 4;
+crates/amafloat-engine/src/fast.rs:129:    // 8-bit (plain + dynamic-LB Huffman) kernels from hgemv.cu
+crates/amafloat-engine/src/fast.rs:130:    hgemv8_lb8: CudaFunction,
+crates/amafloat-engine/src/fast.rs:131:    hgemv8_lb10: CudaFunction,
+crates/amafloat-engine/src/fast.rs:132:    hgemv8_lb12: CudaFunction,
+crates/amafloat-engine/src/fast.rs:605:/// Used when whole groups would leave more than AMAF_HZ_SPLIT_TOL % (default 10) of the
+crates/amafloat-engine/src/fast.rs:608:/// Huffman runs keeps their sums identical. `factor` 0 disables (AMAF_HZ_SPLIT).
+crates/amafloat-engine/src/fast.rs:610:    if factor == 0 || !k.is_multiple_of(256) || !n.is_multiple_of(HZ_ROWS) {
+crates/amafloat-engine/src/fast.rs:613:    let (g, nu) = (n / HZ_ROWS, k / 256);
+crates/amafloat-engine/src/fast.rs:615:    let (tol, minv) = (env("AMAF_HZ_SPLIT_TOL", 10), env("AMAF_HZ_SPLIT_MINV", 2));
+crates/amafloat-engine/src/fast.rs:832:    /// about `AMAF_HZ_GPS` row groups, default 16) and only the megakernel runs.
+crates/amafloat-engine/src/fast.rs:888:                ensure!(c.vocab_size % HZ_ROWS == 0 || !hz, "vocab_size must be a multiple of {HZ_ROWS} for --hz");
+crates/amafloat-engine/src/fast.rs:936:            hgemv8_lb8: fh("hgemv8_lb8")?,
+crates/amafloat-engine/src/fast.rs:937:            hgemv8_lb10: fh("hgemv8_lb10")?,
+crates/amafloat-engine/src/fast.rs:938:            hgemv8_lb12: fh("hgemv8_lb12")?,
+crates/amafloat-engine/src/fast.rs:950:        let gps: usize = std::env::var("AMAF_HZ_GPS").ok().map(|v| v.parse()).transpose()?.unwrap_or(16);
+crates/amafloat-engine/src/fast.rs:952:        let nw: usize = std::env::var("AMAF_HZ_WARPS").ok().map(|v| v.parse()).transpose()?.unwrap_or(sms as usize * 16);
+crates/amafloat-engine/src/fast.rs:953:        ensure!(nw > 0 && gps > 0 && nw.checked_mul(gps).is_some(), "invalid AMAF_HZ_WARPS or AMAF_HZ_GPS");
+crates/amafloat-engine/src/fast.rs:957:        // HZ2 (paired streams) is the default; AMAF_HZ2=0 falls back to HZ v1.
+crates/amafloat-engine/src/fast.rs:958:        let hz2 = hz && std::env::var("AMAF_HZ2").map_or(true, |v| v != "0");
+crates/amafloat-engine/src/fast.rs:959:        let compact = hz2 && std::env::var("AMAF_HZ2_ANCHORS").is_ok_and(|v| v == "1");
+crates/amafloat-engine/src/fast.rs:961:            if [d.hp, d.ip, d.qp].iter().all(|k| k % 256 == 0) { std::env::var("AMAF_HZ_SPLIT").ok().map(|v| v.parse()).transpose()?.unwrap_or(1) } else { 0 };
+crates/amafloat-engine/src/fast.rs:962:        let u8_dtype = |dt: &str| -> Option<amafloat_core::hgemv::WeightDtype> {
+crates/amafloat-engine/src/fast.rs:963:            use amafloat_core::hgemv::WeightDtype;
+crates/amafloat-engine/src/fast.rs:975:            let g_cnt = n / HZ_ROWS;
+crates/amafloat-engine/src/fast.rs:977:            amafloat_core::hgemv::best_slices(n, k, HZ_ROWS, want, nw)
+crates/amafloat-engine/src/fast.rs:988:            ensure!(!rows || sp == 0, "embedding of {n} rows: too few rows for this GPU's split-K (AMAF_HZ_SPLIT=0)");
+crates/amafloat-engine/src/fast.rs:990:            let every = if rows { HZ_EVERY } else { 0 };
+crates/amafloat-engine/src/fast.rs:992:                use amafloat_core::hgemv2;
+crates/amafloat-engine/src/fast.rs:994:                    (hgemv2::encode_split(&v, n, kd, sp)?, Vec::new())
+crates/amafloat-engine/src/fast.rs:996:                    hgemv2::encode_with_offsets(&v, n, kd, slices, hgemv2::Alpha::Hi, 8, 1, every)?
+crates/amafloat-engine/src/fast.rs:999:                let go = if compact && let Some(packed) = hgemv2::pack_anchors(&go) {
+crates/amafloat-engine/src/fast.rs:1000:                    if std::env::var_os("AMAF_HZ_STATS").is_some() {
+crates/amafloat-engine/src/fast.rs:1001:                        eprintln!("HZ2 packed anchors: {} bytes", packed.len() * 2);
+crates/amafloat-engine/src/fast.rs:1004:                        m[1] |= hgemv2::PACKED_ANCHORS;
+crates/amafloat-engine/src/fast.rs:1012:                use amafloat_core::hgemv;
+crates/amafloat-engine/src/fast.rs:1014:                    (hgemv::encode_split(&v, n, kd, HZ_ROWS, sp, HZ_LB)?, Vec::new())
+crates/amafloat-engine/src/fast.rs:1016:                    hgemv::encode_with_offsets(&v, n, kd, HZ_ROWS, slices, HZ_LB, every)?
+crates/amafloat-engine/src/fast.rs:1069:                let g_cnt = n / HZ_ROWS;
+crates/amafloat-engine/src/fast.rs:1077:                let (l, go) = amafloat_core::hgemv::encode_u8_with_offsets(&raw, dt, n, k_dim, HZ_ROWS, slices, 0, if rows { HZ_EVERY } else { 0 })?;
+crates/amafloat-engine/src/fast.rs:1202:                    let vocab = (vocab.min(cfg.vocab_size) / HZ_ROWS * HZ_ROWS).max(HZ_ROWS);
+crates/amafloat-engine/src/fast.rs:1317:                // takes fewer decode windows (gemv_windows); the native loop (mega_hz_anyk)
+crates/amafloat-engine/src/fast.rs:1318:                // costs ~5 % more per window. AMAF_HZ_KPAD=0/1 forces the choice. The same
+crates/amafloat-engine/src/fast.rs:1323:                    let est = |n: usize, k: usize| amafloat_core::hgemv::gemv_windows(n, k, HZ_ROWS, slices_for(n, k), nw);
+crates/amafloat-engine/src/fast.rs:1331:                    d.kpad = match std::env::var("AMAF_HZ_KPAD").as_deref() {
+crates/amafloat-engine/src/fast.rs:1535:                            12 => &self.k.hgemv8_lb12,
+crates/amafloat-engine/src/fast.rs:1536:                            10 => &self.k.hgemv8_lb10,
+crates/amafloat-engine/src/fast.rs:1537:                            _ => &self.k.hgemv8_lb8,
+crates/amafloat-engine/src/fast.rs:1579:                    let every_i = HZ_EVERY as i32;
+crates/amafloat-engine/src/fast.rs:2272:        // HZ embedding row: x f32, the row bf16, stream words, LUT (hz_row in mega.cu).
+crates/amafloat-engine/src/fast.rs:2303:            self.split_part = Some(s.alloc_zeros::<f32>(SPLIT_GMAX * (1 + SPLIT_CMAX * HZ_ROWS))?);
+crates/amafloat-engine/src/fast.rs:2315:        let any_split = gemvs().any(|o| o.sp > 0) && gemvs().all(|o| (o.n as usize).is_multiple_of(HZ_ROWS) && o.k % 256 == 0);
+crates/amafloat-engine/src/fast.rs:2319:            (true, false, false) if pk => "mega_hz_pk",
+crates/amafloat-engine/src/fast.rs:2320:            (true, true, false) if pk => "mega_hz_anyk_pk",
+crates/amafloat-engine/src/fast.rs:2323:            (true, true, false) => "mega_hz_anyk",
+crates/amafloat-engine/src/fast.rs:2325:            (true, false, true) => "mega_hz_sw",
+crates/amafloat-engine/src/fast.rs:2326:            (true, true, true) => "mega_hz_anyk_sw",
+crates/amafloat-engine/src/fast.rs:2362:        if std::env::var_os("AMAF_HZ_STATS").is_some() {
+crates/amafloat-engine/src/fast.rs:2390:            // + HZ_TRACE builds: 4 timestamps per op and block from index 4096.
+crates/amafloat-engine/src/fast.rs:2703:        let split_part = if any_split && self.hz { Some(s.alloc_zeros::<f32>(t * SPLIT_GMAX * (1 + SPLIT_CMAX * HZ_ROWS))?) } else { None };
+crates/amafloat-engine/src/fast.rs:3462:                            let thr = (sl * 32 * HZ_ROWS) as u32;
+cat: research/gpu-resident/README.md: No such file or directory
+
+hook: PostToolUse
+hook: PostToolUse
+hook: PostToolUse
+hook: PostToolUse Completed
+hook: PostToolUse Failed
+hook: PostToolUse Completed
+hook: PreToolUse
+hook: PreToolUse Completed
+exec
+/usr/bin/bash -lc "cd research/codex-exact; ls -al; awk '/model name/{print;exit}' /proc/cpuinfo; ../../.venv/bin/python -B -c 'import numpy as np; print(np.__version__)'; sed -n '1,165p' ../interlayer-bf16/README.md; sed -n '1,150p' ../interlayer-bf16/PHASE20_2D_CHOLESKY_IRLS_STUDY.md" in /home/ama/Coding_projects/wip/AmaFloat
+ succeeded in 0ms:
+total 84
+drwxr-xr-x 1 ama ama    66 Dec 18 05:29 .
+drwxr-xr-x 1 ama ama   164 Dec 18 05:29 ..
+-rw-r--r-- 1 ama ama     0 Dec 18 05:29 LAST_MESSAGE.md
+-rw-r--r-- 1 ama ama  3092 Dec 18 05:29 PROMPT.md
+-rw-r--r-- 1 ama ama 80739 Dec 18 05:29 codex.log
+model name	: 11th Gen Intel(R) Core(TM) i5-11400H @ 2.70GHz
+2.5.5
+# In-depth experimental study of cross-layer dependencies of Qwen3.5-0.8B BF16 weights for lossless compression
+
+> [!NOTE]
+> **Updates:**
+> - **Channel RMS profiles:** [CHANNEL_RMS_STUDY.md](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/CHANNEL_RMS_STUDY.md) — **10.4851 bpw (34.47%)**.
+> - **Energy concentration and outliers:** [OUTLIER_ENERGY_STUDY.md](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/OUTLIER_ENERGY_STUDY.md) — **10.4823 bpw (34.49%)**.
+> - **Joint coding of conjugate matrices (`Gate, Up, Down.T` + VQ64 EmpCDF):** [CONJUGATE_JOINT_STUDY.md](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/CONJUGATE_JOINT_STUDY.md) — **10.44165 bpw (34.74%, 1 140 014 092 B)**, 452/452 verified bit-exactly by an independent decoder.
+> - **Phase 17 — breaking 35% (`embed` + `D->G->U` + DeltaNet/FullAttn/ViT DAG + float32 Cauchy LUT + Sinkhorn):** [PHASE17_BREAKTHROUGH_STUDY.md](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/PHASE17_BREAKTHROUGH_STUDY.md) — **10.39805 bpw (35.012%, 1 135 253 657 B)**, 452/452 verified bit-exactly by an independent C decoder (`SHA-256` 100%, `-4 760 435 B` vs Phase 16).
+> - **Phase 18 — standalone archive + self-dictionary OMP + 2×2 patch-phase DAG:** [PHASE18_STANDALONE_OMP_STUDY.md](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/PHASE18_STANDALONE_OMP_STUDY.md) — **10.26925 bpw (35.817%, 1 121 191 345 B by the actual file [qwen3.5-0.8B.p18.bin](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/qwen3.5-0.8B.p18.bin))**, 452/452 restored in a separate process by [18_decode_verify.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/18_decode_verify.py) (`SHA-256` 100%, `-14 062 312 B` vs Phase 17).
+> - **Phase 19 — cross-layer sliding dictionaries (`W=2`) + unified adaptive OLS-OMP + crossing 36%:** [PHASE19_CROSS_LAYER_ADAPTIVE_STUDY.md](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/PHASE19_CROSS_LAYER_ADAPTIVE_STUDY.md) — **10.23430 bpw (36.036%, 1 117 376 030 B by the actual file [qwen3.5-0.8B.p19.bin](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/qwen3.5-0.8B.p19.bin))**, 452/452 restored in a separate process by [19_decode_verify.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/19_decode_verify.py) (`SHA-256` 100%, exact `EOF`, `171.5 s`, `RSS=858 MB`, `-3 815 315 B` vs Phase 18).
+> - **Phase 20 — streaming 64-bit CDF + zero-overhead 2D block Cholesky (`ColChol`) + whitened IRLS OMP + `SortedGaps` + ViT `even_bias`:** [PHASE20_2D_CHOLESKY_IRLS_STUDY.md](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/PHASE20_2D_CHOLESKY_IRLS_STUDY.md) — **10.19865 bpw (36.258%, 1 113 483 429 B by the actual file [qwen3.5-0.8B.p20.bin](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/qwen3.5-0.8B.p20.bin))**, 452/452 restored in a separate process by [20_decode_verify.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/20_decode_verify.py) (`SHA-256` 100%, exact `EOF`, `378.1 s`, `RSS=1130.2 MB`, `-3 892 601 B` vs Phase 19).
+> - **Phase 21 — transferring AM20 to other models (Qwen3-0.6B/-Base, Qwen2.5-0.5B, LFM3-1.7B, Gemma-3-1B, Llama-3.2-1B) with fixed settings:** [PHASE21_CROSS_MODEL_TRANSFER_STUDY.md](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/PHASE21_CROSS_MODEL_TRANSFER_STUDY.md) — **35.71–35.94%** on all models, −4.5…−5.2% vs AmaFloat v1, all tensors restored by SHA-256 in a separate process with the source weights masked.
+
+> [!NOTE]
+> **Main conclusion of the study (written at Phase 6; later phases went further, see the updates above):**
+> - **The >33% target is reached and verified bit-exactly on the whole model (452/452 BF16 tensors, SHA-256 100% match):**
+>   the real C-rANS codec turned **1 746 872 384 B → 1 153 117 207 B** (**10.5617 bits/weight**, **33.99%** saving), **23.84 MB** (+1.36 pt) smaller than the current `.amaf` (`10.780 bpw`, `32.63%`).
+> - **The ambitious ≥50% target (≤8.00 bits/weight) is mathematically unreachable** through cross-layer or structural dependencies of Qwen3.5-0.8B BF16 weights: the sign (`0.9999` bits) and the 7 mantissa bits (`6.9716` bits, of which `b3..b0` have entropy `0.9997..1.0000` bits/bit) are practically statistically independent both within a layer and across layers under any linear, subspace, permutation or non-linear neural predictor. Taking into account all cross-layer and structural patterns found at that stage (VQ on `embed_tokens`, channel heteroscedasticity, 2D/temporal predictors in `visual`, `layernorm` and `in_proj_a/b`), the information limit for the whole model was estimated at **~10.45–10.47 bpw (~34.6–34.7% saving)**.
+
+---
+
+## 1. Qwen3.5-0.8B architecture and basic bit anatomy (Phase 1)
+
+The model (`model.safetensors-00001-of-00001.safetensors`) contains **488 tensors**, of which **452 are BF16** (**873 436 192** weights = **1 746 872 384 bytes**) and 36 are small F32 tensors (2 592 elements = 0.01 MB).
+
+| Architecture block | Tensors | Parameters (BF16) | Share of model | Ideal `H(hi)+8` | `H(se)+CE(mant\|exp)` |
+|---|---|---:|---:|---:|---:|
+| **`lm_embed`** (`embed_tokens [248320, 1024]`, tied `lm_head`) | 1 | 254 279 680 | **29.11%** | 10.6867 bpw | 10.5001 bpw |
+| **`lm_mlp`** (24 layers × `gate`, `up`, `down`) | 72 | 264 241 152 | **30.25%** | 10.7315 bpw | 10.5538 bpw |
+| **`lm_linattn`** (18 Gated DeltaNet layers: `in_proj_qkv/z/a/b`, `out_proj`, `conv1d`, `dt_bias`) | 126 | 190 480 416 | **21.81%** | 10.7582 bpw | 10.6186 bpw |
+| **`lm_fullattn`** (6 layers `3,7,11,15,19,23`: `q/k/v/o_proj`, `q/k_norm`) | 36 | 44 046 336 | **5.04%** | 10.7773 bpw | 10.6433 bpw |
+| **`lm_norm`** (48 per-layer + 1 final RMSNorm) | 49 | 50 176 | 0.01% | 8.8668 bpw | 7.9107 bpw |
+| **`model.visual`** (12 ViT blocks, `patch_embed`, `pos_embed`, `merger`) | 153 | 100 592 896 | **11.52%** | 10.6929 bpw | 10.5453 bpw |
+| **`mtp`** (multi-token prediction: `fc` + `layers.0` + norms) | 15 | 20 451 328 | **2.34%** | 10.7852 bpw | 10.6464 bpw |
+| **Whole model (weighted over 452 tensors)** | **452** | **873 436 192** | **100.00%** | **10.7236 bpw** | **10.5580 bpw** |
+
+### Per-bit BF16 entropy (`b15..b0`) over the whole model
+
+- **Sign `b15`:** `H = 0.9999` bits (`p1 ≈ 0.500`)
+- **Exponent `b14..b7` (`exp8`):** `[0.0004, 0.0006, 0.0006, 0.0214, 0.9935, 0.9835, 0.9783, 0.9999]` (joint `H(exp8) = 2.6271` bits/weight)
+- **Mantissa `b6..b0` (`mant7`):** `[0.9798, 0.9947, 0.9988, 0.9997, 1.0000, 1.0000, 0.9999]` (`H(mant7) = 6.9716` bits/weight)
+- **Intra-weight coupling:** `H(u16) = 10.5555 bpw`, `H(sign, exp8) + CE_oot(mant7 | exp8) = 10.5580 bpw`.
+
+> [!IMPORTANT]
+> **Why `H(mant7) = 6.9716 < 7.000`?** Inside each exponent the values are not uniformly distributed (the density $\propto 2^{-e}(1+m/128)^{-(\nu+1)}$ decreases with the mantissa in the tails and is bell-shaped near zero), giving `~0.028 bpw` on `b6..b4`. The low bits `b3..b0` have entropy of exactly `1.0000` bits/bit (`b0_p1 = 0.5001` in the LM part).
+
+---
+
+## 2. Methodological finding: why a naive ULP residual breaks and how continuous CDF fixes it
+
+In the first stages we used the bijective BF16 ordinal difference `ord(w_true) - ord(w_pred)`. It gave a **negative** gain (`-0.39 .. -1.48 bpw`) even with strong correlations ($r = 0.91$ in `conv1d`, $R^2 = 0.24$ for VQ on `embed_tokens`).
+
+**Reason:** in BF16, ~126 unused exponents (~16 000 "dead" ULP codes on each side of zero) lie between `+0.0` and typical weights `~1e-4`. When the sign of the prediction `w_pred` differs from the sign of `w_true`, the `ord` difference jumps across `~32 000` dead codes and blows up the residual entropy.
+
+**Solution (Phase 5B):** **continuous-CDF bin-integral lossless coding** — every finite BF16 code $u$ gets an exact interval $[a_u, b_u] \subset \mathbb{R}$, and its exact lossless probability under a continuous forecast $(\hat{w}, \sigma, \nu)$ is:
+$$P(u \mid \hat{w}, \sigma) = (1 - \varepsilon)\bigl[F_\nu((b_u - \hat{w})/\sigma) - F_\nu((a_u - \hat{w})/\sigma)\bigr] + \frac{\varepsilon}{65536}, \quad \sum_{u=0}^{65535} P(u) = 1.$$
+This immediately moved several hypotheses (`embed_tokens` VQ, `in_proj_b`, `Git Re-Basin`, `down_proj` channel scales) from deeply negative to an honest, statistically significant positive.
+
+---
+
+## 3. Summary of all tested hypotheses (positive and negative)
+
+All estimates are on held-out (`out-of-sample`) slices, counting the full cost of predictors, matrices, codebooks, permutations and frequency tables.
+
+| ID | Hypothesis and scope | Base (bpw) | Held-out (bpw) | Overhead (bpw) | Net gain | Status |
+|---|---|---:|---:|---:|---:|---|
+| **P1** | Replace `H(hi)+8` with `H(sign, exp8) + CE(mant7\|exp8)` (whole model) | 10.780 | 10.558 | 0.000 | **+0.222 bpw** | **Success** |
+| **P2-lin** | Coordinate-wise linear regression $W_B \approx \alpha W_A + \beta$ (MLP, LinAttn, FullAttn, ViT, MTP) | 10.56–10.65 | `R² ≈ 0.000` | 0.000 | **≤ 0.000 bpw** | **Failure** |
+| **P2-gauss** | Multi-layer Gaussian ceiling (24 MLP / 18 LinAttn / 6 FullAttn / 12 ViT layers) | 10.56 | — | 0.000 | **0.0000–0.0018** | **Failure** |
+| **P2-ln** | Cross-layer AR on `layernorm` (`L11 -> L12`, $r = 0.9905$) with CDF (Phase 5B) | 9.224 | 5.981 | ~0.01 | **+3.242 bpw** | **Success** (0.01% of model) |
+| **P2-ab** | Cross-layer regression of `in_proj_b` (`L12 -> L13`, $r = 0.5444$) with CDF (Phase 5B) | 10.653 | 10.551 | ~0.00 | **+0.103 bpw** | **Success** (0.03% of model) |
+| **P3-op** | Matrix operators $W_B \approx W_A M$ ($r \in \{32..1024\}$) on held-out rows | 10.58 | `R²_oot < 0` | 1.27–4.00 | **-1.27..-1.60** | **Failure** |
+| **P3-perm** | MLP neuron + sign alignment (Git Re-Basin, `L22 -> L23`) with CDF (Phase 5B) | 10.572 | 10.525 | 0.0039 | **+0.043 bpw** | **Marginal** |
+| **P3-klt** | Shared channel KLT basis (`L0..11 -> L12..23`, `gate_proj`) on top of channel scaling | 10.58 | — | — | **+0.005 bpw** | **Failure** |
+| **P4-nn** | GPU MLP (values, exponents, individual bits `b15, b6, b3, b0`) | 10.58 | `R²_te < 0` | 0.000 | **0.0000 bpb** (bits) | **Failure** |
+| **P5B-het-qkv** | Heteroscedastic row+column scale $\sigma_{i,j}$ with CDF (`L12.in_proj_qkv`) | 10.667 | 10.518 | 0.018 | **+0.131 bpw** | **Success** |
+| **P5B-het-dp** | `down_proj` channel scale from the previous layer ($R^2_{\text{oot}} = 0.9855$) with CDF | 10.645 | 10.554 | ~0.00 | **+0.091 bpw** | **Success** |
+| **P5B-emb-dup** | Exact deduplication of **266 rows** in `embed_tokens` (IDs 177..248319) | 10.500 | 10.498 | 0.0002 | **+0.011 bpw** (per tensor) | **Success** (29.1% of model) |
+| **P5B-emb-vq** | VQ `K=64` on `embed_tokens` with **CDF** (evaluated on 16k held-out rows) | 10.504 | 10.337 | 0.010 | **+0.157 bpw** | **Success** (29.1% of model) |
+| **P5B-emb-svd** | Low-rank SVD of `embed_tokens` (`r=64, 128, 256`) with CDF | 10.504 | 10.00–10.24 | 1.00–4.02 | **-0.74..-3.52** | **Failure** |
+| **P5B-pos** | 2D spatial AR (`left, top, topleft`) on `visual.pos_embed [48,48,768]` with CDF | 10.767 | 7.739 | ~0.00 | **+3.029 bpw** | **Success** (0.20% of model) |
+| **P5B-patch** | Temporal predictor `t0 -> t1` (`r=0.931`) on `visual.patch_embed` with CDF | 10.864 (`t1`) | 9.445 (`t1`) | ~0.00 | **+1.419 bpw** (`t1`) | **Success** (0.14% of model) |
+| **P5B-conv1d** | Causal AR over the taps of `linear_attn.conv1d` with CDF | 13.067 | 13.362 | ~0.00 | **-0.295 bpw** | **Failure** |
+| **P6-verified** | **Full real C-rANS codec (all 452 tensors, SHA-256 452/452)** | **10.780** | **10.5617** | counted | **+0.218 bpw** | **Verified** |
+
+---
+
+## 4. Key scientific findings about the structure of Qwen3.5-0.8B weights
+
+1. **Residual stream and channel heteroscedasticity ($r = 0.98 - 0.996$):**
+   Unlike the weight values themselves (practically orthogonal/uncorrelated across layers), **the RMS profiles of residual-stream channels (`d=1024`) are strongly correlated across the whole depth of the model**: for `mlp.down_proj` the correlation of adjacent layers reaches `0.98–0.996` (mean off-diagonal over all 24 layers `0.7805`), and cross-layer prediction of the channel scale gives $R^2_{\text{oot}} = 0.9855$ and a real gain of `+0.091 bpw` at zero cost for column scales. In `linear_attn.in_proj_qkv` the row-column scale gives `+0.131 bpw`.
+2. **Anatomy of `embed_tokens` (`29.11%` of the whole model):**
+   - The `[248320, 1024]` matrix has an effective rank of only **370.2 out of 1024**, contains **266 exact duplicate rows** (in the ID range `177..248319` — unused/reserved tokens) and right singular vectors that noticeably overlap with the output subspace of layer 23 (`mean_cos = 0.309`).
+   - The 1-NN cosine similarity over 12 000 random rows has a median of `0.631` (90th percentile `0.775`, only `0.59%` of pairs > `0.9`). Yet VQ with only `K=64` centroids combined with CDF gives **+0.157 bpw** of net saving on the whole `embed_tokens`.
+3. **Forensics of the vision encoder (`model.visual`, `11.52%` of the model):**
+   - Unlike the language part (where the lowest mantissa bit is strictly uniform: `b0_p1 = 0.5001`), **all** vision layers show a systematic shift of `b0` towards `0`: `vis_attn_qkv` (`0.4613`), `vis_attn_proj` (`0.4636`), `vis_mlp_fc1/fc2` (`0.477–0.478`), `vis_patch_embed` (`0.4667`). This is the typical trace of training/conversion through FP16 with round-to-nearest-even.
+   - `visual.pos_embed` (`[48, 48, 768]`) has strong 2D spatial smoothness ($r_x = 0.9847$, $r_y = 0.9855$), lowering the bitrate to **8.6972 bpw** in the real C-rANS (and to **7.739 bpw** with 2D AR + CDF).
+   - `visual.patch_embed.proj` (`[768, 3, 2, 16, 16]`) has a high temporal correlation between frames `t=0` and `t=1` ($r = 0.9308$).
+4. **2D FFT peaks (`q_proj`, `embed_tokens`):**
+   The high peak-to-mean ratio of the 2D FFT (`427.85x` in `q_proj`, `302.81x` in `embed_tokens`) is partly caused by row/column means (`ky=0` bands); after subtracting them a structured spectrum remains at `kx=51` in `q_proj` (`195.66x`) — but its amplitude is not enough to compress mantissas, since most of the energy stays as uniform noise in `b3..b0`.
+5. **Information-theoretic limit for the 50% target (≤8.00 bpw):**
+   - The sign (`1.000` bit) and the low 4 mantissa bits (`4.000` bits) give **5.000 bits** of practically pure noise (GPU predictors gained `0.0000` bits/bit), the top 3 mantissa bits (`b6..b4`) carry another `~2.97` bits, and the exponent `exp8` `~2.55–2.63` bits.
+   - The total conditional entropy under any tested cross-layer predictor never dropped below **~10.45 bpw** (~34.7% compression) at this stage. Reaching 50% (8.00 bpw) losslessly would require guessing not only the whole exponent and sign but also ~2.5 mantissa bits of every weight — which contradicts the measured entropy and the statistical independence of weights across layers.
+
+---
+
+## 5. Bit-exact verification of the whole model (Phase 6)
+
+A fast C codec `fast_rans.c` (`libfast_rans.so`, 32-bit rANS, $M=16384$) was implemented with streaming chunking (`<=4M` elements), bit-exact comparison of every chunk and a **SHA-256 check of all 452/452 BF16 tensors** (including all frequency tables, headers, the `embed_tokens` duplicate bitmask and predictor metadata):
+
+| Variant | Size (bytes) | Bits/weight (bpw) | Saving vs BF16 | Verification |
+|---|---:|---:|---:|---|
+| Raw BF16 (`.safetensors`) | 1 746 872 384 | 16.0000 | 0.00% | reference |
+| AmaFloat `.amaf` v1 (current) | ~1 176 955 268 | 10.7800 | 32.63% | SHA-256 |
+| AmaFloat v1 ideal `H(hi)+8` | — | 10.7236 | 32.98% | entropy |
+| **Our verified C-rANS codec** | **1 153 117 207** | **10.5617** | **33.99%** | **452/452 SHA-256 OK** |
+| *Ceiling estimate with CDF-VQ (`embed_tokens`) + channel scales* | *~1 141 000 000* | *~10.45* | *~34.7%* | *out-of-sample CDF* |
+
+### Key verified C-rANS components:
+- `embed_tokens` (254.28M): **10.4981 bpw** (`34.39%` saving, 266 duplicates removed, SHA-256 OK)
+- `lm_mlp_up` (88.08M): **10.5269 bpw** (`34.21%`)
+- `vis_mlp_fc1/fc2` (56.67M): **10.5528–10.5593 bpw** (`34.00–34.05%`)
+- `lm_mlp_down` (88.08M): **10.5708 bpw** (`33.93%`)
+- `lm_mlp_gate` (88.08M): **10.5911 bpw** (`33.81%`)
+- `lm_linattn_in_proj_qkv` (113.25M): **10.6099 bpw** (`33.69%`)
+- `visual.pos_embed` (1.77M): **8.6972 bpw** (`45.64%`, 2D left ULP + class+suffix C-rANS, SHA-256 OK)
+- `visual.patch_embed.proj` (1.18M): **10.6818 bpw** (`33.24%`, `t0 -> t1` + class+suffix C-rANS, SHA-256 OK)
+
+---
+
+## 6. Reproduction and artifacts
+
+All scripts and raw results live in `research/interlayer-bf16/`:
+- [scripts/common.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/common.py) — basic utilities, the `bf16_to_ord` bijection, rANS, logger.
+- [scripts/fast_rans.c](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/fast_rans.c) — C99 rANS core.
+- [scripts/01_inventory_baseline.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/01_inventory_baseline.py) → [results/phase1_inventory.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase1_inventory.json)
+- [scripts/02_direct_interlayer_scan.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/02_direct_interlayer_scan.py) → [results/phase2_interlayer_scan.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase2_interlayer_scan.json)
+- [scripts/03_subspace_alignment.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/03_subspace_alignment.py) → [results/phase3_subspace_alignment.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase3_subspace_alignment.json)
+- [scripts/04_nonlinear_and_bitlevel.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/04_nonlinear_and_bitlevel.py) → [results/phase4_nonlinear_bitlevel.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase4_nonlinear_bitlevel.json)
+- [scripts/05_special_structures.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/05_special_structures.py) → [results/phase5_special_structures.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase5_special_structures.json)
+- [scripts/05b_deep_forensics_and_cdf.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/05b_deep_forensics_and_cdf.py) → [results/phase5b_deep_forensics.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase5b_deep_forensics.json)
+- [scripts/06_deep_dive_and_codec.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/06_deep_dive_and_codec.py) → [results/phase6_codec_verification.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase6_codec_verification.json)
+- Log of all experiments: [results/experiments.jsonl](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/experiments.jsonl)
+# Phase 20: streaming 64-bit CDF, zero-overhead 2D block Cholesky (`ColChol`), whitened IRLS OMP and adaptive `embed_tokens` — a breakthrough to **36.258%** (**1 113 483 429 B**)
+
+> [!NOTE]
+> **Final verified Phase 20 result (AM20):**
+> - **Actual archive size:** **[qwen3.5-0.8B.p20.bin](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/qwen3.5-0.8B.p20.bin)** = **`1 113 483 429 B`** (instead of the raw `1 746 872 384 B`).
+> - **Bitrate and saving:** **`10.19865 bpw`** (**`36.258%` lossless saving**).
+> - **Gain over Phase 19 (`1 117 376 030 B`, `36.036%`):** **`-3 892 601 B` (`-0.222 pt`)**; the Phase 20 target (`≤ 1 114 504 580 B` / `≥ 36.200%`) is beaten with a margin of **`1 021 151 B`**.
+> - **Independent bit-exact verification:** [20_decode_verify.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/20_decode_verify.py) (a separate process with no `safetensors` and no access to the source model file) restored **`452/452` BF16 tensors** with a `100%` `SHA-256` match and exact `EOF = 1113483429 == 1113483429` in **`378.1 s`** with peak memory **`RSS = 1130.2 MB`** ([phase20_archive_verified.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase20_archive_verified.json)).
+> - **The Phase 19 archive is kept untouched:** [qwen3.5-0.8B.p19.bin](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/qwen3.5-0.8B.p19.bin) (`1 117 376 030 B`).
+
+---
+
+## 1. Key architectural improvements of the AM20 codec
+
+1. **Streaming 64-bit carryless range coder ([fast_cdf_coder_v2.c](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/fast_cdf_coder_v2.c)):**
+   - Removed per-frame headers/flushes on every block of `32–64` rows and supported **2D causal decoding over column blocks (`bc=16`)** with no per-stream overhead.
+   - Built in the lowest-mantissa-bit probability shift **`even_bias`** (`eval_cum_bias`), removing the FP16→BF16 skew (`P(b0=0) ≈ 0.544`) in the vision encoder.
+
+2. **Zero-overhead 2D column Cholesky (`ColChol`, `bc=16`) with EMA and intra-layer updates ([p20_codec_core.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/p20_codec_core.py)):**
+   - The column dependency matrix `A` is built causally from already decoded matrices of the same type (only a 2-byte scalar `gamma_f16` is written to the archive).
+   - **LM:** `decay = 0.35` per layer, rebuilding `A` inside the layer after each matrix (from `rows >= 1024`) and a merged covariance buffer `mlp_out + attn_out` for `out_proj` / `o_proj`.
+   - **ViT:** added `ColChol (768×768, decay = 0.40, reg_mult = 1e-2)` for `in` (`qkv`, `fc1`) and `out` (`proj.T`, `fc2.T`), from `rows >= 768`.
+   - **`embed_tokens`:** causal `ColChol (bc=16, reg_mult=2e-3)` with EMA `decay = 0.50` over superblocks (`S_blk=8192`).
+
+3. **`SortedGaps` coding of OMP edges:**
+   - Sorting the `k_i` selected atom indices of each row in descending order and coding the positive differences with `delta_class_sfx` saves $\log_2(k_i!)$ bits per row (`+0.010 bpw` on `embed_tokens` and large matrices).
+
+4. **Specialised column-whitened IRLS vs L2-OLS and the wider `W=6` window + `embed_even`:**
+   - Heavy-tailed matrices (`down.T`, `gate`, `out_proj.T`, `o_proj.T`) are coded with **column-whitened IRLS OMP** (`pen_bits = 23.0`), the rest (`up`, `qkv`, `Z`, `q/k/v_proj`, `ViT`) with **L2-OLS OMP** (`pen_bits = 18.5`).
+   - The sliding bank of past layers was widened to **`W = 6`**; access to `embed_even` (`124 160` even rows of `embed_tokens`) was added for LM layers `L >= 14`, `mtp` and the root matrices `L0.lin.Q/K/V`.
+
+5. **Optimising `embed_tokens` (`rec_type=12`):**
+   - Blocks `B_emb = 512`, `K_max = 12`, `pen_bits = 18.0`, no cyclic shift (`shift = 0`, since `shift = 32768` worsened the middle and late vocabulary ranges by `+0.010 bpw` in the proxy), per-channel scales `col_sig_q` per superblock `S_blk = 8192` and a single precomputation pass.
+   - `embed_tokens` total: **`316 493 164 B` (`9.95732 bpw`, `37.767%` saving)** — **`-1 259 349 B`** vs Phase 19 (`317 752 513 B`).
+
+6. **ViT LUT4 and `vis_merger.linear_fc2`:**
+   - Added a separate `lut4` for the first block `ViT0` and enabled `fit_even_bias=True` + `L2-OLS` for `vis_merger.linear_fc2`.
+
+---
+
+## 2. Tested negative hypotheses (Phase 20 ablations)
+
+- **Context of the sign of OLS-OMP residuals (`mu != 0`):** `P(sign(res) == sign(mu)) = 0.4935..0.5005` — the residuals are sign-symmetric, no useful gain.
+- **Window `W = 12` and `W = 18` vs `W = 6`:** on `L18.gate/up/out_proj` they worsen the total by `+0.00023..+0.00107 bpw` because of the growing index cost of new distant atoms.
+- **Cyclic shift of `embed_tokens` (`shift = 32768` vs `shift = 0`):** loses on the `40k..221k` ranges by `-0.01016 bpw` on average for `shift=0`.
+- **Higher coefficient quantisation precision (`coef_lvl = 48/64`), `row_lvl = 48`, `K_max = 16`, `het` on `embed_tokens`, column permutation `perm_c` in `ColChol`, local LUTs per LM tensor (`+666..+792 B` because of the `1 KB` table cost), 12 parametric Student-t/GenNorm LUTs:** all tested experimentally and rejected by net bitrate.
+
+---
+
+## 3. Per-family comparison (Phase 20 vs Phase 19)
+
+| Family | Weights | Phase 19 (B) | Phase 19 (bpw) | Phase 20 (B) | Phase 20 (bpw) | Δ (bytes) | Saving (%) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`lm_embed`** | 254 279 680 | 317 752 513 | 9.99695 | **316 493 164** | **9.95732** | **-1 259 349** | 37.767% |
+| **`lm_linattn_in_proj_qkv`** | 113 246 208 | 146 328 417 | 10.33701 | **145 928 935** | **10.30879** | **-399 482** | 35.570% |
+| **`lm_mlp_gate`** | 88 080 384 | 114 349 534 | 10.38593 | **113 799 784** | **10.33599** | **-549 750** | 35.400% |
+| **`lm_mlp_down`** | 88 080 384 | 114 621 988 | 10.41067 | **114 259 656** | **10.37776** | **-362 332** | 35.139% |
+| **`lm_mlp_up`** | 88 080 384 | 114 093 854 | 10.36270 | **113 741 543** | **10.33070** | **-352 311** | 35.433% |
+| **`lm_linattn_out_proj`** | 37 748 736 | 48 856 125 | 10.35396 | **48 628 905** | **10.30581** | **-227 220** | 35.589% |
+| **`lm_linattn_in_proj_z`** | 37 748 736 | 48 499 617 | 10.27841 | **48 392 506** | **10.25571** | **-107 111** | 35.902% |
+| **`vis_mlp_fc1`** | 28 348 416 | 36 329 836 | 10.25238 | **36 235 426** | **10.22574** | **-94 410** | 36.089% |
+| **`vis_mlp_fc2`** | 28 320 768 | 36 735 240 | 10.37691 | **36 671 204** | **10.35882** | **-64 036** | 35.257% |
+| **`lm_fullattn_q_proj`** | 25 165 824 | 31 912 887 | 10.14483 | **31 839 363** | **10.12146** | **-73 524** | 36.741% |
+| **`vis_attn_qkv`** | 21 261 312 | 27 537 007 | 10.36136 | **27 389 805** | **10.30597** | **-147 202** | 35.588% |
+| **`vis_merger`** | 12 588 544 | 15 848 402 | 10.07163 | **15 847 550** | **10.07109** | **-852** | 37.056% |
+| **`lm_fullattn_o_proj`** | 12 582 912 | 16 052 706 | 10.20604 | **15 989 373** | **10.16577** | **-63 333** | 36.464% |
+| **`mtp_mlp`** | 11 010 048 | 14 181 383 | 10.30432 | **14 096 192** | **10.24242** | **-85 191** | 35.985% |
+| **`mtp_attn`** | 7 340 544 | 9 374 938 | 10.21716 | **9 327 103** | **10.16503** | **-47 835** | 36.469% |
+| **`vis_attn_proj`** | 7 087 104 | 9 134 964 | 10.31165 | **9 125 011** | **10.30041** | **-9 953** | 35.622% |
+| **`lm_fullattn_k_proj`** | 3 145 728 | 4 076 697 | 10.36758 | **4 055 229** | **10.31298** | **-21 468** | 35.544% |
+| **`lm_fullattn_v_proj`** | 3 145 728 | 4 030 195 | 10.24932 | **4 003 171** | **10.18059** | **-27 024** | 36.371% |
+| **`mtp_fc`** | 2 097 152 | 2 754 892 | 10.50908 | **2 750 578** | **10.49262** | **-4 314** | 34.421% |
+| **`vis_pos_embed` + `vis_patch_embed` + other small** | 4 127 792 | 4 904 835 | — | **4 904 835** | — | 0 | — |
+| **MODEL TOTAL (452 tensors)** | **873 436 192** | **1 117 376 030** | **10.23430** | **1 113 483 429** | **10.19865** | **-3 892 601** | **36.258%** |
+
+---
+
+## 4. Artifacts and open directions
+
+- **Code and binaries:** [fast_cdf_coder_v2.c](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/fast_cdf_coder_v2.c), [p20_codec_core.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/p20_codec_core.py), [20_encode_archive.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/20_encode_archive.py), [20_decode_verify.py](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/scripts/20_decode_verify.py).
+- **Results:** [qwen3.5-0.8B.p20.bin](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/qwen3.5-0.8B.p20.bin), [phase20_archive_verified.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase20_archive_verified.json), [phase20a_ablation.json](file:///home/ama/Coding_projects/wip/AmaFloat/research/interlayer-bf16/results/phase20a_ablation.json).
+- **Promising directions for future phases** (a strict information limit has not been proven):
+  1. Non-linear / intra-block predictors on `ColChol` residuals for `embed_tokens` and `lm_mlp`/`lm_linattn` (reducing `bc=16 -> bc=4/8` with a regularised causal `ColChol` on the post-OMP residuals `res_omp`).
+  2. Possible reordering of `embed_tokens` rows by cluster/hierarchical proximity with compact permutation coding, if the permutation cost is paid back by stronger `SortedGaps` and local covariance.
+  3. A multi-threaded C range coder for a multiple-fold speed-up of encoding and decoding.
+
+hook: PostToolUse
+hook: PostToolUse
+hook: PostToolUse
+hook: PostToolUse Completed
+hook: PostToolUse Failed
+hook: PostToolUse Completed
+hook: PreToolUse
+hook: PreToolUse Completed
+exec
+/usr/bin/bash -lc "ls -l /proc/driver/nvidia/gpus*/**/information /dev/dri /dev/nvidia0 /usr/lib/libcuda.so*; ls -la research/interlayer-bf16/results | tail -25; command -v time; ls /usr/bin/time; command -v zstd; ls -la ~/ | grep cache; cat .cargo/config.toml; sed -n '945,1020p' crates/amafloat-engine/src/fast.rs; rg -n 'encode|decode|compress' crates/amafloat-core/src/container.rs | head -60; du -sh models/qwen3.5-0.8B/*safetensors; head -30 research/exact/{look2,look4,look6,look7,look8}.py" in /home/ama/Coding_projects/wip/AmaFloat
+ succeeded in 0ms:
+ls: cannot access '/dev/dri': No such file or directory
+ls: cannot access '/dev/nvidia0': No such file or directory
+-r--r--r-- 1 nobody nobody         0 Dec 18 05:30 /proc/driver/nvidia/gpus/0000:01:00.0/information
+lrwxrwxrwx 1 nobody nobody        12 Dec  3 13:08 /usr/lib/libcuda.so -> libcuda.so.1
+lrwxrwxrwx 1 nobody nobody        20 Dec  3 13:08 /usr/lib/libcuda.so.1 -> libcuda.so.620.85.02
+-rwxr-xr-x 1 nobody nobody 101136808 Dec  3 13:08 /usr/lib/libcuda.so.620.85.02
+-rw-r--r-- 1 ama ama       8249 Dec 17 12:57 phase18a_embed.json
+-rw-r--r-- 1 ama ama      29918 Dec 17 12:57 phase18b_deltanet.json
+-rw-r--r-- 1 ama ama      54660 Dec 17 12:57 phase18c_vit_mlp.json
+-rw-r--r-- 1 ama ama       5683 Dec 17 12:57 phase19_archive_stats_enc.json
+-rw-r--r-- 1 ama ama       5997 Dec 17 12:57 phase19_archive_verified.json
+-rw-r--r-- 1 ama ama       1788 Dec 17 12:57 phase19a_embed.json
+-rw-r--r-- 1 ama ama      16354 Dec 17 12:57 phase19b_crosslayer.json
+-rw-r--r-- 1 ama ama     574165 Dec 17 12:57 phase1_inventory.json
+-rw-r--r-- 1 ama ama       5679 Dec 17 22:19 phase20_archive_stats_enc.json
+-rw-r--r-- 1 ama ama       5950 Dec 17 22:58 phase20_archive_verified.json
+-rw-r--r-- 1 ama ama       1268 Dec 17 12:57 phase20a_ablation.json
+drwxr-xr-x 1 ama ama       2712 Dec 17 12:57 phase21
+-rw-r--r-- 1 ama ama     118866 Dec 17 12:57 phase2_interlayer_scan.json
+-rw-r--r-- 1 ama ama       8974 Dec 17 12:57 phase3_subspace_alignment.json
+-rw-r--r-- 1 ama ama       6546 Dec 17 12:57 phase4_nonlinear_bitlevel.json
+-rw-r--r-- 1 ama ama       2410 Dec 17 12:57 phase5_special_structures.json
+-rw-r--r-- 1 ama ama      11534 Dec 17 12:57 phase5b_deep_forensics.json
+-rw-r--r-- 1 ama ama       6591 Dec 17 12:57 phase6_codec_verification.json
+-rw-r--r-- 1 ama ama      10551 Dec 17 12:57 phase7_channel_mechanisms.json
+-rw-r--r-- 1 ama ama      11585 Dec 17 12:57 phase8_post_rms_anatomy.json
+-rw-r--r-- 1 ama ama       2267 Dec 17 12:57 phase9_channel_codec_sweep.json
+-rw-r--r-- 1 ama ama 1113483429 Dec 17 22:19 qwen3.5-0.8B.p20.bin
+-rw-r--r-- 1 ama ama      82127 Dec 17 12:57 ref_sha256_452.json
+-rw-r--r-- 1 ama ama      82127 Dec 17 12:57 ref_sha256_452_p19.json
+-rw-r--r-- 1 ama ama      82127 Dec 17 22:19 ref_sha256_452_p20.json
+time
+ls: cannot access '/usr/bin/time': No such file or directory
+/usr/bin/zstd
+drwx------  1 ama    ama      1624 Dec 18 00:37 .cache
+# CUDA build settings (RTX 3050 = sm_86). CUDA_COMPUTE_CAP only affects candle's kernels;
+# the engine's own kernels are portable PTX (see crates/amafloat-engine/build.rs).
+# nvcc and toolkit libraries are auto-detected from CUDA_ROOT / CUDA_PATH / CUDA_HOME / PATH / standard paths.
+# cudarc 0.19 knows CUDA up to 13.4; the 13.5 toolkit is ABI-compatible for the driver API.
+[env]
+CUDARC_CUDA_VERSION = "13040"
+CUDA_COMPUTE_CAP = "86"
+        let sms = ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as u32;
+
+        let g = |n: &str| w.get(n).with_context(|| format!("missing tensor {n}"));
+        let up16 = |v: &[u16]| stream.clone_htod(v);
+        let up32 = |v: &[f32]| stream.clone_htod(v);
+        let gps: usize = std::env::var("AMAF_HZ_GPS").ok().map(|v| v.parse()).transpose()?.unwrap_or(16);
+        // Warps of the megakernel grid (2 blocks of 8 warps per SM), for the slice count.
+        let nw: usize = std::env::var("AMAF_HZ_WARPS").ok().map(|v| v.parse()).transpose()?.unwrap_or(sms as usize * 16);
+        ensure!(nw > 0 && gps > 0 && nw.checked_mul(gps).is_some(), "invalid AMAF_HZ_WARPS or AMAF_HZ_GPS");
+        // Split-K needs K % 256 == 0 in every GEMV of the model (no padding, no native
+        // K % 256 != 0 layout: their builds lack it).
+        // Select the layout once, before uploading any matrices.
+        // HZ2 (paired streams) is the default; AMAF_HZ2=0 falls back to HZ v1.
+        let hz2 = hz && std::env::var("AMAF_HZ2").map_or(true, |v| v != "0");
+        let compact = hz2 && std::env::var("AMAF_HZ2_ANCHORS").is_ok_and(|v| v == "1");
+        let split: usize =
+            if [d.hp, d.ip, d.qp].iter().all(|k| k % 256 == 0) { std::env::var("AMAF_HZ_SPLIT").ok().map(|v| v.parse()).transpose()?.unwrap_or(1) } else { 0 };
+        let u8_dtype = |dt: &str| -> Option<amafloat_core::hgemv::WeightDtype> {
+            use amafloat_core::hgemv::WeightDtype;
+            match dt {
+                "F8_E4M3" => Some(WeightDtype::F8E4M3),
+                "F8_E5M2" => Some(WeightDtype::F8E5M2),
+                "I8" => Some(WeightDtype::I8),
+                "U8" => Some(WeightDtype::U8),
+                _ => None,
+            }
+        };
+        // Load one or more row-concatenated matrices (BF16 or 8-bit FP8/INT8). Each BF16
+        // part is zero-padded to `part_rows` rows if given.
+        let slices_for = |n: usize, k: usize| {
+            let g_cnt = n / HZ_ROWS;
+            let want = (nw * ((g_cnt as f64 / (nw * gps) as f64).round() as usize).max(1)).min(g_cnt);
+            amafloat_core::hgemv::best_slices(n, k, HZ_ROWS, want, nw)
+        };
+        // A BF16 matrix (row-major, K = kd) as uploaded: BF16, or Huffman-coded under --hz
+        // (`rows`: with row offsets for embedding lookups).
+        let from_bf16 = |v: Vec<u16>, kd: usize, rows: bool| -> Result<(Mat, usize)> {
+            let n = v.len() / kd;
+            if !hz {
+                return Ok((Mat::Bf(up16(&v)?), n));
+            }
+            ensure!(kd >= 256, "--hz needs K >= 256 (got {kd})");
+            let sp = split_slices(n, kd, nw, split);
+            ensure!(!rows || sp == 0, "embedding of {n} rows: too few rows for this GPU's split-K (AMAF_HZ_SPLIT=0)");
+            let slices = if sp > 0 { sp } else { slices_for(n, kd) };
+            let every = if rows { HZ_EVERY } else { 0 };
+            let (st, off, lo, lut, go) = if hz2 {
+                use amafloat_core::hgemv2;
+                let (l, go) = if sp > 0 {
+                    (hgemv2::encode_split(&v, n, kd, sp)?, Vec::new())
+                } else {
+                    hgemv2::encode_with_offsets(&v, n, kd, slices, hgemv2::Alpha::Hi, 8, 1, every)?
+                };
+                let mut meta = l.meta();
+                let go = if compact && let Some(packed) = hgemv2::pack_anchors(&go) {
+                    if std::env::var_os("AMAF_HZ_STATS").is_some() {
+                        eprintln!("HZ2 packed anchors: {} bytes", packed.len() * 2);
+                    }
+                    for m in meta.as_chunks_mut::<2>().0 {
+                        m[1] |= hgemv2::PACKED_ANCHORS;
+                    }
+                    packed
+                } else {
+                    go
+                };
+                (stream.clone_htod(&l.stream)?, stream.clone_htod(&meta)?, stream.clone_htod(&l.lo)?, stream.clone_htod(&l.lut_u16_rev())?, go)
+            } else {
+                use amafloat_core::hgemv;
+                let (l, go) = if sp > 0 {
+                    (hgemv::encode_split(&v, n, kd, HZ_ROWS, sp, HZ_LB)?, Vec::new())
+                } else {
+                    hgemv::encode_with_offsets(&v, n, kd, HZ_ROWS, slices, HZ_LB, every)?
+                };
+                (stream.clone_htod(&l.stream)?, stream.clone_htod(&l.slice_off)?, stream.clone_htod(&l.lo)?, stream.clone_htod(&l.lut)?, go)
+            };
+            let goff = if rows { Some(stream.clone_htod(&go)?) } else { None };
+11://! The manifest is written last so compression streams to disk. It keeps the
+12://! source safetensors header verbatim: decompression rebuilds the original
+14://! bytes, checked on every decode, and the manifest its own CRC-32 in the footer.
+17://! section ranges) before anything is decoded, so a damaged file fails with an
+169:    pub compressed_src_bytes: u64,
+170:    pub compressed_out_bytes: u64,
+175:pub fn compress(src: &SafeTensorsFile, dst: &Path, block_size: u32) -> Result<CompressReport> {
+189:        let mut was_compressed = false;
+191:            let enc = codec::encode_bf16(data, block_size)?;
+192:            if enc.encoded_bytes() < data.len() as u64 {
+196:                was_compressed = true;
+202:            let enc = varbit::encode_bytes(data, bw, block_size)?;
+203:            if enc.encoded_bytes() < data.len() as u64 {
+223:                was_compressed = true;
+239:        if was_compressed {
+270:        compressed_src_bytes: comp_src,
+271:        compressed_out_bytes: comp_out,
+365:            self.decode_tensor(t, &mut buf)
+381:    /// A BF16 tensor's coded planes, for random access (`codec::decode_bf16_range`);
+393:    pub fn decode_tensor(&self, t: &TensorEntry, out: &mut [u8]) -> Result<()> {
+395:        self.decode_payload(t, out).with_context(|| format!("tensor {}", t.name))?;
+403:    fn decode_payload(&self, t: &TensorEntry, out: &mut [u8]) -> Result<()> {
+410:                codec::decode_bf16(&v, out)?;
+435:                varbit::decode_packed(&v, out)?;
+442:    pub fn decompress_to(&self, dst: &Path) -> Result<u64> {
+455:            self.decode_tensor(t, &mut buf)?;
+472:            self.decode_tensor(t, &mut buf)?;
+580:        let report = compress(&st, &amaf_path, DEFAULT_BLOCK_SIZE).unwrap();
+581:        assert!(report.out_bytes < report.src_bytes, "expected compression");
+590:        amaf.decompress_to(&dst_path).unwrap();
+1.7G	models/qwen3.5-0.8B/model.safetensors-00001-of-00001.safetensors
+==> research/exact/look2.py <==
+import numpy as np, collections, json
+from st import *
+h,mm,o=open_st()
+E=get(h,mm,o,'model.language_model.embed_tokens.weight')
+v=np.ascontiguousarray(E).view(np.dtype((np.void,2048))).ravel()
+u,idx,inv,cnt=np.unique(v,return_index=True,return_inverse=True,return_counts=True)
+g=np.where(cnt>1)[0]
+print('groups',len(g),'sizes',sorted(cnt[g])[::-1][:20])
+tok=json.load(open('../../models/qwen3.5-0.8B/tokenizer.json'))
+vocab={i:t for t,i in tok['model']['vocab'].items()}
+for a in tok['added_tokens']: vocab[a['id']]=a['content']
+print('vocab max id',max(vocab), 'n',len(vocab))
+for gi in g[:40]:
+    rows=np.where(inv==gi)[0]
+    print(cnt[gi], rows[:12], [vocab.get(r,'<none>') for r in rows[:6]], f32(E[rows[0],:6]))
+# rows beyond vocab
+nv=max(vocab)+1
+print('rows >= vocab', E.shape[0]-nv, 'dup among them', len(np.unique(v[nv:])))
+Q=get(h,mm,o,'model.language_model.layers.0.linear_attn.in_proj_qkv.weight')
+a=np.ascontiguousarray(Q&0x7fff).view(np.dtype((np.void,2048))).ravel()
+u,inv,cnt=np.unique(a,return_inverse=True,return_counts=True)
+for gi in np.where(cnt>1)[0]:
+    rows=np.where(inv==gi)[0]; print('qkv0',rows, (Q[rows[0]]^Q[rows[1]]).max()==0x8000 and ((Q[rows[0]]^Q[rows[1]])==0x8000).all(), f32(Q[rows[0],:4]),f32(Q[rows[1],:4]))
+C=get(h,mm,o,'model.language_model.layers.0.linear_attn.conv1d.weight').reshape(6144,4)
+a=np.ascontiguousarray(C&0x7fff).view(np.dtype((np.void,8))).ravel()
+u,inv,cnt=np.unique(a,return_inverse=True,return_counts=True)
+for gi in np.where(cnt>1)[0]:
+    rows=np.where(inv==gi)[0]; print('conv0',rows, f32(C[rows]))
+P=get(h,mm,o,'model.visual.patch_embed.proj.weight')
+print('patch t0==t1 frac', (P[:,:,0]==P[:,:,1]).mean(), 'c equal frac',(P[:,0]==P[:,1]).mean())
+
+==> research/exact/look4.py <==
+import numpy as np
+from st import *
+h,mm,o=open_st()
+E=np.array(get(h,mm,o,'model.language_model.embed_tokens.weight'))
+A=E[124]; B=E[125]
+print('A vs B differ elems', (A!=B).sum(), np.where(A!=B)[0][:20], A[A!=B][:10], B[A!=B][:10])
+eqA=(E==A).sum(1); eqB=(E==B).sum(1)
+m=np.maximum(eqA,eqB)
+for t in [1024,1000,900,800,600,400,200,100,50,30,20,10]:
+    print(t,(m>=t).sum())
+# baseline chance: compare with random row's equality to typical row
+rng=np.random.default_rng(0); r=rng.integers(0,248000,2000)
+print('typical eq with A among random rows: mean',eqA[r].mean(),'max',eqA[r].max())
+idx=np.argsort(-m)[:400]
+np.save('near_idx.npy',np.argsort(-m))
+print([ (int(i),int(m[i])) for i in idx[260:400:5]])
+# ULP distance of near rows to A
+def ordv(u): u=u.astype(np.int32); return np.where(u&0x8000, -(u&0x7fff), u)
+for i in idx[266:290]:
+    d=ordv(E[i])-ordv(A); print(i, m[i], np.abs(d).max(), np.percentile(np.abs(d),[50,90]))
+
+==> research/exact/look6.py <==
+import numpy as np
+from st import *
+h,mm,o=open_st()
+Q=np.array(get(h,mm,o,'model.language_model.layers.0.linear_attn.in_proj_qkv.weight'))
+dq=[397,423,438,453,470,476,479]; dk=[d+2048 for d in dq]
+s=lambda r:(Q[r]>>15).astype(int)
+for a,b in zip(dq,dk): print(a,'q/k sign agree',(s(a)==s(b)).mean())
+print('pairwise q-q agree', np.mean([(s(dq[0])==s(d)).mean() for d in dq[1:]]))
+# exact value of the clamp
+print(hex(Q[397,0]&0x7fff), float(f32(np.array([0x0220],np.uint16))[0]), 10*np.finfo(np.float32).tiny)
+# are the dead dims also near-dead in v? in z? in other layers' corresponding rows?
+for k in ['in_proj_z','out_proj']:
+    W=np.array(get(h,mm,o,f'model.language_model.layers.0.linear_attn.{k}.weight'))
+    print(k, W.shape)
+# norms of rows across qkv for dead neighborhood
+f=f32(Q); n=np.sqrt((f**2).sum(1)); print('row norm pct',np.percentile(n,[0,1,5,50]), 'smallest rows', np.argsort(n)[:20])
+# vision lsb / fp16 provenance
+import collections
+for k in ['model.visual.blocks.0.mlp.linear_fc1.weight','model.visual.blocks.5.attn.qkv.weight','model.visual.merger.linear_fc1.weight','model.visual.patch_embed.proj.weight','model.language_model.layers.5.mlp.up_proj.weight']:
+    a=np.array(get(h,mm,o,k)).ravel(); e=(a>>7)&0xff
+    print(k.split('.')[-3:], 'P(lsb0)',1-(a&1).mean(), 'P(low2==0)',((a&3)==0).mean(),'min nonzero exp',e[e>0].min(), 'exp<=103 count',((e<=103)&(e>0)).sum(), 'zeros',(a&0x7fff==0).sum())
+
+==> research/exact/look7.py <==
+import numpy as np
+from st import *
+h,mm,o=open_st()
+E=np.array(get(h,mm,o,'model.language_model.embed_tokens.weight'))
+sel=np.load('sel_rows.npy'); A=f32(E[124]).astype(np.float64)
+def ordv(u): u=u.astype(np.int32); return np.where(u&0x8000, -(u&0x7fff), u)
+D=f32(E[sel]).astype(np.float64)-A
+R=ordv(E[sel])-ordv(E[124])
+med=np.median(np.abs(R),1); o_=np.argsort(med)
+for i in o_[[270,300,350,400,500,600,680]]:
+    d=D[i]; print(sel[i],'medULP',med[i],'delta pct',np.percentile(np.abs(d),[10,50,90,99]), 'corr(d,A)',np.corrcoef(d,A)[0,1])
+X=D[med>2]; X=X-X.mean(0)
+s=np.linalg.svd(X,compute_uv=False); ev=s**2/np.sum(s**2)
+print('nrows',len(X),'PCA cum var',np.cumsum(ev)[[0,1,2,4,9,19,49]])
+# delta vs A direction: d ≈ c*A?
+c=(D@A)/(A@A); print('c pct',np.percentile(c[med>2],[5,50,95]))
+r2=1-((D-c[:,None]*A)**2).sum(1)/(D**2).sum(1); print('R2 along A pct',np.percentile(r2[med>2],[5,50,95]))
+# mean delta direction
+m=D[med>2].mean(0); cm=(D@m)/(m@m); r2m=1-((D-cm[:,None]*m)**2).sum(1)/(D**2).sum(1); print('R2 along mean delta',np.percentile(r2m[med>2],[5,50,95]))
+
+==> research/exact/look8.py <==
+import numpy as np
+from st import *
+h,mm,o=open_st()
+P=np.array(get(h,mm,o,'model.visual.pos_embed.weight'))
+def ordv(u): u=u.astype(np.int32); return np.where(u&0x8000, -(u&0x7fff), u)
+O=ordv(P).astype(np.int32)
+best=[]
+for i in range(0,2304):
+    d=np.median(np.abs(O-O[i]),1); d[i]=1e9; best.append(d.min())
+best=np.array(best); print('pos_embed NN median-ULP pct',np.percentile(best,[0,1,5,50]))
+F=f32(P).reshape(48,48,768)
+pred=(F[:-2,1:-1]+F[2:,1:-1]+F[1:-1,:-2]+F[1:-1,2:])/4
+print('smoothness rel err',np.abs(pred-F[1:-1,1:-1]).mean()/np.abs(F).mean())
+
+hook: PostToolUse
+hook: PostToolUse
+hook: PostToolUse
+hook: PostToolUse Completed
+hook: PostToolUse Failed
+hook: PostToolUse Completed
+hook: PreToolUse
+hook: PreToolUse Completed
+exec
+/usr/bin/bash -lc "cat /proc/driver/nvidia/gpus/*/information | grep -E 'Model|Bus Location|GPU Firmware'; cd research/codex-exact; mkdir -p logs work; OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 nice -n 10 prlimit --as=201326592 ../../.venv/bin/python -B - <<'PY'
+import numpy as np,resource
+print(resource.getrlimit(resource.RLIMIT_AS))
+print([r.strip() for r in open('/proc/self/status') if 'Vm' in r])
+f=open('../../models/qwen3.5-0.8B/model.safetensors-00001-of-00001.safetensors','rb')
+f.seek(59848+10368+124*2048)
+a=np.frombuffer(f.read(4096),'<u2').reshape(2,-1)
+print(a[:,:10],(a[0]"'!=a[1]).sum())
+PY
+cat ../../crates/amafloat-core/src/hgemv2.rs | sed -n '"'75,140p;270,440p'" in /home/ama/Coding_projects/wip/AmaFloat
+ succeeded in 0ms:
+Model: 		 NVIDIA GeForce RTX 3050 Laptop GPU
+Bus Location: 	 0000:01:00.0
+GPU Firmware: 	 620.85.02
+(201326592, 201326592)
+['VmPeak:\t  115924 kB', 'VmSize:\t  115924 kB', 'VmLck:\t       0 kB', 'VmPin:\t       0 kB', 'VmHWM:\t   28596 kB', 'VmRSS:\t   28596 kB', 'VmData:\t   46772 kB', 'VmStk:\t     132 kB', 'VmExe:\t   21612 kB', 'VmLib:\t   30068 kB', 'VmPTE:\t     172 kB', 'VmSwap:\t       0 kB']
+[[15562 15085 48240 15773 15580 48340 15596 15461 15125 15460]
+ [15562 15085 48240 15773 15580 48340 15596 15461 15125 15460]] 51
+    pub slices: usize,
+    pub split: bool,
+    pub alpha: Alpha,
+    pub lb: u32,
+    /// Code lengths of each table.
+    pub lengths: Vec<[u8; 256]>,
+    /// `tables << lb` entries.
+    pub lut: Vec<u32>,
+    /// `slices + 1` region starts (words into `stream`).
+    pub off: Vec<u32>,
+    /// Per pair `hgt[2 s + p]`: its height in words (32 columns).
+    pub hgt: Vec<u32>,
+    /// Per pair `rot[2 s + p]`: bits 0..4 rotation of the B columns, bits 5..7 = table (same in both).
+    pub rot: Vec<u8>,
+    pub stream: Vec<u32>,
+    /// Raw bytes, row-major.
+    pub lo: Vec<u8>,
+}
+
+impl Hg2Layout {
+    /// Per slice `[start word, H0 | rot0 << 16 | (H1 - H0) << 22 | rot1 << 27]` (rotations
+    /// without the table bits, height difference as 5-bit two's complement, bit 21 free
+    /// for [`PACKED_ANCHORS`]).
+    pub fn meta(&self) -> Vec<u32> {
+        (0..self.slices)
+            .flat_map(|s| {
+                let (h0, h1) = (self.hgt[2 * s], self.hgt[2 * s + 1]);
+                let d = h1 as i64 - h0 as i64;
+                assert!(h0 < 1 << 16 && (-16..16).contains(&d), "slice heights {h0} / {h1} do not fit");
+                [self.off[s], h0 | ((self.rot[2 * s] & 31) as u32) << 16 | ((d as u32) & 31) << 22 | ((self.rot[2 * s + 1] & 31) as u32) << 27]
+            })
+            .collect()
+    }
+
+    /// The first table as v1's u16 entries (`len | sym << 8`; `Hi` alphabet).
+    pub fn lut_u16(&self) -> Vec<u16> {
+        self.lut[..1 << self.lb].iter().map(|&e| e as u16).collect()
+    }
+
+    /// [`Self::lut_u16`] followed by the same table indexed by the bit-reversed window, for
+    /// decoders that read the backward streams LSB-first (`lb == 8`).
+    pub fn lut_u16_rev(&self) -> Vec<u16> {
+        let t = self.lut_u16();
+        let rev: Vec<u16> = (0..256usize).map(|i| t[(i as u8).reverse_bits() as usize]).collect();
+        [t, rev].concat()
+    }
+
+    /// Bytes a GEMV reads: stream regions, raw bytes, offsets, rotations, LUTs.
+    pub fn bytes(&self) -> usize {
+        (*self.off.last().unwrap() as usize - PRE) * 4 + self.lo.len() + self.off.len() * 4 + self.rot.len() + self.lut.len() * 4
+    }
+}
+
+/// Heights `(H0, H1)` of slice metadata word `m` (`meta()[2 s + 1]`).
+pub fn meta_heights(m: u32) -> (u32, u32) {
+    let h0 = m & 0xffff;
+    (h0, h0.wrapping_add((((m << 5) as i32) >> 27) as u32))
+}
+
+/// Reserved bit in the first rotation byte of the packed mega_hz2 metadata.
+pub const PACKED_ANCHORS: u32 = 1 << 21;
+
+/// One byte per lane followed by a u16 base per warp. A high base bit
+/// redirects to an uncompressed row in the tail. Return None if this grows.
+pub fn pack_anchors(offsets: &[u16]) -> Option<Vec<u16>> {
+    if offsets.is_empty() || !offsets.len().is_multiple_of(32) {
+}
+
+/// The same 256-column partition as v1, with the megakernel's fixed Hi/L8 table.
+pub fn encode_split(w: &[u16], n: usize, k: usize, slices: usize) -> Result<Hg2Layout> {
+    Ok(encode_impl(w, n, k, slices, Alpha::Hi, 8, 1, 0, true)?.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_impl(w: &[u16], n: usize, k: usize, slices: usize, alpha: Alpha, lb: u32, books: usize, every: usize, split: bool) -> Result<(Hg2Layout, Vec<u16>)> {
+    ensure!(n.checked_mul(k) == Some(w.len()) && k >= 256 && k.is_multiple_of(8) && n.is_multiple_of(ROWS), "bad shape");
+    ensure!(!split || k.is_multiple_of(256), "split needs aligned K");
+    ensure!((8..=10).contains(&lb), "lb must be 8..=10");
+    ensure!((1..=4).contains(&books) && (books == 1 || lb == 8), "books: 1..=4, more than 1 only with lb 8");
+    let limit = if split { n / ROWS * (k / 256) } else { n / ROWS };
+    ensure!(slices > 0 && slices <= limit, "bad slice count");
+    // Keep the large embedding and LM head off the serial load path.
+    let hist = w
+        .par_chunks(1 << 17)
+        .map(|part| {
+            let mut counts = [0u64; 256];
+            for &v in part {
+                counts[alpha.sym(v) as usize] += 1;
+            }
+            counts
+        })
+        .reduce(
+            || [0; 256],
+            |mut a, b| {
+                a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
+                a
+            },
+        );
+    let l_main = code_lengths(&hist, lb);
+    let (lengths, book): (Vec<[u8; 256]>, Vec<u8>) = if lb > 8 {
+        (vec![l_main, code_lengths(&hist, 8)], vec![0; slices])
+    } else if books > 1 {
+        let hists: Vec<[u64; 256]> = (0..slices)
+            .into_par_iter()
+            .map(|s| {
+                let (g0, g1) = slice_groups(n, slices, s);
+                let mut h = [0u64; 256];
+                for &v in &w[g0 * ROWS * k..g1 * ROWS * k] {
+                    h[alpha.sym(v) as usize] += 1;
+                }
+                h
+            })
+            .collect();
+        cluster_books(&hists, books)
+    } else {
+        (vec![l_main], vec![0; slices])
+    };
+    let cbs: Vec<Codebook> = lengths.iter().map(Codebook::from_lengths).collect::<Result<_>>()?;
+    let lut: Vec<u32> = cbs.iter().flat_map(|cb| lut_of(cb, lb, alpha)).collect();
+    let l_main = lengths[0];
+
+    // Per slice: (region words, rot bytes, pair heights, group offsets).
+    type Part = (Vec<u32>, [u8; 2], [u32; 2], Vec<(usize, Vec<u16>)>);
+    let parts: Vec<Result<Part>> = (0..slices)
+        .into_par_iter()
+        .map(|s| {
+            let (g0, g1) = slice_groups(n, slices, s);
+            // Four-code boundaries coincide with contiguous groups of four weights.
+            let fb = lb > 8
+                && w[g0 * ROWS * k..g1 * ROWS * k].as_chunks::<4>().0.iter().any(|c| c.iter().map(|&v| l_main[alpha.sym(v) as usize] as u32).sum::<u32>() > 32);
+            let tab = if lb > 8 { fb as usize } else { book[s] as usize };
+            let cb = &cbs[tab];
+            let dummy = crate::hgemv::dummy_sym(&cb.lengths) as usize;
+            let mut goff: Vec<_> = if every == 0 { Vec::new() } else { (g0..g1).filter(|g| g % every == 0).map(|g| (g / every, vec![0u16; 128])).collect() };
+            let mut enc = |c: usize| -> Result<_> {
+                let chunks = crate::hgemv::slice_chunks(n, k, ROWS, slices, split, s, c);
+                let mut bw = crate::bits::BitWriter::with_capacity(chunks.len() * 2);
+                let mut anchors = goff.iter_mut().peekable();
+                for base in chunks {
+                    if let Some(i) = base {
+                        if anchors.peek().is_some_and(|(a, _)| a * every == i / k / ROWS) {
+                            anchors.next().unwrap().1[c] = u16::try_from(bw.bits()).map_err(|_| anyhow::anyhow!("slice longer than 65535 bits per stream"))?;
+                        }
+                        // The same quartet bound as the GPU decoder (L8 or checked above)
+                        // permits one writer flush test per four symbols.
+                        for group in w[i..i + 8].as_chunks::<4>().0 {
+                            let mut code = 0u32;
+                            let mut bits = 0u32;
+                            for &v in group {
+                                let sy = alpha.sym(v) as usize;
+                                let len = cb.lengths[sy] as u32;
+                                code = (code << len) | cb.codes[sy] as u32;
+                                bits += len;
+                            }
+                            bw.put(code, bits);
+                        }
+                    } else {
+                        for _ in 0..8 {
+                            bw.put(cb.codes[dummy] as u32, cb.lengths[dummy] as u32);
+                        }
+                    }
+                }
+                let bits = bw.bits();
+                Ok((bw.finish(), bits))
+            };
+            let mut rots = [0u8; 2];
+            let mut pairs = Vec::with_capacity(2);
+            for (p, rotation) in rots.iter_mut().enumerate() {
+                let a = (0..32).map(|l| enc(64 * p + l)).collect::<Result<Vec<_>>>()?;
+                let b = (0..32).map(|l| enc(64 * p + 32 + l)).collect::<Result<Vec<_>>>()?;
+                // Column c holds A of lane c and B of lane (c - rot) & 31.
+                // Contiguous length arrays let the compiler vectorize the 32 maxima.
+                // Duplicate B to avoid a wrap check in the inner loop.
+                let left: [usize; 32] = std::array::from_fn(|i| a[i].1);
+                let right: [usize; 64] = std::array::from_fn(|i| b[i & 31].1);
+                let (height, rot) = (0..32)
+                    .map(|r| {
+                        let bits = (0..32).map(|c| left[c] + right[32 - r + c]).max().unwrap();
+                        (bits.div_ceil(32), r)
+                    })
+                    .min()
+                    .unwrap();
+                pairs.push((height, rot, a, b));
+                *rotation = rot as u8 | (tab as u8) << 5;
+            }
+            // The packed metadata stores H1 - H0 in -16..=15: raise the lower height.
+            let mut hs = [pairs[0].0, pairs[1].0];
+            hs[0] = hs[0].max(hs[1].saturating_sub(15));
+            hs[1] = hs[1].max(hs[0].saturating_sub(16));
+            ensure!(hs[0] < 1 << 16, "slice height exceeds packed metadata");
+            let mut reg = vec![0u32; 32 * (hs[0] + hs[1])];
+            for (p, (_, rot, a, b)) in pairs.iter().enumerate() {
+                let (base, h) = (32 * hs[0] * p, hs[p]);
+                for c in 0..32 {
+                    for (i, &x) in a[c].0.iter().enumerate() {
+                        reg[base + 32 * i + c] |= x;
+                    }
+                    for (i, &x) in b[(c + 32 - rot) & 31].0.iter().enumerate() {
+                        reg[base + 32 * (h - 1 - i) + c] |= x.reverse_bits();
+                    }
+                }
+            }
+            Ok((reg, rots, [hs[0] as u32, hs[1] as u32], goff))
+        })
+        .collect();
+    let mut goff = if every > 0 { vec![0u16; (n / ROWS).div_ceil(every) * 128] } else { Vec::new() };
+    let parts: Vec<Part> = parts.into_iter().collect::<Result<_>>()?;
+    let total: usize = parts.iter().map(|p| p.0.len()).sum();
+    let mut stream = vec![0u32; PRE];
+    stream.reserve(total + POST);
+    let mut off = Vec::with_capacity(slices + 1);
+    let mut rot = Vec::with_capacity(2 * slices);
+    let mut hgt = Vec::with_capacity(2 * slices);
+    for (reg, r, hs, go) in parts {
+        hgt.extend_from_slice(&hs);
+        for (a, v) in go {
+            goff[a * 128..(a + 1) * 128].copy_from_slice(&v);
+        }
+        off.push(stream.len() as u32);
+        stream.extend_from_slice(&reg);
+        rot.extend_from_slice(&r);
+    }
+    ensure!(stream.len() <= u32::MAX as usize, "stream too large");
+    off.push(stream.len() as u32);
+    stream.resize(stream.len() + POST, 0);
+    let mut lo = vec![0; w.len()];
+    lo.par_chunks_mut(1 << 16).zip(w.par_chunks(1 << 16)).for_each(|(dst, src)| {
+        for (out, &v) in dst.iter_mut().zip(src) {
+            *out = alpha.raw(v);
+        }
+    });
+    Ok((Hg2Layout { n, k, slices, split, alpha, lb, lengths, lut, off, hgt, rot, stream, lo }, goff))
+}
+
+/// CPU replica of the warp decoder (same refill rule, same word order): the BF16 matrix.
+pub fn decode(h: &Hg2Layout) -> Vec<u16> {
+    let k = h.k;
+
+hook: PostToolUse
+hook: PostToolUse
+hook: PostToolUse
+hook: PostToolUse Completed
+hook: PostToolUse Failed
+hook: PostToolUse Completed
+turn interrupted
+tokens used
+72,065

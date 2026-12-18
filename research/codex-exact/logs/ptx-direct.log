@@ -1,0 +1,475 @@
+Running as unit: run-p28343-i18746.service
+building work/kernelstocknd
+ptxas info    : 24 bytes gmem, 40 bytes cmem[4]
+ptxas info    : Compiling entry function 'pf_attn_kq' for 'sm_86'
+ptxas info    : Function properties for pf_attn_kq
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 38 registers, used 1 barriers, 32 bytes cumulative stack size, 128 bytes smem, 368 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 64.200 ms
+ptxas info    : Compiling entry function 'pf_attn_q' for 'sm_86'
+ptxas info    : Function properties for pf_attn_q
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers, 1536 bytes smem, 376 bytes cmem[0], 12 bytes cmem[2]
+ptxas info    : Compile time = 2100.813 ms
+ptxas info    : Compiling entry function 'pf_delta_ring' for 'sm_86'
+ptxas info    : Function properties for pf_delta_ring
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 26 registers, used 0 barriers, 364 bytes cmem[0]
+ptxas info    : Compile time = 3.483 ms
+ptxas info    : Compiling entry function 'pf_delta' for 'sm_86'
+ptxas info    : Function properties for pf_delta
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 64 registers, used 1 barriers, 2192 bytes smem, 364 bytes cmem[0]
+ptxas info    : Compile time = 28.598 ms
+ptxas info    : Compiling entry function 'pf_dequant_n' for 'sm_86'
+ptxas info    : Function properties for pf_dequant_n
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 0 barriers, 392 bytes cmem[0]
+ptxas info    : Compile time = 12.939 ms
+ptxas info    : Compiling entry function 'pf_dequant' for 'sm_86'
+ptxas info    : Function properties for pf_dequant
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 0 barriers, 376 bytes cmem[0]
+ptxas info    : Compile time = 20.078 ms
+ptxas info    : Compiling entry function 'pf_finish' for 'sm_86'
+ptxas info    : Function properties for pf_finish
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 14 registers, used 0 barriers, 372 bytes cmem[0]
+ptxas info    : Compile time = 2.294 ms
+ptxas info    : Compiling entry function 'pf_stage' for 'sm_86'
+ptxas info    : Function properties for pf_stage
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 60 registers, used 1 barriers, 192 bytes smem, 368 bytes cmem[0], 24 bytes cmem[2]
+ptxas info    : Compile time = 191.103 ms
+ptxas info    : Compiling entry function 'mega_step' for 'sm_86'
+ptxas info    : Function properties for mega_step
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers, 32 bytes cumulative stack size, 1296 bytes smem, 400 bytes cmem[0], 104 bytes cmem[2]
+ptxas info    : Compile time = 1838.281 ms
+ptxas info    : Function properties for _Z11attn_std_opRK2OpPfS2_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for _Z7attn_opRK2OpPfS2_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'pf_conv' for 'sm_86'
+ptxas info    : Function properties for pf_conv
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 39 registers, used 0 barriers, 364 bytes cmem[0]
+ptxas info    : Compile time = 5.755 ms
+cubin bytes 2568288
+building work/kernel8nd
+ptxas info    : 24 bytes gmem, 40 bytes cmem[4]
+ptxas info    : Compiling entry function 'pf_attn_kq' for 'sm_86'
+ptxas info    : Function properties for pf_attn_kq
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 38 registers, used 1 barriers, 32 bytes cumulative stack size, 128 bytes smem, 368 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 57.053 ms
+ptxas info    : Compiling entry function 'pf_attn_q' for 'sm_86'
+ptxas info    : Function properties for pf_attn_q
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers, 1536 bytes smem, 376 bytes cmem[0], 12 bytes cmem[2]
+ptxas info    : Compile time = 2901.583 ms
+ptxas info    : Compiling entry function 'pf_delta_ring' for 'sm_86'
+ptxas info    : Function properties for pf_delta_ring
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 26 registers, used 0 barriers, 364 bytes cmem[0]
+ptxas info    : Compile time = 3.453 ms
+ptxas info    : Compiling entry function 'pf_delta' for 'sm_86'
+ptxas info    : Function properties for pf_delta
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 64 registers, used 1 barriers, 2192 bytes smem, 364 bytes cmem[0]
+ptxas info    : Compile time = 28.813 ms
+ptxas info    : Compiling entry function 'pf_dequant_n' for 'sm_86'
+ptxas info    : Function properties for pf_dequant_n
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 54 registers, used 0 barriers, 392 bytes cmem[0]
+ptxas info    : Compile time = 14.361 ms
+ptxas info    : Compiling entry function 'pf_dequant' for 'sm_86'
+ptxas info    : Function properties for pf_dequant
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, used 0 barriers, 376 bytes cmem[0]
+ptxas info    : Compile time = 23.496 ms
+ptxas info    : Compiling entry function 'pf_finish' for 'sm_86'
+ptxas info    : Function properties for pf_finish
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 14 registers, used 0 barriers, 372 bytes cmem[0]
+ptxas info    : Compile time = 2.181 ms
+ptxas info    : Compiling entry function 'pf_stage' for 'sm_86'
+ptxas info    : Function properties for pf_stage
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 60 registers, used 1 barriers, 192 bytes smem, 368 bytes cmem[0], 24 bytes cmem[2]
+ptxas info    : Compile time = 194.298 ms
+ptxas info    : Compiling entry function 'mega_step' for 'sm_86'
+ptxas info    : Function properties for mega_step
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers, 32 bytes cumulative stack size, 1296 bytes smem, 400 bytes cmem[0], 104 bytes cmem[2]
+ptxas info    : Compile time = 2290.097 ms
+ptxas info    : Function properties for _Z11attn_std_opRK2OpPfS2_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for _Z7attn_opRK2OpPfS2_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'pf_conv' for 'sm_86'
+ptxas info    : Function properties for pf_conv
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 39 registers, used 0 barriers, 364 bytes cmem[0]
+ptxas info    : Compile time = 6.066 ms
+cubin bytes 2608608
+building work/test8nd
+building work/kernel3jd
+ptxas info    : 24 bytes gmem, 40 bytes cmem[4]
+ptxas info    : Compiling entry function 'pf_attn_kq' for 'sm_86'
+ptxas info    : Function properties for pf_attn_kq
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 38 registers, used 1 barriers, 32 bytes cumulative stack size, 128 bytes smem, 368 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 62.876 ms
+ptxas info    : Compiling entry function 'pf_attn_q' for 'sm_86'
+ptxas info    : Function properties for pf_attn_q
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers, 1536 bytes smem, 376 bytes cmem[0], 12 bytes cmem[2]
+ptxas info    : Compile time = 3187.479 ms
+ptxas info    : Compiling entry function 'pf_delta_ring' for 'sm_86'
+ptxas info    : Function properties for pf_delta_ring
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 26 registers, used 0 barriers, 364 bytes cmem[0]
+ptxas info    : Compile time = 3.708 ms
+ptxas info    : Compiling entry function 'pf_delta' for 'sm_86'
+ptxas info    : Function properties for pf_delta
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 64 registers, used 1 barriers, 2192 bytes smem, 364 bytes cmem[0]
+ptxas info    : Compile time = 31.306 ms
+ptxas info    : Compiling entry function 'pf_dequant_n' for 'sm_86'
+ptxas info    : Function properties for pf_dequant_n
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 54 registers, used 0 barriers, 392 bytes cmem[0]
+ptxas info    : Compile time = 21.237 ms
+ptxas info    : Compiling entry function 'pf_dequant' for 'sm_86'
+ptxas info    : Function properties for pf_dequant
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, used 0 barriers, 376 bytes cmem[0]
+ptxas info    : Compile time = 32.100 ms
+ptxas info    : Compiling entry function 'pf_finish' for 'sm_86'
+ptxas info    : Function properties for pf_finish
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 14 registers, used 0 barriers, 372 bytes cmem[0]
+ptxas info    : Compile time = 2.459 ms
+ptxas info    : Compiling entry function 'pf_stage' for 'sm_86'
+ptxas info    : Function properties for pf_stage
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 60 registers, used 1 barriers, 192 bytes smem, 368 bytes cmem[0], 24 bytes cmem[2]
+ptxas info    : Compile time = 225.325 ms
+ptxas info    : Compiling entry function 'mega_step' for 'sm_86'
+ptxas info    : Function properties for mega_step
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers, 32 bytes cumulative stack size, 1296 bytes smem, 400 bytes cmem[0], 104 bytes cmem[2]
+ptxas info    : Compile time = 1823.351 ms
+ptxas info    : Function properties for _Z11attn_std_opRK2OpPfS2_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for _Z7attn_opRK2OpPfS2_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'pf_conv' for 'sm_86'
+ptxas info    : Function properties for pf_conv
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 39 registers, used 0 barriers, 364 bytes cmem[0]
+ptxas info    : Compile time = 6.219 ms
+cubin bytes 2592352
+building work/test3jd
+building work/kernel4jd
+ptxas info    : 24 bytes gmem, 40 bytes cmem[4]
+ptxas info    : Compiling entry function 'pf_attn_kq' for 'sm_86'
+ptxas info    : Function properties for pf_attn_kq
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 38 registers, used 1 barriers, 32 bytes cumulative stack size, 128 bytes smem, 368 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 54.891 ms
+ptxas info    : Compiling entry function 'pf_attn_q' for 'sm_86'
+ptxas info    : Function properties for pf_attn_q
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers, 1536 bytes smem, 376 bytes cmem[0], 12 bytes cmem[2]
+ptxas info    : Compile time = 2634.944 ms
+ptxas info    : Compiling entry function 'pf_delta_ring' for 'sm_86'
+ptxas info    : Function properties for pf_delta_ring
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 26 registers, used 0 barriers, 364 bytes cmem[0]
+ptxas info    : Compile time = 5.082 ms
+ptxas info    : Compiling entry function 'pf_delta' for 'sm_86'
+ptxas info    : Function properties for pf_delta
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 64 registers, used 1 barriers, 2192 bytes smem, 364 bytes cmem[0]
+ptxas info    : Compile time = 40.962 ms
+ptxas info    : Compiling entry function 'pf_dequant_n' for 'sm_86'
+ptxas info    : Function properties for pf_dequant_n
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 56 registers, used 0 barriers, 392 bytes cmem[0]
+ptxas info    : Compile time = 23.063 ms
+ptxas info    : Compiling entry function 'pf_dequant' for 'sm_86'
+ptxas info    : Function properties for pf_dequant
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, used 0 barriers, 376 bytes cmem[0]
+ptxas info    : Compile time = 37.592 ms
+ptxas info    : Compiling entry function 'pf_finish' for 'sm_86'
+ptxas info    : Function properties for pf_finish
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 14 registers, used 0 barriers, 372 bytes cmem[0]
+ptxas info    : Compile time = 3.408 ms
+ptxas info    : Compiling entry function 'pf_stage' for 'sm_86'
+ptxas info    : Function properties for pf_stage
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 60 registers, used 1 barriers, 192 bytes smem, 368 bytes cmem[0], 24 bytes cmem[2]
+ptxas info    : Compile time = 244.739 ms
+ptxas info    : Compiling entry function 'mega_step' for 'sm_86'
+ptxas info    : Function properties for mega_step
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers, 32 bytes cumulative stack size, 1296 bytes smem, 400 bytes cmem[0], 104 bytes cmem[2]
+ptxas info    : Compile time = 1596.206 ms
+ptxas info    : Function properties for _Z11attn_std_opRK2OpPfS2_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for _Z7attn_opRK2OpPfS2_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'pf_conv' for 'sm_86'
+ptxas info    : Function properties for pf_conv
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 39 registers, used 0 barriers, 364 bytes cmem[0]
+ptxas info    : Compile time = 5.555 ms
+cubin bytes 2619872
+building work/test4jd
+building work/kernel0nd
+ptxas info    : 24 bytes gmem, 40 bytes cmem[4]
+ptxas info    : Compiling entry function 'pf_attn_kq' for 'sm_86'
+ptxas info    : Function properties for pf_attn_kq
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 38 registers, used 1 barriers, 32 bytes cumulative stack size, 128 bytes smem, 368 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 54.577 ms
+ptxas info    : Compiling entry function 'pf_attn_q' for 'sm_86'
+ptxas info    : Function properties for pf_attn_q
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers, 1536 bytes smem, 376 bytes cmem[0], 12 bytes cmem[2]
+ptxas info    : Compile time = 2226.102 ms
+ptxas info    : Compiling entry function 'pf_delta_ring' for 'sm_86'
+ptxas info    : Function properties for pf_delta_ring
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 26 registers, used 0 barriers, 364 bytes cmem[0]
+ptxas info    : Compile time = 3.376 ms
+ptxas info    : Compiling entry function 'pf_delta' for 'sm_86'
+ptxas info    : Function properties for pf_delta
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 64 registers, used 1 barriers, 2192 bytes smem, 364 bytes cmem[0]
+ptxas info    : Compile time = 28.182 ms
+ptxas info    : Compiling entry function 'pf_dequant_n' for 'sm_86'
+ptxas info    : Function properties for pf_dequant_n
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 0 barriers, 392 bytes cmem[0]
+ptxas info    : Compile time = 12.838 ms
+ptxas info    : Compiling entry function 'pf_dequant' for 'sm_86'
+ptxas info    : Function properties for pf_dequant
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 0 barriers, 376 bytes cmem[0]
+ptxas info    : Compile time = 21.283 ms
+ptxas info    : Compiling entry function 'pf_finish' for 'sm_86'
+ptxas info    : Function properties for pf_finish
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 14 registers, used 0 barriers, 372 bytes cmem[0]
+ptxas info    : Compile time = 1.947 ms
+ptxas info    : Compiling entry function 'pf_stage' for 'sm_86'
+ptxas info    : Function properties for pf_stage
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 60 registers, used 1 barriers, 192 bytes smem, 368 bytes cmem[0], 24 bytes cmem[2]
+ptxas info    : Compile time = 187.662 ms
+ptxas info    : Compiling entry function 'mega_step' for 'sm_86'
+ptxas info    : Function properties for mega_step
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers, 32 bytes cumulative stack size, 1296 bytes smem, 400 bytes cmem[0], 104 bytes cmem[2]
+ptxas info    : Compile time = 1857.415 ms
+ptxas info    : Function properties for _Z11attn_std_opRK2OpPfS2_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for _Z7attn_opRK2OpPfS2_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'pf_conv' for 'sm_86'
+ptxas info    : Function properties for pf_conv
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 39 registers, used 0 barriers, 364 bytes cmem[0]
+ptxas info    : Compile time = 6.009 ms
+cubin bytes 2581856
+building work/test0nd
+building work/kernel10nd
+ptxas info    : 24 bytes gmem, 40 bytes cmem[4]
+ptxas info    : Compiling entry function 'pf_attn_kq' for 'sm_86'
+ptxas info    : Function properties for pf_attn_kq
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 38 registers, used 1 barriers, 32 bytes cumulative stack size, 128 bytes smem, 368 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 59.210 ms
+ptxas info    : Compiling entry function 'pf_attn_q' for 'sm_86'
+ptxas info    : Function properties for pf_attn_q
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers, 1536 bytes smem, 376 bytes cmem[0], 12 bytes cmem[2]
+ptxas info    : Compile time = 2235.563 ms
+ptxas info    : Compiling entry function 'pf_delta_ring' for 'sm_86'
+ptxas info    : Function properties for pf_delta_ring
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 26 registers, used 0 barriers, 364 bytes cmem[0]
+ptxas info    : Compile time = 3.466 ms
+ptxas info    : Compiling entry function 'pf_delta' for 'sm_86'
+ptxas info    : Function properties for pf_delta
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 64 registers, used 1 barriers, 2192 bytes smem, 364 bytes cmem[0]
+ptxas info    : Compile time = 29.457 ms
+ptxas info    : Compiling entry function 'pf_dequant_n' for 'sm_86'
+ptxas info    : Function properties for pf_dequant_n
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 54 registers, used 0 barriers, 392 bytes cmem[0]
+ptxas info    : Compile time = 14.483 ms
+ptxas info    : Compiling entry function 'pf_dequant' for 'sm_86'
+ptxas info    : Function properties for pf_dequant
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, used 0 barriers, 376 bytes cmem[0]
+ptxas info    : Compile time = 23.413 ms
+ptxas info    : Compiling entry function 'pf_finish' for 'sm_86'
+ptxas info    : Function properties for pf_finish
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 14 registers, used 0 barriers, 372 bytes cmem[0]
+ptxas info    : Compile time = 2.067 ms
+ptxas info    : Compiling entry function 'pf_stage' for 'sm_86'
+ptxas info    : Function properties for pf_stage
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 60 registers, used 1 barriers, 192 bytes smem, 368 bytes cmem[0], 24 bytes cmem[2]
+ptxas info    : Compile time = 176.496 ms
+ptxas info    : Compiling entry function 'mega_step' for 'sm_86'
+ptxas info    : Function properties for mega_step
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers, 32 bytes cumulative stack size, 1296 bytes smem, 400 bytes cmem[0], 104 bytes cmem[2]
+ptxas info    : Compile time = 1255.106 ms
+ptxas info    : Function properties for _Z11attn_std_opRK2OpPfS2_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for _Z7attn_opRK2OpPfS2_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'pf_conv' for 'sm_86'
+ptxas info    : Function properties for pf_conv
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 39 registers, used 0 barriers, 364 bytes cmem[0]
+ptxas info    : Compile time = 5.513 ms
+cubin bytes 2615648
+building work/test10nd
+building work/kernel8n
+ptxas info    : 24 bytes gmem, 40 bytes cmem[4]
+ptxas info    : Compiling entry function 'pf_attn_kq' for 'sm_86'
+ptxas info    : Function properties for pf_attn_kq
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 38 registers, used 1 barriers, 32 bytes cumulative stack size, 128 bytes smem, 368 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 55.098 ms
+ptxas info    : Compiling entry function 'pf_attn_q' for 'sm_86'
+ptxas info    : Function properties for pf_attn_q
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers, 1536 bytes smem, 376 bytes cmem[0], 12 bytes cmem[2]
+ptxas info    : Compile time = 2042.855 ms
+ptxas info    : Compiling entry function 'pf_delta_ring' for 'sm_86'
+ptxas info    : Function properties for pf_delta_ring
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 26 registers, used 0 barriers, 364 bytes cmem[0]
+ptxas info    : Compile time = 3.442 ms
+ptxas info    : Compiling entry function 'pf_delta' for 'sm_86'
+ptxas info    : Function properties for pf_delta
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 64 registers, used 1 barriers, 2192 bytes smem, 364 bytes cmem[0]
+ptxas info    : Compile time = 28.523 ms
+ptxas info    : Compiling entry function 'pf_dequant_n' for 'sm_86'
+ptxas info    : Function properties for pf_dequant_n
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 54 registers, used 0 barriers, 392 bytes cmem[0]
+ptxas info    : Compile time = 14.126 ms
+ptxas info    : Compiling entry function 'pf_dequant' for 'sm_86'
+ptxas info    : Function properties for pf_dequant
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, used 0 barriers, 376 bytes cmem[0]
+ptxas info    : Compile time = 22.497 ms
+ptxas info    : Compiling entry function 'pf_finish' for 'sm_86'
+ptxas info    : Function properties for pf_finish
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 14 registers, used 0 barriers, 372 bytes cmem[0]
+ptxas info    : Compile time = 1.965 ms
+ptxas info    : Compiling entry function 'pf_stage' for 'sm_86'
+ptxas info    : Function properties for pf_stage
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 60 registers, used 1 barriers, 192 bytes smem, 368 bytes cmem[0], 24 bytes cmem[2]
+ptxas info    : Compile time = 182.727 ms
+ptxas info    : Compiling entry function 'mega_step' for 'sm_86'
+ptxas info    : Function properties for mega_step
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers, 32 bytes cumulative stack size, 1296 bytes smem, 400 bytes cmem[0], 104 bytes cmem[2]
+ptxas info    : Compile time = 1263.624 ms
+ptxas info    : Function properties for _Z11attn_std_opRK2OpPfS2_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for _Z7attn_opRK2OpPfS2_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'pf_conv' for 'sm_86'
+ptxas info    : Function properties for pf_conv
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 39 registers, used 0 barriers, 364 bytes cmem[0]
+ptxas info    : Compile time = 5.691 ms
+cubin bytes 2623456
+building work/test8n
+building work/kernel0
+ptxas info    : 24 bytes gmem, 40 bytes cmem[4]
+ptxas info    : Compiling entry function 'pf_attn_kq' for 'sm_86'
+ptxas info    : Function properties for pf_attn_kq
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 38 registers, used 1 barriers, 32 bytes cumulative stack size, 128 bytes smem, 368 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 57.070 ms
+ptxas info    : Compiling entry function 'pf_attn_q' for 'sm_86'
+ptxas info    : Function properties for pf_attn_q
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers, 1536 bytes smem, 376 bytes cmem[0], 12 bytes cmem[2]
+ptxas info    : Compile time = 2007.386 ms
+ptxas info    : Compiling entry function 'pf_delta_ring' for 'sm_86'
+ptxas info    : Function properties for pf_delta_ring
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 26 registers, used 0 barriers, 364 bytes cmem[0]
+ptxas info    : Compile time = 3.481 ms
+ptxas info    : Compiling entry function 'pf_delta' for 'sm_86'
+ptxas info    : Function properties for pf_delta
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 64 registers, used 1 barriers, 2192 bytes smem, 364 bytes cmem[0]
+ptxas info    : Compile time = 30.098 ms
+ptxas info    : Compiling entry function 'pf_dequant_n' for 'sm_86'
+ptxas info    : Function properties for pf_dequant_n
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 0 barriers, 392 bytes cmem[0]
+ptxas info    : Compile time = 13.707 ms
+ptxas info    : Compiling entry function 'pf_dequant' for 'sm_86'
+ptxas info    : Function properties for pf_dequant
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 0 barriers, 376 bytes cmem[0]
+ptxas info    : Compile time = 20.125 ms
+ptxas info    : Compiling entry function 'pf_finish' for 'sm_86'
+ptxas info    : Function properties for pf_finish
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 14 registers, used 0 barriers, 372 bytes cmem[0]
+ptxas info    : Compile time = 1.976 ms
+ptxas info    : Compiling entry function 'pf_stage' for 'sm_86'
+ptxas info    : Function properties for pf_stage
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 60 registers, used 1 barriers, 192 bytes smem, 368 bytes cmem[0], 24 bytes cmem[2]
+ptxas info    : Compile time = 184.843 ms
+ptxas info    : Compiling entry function 'mega_step' for 'sm_86'
+ptxas info    : Function properties for mega_step
+    64 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers, 64 bytes cumulative stack size, 1296 bytes smem, 400 bytes cmem[0], 112 bytes cmem[2]
+ptxas info    : Compile time = 1869.343 ms
+ptxas info    : Function properties for _Z10split_rowsILi0EEvRK2OpiiiRA4_KfRfRi
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for _Z10split_rowsILi1EEvRK2OpiiiRA4_KfRfRi
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for _Z10split_rowsILi2EEvRK2OpiiiRA4_KfRfRi
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for _Z11attn_std_opRK2OpPfS2_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for _Z7attn_opRK2OpPfS2_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Compiling entry function 'pf_conv' for 'sm_86'
+ptxas info    : Function properties for pf_conv
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 39 registers, used 0 barriers, 364 bytes cmem[0]
+ptxas info    : Compile time = 5.743 ms
+cubin bytes 2805344
+building work/test0
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 1min 23.119s
+             CPU time consumed: 1min 22.695s
+                   Memory peak: 341M (swap: 0B)

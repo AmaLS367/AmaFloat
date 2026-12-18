@@ -1,0 +1,15 @@
+work/**
+!work/
+!work/**/
+work/cache/
+work/cargo/
+work/cuda/
+work/tmp/
+work/bench/
+!work/*.cu
+!work/*.cuh
+!work/*.py
+!work/*.rs
+!work/*.sh
+*.so
+__pycache__/

@@ -1,0 +1,36 @@
+Running as unit: run-p19078-i9678.service
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 178ms
+             CPU time consumed: 166ms
+                   Memory peak: 9.7M (swap: 0B)
+Running as unit: run-p21792-i46824.service
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 133ms
+             CPU time consumed: 122ms
+                   Memory peak: 9M (swap: 0B)
+Running as unit: run-p22368-i14441.service
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 110ms
+             CPU time consumed: 96ms
+                   Memory peak: 8.7M (swap: 0B)
+Running as unit: run-p25928-i30952.service
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 116ms
+             CPU time consumed: 100ms
+                   Memory peak: 8.5M (swap: 0B)
+Running as unit: run-p26984-i35127.service
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 100ms
+             CPU time consumed: 82ms
+                   Memory peak: 9.7M (swap: 0B)
+Running as unit: run-p28607-i47320.service
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 98ms
+             CPU time consumed: 90ms
+                   Memory peak: 8M (swap: 0B)

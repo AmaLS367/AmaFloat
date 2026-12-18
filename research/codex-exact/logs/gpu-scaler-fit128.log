@@ -1,0 +1,43 @@
+Running as unit: run-p26597-i22969.service
+isolated app: audit.ptx bench config only.amaf, /home absent
+config: config.json tokenizer.json tokenizer_config.json
+E n=248064 k=1024 slices=3840 low=254017536 stream=88584320 meta=30720 lut=1024 extra=2080 anchors=3969024 desc=48
+GEMV weights in VRAM: 980.3 MiB
+dense words=497614848 VRAM=681345216 incl translations=399936
+CX weights=1027949968 E=346604752 regs=128 local=32
+mega_hz2: shared bytes dynamic=22784 static=1296 limit=101376 blocks/SM=2 split_ops=0
+megakernel: 32 blocks, 121 ops, context 8192, KV cache 96.0 MiB
+weights: only.amaf
+load: 9.60s, VRAM: 1192 MiB (free 2586 / 4096 MiB)
+
+--- prompt ---
+The capital of France is
+--- output ---
+ Paris.
+The capital of France is Paris.
+The capital of France is Paris.
+The capital of France is Paris.
+The capital of France is Paris.
+The capital of France is Paris.
+The capital of France is Paris.
+The capital of France is Paris.
+The capital of France is
+---
+prefill: 5 tokens in 0.034s (145.9 tok/s)
+decode : 63 tokens in 0.618s (101.95 tok/s, 9.809 ms/token)
+VRAM   : 1334 MiB (free 2444 / 4096 MiB)
+GPU gather 254279680 BF16 words, mismatches 0 
+sha input 3247e63f0f265462e2fba5316dfb2819941ea8ed62ab5b2c4904e4aab5b9d7aa 
+sha GPU   3247e63f0f265462e2fba5316dfb2819941ea8ed62ab5b2c4904e4aab5b9d7aa
+GPU dense 96 matrices 186 source tensors 497614848 BF16 words, mismatches 0 
+sha input f34ec3aa49a269e95231b98bbb1e28a31bce0f6a6538849c0dd03c54cd15f10f 
+sha GPU   f34ec3aa49a269e95231b98bbb1e28a31bce0f6a6538849c0dd03c54cd15f10f
+GPU checked sum 751894528 BF16 words
+17fe23ec62e930ff8800784525227ee665dad578a65b2b4ae12eca6948f8e14c  work/stock.trace
+17fe23ec62e930ff8800784525227ee665dad578a65b2b4ae12eca6948f8e14c  work/check-cuda-fit128-10n/gpu.trace
+cmp stock.trace gpu.trace = 0, 64 x (token + 248320 logits)
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 14.651s
+             CPU time consumed: 19.277s
+                   Memory peak: 2.3G (swap: 0B)

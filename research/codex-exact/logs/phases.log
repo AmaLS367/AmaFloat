@@ -1,0 +1,63 @@
+Running as unit: run-p16455-i5209.service
+N train/test 124025 124025
+baseline               train @2.816247 H2.686535 test @2.829522 H2.686447 fixed=2.816133 L12 @2.719274 H2.686491 [(0, 1)]
+row 124 sign           train @2.776431 H2.614441 test @2.788410 H2.614607 fixed=2.776385 L12 @2.683435 H2.614524 [(0, 523), (32768, 501)]
+mean signs 1           train @2.794515 H2.675109 test @2.815239 H2.674998 fixed=2.794397 L12 @2.719044 H2.675054 [(0, 523), (32768, 501)]
+mean signs 4           train @2.792987 H2.652532 test @2.805816 H2.652455 fixed=2.792876 L12 @2.701133 H2.652493 [(0, 527), (32768, 497)]
+mean signs 16          train @2.778840 H2.627431 test @2.795109 H2.627458 fixed=2.778780 L12 @2.688346 H2.627445 [(0, 517), (32768, 507)]
+mean signs 64          train @2.775784 H2.611194 test @2.787103 H2.611348 fixed=2.775727 L12 @2.682137 H2.611271 [(0, 520), (32768, 504)]
+mean signs 256         train @2.775178 H2.607892 test @2.785913 H2.608042 fixed=2.775134 L12 @2.680940 H2.607967 [(0, 527), (32768, 497)]
+mean signs 1024        train @2.775016 H2.606814 test @2.785614 H2.606999 fixed=2.774985 L12 @2.680633 H2.606907 [(0, 528), (32768, 496)]
+mean signs 4096        train @2.774985 H2.606517 test @2.785555 H2.606703 fixed=2.774955 L12 @2.680568 H2.606610 [(0, 529), (32768, 495)]
+shuffled signs         train @2.807022 H2.686360 test @2.827999 H2.686273 fixed=2.806941 L12 @2.719147 H2.686317 [(0, 529), (32768, 495)]
+mode signs             train @2.774989 H2.606466 test @2.785548 H2.606633 fixed=2.774953 L12 @2.680568 H2.606550 [(0, 528), (32768, 496)]
+fit step 512           train @2.774956 H2.606580 test @2.785497 H2.606766 fixed=2.774929 L12 @2.680511 H2.606673 [(0, 529), (32768, 495)]
+  est raw bits saving bytes 1459957 vs ref 92824
+fit step 256           train @2.767011 H2.599115 test @2.777482 H2.599329 fixed=2.767014 L12 @2.678615 H2.599222 [(0, 523), (32768, 491), (256, 6), (33024, 4)]
+  est raw bits saving bytes 1714891 vs ref 347758
+fit step 128           train @2.718865 H2.596282 test @2.719119 H2.596529 fixed=2.719119 L12 @2.651243 H2.596406 [(128, 517), (32896, 490), (256, 7), (33024, 5), (0, 3)]
+  est raw bits saving bytes 3449038 vs ref 2081905
+fit step 64            train @2.686956 H2.547107 test @2.687218 H2.547368 fixed=2.687218 L12 @2.630634 H2.547237 [(64, 369), (32832, 355), (128, 148), (32896, 134), (192, 6)]
+  est raw bits saving bytes 4366400 vs ref 2999268
+fit step 32            train @2.683165 H2.542571 test @2.683501 H2.542930 fixed=2.683501 L12 @2.625557 H2.542751 [(64, 286), (32832, 271), (96, 175), (32864, 162), (128, 43)]
+  est raw bits saving bytes 4506217 vs ref 3139084
+fit step 16            train @2.681883 H2.541097 test @2.682286 H2.541533 fixed=2.682286 L12 @2.624034 H2.541315 [(64, 187), (32832, 185), (80, 134), (32848, 134), (96, 85)]
+  est raw bits saving bytes 4553618 vs ref 3186485
+fit step 8             train @2.681422 H2.540302 test @2.681921 H2.540839 fixed=2.681921 L12 @2.623644 H2.540571 [(72, 102), (32832, 101), (32840, 98), (64, 86), (80, 67)]
+  est raw bits saving bytes 4566558 vs ref 3199425
+global best phase      train @2.772668 H2.642367 test @2.780087 H2.642228 fixed=2.772533 L12 @2.695742 H2.642298 [(40, 1)]
+tables by |A| 1 ref test avg 2.754187
+tables by |A| 1 fit test avg 2.75315
+tables by |A| 2 ref test avg 2.689234
+tables by |A| 2 fit test avg 2.687912
+tables by |A| 4 ref test avg 2.679117
+tables by |A| 4 fit test avg 2.678311
+tables by |A| 8 ref test avg 2.663398
+tables by |A| 8 fit test avg 2.663002
+tables by |A| 16 ref test avg 2.653414
+tables by |A| 16 fit test avg 2.652822
+tables by |A| 32 ref test avg 2.644989
+tables by |A| 32 fit test avg 2.644261
+shuffled d 128         train @2.859760 H2.690780 test @2.863612 H2.690711 fixed=2.859733 L12 @2.766653 H2.690746 [(128, 517), (32896, 490), (256, 7), (33024, 5), (0, 3)]
+shuffled d 8           train @2.800165 H2.663188 test @2.806227 H2.663155 fixed=2.800129 L12 @2.715867 H2.663171 [(72, 102), (32832, 101), (32840, 98), (64, 86), (80, 67)]
+real train/test prec 128
+plain train @2.798851 H2.686316 test fixed length 2.7988979816436768
+sign train @2.765371 H2.606080 test fixed length 2.765326142311096
+fit train @2.745629 H2.586997 test fixed length 2.746022939682007
+real train/test prec 8
+plain train @2.798851 H2.686316 test fixed length 2.7988979816436768
+sign train @2.765371 H2.606080 test fixed length 2.765326142311096
+fit train @2.690165 H2.531553 test fixed length 2.6938470602035522
+shuffled train/test prec 128
+plain train @2.798851 H2.686316 test fixed length 2.7988979816436768
+sign train @2.799073 H2.686288 test fixed length 2.7994630336761475
+fit train @2.798218 H2.686282 test fixed length 2.7995091676712036
+shuffled train/test prec 8
+plain train @2.798851 H2.686316 test fixed length 2.7988979816436768
+sign train @2.799073 H2.686288 test fixed length 2.7994630336761475
+fit train @2.750084 H2.643626 test fixed length 2.75353741645813
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 28.336s
+             CPU time consumed: 51.893s
+                   Memory peak: 599.5M (swap: 0B)

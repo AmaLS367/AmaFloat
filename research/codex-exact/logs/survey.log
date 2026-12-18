@@ -1,0 +1,27 @@
+Running as unit: run-p15901-i21978.service
+constant |w| model.language_model.layers.0.linear_attn.conv1d.weight shape (6144, 1, 4) rows 14 [397, 423, 438, 453, 470, 476, 479, 2445, 2471, 2486, 2501, 2518, 2524, 2527] cols 0 []
+constant |w| model.language_model.layers.0.linear_attn.in_proj_qkv.weight shape (6144, 1024) rows 14 [397, 423, 438, 453, 470, 476, 479, 2445, 2471, 2486, 2501, 2518, 2524, 2527] cols 0 []
+totals Counter({'BF16': 452, 'F32': 36}) Counter({'BF16': 873436192, 'F32': 2592}) zeros 67 file 1746942600 header 59848 sha256 04b1c301231dd422b8860db31311ab2721511346a32cb1e079c4c4e5f1fe4696
+F32 norm offset scan (2304, 2304) [(-1, 126), (0, 295), (0.25, 427), (0.5, 613), (0.75, 965), (0.875, 1292), (0.9375, 1557), (0.96875, 1789), (1, 2304), (1.03125, 1750), (1.0625, 1456), (1.125, 1071), (1.25, 707), (1.5, 397), (2, 193)]
+F32 split control 256 1634 1665.90625 1694
+affine check 1080387 vectors, distinct 1080121 matching groups 2
+copy from model.language_model.embed_tokens.weight ('r', 124) 211 examples [(36, 'r', 177), (36, 'r', 178), (36, 'r', 179), (36, 'r', 180), (36, 'r', 181), (36, 'r', 182), (36, 'r', 183), (36, 'r', 184)] last (36, 'r', 248319)
+copy from model.language_model.embed_tokens.weight ('r', 125) 55 examples [(36, 'r', 248081), (36, 'r', 248083), (36, 'r', 248085), (36, 'r', 248088), (36, 'r', 248089), (36, 'r', 248091), (36, 'r', 248105), (36, 'r', 248107)] last (36, 'r', 248317)
+near reference 124 count 212 exact to 124 1024 max abs diff uint16 0 same hi 1024
+near reference 125 count 56 exact to 124 973 max abs diff uint16 8 same hi 1024
+near reference 248073 count 1 exact to 124 998 max abs diff uint16 9 same hi 1024
+near reference 233708 count 1 exact to 124 1019 max abs diff uint16 2 same hi 1024
+qkv and conv constant abs [ 397  423  438  453  470  476  479 2445 2471 2486 2501 2518 2524 2527] 0x220 56 conv abs codes [544]
+q/k signs agreement [0.48242188 0.50097656 0.51074219 0.4921875  0.47460938 0.46289062
+ 0.48242188]
+exact A on first 512 212 on remaining 212
+shuffled E 0 248320 mean/max 0.7837145618556701 7 >=512 0
+shuffled E 1 248320 mean/max 0.7848985180412371 7 >=512 0
+shuffled E 2 248320 mean/max 0.786730831185567 8 >=512 0
+qkv # tiny / column min/max 14 14 tiny total 14336
+qkv column-preserving controls max/matrix [np.int64(9), np.int64(12), np.int64(9), np.int64(10), np.int64(9), np.int64(10), np.int64(9), np.int64(13), np.int64(10), np.int64(10), np.int64(11), np.int64(9), np.int64(11), np.int64(10), np.int64(10), np.int64(11)]
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 34.343s
+             CPU time consumed: 34.291s
+                   Memory peak: 1.7G (swap: 0B)

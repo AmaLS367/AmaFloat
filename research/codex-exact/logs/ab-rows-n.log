@@ -1,0 +1,28 @@
+Running as unit: run-p24258-i30813.service
+E n=248320 k=1024 slices=3840 low=254279680 stream=92317184 meta=30720 lut=1024 extra=0 anchors=3973120 desc=48
+GEMV weights in VRAM: 988.6 MiB
+CX weights=1036596784 E=350601776 regs=128 local=64
+mega_hz2: shared bytes dynamic=22784 static=1296 limit=101376 blocks/SM=2 split_ops=0
+megakernel: 32 blocks, 121 ops, context 8192, KV cache 96.0 MiB
+weights: work/stock.amaf
+load: 2.02s, VRAM: 1192 MiB (free 2586 / 4096 MiB)
+E n=248064 k=1024 slices=3840 low=254017536 stream=88140800 meta=30720 lut=1024 extra=2080 anchors=3969024 desc=48
+GEMV weights in VRAM: 977.3 MiB
+CX weights=1024812432 E=346161232 regs=128 local=72
+mega_hz2: shared bytes dynamic=22784 static=1296 limit=101376 blocks/SM=2 split_ops=0
+megakernel: 32 blocks, 121 ops, context 8192, KV cache 96.0 MiB
+both resident: 2314 MiB (free 1464 / 4096 MiB)
+OK forced 24 inputs x 248320 logits incl. holes + moved rows
+OK greedy 64 x 248320 logits, 64 IDs
+warm 160 each, paired timed runs 6 x 192 steps each
+PAIR 0 AB 192 8.2177954 8.6293285 delta_ms_pct=+5.0078 all_ids_match
+PAIR 1 BA 192 8.2476015 8.6333631 delta_ms_pct=+4.6773 all_ids_match
+PAIR 2 AB 192 8.2672103 8.6661163 delta_ms_pct=+4.8252 all_ids_match
+PAIR 3 BA 192 8.2851290 8.6773571 delta_ms_pct=+4.7341 all_ids_match
+PAIR 4 AB 192 8.2844281 8.7152119 delta_ms_pct=+5.1999 all_ids_match
+PAIR 5 BA 192 8.3115616 8.7095735 delta_ms_pct=+4.7887 all_ids_match
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 32.780s
+             CPU time consumed: 41.368s
+                   Memory peak: 1.4G (swap: 0B)

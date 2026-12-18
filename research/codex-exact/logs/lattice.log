@@ -1,0 +1,15 @@
+Running as unit: run-p26168-i22951.service
+curvature 0 hits 33051 even-channel / odd-channel 16284 16767
+curvature 0.0625 hits 33252 even-channel / odd-channel 16249 17003
+curvature 0.125 hits 33075 even-channel / odd-channel 16133 16942
+curvature 0.25 hits 32160 even-channel / odd-channel 15684 16476
+curvature 0.5 hits 29321 even-channel / odd-channel 14244 15077
+curvature -0.125 hits 32452 even-channel / odd-channel 15805 16647
+whole position permutation 128 min/mean/max 15921 16425.3203125 17033
+position grid 1762560 hits 33051 flag side 29615
+position exact 1736421 retained. SHA 164e4c4c0c163c5d0e1ce026788ce2c3d6802ce67fa5aa54503d14b5c1540cf6
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 3.377s
+             CPU time consumed: 3.640s
+                   Memory peak: 46M (swap: 0B)

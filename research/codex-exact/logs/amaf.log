@@ -1,0 +1,15 @@
+Running as unit: run-p16736-i1418.service
+../../../models/qwen3.5-0.8B/model.safetensors-00001-of-00001.safetensors -> stock.amaf
+  file     1.747 GB -> 1.177 GB (67.39%)
+  BF16     1.747 GB -> 1.177 GB (67.37%, 10.779 bits/weight)
+  F32      0.000 GB -> 0.000 GB (83.33%, 26.667 bits/weight)
+  1.09s, 1.61 GB/s
+-rw-r--r-- 1 ama ama 1177348791 Դեկ 18 05:36 stock.amaf
+070e8945e8e4e5455abd3d48d46f81b968e19d7951ec4a9b3dee105d3c79add0  stock.amaf
+stock.amaf -> baseline_check.safetensors: 1.747 GB in 1.22s
+cmp=0
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 3.682s
+             CPU time consumed: 8.372s
+                   Memory peak: 3.2G (swap: 0B)
