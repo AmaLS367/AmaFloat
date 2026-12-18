@@ -20,7 +20,7 @@ use bytemuck::{Pod, Zeroable};
 use crate::Arch;
 use crate::llama::{Family, LayerKind};
 use crate::loader::RawTensor;
-use crate::snapshot::Snapshot;
+use crate::snapshot::{Snapshot, StateBuf};
 use crate::vkprefill::{Act, BodyOp, Prefill};
 
 /// Op table entry (layout of `Op` in ops.comp).
@@ -1488,7 +1488,7 @@ impl VkModel {
         }
         let mut state = Vec::new();
         for b in self.state_bufs() {
-            state.push(self.vk.read::<f32>(b, b.size as usize / 4)?);
+            state.push(StateBuf::pack(self.vk.read::<f32>(b, b.size as usize / 4)?));
         }
         Ok(Snapshot { pos: p, kv, state, tokens: Vec::new() })
     }
@@ -1505,7 +1505,7 @@ impl VkModel {
             self.vk.write_ranges(b, &ranges, bytemuck::cast_slice(rows))?;
         }
         for (b, v) in stb.into_iter().zip(&s.state) {
-            self.vk.write(b, v)?;
+            self.vk.write(b, &v.unpack())?;
         }
         self.host_pos = s.pos;
         let t = self.vk.read::<u32>(&self.state, 1)?;

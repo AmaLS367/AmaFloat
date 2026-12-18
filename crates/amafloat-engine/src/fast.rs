@@ -8,6 +8,7 @@
 //! the GPU without host work in between.
 
 pub use crate::snapshot::Snapshot;
+use crate::snapshot::StateBuf;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -2984,12 +2985,13 @@ impl FastModel {
         v
     }
 
-    /// The recurrent states (DeltaNet, short convolution), whole.
+    /// The recurrent states (DeltaNet, short convolution), whole. `conv_state` is left out:
+    /// only the non-megakernel path uses it, and snapshots need the megakernel.
     fn state_views(&mut self) -> Vec<&mut CudaSlice<f32>> {
         let mut v = Vec::new();
         for l in &mut self.layers {
             match &mut l.mixer {
-                Mixer::Delta(d) => v.extend([&mut d.conv_state, &mut d.ring, &mut d.state]),
+                Mixer::Delta(d) => v.extend([&mut d.ring, &mut d.state]),
                 Mixer::Conv(c) => v.push(&mut c.ring),
                 _ => {}
             }
@@ -3019,7 +3021,7 @@ impl FastModel {
             st.push(stream.clone_dtoh(&*s)?);
         }
         stream.synchronize()?;
-        Ok(Snapshot { pos: p, kv, state: st, tokens: Vec::new() })
+        Ok(Snapshot { pos: p, kv, state: st.into_iter().map(StateBuf::pack).collect(), tokens: Vec::new() })
     }
 
     /// Load a state saved by `save` on this model.
@@ -3038,7 +3040,7 @@ impl FastModel {
             }
         }
         for (d, h) in self.state_views().into_iter().zip(&s.state) {
-            stream.memcpy_htod(h, d)?;
+            stream.memcpy_htod(&*h.unpack(), d)?;
         }
         stream.memcpy_htod(&[s.pos as i32], &mut self.pos)?;
         self.host_pos = s.pos;
