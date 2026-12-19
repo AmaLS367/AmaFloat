@@ -1,4 +1,4 @@
-//! Grid codec for BF16 tensors that are integer codes times a shared scale.
+//! Grid codec for BF16 tensors that are codes of a small codebook times a shared scale.
 //!
 //! Quantization-aware-trained or post-quantized weights are often shipped as BF16
 //! although every value is `bf16(code · scale)` with a small integer `code` and one
@@ -7,11 +7,20 @@
 //! storing the codes, the `f32` scales and the few values that do not fit costs about
 //! the entropy of the codes (1.8 bits for int2, 6.3 for int8).
 //!
-//! A unit is one of three [`Layout`]s, tried on every tensor; the cheapest that fits wins:
+//! A unit (the weights sharing one scale) is a tile of the matrix, by [`Layout`]; the
+//! layouts and [`Codebook`]s are tried on every tensor and the cheapest fit wins:
 //! - [`Layout::Row`]: one scale per row (per output channel);
 //! - [`Layout::Col`]: one scale per column (per input channel);
 //! - [`Layout::Group`]: one scale per `unit_len` consecutive weights of a row (32/64/128);
-//!   the last group of a row is shorter when `unit_len` does not divide it (GPTQ).
+//!   the last group of a row is shorter when `unit_len` does not divide it (GPTQ);
+//! - [`Layout::Tile`]: one scale per `tile_h × unit_len` tile (FP8 blocks of 128 × 128,
+//!   MXFP4 groups of 32 down a column); edge tiles are smaller.
+//!
+//! Units are numbered row-major over the tiles; a unit's elements are row-major within it.
+//!
+//! Codebooks: [`Codebook::Int`] (integer codes, value `code · scale`), [`Codebook::E4m3`]
+//! (FP8 E4M3, FP8 checkpoints dequantized to BF16) and [`Codebook::E2m1`] (FP4, MXFP4 /
+//! NVFP4). For the float codebooks the symbol is the FP8 / FP4 bit pattern.
 //!
 //! `-0.0` (which `code · scale` cannot produce) gets its own symbol when it occurs, so
 //! fake-quantized tensors full of negative zeros need no exceptions for them.
@@ -24,7 +33,7 @@
 //! [`crate::varbit`]), `scales` (`f32` per unit), exceptions (row-major element index
 //! `u32` and original BF16 bits `u16`).
 //!
-//! Decoding is `bf16_rne((code as f32) · scale)` per element (IEEE `f32` multiply, then
+//! Decoding is `bf16_rne(value(code) · scale)` per element (IEEE `f32` multiply, then
 //! round to nearest even), then the exceptions are written over it. The encoder rebuilds
 //! every value with exactly that rule and records each mismatch, so the result is
 //! bit-exact whatever the fit.
@@ -53,14 +62,63 @@ pub enum Layout {
     Row,
     Col,
     Group,
+    Tile,
+}
+
+/// What a code stands for.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Codebook {
+    /// The integer `code` (stored as `code − code_min` or `code − offset[unit]`).
+    #[default]
+    Int,
+    /// FP8 E4M3 (OCP "fn": no infinities, NaN at 0x7f / 0xff, max 448).
+    E4m3,
+    /// FP4 E2M1: ±{0, 0.5, 1, 1.5, 2, 3, 4, 6}.
+    E2m1,
+}
+
+impl Codebook {
+    pub fn is_int(&self) -> bool {
+        *self == Codebook::Int
+    }
+
+    /// Value of float-codebook symbol `sym` (NaN for NaN patterns).
+    pub fn value(self, sym: u8) -> f32 {
+        match self {
+            Codebook::Int => sym as f32,
+            Codebook::E4m3 => {
+                let (s, e, m) = (sym >> 7, ((sym >> 3) & 0xf) as i32, (sym & 7) as f32);
+                if e == 15 && m == 7.0 {
+                    return f32::NAN;
+                }
+                let v = if e == 0 { m / 8.0 * 2f32.powi(-6) } else { (1.0 + m / 8.0) * 2f32.powi(e - 7) };
+                if s == 1 { -v } else { v }
+            }
+            Codebook::E2m1 => {
+                const V: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+                let v = V[(sym & 7) as usize];
+                if sym & 8 != 0 { -v } else { v }
+            }
+        }
+    }
+
+    /// Symbols (index) of a float codebook and their values: 256 for E4M3, 16 for E2M1.
+    fn table(self) -> Vec<f32> {
+        let n = if self == Codebook::E2m1 { 16 } else { 256 };
+        (0..n).map(|i| self.value(i as u8)).collect()
+    }
 }
 
 pub struct EncodedRowInt {
     pub layout: Layout,
+    pub codebook: Codebook,
     pub rows: u64,
     pub cols: u64,
-    /// Weights per unit: `cols` (row), `rows` (column) or the group size.
+    /// Unit width: `cols` (row), `rows` (column), the group size or the tile width.
     pub unit_len: u64,
+    /// Tile height ([`Layout::Tile`] only, else 0).
+    pub tile_h: u64,
     pub code_min: i32,
     /// Per-unit code offsets, used instead of `code_min` when one byte cannot span all units.
     pub offsets: Option<Vec<i16>>,
@@ -109,7 +167,101 @@ fn half_ulp(b: u16) -> Option<f64> {
     (e != 0 && e != 0xff).then(|| 2f64.powi(e - 127 - 8))
 }
 
-fn fit_unit(unit: &[u16]) -> UnitFit {
+fn fit_unit(unit: &[u16], cb: Codebook) -> UnitFit {
+    if cb.is_int() { fit_unit_int(unit) } else { fit_unit_float(unit, cb) }
+}
+
+/// Fit a float codebook: `bf16_rne(value(sym) · scale)`. The largest |value| is the
+/// value of some symbol times the scale; every positive codebook value is tried for it,
+/// largest first (dequantizers usually map the block maximum to the largest one), then the
+/// scale is refined like the integer fit.
+fn fit_unit_float(unit: &[u16], cb: Codebook) -> UnitFit {
+    let finite = |b: u16| (b >> 7) & 0xff != 0xff;
+    let table = cb.table();
+    // Sorted (value, symbol) of the finite non-negative values, for nearest lookups.
+    let mut pos: Vec<(f32, u8)> = table.iter().enumerate().filter(|(_, v)| v.is_finite() && v.is_sign_positive()).map(|(i, &v)| (v, i as u8)).collect();
+    pos.sort_by(|a, b| a.0.total_cmp(&b.0));
+    pos.dedup_by(|a, b| a.0 == b.0);
+    let neg_bit = if cb == Codebook::E2m1 { 8u8 } else { 0x80 };
+    let nearest = |x: f64| -> u8 {
+        let a = x.abs() as f32;
+        let i = pos.partition_point(|p| p.0 < a);
+        let sym = match (i.checked_sub(1).map(|j| pos[j]), pos.get(i)) {
+            (Some(l), Some(h)) => {
+                if a - l.0 <= h.0 - a {
+                    l.1
+                } else {
+                    h.1
+                }
+            }
+            (Some(l), None) => l.1,
+            (None, Some(h)) => h.1,
+            (None, None) => 0,
+        };
+        if x.is_sign_negative() { sym | neg_bit } else { sym }
+    };
+    let vmax = unit.iter().filter(|&&b| finite(b)).map(|&b| bf16_f32(b).abs()).fold(0f32, f32::max);
+    let check = |codes: &[u8], scale: f32| -> Vec<u32> {
+        unit.iter().zip(codes).enumerate().filter(|&(_, (&b, &c))| bf16_rne(table[c as usize] * scale) != b).map(|(i, _)| i as u32).collect()
+    };
+    if vmax == 0.0 {
+        let codes: Vec<u8> = unit.iter().map(|&b| if b == NEG_ZERO_BITS { neg_bit } else { 0 }).collect();
+        let misses = check(&codes, 0.0);
+        return UnitFit { scale: 0.0, codes: codes.into_iter().map(i32::from).collect(), misses };
+    }
+    let mut best: Option<(Vec<u8>, f32, Vec<u32>)> = None;
+    let mut ends: Vec<(f64, i32)> = Vec::with_capacity(unit.len() * 2);
+    'c: for &(c, _) in pos.iter().rev().filter(|p| p.0 > 0.0) {
+        let mut s = vmax as f64 / c as f64;
+        for _ in 0..3 {
+            let codes: Vec<u8> = unit.iter().map(|&b| if finite(b) { nearest(bf16_f32(b) as f64 / s) } else { 0 }).collect();
+            let scale = s as f32;
+            let misses = check(&codes, scale);
+            let done = misses.is_empty();
+            let improved = best.as_ref().is_none_or(|b| misses.len() < b.2.len());
+            if improved {
+                best = Some((codes.clone(), scale, misses));
+            }
+            if done {
+                break 'c;
+            }
+            if !improved {
+                break;
+            }
+            // Refine: the scale where most values' allowed intervals overlap.
+            ends.clear();
+            for (&b, &k) in unit.iter().zip(&codes) {
+                let q = table[k as usize] as f64;
+                if q != 0.0
+                    && let Some(h) = half_ulp(b)
+                {
+                    let v = bf16_f32(b) as f64;
+                    let (a, z) = ((v - h) / q, (v + h) / q);
+                    ends.push((a.min(z), 1));
+                    ends.push((a.max(z), -1));
+                }
+            }
+            ends.sort_unstable_by(|x, y| x.0.total_cmp(&y.0).then(y.1.cmp(&x.1)));
+            let (mut cover, mut top, mut seg) = (0i32, 0i32, (s, s));
+            for (k, &(x, e)) in ends.iter().enumerate() {
+                cover += e;
+                if e > 0 && cover > top {
+                    top = cover;
+                    seg = (x, ends.get(k + 1).map_or(x, |n| n.0));
+                }
+            }
+            let next = (seg.0 + seg.1) / 2.0;
+            if next == s {
+                break;
+            }
+            s = next;
+        }
+    }
+    let (codes, scale, misses) = best.expect("at least one candidate");
+    UnitFit { scale, codes: codes.into_iter().map(i32::from).collect(), misses }
+}
+
+fn fit_unit_int(unit: &[u16]) -> UnitFit {
     let finite = |b: u16| (b >> 7) & 0xff != 0xff;
     let s0 = unit.iter().filter(|&&b| b & 0x7fff != 0 && finite(b)).map(|&b| bf16_f32(b).abs()).fold(f32::INFINITY, f32::min);
     if !s0.is_finite() {
@@ -208,99 +360,143 @@ fn fit_unit(unit: &[u16]) -> UnitFit {
     f
 }
 
-/// Number of units of a layout.
-fn unit_count(layout: Layout, rows: usize, cols: usize, len: usize) -> usize {
-    match layout {
-        Layout::Row => rows,
-        Layout::Col => cols,
-        Layout::Group => rows * cols.div_ceil(len),
-    }
+/// Geometry of the units of a tensor: tiles of `th × tw` over a `rows × cols` matrix.
+#[derive(Clone, Copy, Debug)]
+struct Tiles {
+    rows: usize,
+    cols: usize,
+    th: usize,
+    tw: usize,
 }
 
-/// Row-major start and length of unit `u` of a row or group layout.
-#[inline]
-fn unit_span(cols: usize, len: usize, u: usize) -> (usize, usize) {
-    let per_row = cols.div_ceil(len);
-    let (r, k) = (u / per_row, u % per_row);
-    (r * cols + k * len, len.min(cols - k * len))
+impl Tiles {
+    fn new(layout: Layout, rows: usize, cols: usize, unit_len: usize, tile_h: usize) -> Tiles {
+        let (th, tw) = match layout {
+            Layout::Row => (1, cols),
+            Layout::Col => (rows, 1),
+            Layout::Group => (1, unit_len),
+            Layout::Tile => (tile_h, unit_len),
+        };
+        Tiles { rows, cols, th, tw }
+    }
+
+    fn per_row(&self) -> usize {
+        self.cols.div_ceil(self.tw)
+    }
+
+    fn count(&self) -> usize {
+        self.rows.div_ceil(self.th) * self.per_row()
+    }
+
+    /// Top-left element, height and width of unit `u`.
+    fn unit(&self, u: usize) -> (usize, usize, usize, usize) {
+        let (tr, tc) = (u / self.per_row(), u % self.per_row());
+        let (r0, c0) = (tr * self.th, tc * self.tw);
+        (r0, c0, self.th.min(self.rows - r0), self.tw.min(self.cols - c0))
+    }
+
+    /// Row-major element index of element `j` of unit `u`.
+    fn index(&self, u: usize, j: usize) -> usize {
+        let (r0, c0, _, w) = self.unit(u);
+        (r0 + j / w) * self.cols + c0 + j % w
+    }
 }
 
 /// Unit `u` of a BF16 `rows × cols` row-major tensor, read straight from its bytes.
-fn unit_of(data: &[u8], layout: Layout, rows: usize, cols: usize, len: usize, u: usize) -> Vec<u16> {
+fn unit_of(data: &[u8], t: &Tiles, u: usize) -> Vec<u16> {
     let at = |i: usize| u16::from_le_bytes([data[2 * i], data[2 * i + 1]]);
-    match layout {
-        Layout::Row | Layout::Group => {
-            let (start, l) = unit_span(cols, len, u);
-            (start..start + l).map(at).collect()
-        }
-        Layout::Col => (0..rows).map(|r| at(r * cols + u)).collect(),
-    }
+    let (r0, c0, h, w) = t.unit(u);
+    (r0..r0 + h).flat_map(|r| (c0..c0 + w).map(move |c| r * t.cols + c)).map(at).collect()
+}
+
+/// Number of distinct values in a unit is at most what the codebook can tell apart.
+fn few_enough(unit: &[u16], cb: Codebook) -> bool {
+    let limit = if cb == Codebook::E2m1 { 16 } else { 256 };
+    let mut v = unit.to_vec();
+    v.sort_unstable();
+    v.dedup();
+    v.len() <= limit + 2 // -0.0 and a stray value or two are exceptions at worst
 }
 
 /// Fit every unit of one layout, giving up after a sample when it is not a grid.
 /// Nothing the size of the tensor is allocated before the sample passes.
-fn fit_units(data: &[u8], layout: Layout, rows: usize, cols: usize, len: usize) -> Option<Vec<UnitFit>> {
-    let units = unit_count(layout, rows, cols, len);
+fn fit_units(data: &[u8], t: &Tiles, cb: Codebook) -> Option<Vec<UnitFit>> {
+    let units = t.count();
     let step = units.div_ceil(SAMPLE_UNITS).max(1);
     let (mut sm, mut sn) = (0usize, 0usize);
     for u in (0..units).step_by(step) {
-        let unit = unit_of(data, layout, rows, cols, len, u);
-        sm += fit_unit(&unit).misses.len();
+        let unit = unit_of(data, t, u);
+        if !few_enough(&unit, cb) {
+            return None;
+        }
+        sm += fit_unit(&unit, cb).misses.len();
         sn += unit.len();
     }
     if sm as f64 > sn as f64 * MAX_EXCEPTION_SHARE * 2.0 {
         return None;
     }
-    let fits: Vec<UnitFit> = (0..units).into_par_iter().map(|u| fit_unit(&unit_of(data, layout, rows, cols, len, u))).collect();
+    let fits: Vec<UnitFit> = (0..units).into_par_iter().map(|u| fit_unit(&unit_of(data, t, u), cb)).collect();
     let misses: usize = fits.iter().map(|f| f.misses.len()).sum();
-    (misses as f64 <= (rows * cols) as f64 * MAX_EXCEPTION_SHARE).then_some(fits)
+    (misses as f64 <= (t.rows * t.cols) as f64 * MAX_EXCEPTION_SHARE).then_some(fits)
 }
 
-fn build(layout: Layout, rows: usize, cols: usize, len: usize, fits: &[UnitFit], data: &[u8], block_size: u32) -> Result<Option<EncodedRowInt>> {
-    let real = |f: &UnitFit| f.codes.iter().copied().filter(|&c| c != NEG_ZERO).fold((0, 0), |(a, b), c| (a.min(c), b.max(c)));
-    let has_neg_zero = fits.iter().any(|f| f.codes.contains(&NEG_ZERO));
-    let ranges: Vec<(i32, i32)> = fits.iter().map(real).collect();
-    let (cmin, cmax) = ranges.iter().fold((0, 0), |(a, b), &(lo, hi)| (a.min(lo), b.max(hi)));
-    // Symbol 255 means -0.0 unless the codes need all 256 symbols; then -0.0 values
-    // become exceptions.
-    let full = |span: i32| span > 254;
-    let offsets: Option<Vec<i16>> =
-        if cmax - cmin <= 254 || (!has_neg_zero && cmax - cmin == 255) { None } else { Some(ranges.iter().map(|&(lo, _)| lo as i16).collect()) };
-    let wide = offsets.as_ref().map_or(full(cmax - cmin), |_| ranges.iter().any(|&(lo, hi)| full(hi - lo)));
-    let neg_zero = (has_neg_zero && !wide).then_some(NEG_ZERO_SYM);
-    let mut syms = Vec::with_capacity(rows * cols);
+#[allow(clippy::too_many_arguments)]
+fn build(
+    layout: Layout,
+    cb: Codebook,
+    t: &Tiles,
+    unit_len: usize,
+    tile_h: usize,
+    fits: &[UnitFit],
+    data: &[u8],
+    block_size: u32,
+) -> Result<Option<EncodedRowInt>> {
+    let mut syms = Vec::with_capacity(t.rows * t.cols);
     let mut scales = Vec::with_capacity(fits.len());
     let mut exc_idx = Vec::new();
+    let (mut cmin, mut offsets, mut neg_zero) = (0, None, None);
+    if cb.is_int() {
+        let real = |f: &UnitFit| f.codes.iter().copied().filter(|&c| c != NEG_ZERO).fold((0, 0), |(a, b), c| (a.min(c), b.max(c)));
+        let has_neg_zero = fits.iter().any(|f| f.codes.contains(&NEG_ZERO));
+        let ranges: Vec<(i32, i32)> = fits.iter().map(real).collect();
+        let (lo, hi) = ranges.iter().fold((0, 0), |(a, b), &(lo, hi)| (a.min(lo), b.max(hi)));
+        cmin = lo;
+        // Symbol 255 means -0.0 unless the codes need all 256 symbols; then -0.0 values
+        // become exceptions.
+        let full = |span: i32| span > 254;
+        offsets = if hi - lo <= 254 || (!has_neg_zero && hi - lo == 255) { None } else { Some(ranges.iter().map(|&(lo, _)| lo as i16).collect::<Vec<_>>()) };
+        let wide = offsets.as_ref().map_or(full(hi - lo), |_| ranges.iter().any(|&(lo, hi)| full(hi - lo)));
+        neg_zero = (has_neg_zero && !wide).then_some(NEG_ZERO_SYM);
+        for (u, f) in fits.iter().enumerate() {
+            let base = offsets.as_ref().map_or(cmin, |o: &Vec<i16>| o[u] as i32);
+            syms.extend(f.codes.iter().map(|&c| match c {
+                NEG_ZERO if neg_zero.is_some() => NEG_ZERO_SYM,
+                NEG_ZERO => (-base) as u8,
+                c => (c - base) as u8,
+            }));
+            if has_neg_zero && neg_zero.is_none() {
+                exc_idx.extend(f.codes.iter().enumerate().filter(|&(_, &c)| c == NEG_ZERO).map(|(j, _)| t.index(u, j) as u32));
+            }
+        }
+    } else {
+        for f in fits {
+            syms.extend(f.codes.iter().map(|&c| c as u8));
+        }
+    }
     for (u, f) in fits.iter().enumerate() {
         scales.push(f.scale);
-        let base = offsets.as_ref().map_or(cmin, |o| o[u] as i32);
-        syms.extend(f.codes.iter().map(|&c| match c {
-            NEG_ZERO if neg_zero.is_some() => NEG_ZERO_SYM,
-            NEG_ZERO => (-base) as u8,
-            c => (c - base) as u8,
-        }));
-        if has_neg_zero && neg_zero.is_none() {
-            let start = match layout {
-                Layout::Row | Layout::Group => unit_span(cols, len, u).0,
-                Layout::Col => u,
-            };
-            let step = if layout == Layout::Col { cols } else { 1 };
-            exc_idx.extend(f.codes.iter().enumerate().filter(|&(_, &c)| c == NEG_ZERO).map(|(j, _)| (start + j * step) as u32));
-        }
-        // Unit coordinates back to the row-major element index.
-        exc_idx.extend(f.misses.iter().map(|&j| match layout {
-            Layout::Row | Layout::Group => (unit_span(cols, len, u).0 + j as usize) as u32,
-            Layout::Col => (j as usize * cols + u) as u32,
-        }));
+        exc_idx.extend(f.misses.iter().map(|&j| t.index(u, j as usize) as u32));
     }
     exc_idx.sort_unstable();
     let exc_val = exc_idx.iter().map(|&i| u16::from_le_bytes([data[2 * i as usize], data[2 * i as usize + 1]])).collect();
     let codes = varbit::encode_bytes(&syms, 8, block_size)?;
     Ok(Some(EncodedRowInt {
         layout,
-        rows: rows as u64,
-        cols: cols as u64,
-        unit_len: len as u64,
+        codebook: cb,
+        rows: t.rows as u64,
+        cols: t.cols as u64,
+        unit_len: unit_len as u64,
+        tile_h: tile_h as u64,
         code_min: cmin,
         offsets,
         neg_zero,
@@ -311,23 +507,39 @@ fn build(layout: Layout, rows: usize, cols: usize, len: usize, fits: &[UnitFit],
     }))
 }
 
-/// Fit `data` (BF16, `rows × cols`, row-major) as integer codes times shared scales,
-/// trying every [`Layout`]. `None` if no layout fits.
+/// Fit `data` (BF16, `rows × cols`, row-major) as codebook codes times shared scales,
+/// trying every [`Layout`] and [`Codebook`]. `None` if nothing fits.
 pub fn encode(data: &[u8], rows: usize, cols: usize, block_size: u32) -> Result<Option<EncodedRowInt>> {
     ensure!(data.len() == rows * cols * 2, "rowint: size mismatch");
     let n = rows * cols;
     if rows == 0 || cols < 2 || n > u32::MAX as usize {
         return Ok(None);
     }
-    let mut candidates = vec![(Layout::Row, cols)];
-    candidates.extend(GROUP_SIZES.iter().filter(|&&g| g < cols).map(|&g| (Layout::Group, g)));
+    // (layout, codebook, unit_len, tile_h)
+    let mut candidates = vec![(Layout::Row, Codebook::Int, cols, 0)];
+    candidates.extend(GROUP_SIZES.iter().filter(|&&g| g < cols).map(|&g| (Layout::Group, Codebook::Int, g, 0)));
     if rows >= 2 {
-        candidates.push((Layout::Col, rows));
+        candidates.push((Layout::Col, Codebook::Int, rows, 0));
+    }
+    // FP8 checkpoints: one scale per 128 × 128 block, per row, or per tensor-like rows.
+    candidates.push((Layout::Row, Codebook::E4m3, cols, 0));
+    if rows > 1 && cols > 1 {
+        candidates.push((Layout::Tile, Codebook::E4m3, 128.min(cols), 128.min(rows)));
+    }
+    // FP4: MXFP4 / NVFP4 groups of 32 or 16 along a row, or down a column.
+    for g in [16, 32] {
+        if g < cols {
+            candidates.push((Layout::Group, Codebook::E2m1, g, 0));
+        }
+        if g < rows {
+            candidates.push((Layout::Tile, Codebook::E2m1, 1, g));
+        }
     }
     let mut best: Option<EncodedRowInt> = None;
-    for (layout, len) in candidates {
-        let Some(fits) = fit_units(data, layout, rows, cols, len) else { continue };
-        if let Some(e) = build(layout, rows, cols, len, &fits, data, block_size)?
+    for (layout, cb, len, th) in candidates {
+        let t = Tiles::new(layout, rows, cols, len, th);
+        let Some(fits) = fit_units(data, &t, cb) else { continue };
+        if let Some(e) = build(layout, cb, &t, len, th, &fits, data, block_size)?
             && best.as_ref().is_none_or(|b| e.encoded_bytes() < b.encoded_bytes())
         {
             best = Some(e);
@@ -340,26 +552,35 @@ pub fn encode(data: &[u8], rows: usize, cols: usize, block_size: u32) -> Result<
 #[derive(Clone, Copy, Debug)]
 pub struct Shape {
     pub layout: Layout,
+    pub codebook: Codebook,
     pub rows: usize,
     pub cols: usize,
     pub unit_len: usize,
+    /// Tile height ([`Layout::Tile`] only).
+    pub tile_h: usize,
 }
 
 impl Shape {
+    fn tiles(&self) -> Tiles {
+        Tiles::new(self.layout, self.rows, self.cols, self.unit_len, self.tile_h)
+    }
+
     /// Check the fields against each other; returns the number of units.
     pub fn units(&self) -> Result<usize> {
         let n = self.rows.checked_mul(self.cols).ok_or_else(|| anyhow::anyhow!("rowint: shape overflow"))?;
         let want = match self.layout {
             Layout::Row => self.cols,
             Layout::Col => self.rows,
-            Layout::Group => self.unit_len,
+            Layout::Group | Layout::Tile => self.unit_len,
         };
         ensure!(n > 0 && self.unit_len > 0 && self.unit_len == want, "rowint: bad unit length {}", self.unit_len);
-        Ok(unit_count(self.layout, self.rows, self.cols, self.unit_len))
+        ensure!((self.layout == Layout::Tile) == (self.tile_h > 0), "rowint: tile height {} with layout {:?}", self.tile_h, self.layout);
+        Ok(self.tiles().count())
     }
 }
 
 /// Rebuild the BF16 bytes from decoded code symbols, scales and exceptions.
+#[allow(clippy::too_many_arguments)]
 pub fn decode(
     shape: Shape,
     syms: &[u8],
@@ -372,36 +593,42 @@ pub fn decode(
     out: &mut [u8],
 ) -> Result<()> {
     let units = shape.units()?;
-    let (n, len) = (shape.rows * shape.cols, shape.unit_len);
+    let n = shape.rows * shape.cols;
     ensure!(syms.len() == n && scales.len() == units, "rowint: section sizes do not match the shape");
     ensure!(out.len() == n * 2, "rowint: output size mismatch");
     ensure!(exc_idx.len() == exc_val.len(), "rowint: exception tables differ in length");
     if let Some(o) = offsets {
         ensure!(o.len() == units, "rowint: offset table size mismatch");
     }
+    let cb = shape.codebook;
+    ensure!(cb.is_int() || (offsets.is_none() && neg_zero.is_none()), "rowint: offsets or a -0.0 symbol with a float codebook");
+    let table: Vec<f32> = if cb.is_int() { Vec::new() } else { (0..=255u8).map(|s| cb.value(s)).collect() };
     let base = |u: usize| offsets.map_or(code_min, |o| o[u] as i32);
-    let value = |sym: u8, base: i32, scale: f32| if Some(sym) == neg_zero { NEG_ZERO_BITS } else { bf16_rne((sym as i32 + base) as f32 * scale) };
-    match shape.layout {
-        Layout::Row | Layout::Group => {
-            let cols = shape.cols;
-            let per_row = cols.div_ceil(len);
-            out.par_chunks_mut(cols * 2).zip(syms.par_chunks(cols)).enumerate().for_each(|(r, (o, s))| {
-                let u0 = r * per_row;
-                for (j, (dst, &sym)) in o.as_chunks_mut::<2>().0.iter_mut().zip(s).enumerate() {
-                    let u = u0 + j / len;
-                    *dst = value(sym, base(u), scales[u]).to_le_bytes();
-                }
-            });
+    let value = |sym: u8, u: usize| -> u16 {
+        if cb.is_int() {
+            if Some(sym) == neg_zero { NEG_ZERO_BITS } else { bf16_rne((sym as i32 + base(u)) as f32 * scales[u]) }
+        } else {
+            bf16_rne(table[sym as usize] * scales[u])
         }
-        Layout::Col => {
-            let (rows, cols) = (shape.rows, shape.cols);
-            out.par_chunks_mut(cols * 2).enumerate().for_each(|(r, o)| {
-                for (c, dst) in o.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                    *dst = value(syms[c * rows + r], base(c), scales[c]).to_le_bytes();
+    };
+    let t = shape.tiles();
+    let (cols, per_row) = (t.cols, t.per_row());
+    // One band of tile rows per task: band `tr` covers rows tr·th.. and symbols tr·th·cols..
+    out.par_chunks_mut(t.th * cols * 2).zip(syms.par_chunks(t.th * cols)).enumerate().for_each(|(tr, (o, s))| {
+        let bh = s.len() / cols;
+        // Rows of the band in parallel too (a column layout is a single band).
+        o.par_chunks_mut(cols * 2).enumerate().for_each(|(i, row)| {
+            let row = row.as_chunks_mut::<2>().0;
+            for tc in 0..per_row {
+                let u = tr * per_row + tc;
+                let (c0, w) = (tc * t.tw, t.tw.min(cols - tc * t.tw));
+                let us = &s[bh * c0 + i * w..bh * c0 + (i + 1) * w];
+                for (dst, &sym) in row[c0..c0 + w].iter_mut().zip(us) {
+                    *dst = value(sym, u).to_le_bytes();
                 }
-            });
-        }
-    }
+            }
+        });
+    });
     for (&i, &v) in exc_idx.iter().zip(exc_val) {
         let i = i as usize;
         ensure!(i < n, "rowint: exception index {i} out of range");
@@ -445,7 +672,7 @@ mod tests {
         let mut syms = vec![0u8; rows * cols];
         varbit::decode_packed(&e.codes.view(), &mut syms).unwrap();
         let mut out = vec![0u8; data.len()];
-        let shape = Shape { layout: e.layout, rows, cols, unit_len: e.unit_len as usize };
+        let shape = Shape { layout: e.layout, codebook: e.codebook, rows, cols, unit_len: e.unit_len as usize, tile_h: e.tile_h as usize };
         decode(shape, &syms, e.code_min, e.offsets.as_deref(), e.neg_zero, &e.scales, &e.exc_idx, &e.exc_val, &mut out).unwrap();
         assert_eq!(out, data);
         e
@@ -546,5 +773,55 @@ mod tests {
         assert_eq!((e.layout, e.unit_len), (Layout::Group, 128));
         assert!(e.offsets.is_some());
         assert!(e.exc_idx.len() < rows * cols / 200, "{} exceptions", e.exc_idx.len());
+    }
+
+    /// BF16 of `value(sym) · scale[unit]` for random float-codebook symbols.
+    fn float_grid(rows: usize, cols: usize, cb: Codebook, seed: u64, unit: impl Fn(usize, usize) -> usize, scale: impl Fn(usize) -> f32) -> Vec<u8> {
+        let mut r = rng(seed);
+        let nsym = if cb == Codebook::E2m1 { 16 } else { 256 };
+        let mut out = Vec::with_capacity(rows * cols * 2);
+        for i in 0..rows {
+            for j in 0..cols {
+                let v = loop {
+                    let v = cb.value((r() % nsym) as u8);
+                    if v.is_finite() {
+                        break v;
+                    }
+                };
+                out.extend(bf16_rne(v * scale(unit(i, j))).to_le_bytes());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn fp8_blocks_of_128_are_detected() {
+        // FP8 E4M3 with an arbitrary f32 scale per 128 × 128 block (DeepSeek / Qwen FP8).
+        let (rows, cols) = (256usize, 384usize);
+        let data = float_grid(rows, cols, Codebook::E4m3, 21, |r, c| (r / 128) * 3 + c / 128, |u| 1.3e-4 * (1.0 + u as f32 * 0.137));
+        let e = roundtrip(&data, rows, cols);
+        assert_eq!((e.layout, e.codebook, e.tile_h, e.unit_len), (Layout::Tile, Codebook::E4m3, 128, 128));
+        assert!(e.exc_idx.len() < rows * cols / 1000, "{} exceptions", e.exc_idx.len());
+    }
+
+    #[test]
+    fn mxfp4_column_groups_are_detected() {
+        // MXFP4: E2M1 times a power of two per 32 weights down a column (gpt-oss experts).
+        let (rows, cols) = (128usize, 96usize);
+        let data = float_grid(rows, cols, Codebook::E2m1, 22, |r, c| (r / 32) * cols + c, |u| 2f32.powi(-10 + (u % 7) as i32));
+        let e = roundtrip(&data, rows, cols);
+        assert_eq!((e.layout, e.codebook, e.tile_h, e.unit_len), (Layout::Tile, Codebook::E2m1, 32, 1));
+        assert!(e.exc_idx.is_empty(), "{} exceptions", e.exc_idx.len());
+        assert!(e.encoded_bytes() * 8 < (rows * cols * 6) as u64, "FP4 should cost < 6 bits/weight");
+    }
+
+    #[test]
+    fn codebook_values() {
+        assert_eq!(Codebook::E4m3.value(0x7e), 448.0);
+        assert_eq!(Codebook::E4m3.value(0x01), 2f32.powi(-9));
+        assert!(Codebook::E4m3.value(0xff).is_nan());
+        assert_eq!(Codebook::E4m3.value(0x80).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(Codebook::E2m1.value(0x7), 6.0);
+        assert_eq!(Codebook::E2m1.value(0xb), -1.5);
     }
 }

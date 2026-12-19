@@ -50,7 +50,7 @@ struct Row {
     tensors: usize,
     src: u64,
     stored: u64,
-    encodings: BTreeMap<&'static str, usize>,
+    encodings: BTreeMap<String, usize>,
 }
 
 /// Returns `(source bytes, file bytes)`.

@@ -29,7 +29,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::codec::{self, Bf16View};
-use crate::rowint::{self, Layout};
+use crate::rowint::{self, Codebook, Layout};
 use crate::safetensors::SafeTensorsFile;
 use crate::varbit::{self, EncodedPlane, EncodedVarBit, PlaneSpec, PlaneView, VarBitView};
 
@@ -88,6 +88,12 @@ pub enum Payload {
     RowInt {
         n: u64,
         layout: Layout,
+        /// What the codes stand for (integers when absent).
+        #[serde(default, skip_serializing_if = "Codebook::is_int")]
+        codebook: Codebook,
+        /// Tile height of [`Layout::Tile`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tile_h: Option<u64>,
         rows: u64,
         cols: u64,
         unit_len: u64,
@@ -144,7 +150,8 @@ impl TensorEntry {
         self.sections().iter().map(|s| s.len).sum()
     }
 
-    pub fn encoding(&self) -> &'static str {
+    /// Name of the encoding, e.g. `bf16_hi_huff`, `group_int`, `tile_e4m3`, `f32_wide+row_int`.
+    pub fn encoding(&self) -> String {
         payload_encoding(&self.payload)
     }
 
@@ -153,23 +160,26 @@ impl TensorEntry {
     }
 }
 
-fn payload_encoding(p: &Payload) -> &'static str {
-    {
-        match p {
-            Payload::Raw { .. } => "raw",
-            Payload::Bf16HiHuff { .. } => "bf16_hi_huff",
-            Payload::VarBit { .. } => "var_bit",
-            Payload::RowInt { layout: Layout::Row, .. } => "row_int",
-            Payload::RowInt { layout: Layout::Col, .. } => "col_int",
-            Payload::RowInt { layout: Layout::Group, .. } => "group_int",
-            Payload::F32Wide { inner, .. } => match **inner {
-                Payload::RowInt { layout: Layout::Row, .. } => "f32_wide+row_int",
-                Payload::RowInt { layout: Layout::Col, .. } => "f32_wide+col_int",
-                Payload::RowInt { layout: Layout::Group, .. } => "f32_wide+group_int",
-                Payload::Bf16HiHuff { .. } => "f32_wide+bf16_hi_huff",
-                _ => "f32_wide",
-            },
+fn payload_encoding(p: &Payload) -> String {
+    match p {
+        Payload::Raw { .. } => "raw".into(),
+        Payload::Bf16HiHuff { .. } => "bf16_hi_huff".into(),
+        Payload::VarBit { .. } => "var_bit".into(),
+        Payload::RowInt { layout, codebook, .. } => {
+            let l = match layout {
+                Layout::Row => "row",
+                Layout::Col => "col",
+                Layout::Group => "group",
+                Layout::Tile => "tile",
+            };
+            let c = match codebook {
+                Codebook::Int => "int",
+                Codebook::E4m3 => "e4m3",
+                Codebook::E2m1 => "e2m1",
+            };
+            format!("{l}_{c}")
         }
+        Payload::F32Wide { inner, .. } => format!("f32_wide+{}", payload_encoding(inner)),
     }
 }
 
@@ -257,25 +267,41 @@ impl Out {
 }
 
 /// Rows and columns of a tensor seen as a matrix (first axis × the rest).
-fn matrix_shape(shape: &[u64]) -> Option<(usize, usize)> {
-    let (&r, rest) = shape.split_first()?;
-    (!rest.is_empty()).then(|| (r as usize, rest.iter().product::<u64>() as usize))
+/// Ways to see a tensor as a `rows × cols` matrix: first dimension × the rest (a conv's
+/// output channels), and for 3+ dimensions also all but the last × the last (a stack of
+/// expert matrices, whose groups run inside each matrix).
+pub fn matrix_shapes(shape: &[u64]) -> Vec<(usize, usize)> {
+    let Some((&r, rest)) = shape.split_first() else { return Vec::new() };
+    if rest.is_empty() {
+        return Vec::new();
+    }
+    let mut v = vec![(r as usize, rest.iter().product::<u64>() as usize)];
+    if shape.len() >= 3 {
+        let (&last, lead) = shape.split_last().unwrap();
+        v.push((lead.iter().product::<u64>() as usize, last as usize));
+    }
+    v
 }
 
 /// Grid-code a BF16 tensor if that beats `limit` bytes and decodes back exactly.
 fn try_rowint(data: &[u8], shape: &[u64], block_size: u32, limit: u64) -> Result<Option<rowint::EncodedRowInt>> {
-    let Some((rows, cols)) = matrix_shape(shape) else { return Ok(None) };
-    let Some(e) = rowint::encode(data, rows, cols, block_size)? else { return Ok(None) };
-    if e.encoded_bytes() >= limit {
-        return Ok(None);
+    let mut best: Option<rowint::EncodedRowInt> = None;
+    for (rows, cols) in matrix_shapes(shape) {
+        let Some(e) = rowint::encode(data, rows, cols, block_size)? else { continue };
+        if e.encoded_bytes() >= best.as_ref().map_or(limit, |b| b.encoded_bytes()) {
+            continue;
+        }
+        // Round trip before trusting it: a fitter bug must cost bytes, never the original data.
+        let mut syms = vec![0u8; rows * cols];
+        varbit::decode_packed(&e.codes.view(), &mut syms)?;
+        let mut back = vec![0u8; data.len()];
+        let sh = rowint::Shape { layout: e.layout, codebook: e.codebook, rows, cols, unit_len: e.unit_len as usize, tile_h: e.tile_h as usize };
+        rowint::decode(sh, &syms, e.code_min, e.offsets.as_deref(), e.neg_zero, &e.scales, &e.exc_idx, &e.exc_val, &mut back)?;
+        if back == data {
+            best = Some(e);
+        }
     }
-    // Round trip before trusting it: a fitter bug must cost bytes, never the original data.
-    let mut syms = vec![0u8; rows * cols];
-    varbit::decode_packed(&e.codes.view(), &mut syms)?;
-    let mut back = vec![0u8; data.len()];
-    let sh = rowint::Shape { layout: e.layout, rows, cols, unit_len: e.unit_len as usize };
-    rowint::decode(sh, &syms, e.code_min, e.offsets.as_deref(), e.neg_zero, &e.scales, &e.exc_idx, &e.exc_val, &mut back)?;
-    Ok((back == data).then_some(e))
+    Ok(best)
 }
 
 pub struct CompressReport {
@@ -304,6 +330,8 @@ fn encode_bf16_payload(out: &mut Out, data: &[u8], shape: &[u64], block_size: u3
         let p = Payload::RowInt {
             n: g.rows * g.cols,
             layout: g.layout,
+            codebook: g.codebook,
+            tile_h: (g.tile_h > 0).then_some(g.tile_h),
             rows: g.rows,
             cols: g.cols,
             unit_len: g.unit_len,
@@ -528,12 +556,12 @@ impl AmafFile {
                 let packed = (*n as u128 * *bit_width as u128).div_ceil(8);
                 ensure!(packed == size as u128, "element count mismatch");
             }
-            Payload::RowInt { n, layout, rows, cols, unit_len, block_size, scales, exc_idx, exc_val, offsets, .. } => {
+            Payload::RowInt { n, layout, codebook, tile_h, rows, cols, unit_len, block_size, scales, exc_idx, exc_val, offsets, .. } => {
                 ensure!(self.manifest.format_version >= 4, "row_int needs format v4");
                 ensure!(n.checked_mul(2) == Some(size), "element count mismatch");
                 ensure!(rows.checked_mul(*cols) == Some(*n), "rows × cols ≠ element count");
                 ensure!(*block_size > 0, "block_size is 0");
-                let units = rowint_shape(*layout, *rows, *cols, *unit_len)?.units()?;
+                let units = rowint_shape(*layout, *codebook, *rows, *cols, *unit_len, *tile_h)?.units()?;
                 ensure!(scales.len == units as u64 * 4, "scale table size mismatch");
                 if let Some(o) = offsets {
                     ensure!(o.len == units as u64 * 2, "offset table size mismatch");
@@ -634,7 +662,7 @@ impl AmafFile {
                 let v = VarBitView { n: *n, bit_width: *bit_width, block_size: *block_size, planes: self.plane_views(planes)? };
                 varbit::decode_packed(&v, out)?;
             }
-            Payload::RowInt { n, layout, rows, cols, unit_len, code_min, neg_zero, offsets, block_size, codes, scales, exc_idx, exc_val } => {
+            Payload::RowInt { n, layout, codebook, tile_h, rows, cols, unit_len, code_min, neg_zero, offsets, block_size, codes, scales, exc_idx, exc_val } => {
                 let v = VarBitView { n: *n, bit_width: 8, block_size: *block_size, planes: self.plane_views(codes)? };
                 let mut syms = vec![0u8; *n as usize];
                 varbit::decode_packed(&v, &mut syms)?;
@@ -643,7 +671,17 @@ impl AmafFile {
                 let val: Vec<u16> = self.bytes(*exc_val)?.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
                 let offs: Option<Vec<i16>> =
                     offsets.map(|o| self.bytes(o).map(|b| b.as_chunks::<2>().0.iter().map(|x| i16::from_le_bytes(*x)).collect())).transpose()?;
-                rowint::decode(rowint_shape(*layout, *rows, *cols, *unit_len)?, &syms, *code_min, offs.as_deref(), *neg_zero, &scales, &idx, &val, out)?;
+                rowint::decode(
+                    rowint_shape(*layout, *codebook, *rows, *cols, *unit_len, *tile_h)?,
+                    &syms,
+                    *code_min,
+                    offs.as_deref(),
+                    *neg_zero,
+                    &scales,
+                    &idx,
+                    &val,
+                    out,
+                )?;
             }
             Payload::F32Wide { n, inner, exc_idx, exc_lo } => {
                 let n = *n as usize;
@@ -709,9 +747,9 @@ impl AmafFile {
     }
 }
 
-fn rowint_shape(layout: Layout, rows: u64, cols: u64, unit_len: u64) -> Result<rowint::Shape> {
+fn rowint_shape(layout: Layout, codebook: Codebook, rows: u64, cols: u64, unit_len: u64, tile_h: Option<u64>) -> Result<rowint::Shape> {
     let u = |x: u64| usize::try_from(x).context("rowint: size does not fit in memory");
-    Ok(rowint::Shape { layout, rows: u(rows)?, cols: u(cols)?, unit_len: u(unit_len)? })
+    Ok(rowint::Shape { layout, codebook, rows: u(rows)?, cols: u(cols)?, unit_len: u(unit_len)?, tile_h: u(tile_h.unwrap_or(0))? })
 }
 
 /// Header, footer and manifest of a mapped file.
@@ -898,6 +936,57 @@ mod tests {
         assert_eq!(f.manifest.tensors[1].encoding(), "var_bit");
         // Under 11 bits a weight, where var_bit on the zero low halves alone cannot get.
         assert!(f.manifest.tensors[0].stored_bytes() * 8 < (rows * cols * 11) as u64);
+        assert_eq!(f.verify_against(&st).unwrap(), 2);
+        f.check().unwrap();
+        f.decompress_to(&back).unwrap();
+        assert_eq!(std::fs::read(&src).unwrap(), std::fs::read(&back).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn float_codebook_tensors_roundtrip_in_the_container() {
+        use rowint::Codebook;
+        let mut x = 7u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut sym = |cb: Codebook, n: u64| loop {
+            let v = cb.value((next() % n) as u8);
+            if v.is_finite() {
+                break v;
+            }
+        };
+        // FP8 E4M3, one f32 scale per 128 × 128 block.
+        let (rows, cols) = (256usize, 256usize);
+        let mut fp8 = Vec::with_capacity(rows * cols * 2);
+        for r in 0..rows {
+            for c in 0..cols {
+                let s = 2.1e-4 * (1.0 + ((r / 128) * 2 + c / 128) as f32 * 0.31);
+                fp8.extend(rowint::bf16_rne(sym(Codebook::E4m3, 256) * s).to_le_bytes());
+            }
+        }
+        // MXFP4 experts [4, 64, 96]: E2M1 times 2^e per 32 weights down each column.
+        let (e, a, b) = (4usize, 64usize, 96usize);
+        let mut mx = Vec::with_capacity(e * a * b * 2);
+        for i in 0..e * a {
+            for c in 0..b {
+                // Exponents spread wider than E4M3 covers: only per-group scales fit.
+                let s = 2f32.powi(-2 - ((i / 32 * 7 + c * 5) % 26) as i32);
+                mx.extend(rowint::bf16_rne(sym(Codebook::E2m1, 16) * s).to_le_bytes());
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("amaf_float_cb_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, amaf, back) = (dir.join("f.safetensors"), dir.join("f.amaf"), dir.join("back.safetensors"));
+        write_test_safetensors(&src, &[("fp8", "BF16", &[rows as u64, cols as u64], &fp8), ("mx", "BF16", &[e as u64, a as u64, b as u64], &mx)]);
+        let st = SafeTensorsFile::open(&src).unwrap();
+        compress(&st, &amaf, DEFAULT_BLOCK_SIZE).unwrap();
+        let f = AmafFile::open(&amaf).unwrap();
+        assert_eq!(f.manifest.tensors[0].encoding(), "tile_e4m3");
+        assert_eq!(f.manifest.tensors[1].encoding(), "tile_e2m1");
         assert_eq!(f.verify_against(&st).unwrap(), 2);
         f.check().unwrap();
         f.decompress_to(&back).unwrap();
