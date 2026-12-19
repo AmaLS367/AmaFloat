@@ -7,6 +7,19 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+### 🌟 2026-12-19 — Muse Glimmer 1.5 30B (`muse_glimmer`, CUDA)
+- CUDA megakernel support for the Muse Glimmer 1.5 text decoder: per-channel sigmoid attention gate
+  (`gate_proj`), weightless q / k norms with `qk_scale_factor`, sandwich `(1 + w)` norms with their own
+  `post_norm_eps`, a weightless norm on the embeddings, NoPE global layers (`layer_rope_theta` 0),
+  `output_multiplier` before the logit softcap. Hidden sizes up to 8192 in the sandwich builds: inputs wider
+  than 4096 are staged by a separate `__noinline__` path, so the other models' kernels keep their registers.
+- `amafloat-run --chat` falls back to the model's own chat template for tokenizers without a built-in format.
+- `scripts/make_tiny_muse.py`: small random Muse Glimmer checkpoints with `transformers` reference logits.
+- Muse-Glimmer-1.5-30B: 59.553 → 40.126 GB (67.4 %), 12 shards verified bit for bit. A100 80 GB: BF16
+  25.82 tok/s in 54747 MiB, `--hz` 24.70 tok/s in 38683 MiB, the same logits and PPL 4.8861 (`transformers`
+  4.8935); L40S 48 GB, where BF16 does not fit: `--hz` 17.59 tok/s in 38551 MiB.
+  [AmaLS367/Muse-Glimmer-1.5-30B-AmaFloat](https://huggingface.co/AmaLS367/Muse-Glimmer-1.5-30B-AmaFloat).
+
 ### 📏 2026-12-19 — Perplexity on the canonical WikiText-2 test file
 - The suite scored a copy of the WikiText-2 test split with the articles out of order (the same 1287657 bytes
   rearranged, no blank lines), so its perplexities did not compare with llama.cpp or other tools. Now it scores

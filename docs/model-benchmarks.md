@@ -3,7 +3,7 @@
 The standalone megakernel (`amafloat-run`) runs every model below in three ways, from the same weights.
 These are measured results for these models and GPUs, not a general speedup claim.
 
-[RTX 3050](#rtx-3050) · [Speculative &amp; MTP](#speculative-decoding) · [Gemma 4 in 4 GB](#gemma-4-e2b-in-4-gb) · [T4](#t4) · [Nanbeige4.3-3B](#nanbeige43-3b-looped-layers) · [Phi-4-mini / Phi-3.5-mini](#phi-4-mini-and-phi-35-mini) · [Qwen4-35B-A3B](#qwen4-35b-a3b-routed-experts-in-host-ram) · [Size on disk](#size-on-disk) · [Quality](#quality) · [Methodology](#methodology) · [Reproduce](#reproduce)
+[RTX 3050](#rtx-3050) · [Speculative &amp; MTP](#speculative-decoding) · [Gemma 4 in 4 GB](#gemma-4-e2b-in-4-gb) · [T4](#t4) · [Nanbeige4.3-3B](#nanbeige43-3b-looped-layers) · [Phi-4-mini / Phi-3.5-mini](#phi-4-mini-and-phi-35-mini) · [Qwen4-35B-A3B](#qwen4-35b-a3b-routed-experts-in-host-ram) · [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b-full-precision-in-48-gb) · [Size on disk](#size-on-disk) · [Quality](#quality) · [Methodology](#methodology) · [Reproduce](#reproduce)
 
 ## ⚙️ Three ways to run the same weights
 
@@ -305,6 +305,50 @@ project's README, then *"Summarize the document above in detail, section by sect
 
 📥 Ready to download: [AmaLS367/Qwen4-35B-A3B-AmaFloat](https://huggingface.co/AmaLS367/Qwen4-35B-A3B-AmaFloat).
 
+<a id="muse-glimmer-15-30b-full-precision-in-48-gb"></a>
+
+## 🌟 Muse Glimmer 1.5 30B: full precision in 48 GB
+
+Muse Glimmer 1.5 (`muse_glimmer`, text decoder): dense, 52 layers of hidden 6656, 39 sliding-window
+(2048) RoPE layers and 13 global NoPE layers, GQA 32 / 2 with a per-channel sigmoid gate on the
+attention output, weightless q / k norms (q times 3.87), sandwich `(1 + w)` norms, a weightless norm on
+the embeddings, logits times 0.196 under a softcap of 20. 59.6 GB in BF16, 53126 MiB of it in the text
+decoder's matrices: with the KV cache and the CUDA context BF16 needs an 80 GB card. With `--hz` the
+matrices take 36343 MiB and the model runs on a 48 GB one. CUDA only for now (Vulkan / Metal refuse it).
+
+NVIDIA A100-SXM4 80 GB and L40S 48 GB (Modal), driver 620.70, CUDA 12.8; decode: batch 1, greedy, default
+prompt, 400 tokens, 3 rounds, variants interleaved.
+
+| GPU | Variant | VRAM (in use) | Load | Decode, tok/s | vs BF16 | PPL | Logits vs BF16 |
+| :--- | :--- | ---: | ---: | :--- | ---: | ---: | :--- |
+| A100 80 GB | safetensors → BF16 | 54747 MiB | 64–105 s | 25.82 (25.82–25.82) | — | 4.8861 | — |
+| A100 80 GB | `.amaf` → BF16 | 54747 MiB | 73–94 s | 25.82 (25.81–25.82) | 0.0 % | — | identical |
+| A100 80 GB | safetensors → `--hz` | **38683 MiB** | 69–83 s | 24.69 (24.68–24.71) | −4.4 % | — | identical |
+| A100 80 GB | `.amaf` → `--hz` | **38683 MiB** | 80–98 s | 24.70 (24.70–24.71) | −4.3 % | 4.8861 | identical |
+| A100 80 GB | `.amaf` → `--hz --kvz` | 38683 MiB | | 22.53 (1 round) | −12.7 % | — | identical |
+| **L40S 48 GB** | **`.amaf` → `--hz`** | **38551 MiB** | 46–79 s | **17.59** (17.59–17.59) | BF16 does not fit | 4.8882 | |
+
+- 💾 **16064 MiB less VRAM** for the same logits: the step from an 80 GB GPU to a 48 GB one (L40S,
+  RTX 6000 Ada, A6000) for the unquantized model.
+- 🧮 **On the A100 `--hz` is 4 % slower.** Its 2 TB/s HBM reads the 53 GB of BF16 weights fast enough
+  that the Huffman decode costs more than the bytes it saves (25.8 tok/s is 70 % of the A100's roofline
+  for 53 GB per token). On slower memory the balance tips the other way, as on the smaller models above.
+- 🔁 **PPL 4.8861 on the A100, 4.8882 on the L40S**: on one GPU BF16 and `--hz` sum in the same order;
+  between GPUs the split of the work over the SMs differs.
+- 🗜️ `--kvz`: KV cache 208.0 → 175.5 MiB at the default 4096 context (0.84×), logits identical, no
+  overflow rows.
+- ✅ Checked against `transformers` 5.28.0.dev0 (BF16, A100) on the real checkpoint: perplexity 4.8935
+  vs 4.8861 over the same 1023 tokens (0.1 % NLL), the same top-4 next tokens of the default prompt,
+  last-position logits within 0.020 on average (max 0.19). On small random Muse Glimmer models
+  (`scripts/make_tiny_muse.py`, hidden 512 and 6656) the megakernel is as close to the `f32`
+  `transformers` model as `transformers` BF16 itself.
+- 💬 `--chat` renders the model's own template (the same text as `transformers`' `apply_chat_template`);
+  at the default reasoning effort (`xhigh`) the model reasons privately before answering.
+- The `.amaf` shards hold the whole checkpoint, perception encoder included; the megakernel loads only
+  the text decoder.
+
+📥 Ready to download: [AmaLS367/Muse-Glimmer-1.5-30B-AmaFloat](https://huggingface.co/AmaLS367/Muse-Glimmer-1.5-30B-AmaFloat).
+
 <a id="size-on-disk"></a>
 
 ## 📦 Size on disk
@@ -328,10 +372,11 @@ byte for byte.
 | Phi-4-mini-instruct (2 shards) | 7.672 GB | 5.193 GB | 67.7 % | 31.7 s ¹ |
 | Phi-3.5-mini-instruct (2 shards) | 7.642 GB | 5.142 GB | 67.3 % | 52.1 s ¹ |
 | Qwen4-35B-A3B (33 shards) | 113.647 GB | 76.309 GB | 67.1 % | 20.8 s |
+| Muse-Glimmer-1.5-30B (12 shards) | 59.553 GB | 40.126 GB | 67.4 % | 9.9 s ² |
 
-¹ On the Colab T4 VM (2 CPU cores); the other times are from the laptop.
+¹ On the Colab T4 VM (2 CPU cores); ² on Modal (16 vCPU); the other times are from the laptop.
 
-The Gemma 4 file includes the vision and audio towers; the megakernel loads only the text decoder from it.
+The Gemma 4 file includes the vision and audio towers, the Muse Glimmer shards the perception encoder; the megakernel loads only the text decoder from it.
 
 <a id="quality"></a>
 
@@ -359,13 +404,13 @@ The Gemma 4 file includes the vision and audio towers; the megakernel loads only
 
 ## 🧪 Methodology
 
-| | RTX 3050 Laptop | Tesla T4 | NVIDIA L40S |
-| :--- | :--- | :--- | :--- |
-| **GPU** | 4 GB, `sm_86` | 15360 MiB, `sm_75`, ~320 GB/s | 48 GB, `sm_89`, PCIe 4.0 x16 |
-| **Where** | local laptop | free Colab | Modal |
-| **Driver, CUDA** | 620.85, 13.5 | 580.82, 13.0 | 620.70, 12.8 |
-| **CPU, host RAM** | | 2 cores, 12 GB | 16 vCPU |
-| **Rounds** | 3, variants interleaved | 3 (Qwen3.5-9B: 1), spread < 2.5 % | 3, variants interleaved |
+| | RTX 3050 Laptop | Tesla T4 | NVIDIA L40S | NVIDIA A100 |
+| :--- | :--- | :--- | :--- | :--- |
+| **GPU** | 4 GB, `sm_86` | 15360 MiB, `sm_75`, ~320 GB/s | 48 GB, `sm_89`, PCIe 4.0 x16 | SXM4 80 GB, `sm_80`, ~2 TB/s |
+| **Where** | local laptop | free Colab | Modal | Modal |
+| **Driver, CUDA** | 620.85, 13.5 | 580.82, 13.0 | 620.70, 12.8 | 620.70, 12.8 |
+| **CPU, host RAM** | | 2 cores, 12 GB | 16 vCPU | 8 vCPU, 96 GB |
+| **Rounds** | 3, variants interleaved | 3 (Qwen3.5-9B: 1), spread < 2.5 % | 3, variants interleaved | 3, variants interleaved |
 
 - **Decode**: batch 1, greedy, default prompt, 400 tokens (`--ignore-eos`). Mean, with min–max in
   brackets. On the RTX 3050 the GPU cools down to 55 °C before every run (at most 90 s, its idle floor is

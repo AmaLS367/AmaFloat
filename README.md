@@ -22,7 +22,7 @@
 <p align="center">
   <a href="https://hf.co/collections/AmaLS367/amafloat"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Ready--to--run%20.amaf%20models-FFD21E?style=for-the-badge" alt="AmaFloat models on Hugging Face"></a>
   <br>
-  <sub>SmolLM2 · Qwen2.5 / 3 / 3.5 / 4 · LFM3 · Gemma 4 · Phi-3.5 / 4-mini · Nanbeige 4.3 — from 4 GB laptops to Qwen3.5-9B on a 16 GB T4 and Qwen4-35B-A3B</sub>
+  <sub>SmolLM2 · Qwen2.5 / 3 / 3.5 / 4 · LFM3 · Gemma 4 · Phi-3.5 / 4-mini · Nanbeige 4.3 · Muse Glimmer 1.5 — from 4 GB laptops to Qwen3.5-9B on a 16 GB T4, Qwen4-35B-A3B and Muse Glimmer 1.5 30B</sub>
 </p>
 
 <p align="center">
@@ -140,7 +140,7 @@ Batch 1 greedy decode, 400 tokens, Windows 11 ([community runs #4–#9](docs/com
 | **Qwen3.5-0.8B** | `1.747 GB` | `1.177 GB` | **67.4 %** | Bit-identical (SHA-256) |
 | **LFM3-1.7B** | `3.458 GB` | `2.325 GB` | **67.2 %** | Bit-identical |
 
-Full 14-model disk compression table (up to **Qwen4-35B-A3B**: `113.647 → 76.309 GB`, **67.1%**): [docs/model-benchmarks.md#size-on-disk](docs/model-benchmarks.md#size-on-disk).
+Full disk compression table (up to **Qwen4-35B-A3B**: `113.647 → 76.309 GB`, **67.1%**; **Muse Glimmer 1.5 30B**: `59.553 → 40.126 GB`, **67.4%**): [docs/model-benchmarks.md#size-on-disk](docs/model-benchmarks.md#size-on-disk).
 
 > [!TIP]
 > **8-bit (`FP8` / `INT8`) & arbitrary bit-width coding (`1..=64` bits)**: `.amaf` v2/v3 handles every `.safetensors` dtype (`~82.6%` on `FP8 E4M3`, `~88.3–89.0%` on `INT8`, plus per-tensor CRC-32 in v3). See [docs/varbit-and-8bit.md](docs/varbit-and-8bit.md) for dynamic `LB=8/10/12` GPU kernel results.
@@ -239,6 +239,7 @@ One engine stack runs all major open-weight architectures — BF16, `--hz` (comp
 | **Phi-3 / Phi-3.5 / Phi-4-mini** | `phi3` | Fused `qkv_proj` / `gate_up_proj`, partial rotary, LongRoPE (short/long factors), `head_dim 96` | **T4:** Phi-4-mini `8050 → 5938 MiB`, Phi-3.5-mini `9042 → 6930 MiB`, bit-identical logits |
 | **Nanbeige 4.3** | `nanbeige` | Looped Llama layers (`num_loops` passes/token, shared weights, KV cache per pass) | **T4:** Nanbeige4.3-3B `8914 → 6706 MiB` (`−2.2 GB`), bit-identical logits |
 | **Qwen4 MoE** | `qwen4_moe*` | 40 layers (DeltaNet + QSA sparse attention), 4 hyper-connection streams, 256 routed experts (top 8), n-gram embeddings | **L40S (32 GB budget):** **Qwen4-35B-A3B** `57.1 tok/s` with `--expert-cache` (**×2.6** vs static) |
+| **Muse Glimmer 1.5** *(CUDA)* | `muse_glimmer` | Dense 52 layers (sliding-window RoPE + global NoPE, 3:1), per-channel sigmoid attention gate, weightless q/k norms, sandwich `(1 + w)` norms, normed embeddings, hidden 6656, logit multiplier + softcap | **L40S 48 GB:** **Muse-Glimmer-1.5-30B** `17.6 tok/s` in `38551 MiB` (BF16 needs `54747 MiB` and doesn't fit)<br>**A100 80 GB:** BF16 `25.8` vs `--hz` `24.7 tok/s`, `−16064 MiB` |
 
 All RTX 3050, T4, and L40S numbers side by side: [docs/model-benchmarks.md](docs/model-benchmarks.md).
 
@@ -520,7 +521,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - [x] `amafloat` CLI on PyPI (`pip install amafloat`) + standalone GitHub Release ZIPs with `run`, `serve`, `benchmark`, `pull`, `doctor`, and codec tools
 - [x] Fast BF16 persistent CUDA megakernel (~90% of roofline) & `--hz` in-VRAM Huffman decode (HZ2 paired streams + `L2::128B` prefetch)
 - [x] Native `K % 256 ≠ 0` in `HgemvLayout` (no zero padding)
-- [x] Architectures: Llama / Mistral / Qwen2 / Qwen2.5 / Qwen3 / SmolLM2 / K2 Horizon, Qwen3.5 (DeltaNet + Gated Attn), LFM3, Gemma 4 (dense), Phi-3 / Phi-3.5 / Phi-4-mini, Nanbeige 4.3 (looped layers), Qwen4-35B-A3B MoE (`--expert-cache`, `--kv-host`)
+- [x] Architectures: Llama / Mistral / Qwen2 / Qwen2.5 / Qwen3 / SmolLM2 / K2 Horizon, Qwen3.5 (DeltaNet + Gated Attn), LFM3, Gemma 4 (dense), Phi-3 / Phi-3.5 / Phi-4-mini, Nanbeige 4.3 (looped layers), Qwen4-35B-A3B MoE (`--expert-cache`, `--kv-host`), Muse Glimmer 1.5 30B (CUDA)
 - [x] Speculative decoding (`--spec` prompt lookup across all megakernel models) & Qwen3.5 MTP head (`--mtp`), byte-identical output
 - [x] Batched prefill (cuBLAS GEMM + `sm_80+` FlashAttention-2-style tensor-core kernel)
 - [x] Lossless compressed KV cache (`--kvz`) across CUDA, Vulkan, and Metal
