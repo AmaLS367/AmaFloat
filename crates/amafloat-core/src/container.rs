@@ -92,6 +92,12 @@ pub enum Payload {
         cols: u64,
         unit_len: u64,
         code_min: i32,
+        /// Symbol standing for `-0.0`, when the tensor has any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        neg_zero: Option<u8>,
+        /// Per-unit code offsets (`i16`), when one byte cannot span every unit's codes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offsets: Option<Section>,
         block_size: u32,
         codes: Vec<PlanePayload>,
         scales: Section,
@@ -142,9 +148,10 @@ impl TensorEntry {
             Payload::Raw { data } => vec![*data],
             Payload::Bf16HiHuff { offsets, stream, lo, .. } => vec![*offsets, *stream, *lo],
             Payload::VarBit { planes, .. } => plane_sections(planes),
-            Payload::RowInt { codes, scales, exc_idx, exc_val, .. } => {
+            Payload::RowInt { codes, scales, exc_idx, exc_val, offsets, .. } => {
                 let mut v = plane_sections(codes);
                 v.extend([*scales, *exc_idx, *exc_val]);
+                v.extend(*offsets);
                 v
             }
         }
@@ -231,7 +238,7 @@ fn try_rowint(data: &[u8], shape: &[u64], block_size: u32, limit: u64) -> Result
     varbit::decode_packed(&e.codes.view(), &mut syms)?;
     let mut back = vec![0u8; data.len()];
     let sh = rowint::Shape { layout: e.layout, rows, cols, unit_len: e.unit_len as usize };
-    rowint::decode(sh, &syms, e.code_min, &e.scales, &e.exc_idx, &e.exc_val, &mut back)?;
+    rowint::decode(sh, &syms, e.code_min, e.offsets.as_deref(), e.neg_zero, &e.scales, &e.exc_idx, &e.exc_val, &mut back)?;
     Ok((back == data).then_some(e))
 }
 
@@ -268,6 +275,7 @@ pub fn compress(src: &SafeTensorsFile, dst: &Path, block_size: u32) -> Result<Co
             let limit = enc.encoded_bytes().min(data.len() as u64);
             if let Some(g) = try_rowint(data, &t.shape, block_size, limit)? {
                 let codes = out.planes(&g.codes)?;
+                let offsets = g.offsets.as_ref().map(|o| out.section(bytemuck::cast_slice(o))).transpose()?;
                 let scales = out.section(bytemuck::cast_slice(&g.scales))?;
                 let exc_idx = out.section(bytemuck::cast_slice(&g.exc_idx))?;
                 let exc_val = out.section(bytemuck::cast_slice(&g.exc_val))?;
@@ -280,6 +288,8 @@ pub fn compress(src: &SafeTensorsFile, dst: &Path, block_size: u32) -> Result<Co
                     cols: g.cols,
                     unit_len: g.unit_len,
                     code_min: g.code_min,
+                    neg_zero: g.neg_zero,
+                    offsets,
                     block_size,
                     codes,
                     scales,
@@ -436,13 +446,16 @@ impl AmafFile {
                     let packed = (*n as u128 * *bit_width as u128).div_ceil(8);
                     ensure!(packed == size as u128, "tensor {name}: element count mismatch");
                 }
-                Payload::RowInt { n, layout, rows, cols, unit_len, block_size, scales, exc_idx, exc_val, .. } => {
+                Payload::RowInt { n, layout, rows, cols, unit_len, block_size, scales, exc_idx, exc_val, offsets, .. } => {
                     ensure!(m.format_version >= 4, "tensor {name}: row_int needs format v4");
                     ensure!(n.checked_mul(2) == Some(size), "tensor {name}: element count mismatch");
                     ensure!(rows.checked_mul(*cols) == Some(*n), "tensor {name}: rows × cols ≠ element count");
                     ensure!(*block_size > 0, "tensor {name}: block_size is 0");
                     let units = rowint_shape(*layout, *rows, *cols, *unit_len)?.units().with_context(|| format!("tensor {name}"))?;
                     ensure!(scales.len == units as u64 * 4, "tensor {name}: scale table size mismatch");
+                    if let Some(o) = offsets {
+                        ensure!(o.len == units as u64 * 2, "tensor {name}: offset table size mismatch");
+                    }
                     ensure!(exc_idx.len % 4 == 0 && exc_val.len * 2 == exc_idx.len, "tensor {name}: exception tables mismatch");
                 }
             }
@@ -532,14 +545,16 @@ impl AmafFile {
                 let v = VarBitView { n: *n, bit_width: *bit_width, block_size: *block_size, planes: self.plane_views(planes)? };
                 varbit::decode_packed(&v, out)?;
             }
-            Payload::RowInt { n, layout, rows, cols, unit_len, code_min, block_size, codes, scales, exc_idx, exc_val } => {
+            Payload::RowInt { n, layout, rows, cols, unit_len, code_min, neg_zero, offsets, block_size, codes, scales, exc_idx, exc_val } => {
                 let v = VarBitView { n: *n, bit_width: 8, block_size: *block_size, planes: self.plane_views(codes)? };
                 let mut syms = vec![0u8; *n as usize];
                 varbit::decode_packed(&v, &mut syms)?;
                 let scales: Vec<f32> = self.bytes(*scales)?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
                 let idx: Vec<u32> = self.bytes(*exc_idx)?.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
                 let val: Vec<u16> = self.bytes(*exc_val)?.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
-                rowint::decode(rowint_shape(*layout, *rows, *cols, *unit_len)?, &syms, *code_min, &scales, &idx, &val, out)?;
+                let offs: Option<Vec<i16>> =
+                    offsets.map(|o| self.bytes(o).map(|b| b.as_chunks::<2>().0.iter().map(|x| i16::from_le_bytes(*x)).collect())).transpose()?;
+                rowint::decode(rowint_shape(*layout, *rows, *cols, *unit_len)?, &syms, *code_min, offs.as_deref(), *neg_zero, &scales, &idx, &val, out)?;
             }
         }
         Ok(())

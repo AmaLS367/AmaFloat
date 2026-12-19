@@ -32,9 +32,12 @@ fn main() -> Result<()> {
                 varbit::decode_packed(&e.codes.view(), &mut syms)?;
                 let mut back = vec![0u8; data.len()];
                 let sh = rowint::Shape { layout: e.layout, rows, cols, unit_len: e.unit_len as usize };
-                rowint::decode(sh, &syms, e.code_min, &e.scales, &e.exc_idx, &e.exc_val, &mut back)?;
+                rowint::decode(sh, &syms, e.code_min, e.offsets.as_deref(), e.neg_zero, &e.scales, &e.exc_idx, &e.exc_val, &mut back)?;
                 ensure!(back == data, "{}: grid decode differs", t.name);
                 chosen = e.encoded_bytes();
+                if std::env::var_os("ROWINT_VERBOSE").is_some() {
+                    eprintln!("GRID {}", t.name);
+                }
                 let part = t.name.split('.').nth(1).unwrap_or("?");
                 let key = format!("{part:16} {:?}/{} exc {:.3}%", e.layout, e.unit_len, 100.0 * e.exc_idx.len() as f64 / (rows * cols) as f64);
                 let d = by.entry(key).or_default();
