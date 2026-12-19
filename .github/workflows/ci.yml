@@ -3,9 +3,39 @@ name: ci
 on:
   push:
     branches: [master]
-    paths-ignore: ["docs/**", "**/*.md", "notebooks/**", "comfyui/**"]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - "notebooks/**"
+      - "comfyui/**"
+      - "research/**"
+      - ".gitattributes"
+      - ".gitignore"
+      - "LICENSE"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/pull_request_template.md"
+      - ".github/dependabot.yml"
+      - ".github/workflows/docs.yml"
+      - ".github/workflows/cli.yml"
+      - ".github/workflows/pypi.yml"
+      - ".github/workflows/vulkan-hw.yml"
   pull_request:
-    paths-ignore: ["docs/**", "**/*.md", "notebooks/**", "comfyui/**"]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - "notebooks/**"
+      - "comfyui/**"
+      - "research/**"
+      - ".gitattributes"
+      - ".gitignore"
+      - "LICENSE"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/pull_request_template.md"
+      - ".github/dependabot.yml"
+      - ".github/workflows/docs.yml"
+      - ".github/workflows/cli.yml"
+      - ".github/workflows/pypi.yml"
+      - ".github/workflows/vulkan-hw.yml"
   workflow_dispatch:
 
 concurrency:
@@ -16,6 +46,10 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   RUSTFLAGS: -D warnings
+  # Keep opt-level=3 for --release tests, but skip slow thin-LTO / single-CGU / debuginfo in CI.
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
 
 jobs:
   fmt:
@@ -28,8 +62,24 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
 
-  cpu:
-    name: clippy + tests (no GPU)
+  cpu-core:
+    name: core + cli + gpu (clippy + tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: glslc (Vulkan shaders of amafloat-gpu)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends glslc
+      - name: clippy
+        run: cargo clippy -p amafloat-core -p amafloat-cli -p amafloat-gpu --all-targets -- -D warnings
+      - name: tests (codec, container, CPU decoder, kernels' CPU replica; GPU tests skip without Vulkan HW — see vulkan-hw.yml)
+        run: cargo test -p amafloat-core -p amafloat-cli -p amafloat-gpu --release
+
+  cpu-engine:
+    name: engine + serve (clippy + tests, no GPU)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -41,23 +91,31 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends glslc
       - name: clippy
         run: |
-          cargo clippy -p amafloat-core -p amafloat-cli -p amafloat-gpu --all-targets -- -D warnings
           cargo clippy -p amafloat-engine --no-default-features --all-targets -- -D warnings
           cargo clippy -p amafloat-engine --no-default-features --features vulkan --all-targets -- -D warnings
-      - name: tests (codec, container, CPU decoder, kernels' CPU replica, engine without CUDA; GPU tests skip without Vulkan HW — see vulkan-hw.yml)
+      - name: tests (engine without CUDA; GPU tests skip without Vulkan HW — see vulkan-hw.yml)
         run: |
-          cargo test -p amafloat-core -p amafloat-cli -p amafloat-gpu --release
           cargo test -p amafloat-engine --no-default-features
           cargo test -p amafloat-engine --no-default-features --features vulkan --release
       - name: build amafloat-serve without CUDA
         run: cargo build -p amafloat-engine --no-default-features --bin amafloat-serve
+      - name: cache Qwen3-0.6B tokenizer and config
+        id: qwen3-tok
+        uses: actions/cache@v4
+        with:
+          path: models/qwen3-0.6b
+          key: qwen3-0.6b-tokenizer-v1
       - name: tokenizer and config of Qwen3-0.6B (no weights)
+        if: steps.qwen3-tok.outputs.cache-hit != 'true'
         run: |
           mkdir -p models/qwen3-0.6b
           for f in config.json generation_config.json tokenizer.json tokenizer_config.json; do
             curl -fsSL --retry 3 -o models/qwen3-0.6b/$f https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/$f
           done
       - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: scripts/test_serve.py
       - name: amafloat-serve against the official OpenAI / Anthropic / Ollama SDKs (mock engine)
         env:
           AMAFLOAT_SERVE_BIN: target/debug/amafloat-serve
@@ -97,12 +155,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.88"
-      - name: glslc
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends glslc
-      - name: core, cli, gpu (rust-version 1.88)
-        run: cargo check -p amafloat-core -p amafloat-cli -p amafloat-gpu --all-targets
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.94"
+      - uses: Swatinem/rust-cache@v2
+      - name: glslc
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends glslc
+      - name: core, cli, gpu (rust-version 1.88)
+        run: cargo +1.88 check -p amafloat-core -p amafloat-cli -p amafloat-gpu --all-targets
       - name: engine (rust-version 1.94, candle)
         run: cargo +1.94 check -p amafloat-engine --no-default-features --all-targets

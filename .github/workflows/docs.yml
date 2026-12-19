@@ -6,6 +6,10 @@ on:
   pull_request:
     paths: ["docs/**", "scripts/render_benchmarks.py", ".github/workflows/docs.yml"]
 
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   benchmark-charts:
     name: charts and tables match benchmarks.json
