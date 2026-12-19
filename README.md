@@ -506,6 +506,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - [ ] Metal: run and tune on Apple Silicon hardware
 - [ ] Vulkan: cooperative-matrix GEMM & prefill attention kernel; run and tune on AMD (Strix Halo)
 - [ ] Vulkan / Metal backends in `mistral.rs`
+- [ ] Support for the basalt / strata engines
 - [ ] Diffusion: FLUX.1 / Wan 14B / SD3.5 benchmarks & LoRA support on compressed layers
 - [ ] FP16 (`F16`) weight inference support (~15–17% lossless reduction over raw storage)
 - [ ] Compressed N-gram tables beyond Qwen4's block-wise `.amaf` reads: fast O(1) entry lookup for general workloads
