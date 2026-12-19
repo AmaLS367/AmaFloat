@@ -314,7 +314,9 @@ Muse Glimmer 1.5 (`muse_glimmer`, text decoder): dense, 52 layers of hidden 6656
 attention output, weightless q / k norms (q times 3.87), sandwich `(1 + w)` norms, a weightless norm on
 the embeddings, logits times 0.196 under a softcap of 20. 59.6 GB in BF16, 53126 MiB of it in the text
 decoder's matrices: with the KV cache and the CUDA context BF16 needs an 80 GB card. With `--hz` the
-matrices take 36343 MiB and the model runs on a 48 GB one. CUDA only for now (Vulkan / Metal refuse it).
+matrices take 36343 MiB and the model runs on a 48 GB one. The numbers below are CUDA; `--backend vulkan` / `metal`
+run the same model (checked on small random Muse Glimmer models against CUDA and `transformers`; the 30B
+itself not yet run on a Vulkan GPU or a Mac).
 
 NVIDIA A100-SXM4 80 GB and L40S 48 GB (Modal), driver 620.70, CUDA 12.8; decode: batch 1, greedy, default
 prompt, 400 tokens, 3 rounds, variants interleaved.

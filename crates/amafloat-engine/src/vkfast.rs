@@ -39,13 +39,16 @@ pub struct VkOp {
     pub i4: i32,
     pub f0: f32,
     pub f1: f32,
+    /// IN_SANDWICH post-norm eps (0: f0); OUT_LOGITS multiplier before the softcap (0: none).
+    pub f2: f32,
+    pub f3: f32,
     pub w: u64,
     pub x: u64,
     pub y: u64,
     pub p: [u64; 8],
     pub s: [u64; 4],
 }
-const _: () = assert!(size_of::<VkOp>() == 168);
+const _: () = assert!(size_of::<VkOp>() == 176);
 
 pub const OP_GEMV: i32 = 0;
 pub const OP_DELTA: i32 = 1;
@@ -124,8 +127,9 @@ struct AttnLayer {
     kv: Vec<(Buffer, Buffer)>,
     window: usize,
     rope: usize,
-    /// LFM3: per-head sigmoid output gate (proj = [q | k | v | gate]).
-    gate: bool,
+    /// Sigmoid output gate (proj = [q | k | v | gate]): 0 none, 1 per head (LFM3), 2 per
+    /// channel (Muse Glimmer).
+    gate: i32,
 }
 
 /// LFM3 gated short convolution.
@@ -262,6 +266,8 @@ struct Dims {
     kvz: bool,
     /// OP_ATTN_STD RoPE bits (Phi-3 rotary dims << 16; llama::Config::rope_mode).
     rope_mode: i32,
+    /// Muse Glimmer: (post-norm eps, logit multiplier, softcap).
+    muse: Option<(f32, f32, i32)>,
 }
 
 /// One op dispatch of a graph.
@@ -319,7 +325,7 @@ impl VkModel {
         let vk = Gpu::new(api, device)?;
         ensure!(vk.ops, "{}: the {} engine needs bufferDeviceAddress, scalarBlockLayout and 16-bit storage (Vulkan 1.2) / Metal 3", vk.name, vk.api.name());
         match arch {
-            Arch::Llama(c) if matches!(c.family, Family::Llama | Family::Lfm3) => Self::new_llama(vk, c, hz, kvz, ctx, w),
+            Arch::Llama(c) if matches!(c.family, Family::Llama | Family::Lfm3 | Family::Muse) => Self::new_llama(vk, c, hz, kvz, ctx, w),
             Arch::Llama(c) if c.family == Family::Gemma4 => Self::new_gemma(vk, c, hz, kvz, ctx, w),
             Arch::Qwen35 { cfg, tied } => Self::new_q35(vk, cfg, *tied, hz, kvz, ctx, w),
             Arch::Llama(c) => bail!("--backend {}: {} is not supported yet", api.name(), c.model_type),
@@ -327,10 +333,15 @@ impl VkModel {
         }
     }
 
-    /// Llama-like models (Nanbeige loops included) and LFM3.
+    /// Llama-like models (Nanbeige loops included), LFM3 and Muse Glimmer.
     fn new_llama(vk: Gpu, c: &crate::llama::Config, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
         let (nh, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
         let lfm = c.family == Family::Lfm3;
+        let muse = c.muse.as_ref();
+        if let Some(m) = muse {
+            ensure!(m.softcap.fract() == 0.0 && m.softcap > 0.0, "final_logit_softcapping must be a positive integer");
+        }
+        let pre = if muse.is_some() { "model.language_model" } else { "model" };
         ensure!(matches!(hd, 64 | 96 | 128 | 256), "attention needs head_dim 64, 96, 128 or 256 (got {hd})");
         ensure!(nh % nkv == 0, "num_attention_heads must be a multiple of num_key_value_heads");
         ensure!(c.hidden_size.is_multiple_of(8) && c.intermediate_size.is_multiple_of(8), "dims must be multiples of 8");
@@ -358,9 +369,10 @@ impl VkModel {
             norm_once: c.norm_once,
             norm_groups: c.norm_groups,
             loops: c.loops,
-            sandwich: lfm,
+            sandwich: lfm || muse.is_some(),
             kvz,
             rope_mode: c.rope_mode(),
+            muse: c.muse.as_ref().map(|m| (m.post_eps as f32, m.output_multiplier, m.softcap as i32)),
         };
         ensure!(!hz || c.vocab_size.is_multiple_of(HZ_ROWS), "vocab_size must be a multiple of {HZ_ROWS} for --hz");
         ensure!(d.ip * 2 <= 8 * 6144 && d.hp <= 8192, "GEMV input too wide for the shared-memory staging");
@@ -372,15 +384,24 @@ impl VkModel {
             v.resize(len, 0.0);
             vk.upload(&v)
         };
+        // Muse Glimmer's layer norms: weights 1 + w (zero padding stays 0).
+        let hnorm = |n: &str| -> Result<Buffer> {
+            if muse.is_none() {
+                return norm_w(n, d.hp);
+            }
+            let mut v: Vec<f32> = g(n)?.f32()?.iter().map(|x| 1.0 + x).collect();
+            v.resize(d.hp, 0.0);
+            vk.upload(&v)
+        };
         let mut layers = Vec::new();
         for (i, kind) in c.layers.iter().enumerate() {
-            let l = format!("model.layers.{i}");
+            let l = format!("{pre}.layers.{i}");
             let a = format!("{l}.self_attn");
             let mixer = match *kind {
                 LayerKind::Attn { window, rope } => {
                     let qkv = |s: &str| ["q", "k", "v"].map(|x| format!("{a}.{x}_proj.{s}"));
                     let mut names = if c.fused { vec![format!("{a}.qkv_proj.weight")] } else { qkv("weight").to_vec() };
-                    if lfm {
+                    if lfm || muse.is_some() {
                         names.push(format!("{a}.gate_proj.weight"));
                     }
                     let w_in = load(&names, h, d.hp)?;
@@ -395,6 +416,10 @@ impl VkModel {
                         None
                     };
                     let qk = |x: &str| -> Result<Option<Buffer>> {
+                        if let Some(m) = muse {
+                            // Weightless q / k norms (rounded), q then times qk_scale_factor (rounded).
+                            return Ok(Some(vk.upload(&vec![if x == "q" { m.qk_scale } else { 1.0 }; hd])?));
+                        }
                         let n = format!("{a}.{x}_norm.weight");
                         if w.contains_key(&n) { Ok(Some(norm_w(&n, hd)?)) } else { Ok(None) }
                     };
@@ -410,7 +435,7 @@ impl VkModel {
                         kv,
                         window,
                         rope,
-                        gate: lfm,
+                        gate: if muse.is_some() { 2 } else { lfm as i32 },
                     })
                 }
                 LayerKind::Conv => {
@@ -436,10 +461,20 @@ impl VkModel {
             };
             let (gate, up, down, ln1, ln2) = if lfm {
                 ("feed_forward.w1", "feed_forward.w3", "feed_forward.w2", "operator_norm", "ffn_norm")
+            } else if muse.is_some() {
+                ("mlp.gate_proj", "mlp.up_proj", "mlp.down_proj", "input_layernorm", "pre_feedforward_layernorm")
             } else {
                 ("mlp.gate_proj", "mlp.up_proj", "mlp.down_proj", "input_layernorm", "post_attention_layernorm")
             };
-            let post = |n: &str| -> Result<Option<Buffer>> { if lfm { Ok(Some(norm_w(&format!("{l}.{n}.weight"), d.hp)?)) } else { Ok(None) } };
+            let post = |n: &str, mn: &str| -> Result<Option<Buffer>> {
+                if lfm {
+                    Ok(Some(norm_w(&format!("{l}.{n}.weight"), d.hp)?))
+                } else if muse.is_some() {
+                    Ok(Some(hnorm(&format!("{l}.{mn}.weight"))?))
+                } else {
+                    Ok(None)
+                }
+            };
             // gate and up rows each padded to the down projection's (padded) K.
             let gu = if c.fused {
                 ensure!(d.ip == inter, "fused gate_up_proj with padded rows");
@@ -450,17 +485,18 @@ impl VkModel {
             let gu_rows = if c.fused { Some(2 * d.ip) } else { Some(d.ip) };
             layers.push(Layer {
                 mixer,
-                ln1: norm_w(&format!("{l}.{ln1}.weight"), d.hp)?,
-                ln2: norm_w(&format!("{l}.{ln2}.weight"), d.hp)?,
-                post1: post("post_operator_norm")?,
-                post2: post("post_ffn_norm")?,
+                ln1: hnorm(&format!("{l}.{ln1}.weight"))?,
+                ln2: hnorm(&format!("{l}.{ln2}.weight"))?,
+                post1: post("post_operator_norm", "post_attention_layernorm")?,
+                post2: post("post_ffn_norm", "post_feedforward_layernorm")?,
                 w_gate_up: load_mat(&vk, w, hz, warps, &gu, h, d.hp, gu_rows)?,
                 w_down: load(&[format!("{l}.{down}.weight")], inter, d.ip)?,
             });
         }
-        let embed = load(&["model.embed_tokens.weight".into()], h, d.hp)?;
+        let embed = load(&[format!("{pre}.embed_tokens.weight")], h, d.hp)?;
         let lm_head = if c.tie_word_embeddings { None } else { Some(load(&["lm_head.weight".into()], h, d.hp)?) };
-        let final_norm = norm_w(if lfm { "model.embedding_norm.weight" } else { "model.norm.weight" }, d.hp)?;
+        let final_name = if lfm { "model.embedding_norm.weight".to_string() } else { format!("{pre}.norm.weight") };
+        let final_norm = norm_w(&final_name, d.hp)?;
         let ropes = c.ropes.iter().map(|f| rope_table_scaled(&vk, f, ctx, c.rope_mscale)).collect::<Result<Vec<_>>>()?;
         let act = d.qp.max(d.hp);
         Self::finish(vk, hz, d, layers, embed, lm_head, final_norm, ropes, act)
@@ -500,6 +536,7 @@ impl VkModel {
             sandwich: false,
             kvz,
             rope_mode: 0,
+            muse: None,
         };
         let warps = vk.cores as usize * WG_PER_CORE * 8;
         let g = |n: &str| w.get(n).with_context(|| format!("missing tensor {n}"));
@@ -615,6 +652,7 @@ impl VkModel {
             sandwich: false,
             kvz,
             rope_mode: 0,
+            muse: None,
         };
         let warps = vk.cores as usize * WG_PER_CORE * 8;
         let g = |n: &str| w.get(n).with_context(|| format!("missing tensor {n}"));
@@ -911,12 +949,13 @@ impl VkModel {
                     n: w_in.n() as i32,
                     k: hp,
                     i0: rk,
-                    i1: rw,
                     f0: d.eps,
                     w: w_in.addr(),
                     x,
                     y: self.proj.addr,
                     p: [t, self.h.addr, l.ln1.addr, 0, 0, 0, bias, 0],
+                    // Muse Glimmer: i1 bit 1, the embedding through a weightless RMSNorm.
+                    i1: rw | if d.muse.is_some() { 2 } else { 0 },
                     ..Default::default()
                 }
             } else {
@@ -949,8 +988,9 @@ impl VkModel {
                         i0: d.nh as i32,
                         i1: d.nkv as i32,
                         i2: d.hd as i32,
-                        i3: d.norm_once as i32 | d.rope_mode,
-                        i4: at.gate as i32,
+                        // Muse Glimmer: the q / k norms round twice (norm, then the q scale).
+                        i3: (d.norm_once && d.muse.is_none()) as i32 | d.rope_mode,
+                        i4: at.gate,
                         f0: d.eps,
                         f1: 1.0 / (d.hd as f32).sqrt(),
                         x: self.proj.addr,
@@ -1091,7 +1131,9 @@ impl VkModel {
             k: hp,
             i0: rk,
             i1: rw,
+            i4: d.muse.map_or(0, |m| m.2),
             f0: d.eps,
+            f3: d.muse.map_or(0.0, |m| m.1),
             w: head.addr(),
             x,
             y: self.logits.addr,
@@ -1104,6 +1146,9 @@ impl VkModel {
         labels.push("argmax");
         ops.push(VkOp { ty: OP_FEED, p: [tok, pos, self.ids.addr, end, 0, 0, 0, 0], ..Default::default() });
         labels.push("feed");
+        if let Some((pe, ..)) = d.muse {
+            ops.iter_mut().filter(|o| o.ty == OP_GEMV && o.in_mode == IN_SANDWICH).for_each(|o| o.f2 = pe);
+        }
         if d.kpad {
             // K % 256 != 0: BF16 GEMVs keep lane = chunk % 32, like the zero-padded Huffman layout.
             ops.iter_mut().filter(|o| o.ty == OP_GEMV).for_each(|o| o.i2 = 1);

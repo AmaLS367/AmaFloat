@@ -100,10 +100,11 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer RU2
 layout(buffer_reference, scalar, buffer_reference_align = 2) coherent buffer RBFc { uint16_t v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 16) coherent buffer RU4c { uvec4 v[]; };
 
-// Mirrors amafloat-engine vkfast.rs `VkOp` (scalar layout, 168 bytes).
+// Mirrors amafloat-engine vkfast.rs `VkOp` (scalar layout, 176 bytes).
+// f2: IN_SANDWICH post-norm eps (0: f0); f3: OUT_LOGITS multiplier before the softcap (0: none).
 struct Op {
     int ty, in_mode, out_mode, N, K, i0, i1, i2, i3, i4;
-    float f0, f1;
+    float f0, f1, f2, f3;
     uint64_t w, x, y;
     uint64_t p[8];
     uint64_t s[4];
@@ -316,7 +317,7 @@ void stage_x() {
             unpack8(x.v[c], f);
             [[unroll]] for (int e = 0; e < 8; e++) ss = fma(f[e], f[e], ss);
         }
-        const float inv = inversesqrt(block_sum(ss) / float(op.i0 != 0 ? op.i0 : K) + op.f0);
+        const float inv = inversesqrt(block_sum(ss) / float(op.i0 != 0 ? op.i0 : K) + (op.f2 != 0.0 ? op.f2 : op.f0));
         RF32 w2 = RF32(op.s[2]);
         RU4 hres = RU4(op.s[0]);
         const bool rw = (op.i1 & 1) != 0;
@@ -337,8 +338,26 @@ void stage_x() {
         }
         barrier();
     } else {
+        // i1 bit 1 (Muse Glimmer): the embedding row through a weightless RMSNorm, bf16(x * inv).
+        const bool enorm = IN == IN_EMBED && (op.i1 & 2) != 0;
+        float einv = 1.0;
+        if (enorm) {
+            float es = 0.0;
+            for (uint c = t; c < uint(kc); c += NT) {
+                float f[8];
+                unpack8(x.v[c], f);
+                [[unroll]] for (int e = 0; e < 8; e++) es = fma(f[e], f[e], es);
+            }
+            einv = inversesqrt(block_sum(es) / float(op.i0 != 0 ? op.i0 : K) + op.f0);
+        }
         for (uint c = t; c < uint(kc); c += NT) {
             uvec4 a = x.v[c];
+            if (enorm) {
+                float f[8];
+                unpack8(a, f);
+                a = uvec4(pack2(f[0] * einv, f[1] * einv), pack2(f[2] * einv, f[3] * einv), pack2(f[4] * einv, f[5] * einv),
+                          pack2(f[6] * einv, f[7] * einv));
+            }
             if (IN == IN_EMBED && op.f1 != 0.0) {  // Gemma: the row times sqrt(hidden), rounded
                 float f[8];
                 unpack8(a, f);
@@ -400,6 +419,7 @@ void store_row(int row, float a) {
     if (lane_id() != 0u) return;
     if (OUT == OUT_LOGITS) {
         float l = bfr(a);
+        if (op.f3 != 0.0) l = bfr(l * op.f3);  // Muse Glimmer output_multiplier
         if (op.i4 != 0) l = bfr(bfr(tanh(bfr(l / float(op.i4)))) * float(op.i4));  // final logit softcap
         RF32(ybase).v[row] = l;
     } else if (OUT == OUT_BF16) {
@@ -978,10 +998,11 @@ void kv_store(uint64_t base, uint n, uint hd, uint row, uint u) {
 // {64, 96, 128, 256}, invocation t < hd holds one channel. Optional per-head RMSNorm of q
 // and k (i3: rounds once), rotate-half RoPE from a table, k / v of kv head h / (nh / nkv)
 // at pos written to the cache; online-softmax attention over max(0, pos + 1 - window)
-// .. pos, a key on hd / 8 lanes. x = proj [q | k | v (| gate: nh)]; y = out;
+// .. pos, a key on hd / 8 lanes. x = proj [q | k | v (| gate: nh or nh * hd)]; y = out;
 // p0 / p1 = q / k norm weight (f32, or 0); p2 = RoPE table [pos][hd / 2] (bf16 cos |
 // sin << 16); p3 = pos; p4 / p5 = K / V cache [nkv][N][hd]; i0 = nh, i1 = nkv,
-// i2 = hd; i3: rounds once (bit 0), Phi-3 rotary dims (>> 16); i4: per-head output gate (LFM3);
+// i2 = hd; i3: rounds once (bit 0), Phi-3 rotary dims (>> 16); i4: output gate, 1 per head (LFM3),
+// 2 per channel (Muse Glimmer, gate rows nh * hd);
 // N = max context; K = window; f0 = eps, f1 = scale. hd 96: a key on 16 lanes (12 used).
 // ---------------------------------------------------------------------------
 shared float qs[512], abuf[512], wm[32], wsum[32], wacc[4096];
@@ -1086,7 +1107,7 @@ void attn_head(int h) {
         }
         const float o = ov / Ssum;
         float outv = o;
-        if (op.i4 != 0) outv = bfr(o) * bfr(sigm(ldbf(proj, uint((nh + 2 * nkv) * hd + h))));
+        if (op.i4 != 0) outv = bfr(o) * bfr(sigm(ldbf(proj, uint((nh + 2 * nkv) * hd) + (op.i4 == 2 ? uint(h * hd) + t : uint(h)))));
         stbf(op.y, uint(h * hd) + t, outv);
     }
     barrier();

@@ -229,6 +229,46 @@ fn lfm3() -> tempfile::TempDir {
     model_dir(cfg, &st)
 }
 
+/// Muse Glimmer: 3 sliding (window 8, RoPE) and 1 global NoPE layer, per-channel attention
+/// gates, weightless q / k norms (q scaled), sandwich (1 + w) norms with their own eps, a
+/// normed embedding, the logit multiplier and softcap; H 256, untied head.
+fn muse() -> tempfile::TempDir {
+    let (h, f, nh, nkv, hd) = (256, 768, 4, 2, 64);
+    let mut r = Rng(6);
+    let mut st = St::default();
+    let m = "model.language_model";
+    st.bf(&mut r, &format!("{m}.embed_tokens.weight"), &[VOCAB, h], 1.0, 0.0);
+    st.bf(&mut r, &format!("{m}.norm.weight"), &[h], 0.1, 1.0);
+    st.bf(&mut r, "lm_head.weight", &[VOCAB, h], 4.0, 0.0);
+    let types = ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"];
+    for l in 0..types.len() {
+        let p = format!("{m}.layers.{l}");
+        for n in ["input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"] {
+            st.bf(&mut r, &format!("{p}.{n}.weight"), &[h], 0.3, 0.0);
+        }
+        let a = format!("{p}.self_attn");
+        st.bf(&mut r, &format!("{a}.q_proj.weight"), &[nh * hd, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{a}.k_proj.weight"), &[nkv * hd, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{a}.v_proj.weight"), &[nkv * hd, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{a}.gate_proj.weight"), &[nh * hd, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{a}.o_proj.weight"), &[h, nh * hd], 1.0, 0.0);
+        st.bf(&mut r, &format!("{p}.mlp.gate_proj.weight"), &[f, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{p}.mlp.up_proj.weight"), &[f, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{p}.mlp.down_proj.weight"), &[h, f], 1.0, 0.0);
+    }
+    let cfg = json!({
+        "model_type": "muse_glimmer",
+        "text_config": {
+            "model_type": "muse_glimmer_text", "hidden_size": h, "intermediate_size": f, "num_hidden_layers": types.len(),
+            "num_attention_heads": nh, "num_key_value_heads": nkv, "head_dim": hd, "rms_norm_eps": 1e-5,
+            "post_norm_eps": 1e-8, "qk_scale_factor": 3.87, "output_multiplier": 0.196, "final_logit_softcapping": 20.0,
+            "vocab_size": VOCAB, "tie_word_embeddings": false, "sliding_window": 8, "layer_types": types,
+            "layer_rope_theta": [5e5, 5e5, 5e5, 0], "rope_parameters": {"rope_type": "default", "rope_theta": 5e5},
+        },
+    });
+    model_dir(cfg, &st)
+}
+
 /// Qwen4 MoE: a Gated DeltaNet layer with n-gram PLE, then a QSA layer (budget 2 groups of
 /// 4, so the selection runs after 12 tokens); 2 streams, 8 experts top 2.
 fn qwen4() -> tempfile::TempDir {
@@ -530,6 +570,32 @@ fn lfm3_3_layers() {
     let (ht, hl) = greedy(&mut hr, 24);
     assert!(toks == ht && vl == hl, "BF16 and --hz differ");
     assert!(vl.iter().flatten().all(|x| x.is_finite()) && vl[0].iter().any(|&x| x != vl[0][0]));
+}
+
+/// Muse Glimmer has no CPU reference: the CUDA megakernel is the reference where it is built.
+#[test]
+fn muse_glimmer_4_layers() {
+    if !have_vulkan() {
+        return;
+    }
+    let d = muse();
+    #[cfg(feature = "cuda")]
+    {
+        let prompt: Vec<u32> = PROMPT.iter().map(|&b| b as u32).collect();
+        let mut cr = runtime::load(&EngineArgs { backend: Some(Backend::Cuda), ..args(d.path(), Engine::Fast, false) }).unwrap().runner;
+        let (toks, cl) = greedy(&mut cr, 40);
+        drop(cr);
+        compare(d.path(), &prompt, &toks, &cl, 0.1);
+    }
+    // Without CUDA: BF16, --hz and KVZ agree, and the logits are finite, softcapped and not constant.
+    let mut vr = runtime::load(&args(d.path(), Engine::Fast, false)).unwrap().runner;
+    let (toks, vl) = greedy(&mut vr, 24);
+    let mut hr = runtime::load(&args(d.path(), Engine::Fast, true)).unwrap().runner;
+    let (ht, hl) = greedy(&mut hr, 24);
+    assert!(toks == ht && vl == hl, "BF16 and --hz differ");
+    let (zt, zl) = greedy(&mut runtime::load(&args_kvz(d.path(), true)).unwrap().runner, 24);
+    assert!(zt == toks && zl == vl, "KVZ logits differ from the plain cache");
+    assert!(vl.iter().flatten().all(|x| x.is_finite() && x.abs() <= 20.0) && vl[0].iter().any(|&x| x != vl[0][0]));
 }
 
 /// save / restore (and rewind where it works) give the logits of an uninterrupted run.

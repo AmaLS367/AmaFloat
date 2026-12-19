@@ -7,7 +7,11 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
-### 🌟 2026-12-19 — Muse Glimmer 1.5 30B (`muse_glimmer`, CUDA)
+### 🌟 2026-12-19 — Muse Glimmer 1.5 30B (`muse_glimmer`)
+- `--backend vulkan` / `metal`: Muse Glimmer on the Vulkan engine and its Metal translation (the same
+  gate, norms, embedding norm and logit multiplier in `ops.comp`; `VkOp` gains `f2` / `f3`, 176 bytes).
+  Synthetic test `muse_glimmer_4_layers` against the CUDA megakernel; on small random checkpoints
+  Vulkan and the Metal emulator are as close to the `f32` `transformers` model as its BF16 run.
 - CUDA megakernel support for the Muse Glimmer 1.5 text decoder: per-channel sigmoid attention gate
   (`gate_proj`), weightless q / k norms with `qk_scale_factor`, sandwich `(1 + w)` norms with their own
   `post_norm_eps`, a weightless norm on the embeddings, NoPE global layers (`layer_rope_theta` 0),
