@@ -104,7 +104,19 @@ pub enum Payload {
         exc_idx: Section,
         exc_val: Section,
     },
+    /// An F32 tensor whose values are (nearly all) BF16 values: the high halves are coded
+    /// as a BF16 tensor by `inner`, the few non-zero low halves are exceptions (format v4).
+    F32Wide {
+        n: u64,
+        inner: Box<Payload>,
+        exc_idx: Section,
+        exc_lo: Section,
+    },
 }
+
+/// An F32 tensor is coded as [`Payload::F32Wide`] only if at most this share of its low
+/// halves are non-zero.
+const F32_WIDE_MAX_EXCEPTIONS: f64 = 0.01;
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct TensorEntry {
@@ -133,18 +145,37 @@ impl TensorEntry {
     }
 
     pub fn encoding(&self) -> &'static str {
-        match self.payload {
+        payload_encoding(&self.payload)
+    }
+
+    fn sections(&self) -> Vec<Section> {
+        payload_sections(&self.payload)
+    }
+}
+
+fn payload_encoding(p: &Payload) -> &'static str {
+    {
+        match p {
             Payload::Raw { .. } => "raw",
             Payload::Bf16HiHuff { .. } => "bf16_hi_huff",
             Payload::VarBit { .. } => "var_bit",
             Payload::RowInt { layout: Layout::Row, .. } => "row_int",
             Payload::RowInt { layout: Layout::Col, .. } => "col_int",
             Payload::RowInt { layout: Layout::Group, .. } => "group_int",
+            Payload::F32Wide { inner, .. } => match **inner {
+                Payload::RowInt { layout: Layout::Row, .. } => "f32_wide+row_int",
+                Payload::RowInt { layout: Layout::Col, .. } => "f32_wide+col_int",
+                Payload::RowInt { layout: Layout::Group, .. } => "f32_wide+group_int",
+                Payload::Bf16HiHuff { .. } => "f32_wide+bf16_hi_huff",
+                _ => "f32_wide",
+            },
         }
     }
+}
 
-    fn sections(&self) -> Vec<Section> {
-        match &self.payload {
+fn payload_sections(p: &Payload) -> Vec<Section> {
+    {
+        match p {
             Payload::Raw { data } => vec![*data],
             Payload::Bf16HiHuff { offsets, stream, lo, .. } => vec![*offsets, *stream, *lo],
             Payload::VarBit { planes, .. } => plane_sections(planes),
@@ -152,6 +183,11 @@ impl TensorEntry {
                 let mut v = plane_sections(codes);
                 v.extend([*scales, *exc_idx, *exc_val]);
                 v.extend(*offsets);
+                v
+            }
+            Payload::F32Wide { inner, exc_idx, exc_lo, .. } => {
+                let mut v = payload_sections(inner);
+                v.extend([*exc_idx, *exc_lo]);
                 v
             }
         }
@@ -253,6 +289,70 @@ pub struct CompressReport {
     pub by_dtype: BTreeMap<String, (u64, u64)>,
 }
 
+/// Code BF16 bytes: grid codec if it fits, else the hi-byte Huffman codec, else raw.
+/// Returns the payload and whether it is compressed.
+fn encode_bf16_payload(out: &mut Out, data: &[u8], shape: &[u64], block_size: u32, version: &mut u32) -> Result<(Payload, bool)> {
+    let enc = codec::encode_bf16(data, block_size)?;
+    let limit = enc.encoded_bytes().min(data.len() as u64);
+    if let Some(g) = try_rowint(data, shape, block_size, limit)? {
+        let codes = out.planes(&g.codes)?;
+        let offsets = g.offsets.as_ref().map(|o| out.section(bytemuck::cast_slice(o))).transpose()?;
+        let scales = out.section(bytemuck::cast_slice(&g.scales))?;
+        let exc_idx = out.section(bytemuck::cast_slice(&g.exc_idx))?;
+        let exc_val = out.section(bytemuck::cast_slice(&g.exc_val))?;
+        *version = VERSION;
+        let p = Payload::RowInt {
+            n: g.rows * g.cols,
+            layout: g.layout,
+            rows: g.rows,
+            cols: g.cols,
+            unit_len: g.unit_len,
+            code_min: g.code_min,
+            neg_zero: g.neg_zero,
+            offsets,
+            block_size,
+            codes,
+            scales,
+            exc_idx,
+            exc_val,
+        };
+        Ok((p, true))
+    } else if enc.encoded_bytes() < data.len() as u64 {
+        let offsets = out.section(bytemuck::cast_slice(&enc.offsets))?;
+        let stream = out.section(bytemuck::cast_slice(&enc.stream))?;
+        let lo = out.section(&enc.lo)?;
+        Ok((Payload::Bf16HiHuff { n: enc.n, block_size, lengths: enc.lengths.to_vec(), offsets, stream, lo }, true))
+    } else {
+        Ok((Payload::Raw { data: out.section(data)? }, false))
+    }
+}
+
+/// An F32 tensor holding BF16 values (low halves zero, bar a few): its high halves as a
+/// BF16 tensor plus exceptions. `None` if too many low halves are non-zero.
+fn try_f32_wide(out: &mut Out, data: &[u8], shape: &[u64], block_size: u32, version: &mut u32) -> Result<Option<Payload>> {
+    let words = data.as_chunks::<4>().0;
+    let n = words.len();
+    let limit = (n as f64 * F32_WIDE_MAX_EXCEPTIONS) as usize;
+    let mut exc_idx: Vec<u32> = Vec::new();
+    let mut exc_lo: Vec<u16> = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        let lo = u16::from_le_bytes([w[0], w[1]]);
+        if lo != 0 {
+            if exc_idx.len() == limit || n > u32::MAX as usize {
+                return Ok(None);
+            }
+            exc_idx.push(i as u32);
+            exc_lo.push(lo);
+        }
+    }
+    let hi: Vec<u8> = words.iter().flat_map(|w| [w[2], w[3]]).collect();
+    let (inner, _) = encode_bf16_payload(out, &hi, shape, block_size, version)?;
+    let exc_idx = out.section(bytemuck::cast_slice(&exc_idx))?;
+    let exc_lo = out.section(bytemuck::cast_slice(&exc_lo))?;
+    *version = VERSION;
+    Ok(Some(Payload::F32Wide { n: n as u64, inner: Box::new(inner), exc_idx, exc_lo }))
+}
+
 pub fn compress(src: &SafeTensorsFile, dst: &Path, block_size: u32) -> Result<CompressReport> {
     let file = File::create(dst).with_context(|| format!("create {}", dst.display()))?;
     let mut out = Out { w: BufWriter::with_capacity(8 << 20, file), pos: 0 };
@@ -271,40 +371,14 @@ pub fn compress(src: &SafeTensorsFile, dst: &Path, block_size: u32) -> Result<Co
         let start = out.pos;
         let mut was_compressed = false;
         let payload = if t.dtype == "BF16" && !data.is_empty() {
-            let enc = codec::encode_bf16(data, block_size)?;
-            let limit = enc.encoded_bytes().min(data.len() as u64);
-            if let Some(g) = try_rowint(data, &t.shape, block_size, limit)? {
-                let codes = out.planes(&g.codes)?;
-                let offsets = g.offsets.as_ref().map(|o| out.section(bytemuck::cast_slice(o))).transpose()?;
-                let scales = out.section(bytemuck::cast_slice(&g.scales))?;
-                let exc_idx = out.section(bytemuck::cast_slice(&g.exc_idx))?;
-                let exc_val = out.section(bytemuck::cast_slice(&g.exc_val))?;
-                was_compressed = true;
-                version = VERSION;
-                Payload::RowInt {
-                    n: g.rows * g.cols,
-                    layout: g.layout,
-                    rows: g.rows,
-                    cols: g.cols,
-                    unit_len: g.unit_len,
-                    code_min: g.code_min,
-                    neg_zero: g.neg_zero,
-                    offsets,
-                    block_size,
-                    codes,
-                    scales,
-                    exc_idx,
-                    exc_val,
-                }
-            } else if enc.encoded_bytes() < data.len() as u64 {
-                let offsets = out.section(bytemuck::cast_slice(&enc.offsets))?;
-                let stream = out.section(bytemuck::cast_slice(&enc.stream))?;
-                let lo = out.section(&enc.lo)?;
-                was_compressed = true;
-                Payload::Bf16HiHuff { n: enc.n, block_size, lengths: enc.lengths.to_vec(), offsets, stream, lo }
-            } else {
-                Payload::Raw { data: out.section(data)? }
-            }
+            let (p, c) = encode_bf16_payload(&mut out, data, &t.shape, block_size, &mut version)?;
+            was_compressed = c;
+            p
+        } else if let Some(p) =
+            (t.dtype == "F32" && !data.is_empty()).then(|| try_f32_wide(&mut out, data, &t.shape, block_size, &mut version)).transpose()?.flatten()
+        {
+            was_compressed = true;
+            p
         } else if let Some(bw) = varbit::dtype_bit_width(&t.dtype).filter(|_| !data.is_empty()) {
             let enc = varbit::encode_bytes(data, bw, block_size)?;
             if enc.encoded_bytes() < data.len() as u64 {
@@ -428,41 +502,52 @@ impl AmafFile {
             for s in t.sections() {
                 self.bytes(s).with_context(|| format!("tensor {name}"))?;
             }
-            let size = t.src_len();
-            match &t.payload {
-                Payload::Raw { data } => ensure!(data.len == size, "tensor {name}: raw size mismatch"),
-                Payload::Bf16HiHuff { n, block_size, lengths, offsets, stream, lo } => {
-                    ensure!(n.checked_mul(2) == Some(size), "tensor {name}: element count mismatch");
-                    ensure!(*block_size > 0, "tensor {name}: block_size is 0");
-                    ensure!(lengths.len() == 256, "tensor {name}: codebook must have 256 lengths");
-                    let nb = n.div_ceil(*block_size as u64);
-                    ensure!(offsets.len == (nb + 1) * 4, "tensor {name}: offset table size mismatch");
-                    ensure!(stream.len % 4 == 0, "tensor {name}: stream is not whole words");
-                    ensure!(lo.len == *n, "tensor {name}: low-byte plane size mismatch");
-                }
-                Payload::VarBit { n, bit_width, block_size, .. } => {
-                    ensure!((1..=64).contains(bit_width), "tensor {name}: bit_width {bit_width} out of 1..=64");
-                    ensure!(*block_size > 0, "tensor {name}: block_size is 0");
-                    let packed = (*n as u128 * *bit_width as u128).div_ceil(8);
-                    ensure!(packed == size as u128, "tensor {name}: element count mismatch");
-                }
-                Payload::RowInt { n, layout, rows, cols, unit_len, block_size, scales, exc_idx, exc_val, offsets, .. } => {
-                    ensure!(m.format_version >= 4, "tensor {name}: row_int needs format v4");
-                    ensure!(n.checked_mul(2) == Some(size), "tensor {name}: element count mismatch");
-                    ensure!(rows.checked_mul(*cols) == Some(*n), "tensor {name}: rows × cols ≠ element count");
-                    ensure!(*block_size > 0, "tensor {name}: block_size is 0");
-                    let units = rowint_shape(*layout, *rows, *cols, *unit_len)?.units().with_context(|| format!("tensor {name}"))?;
-                    ensure!(scales.len == units as u64 * 4, "tensor {name}: scale table size mismatch");
-                    if let Some(o) = offsets {
-                        ensure!(o.len == units as u64 * 2, "tensor {name}: offset table size mismatch");
-                    }
-                    ensure!(exc_idx.len % 4 == 0 && exc_val.len * 2 == exc_idx.len, "tensor {name}: exception tables mismatch");
-                }
-            }
+            self.validate_payload(&t.payload, t.src_len()).with_context(|| format!("tensor {name}"))?;
         }
         ensure!(pos == m.source_data_len, "tensors do not cover the data section");
         let h = &m.source_header;
         ensure!(serde_json::from_str::<serde_json::Value>(h).is_ok_and(|v| v.is_object()), "stored safetensors header is not a JSON object");
+        Ok(())
+    }
+
+    fn validate_payload(&self, p: &Payload, size: u64) -> Result<()> {
+        match p {
+            Payload::Raw { data } => ensure!(data.len == size, "raw size mismatch"),
+            Payload::Bf16HiHuff { n, block_size, lengths, offsets, stream, lo } => {
+                ensure!(n.checked_mul(2) == Some(size), "element count mismatch");
+                ensure!(*block_size > 0, "block_size is 0");
+                ensure!(lengths.len() == 256, "codebook must have 256 lengths");
+                let nb = n.div_ceil(*block_size as u64);
+                ensure!(offsets.len == (nb + 1) * 4, "offset table size mismatch");
+                ensure!(stream.len % 4 == 0, "stream is not whole words");
+                ensure!(lo.len == *n, "low-byte plane size mismatch");
+            }
+            Payload::VarBit { n, bit_width, block_size, .. } => {
+                ensure!((1..=64).contains(bit_width), "bit_width {bit_width} out of 1..=64");
+                ensure!(*block_size > 0, "block_size is 0");
+                let packed = (*n as u128 * *bit_width as u128).div_ceil(8);
+                ensure!(packed == size as u128, "element count mismatch");
+            }
+            Payload::RowInt { n, layout, rows, cols, unit_len, block_size, scales, exc_idx, exc_val, offsets, .. } => {
+                ensure!(self.manifest.format_version >= 4, "row_int needs format v4");
+                ensure!(n.checked_mul(2) == Some(size), "element count mismatch");
+                ensure!(rows.checked_mul(*cols) == Some(*n), "rows × cols ≠ element count");
+                ensure!(*block_size > 0, "block_size is 0");
+                let units = rowint_shape(*layout, *rows, *cols, *unit_len)?.units()?;
+                ensure!(scales.len == units as u64 * 4, "scale table size mismatch");
+                if let Some(o) = offsets {
+                    ensure!(o.len == units as u64 * 2, "offset table size mismatch");
+                }
+                ensure!(exc_idx.len % 4 == 0 && exc_val.len * 2 == exc_idx.len, "exception tables mismatch");
+            }
+            Payload::F32Wide { n, inner, exc_idx, exc_lo } => {
+                ensure!(self.manifest.format_version >= 4, "f32_wide needs format v4");
+                ensure!(n.checked_mul(4) == Some(size), "element count mismatch");
+                ensure!(!matches!(**inner, Payload::F32Wide { .. }), "nested f32_wide");
+                self.validate_payload(inner, n * 2)?;
+                ensure!(exc_idx.len % 4 == 0 && exc_lo.len * 2 == exc_idx.len, "exception tables mismatch");
+            }
+        }
         Ok(())
     }
 
@@ -533,7 +618,11 @@ impl AmafFile {
     }
 
     fn decode_payload(&self, t: &TensorEntry, out: &mut [u8]) -> Result<()> {
-        match &t.payload {
+        self.decode_any(&t.payload, out)
+    }
+
+    fn decode_any(&self, p: &Payload, out: &mut [u8]) -> Result<()> {
+        match p {
             Payload::Raw { data } => out.copy_from_slice(self.bytes(*data)?),
             Payload::Bf16HiHuff { n, block_size, lengths, offsets, stream, lo } => {
                 let lengths: &[u8; 256] = lengths.as_slice().try_into().context("codebook must have 256 lengths")?;
@@ -555,6 +644,24 @@ impl AmafFile {
                 let offs: Option<Vec<i16>> =
                     offsets.map(|o| self.bytes(o).map(|b| b.as_chunks::<2>().0.iter().map(|x| i16::from_le_bytes(*x)).collect())).transpose()?;
                 rowint::decode(rowint_shape(*layout, *rows, *cols, *unit_len)?, &syms, *code_min, offs.as_deref(), *neg_zero, &scales, &idx, &val, out)?;
+            }
+            Payload::F32Wide { n, inner, exc_idx, exc_lo } => {
+                let n = *n as usize;
+                ensure!(out.len() == n * 4, "f32_wide: output size mismatch");
+                let mut hi = vec![0u8; n * 2];
+                self.decode_any(inner, &mut hi)?;
+                out.par_chunks_mut(4).zip(hi.par_chunks(2)).for_each(|(o, h)| {
+                    o[..2].fill(0);
+                    o[2..].copy_from_slice(h);
+                });
+                let idx = self.bytes(*exc_idx)?.as_chunks::<4>().0;
+                let lo = self.bytes(*exc_lo)?.as_chunks::<2>().0;
+                ensure!(idx.len() == lo.len(), "f32_wide: exception tables differ in length");
+                for (i, l) in idx.iter().zip(lo) {
+                    let i = u32::from_le_bytes(*i) as usize;
+                    ensure!(i < n, "f32_wide: exception index {i} out of range");
+                    out[4 * i..4 * i + 2].copy_from_slice(l);
+                }
             }
         }
         Ok(())
@@ -764,6 +871,37 @@ mod tests {
         let st = SafeTensorsFile::open(&src).unwrap();
         compress(&st, &amaf, DEFAULT_BLOCK_SIZE).unwrap();
         assert_eq!(AmafFile::open(&amaf).unwrap().version(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bf16_values_in_f32_use_f32_wide() {
+        let (rows, cols) = (64usize, 128usize);
+        let bf = crate::codec::tests::fake_weights(rows * cols, 3);
+        // Widen BF16 to F32; two values get non-zero low halves.
+        let mut wide: Vec<u8> = bf.as_chunks::<2>().0.iter().flat_map(|h| [0, 0, h[0], h[1]]).collect();
+        wide[40..42].copy_from_slice(&0x1234u16.to_le_bytes());
+        wide[4000..4002].copy_from_slice(&0x0001u16.to_le_bytes());
+        // Genuine F32 (random low halves) stays var_bit.
+        let real: Vec<u8> = bf.as_chunks::<2>().0.iter().enumerate().flat_map(|(i, h)| [(i * 7) as u8, (i * 13) as u8 | 1, h[0], h[1]]).collect();
+
+        let dir = std::env::temp_dir().join(format!("amaf_f32wide_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, amaf, back) = (dir.join("w.safetensors"), dir.join("w.amaf"), dir.join("back.safetensors"));
+        let shape = [rows as u64, cols as u64];
+        write_test_safetensors(&src, &[("wide", "F32", &shape, &wide), ("real", "F32", &shape, &real)]);
+        let st = SafeTensorsFile::open(&src).unwrap();
+        compress(&st, &amaf, DEFAULT_BLOCK_SIZE).unwrap();
+        let f = AmafFile::open(&amaf).unwrap();
+        assert_eq!(f.version(), 4);
+        assert_eq!(f.manifest.tensors[0].encoding(), "f32_wide+bf16_hi_huff");
+        assert_eq!(f.manifest.tensors[1].encoding(), "var_bit");
+        // Under 11 bits a weight, where var_bit on the zero low halves alone cannot get.
+        assert!(f.manifest.tensors[0].stored_bytes() * 8 < (rows * cols * 11) as u64);
+        assert_eq!(f.verify_against(&st).unwrap(), 2);
+        f.check().unwrap();
+        f.decompress_to(&back).unwrap();
+        assert_eq!(std::fs::read(&src).unwrap(), std::fs::read(&back).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
