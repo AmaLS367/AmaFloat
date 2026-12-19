@@ -116,9 +116,9 @@ same weights fit with room to spare and decode at **42.5 tok/s**.
 
 | Model | BF16 GEMV weights | BF16 | `--hz` GEMV weights | `--hz` VRAM (total) | `--hz` decode, tok/s | PPL (`--hz`) |
 | :--- | ---: | :--- | ---: | ---: | :--- | ---: |
-| **Qwen2.5-7B-Instruct** | 14525 MiB | **does not fit** | 9990 MiB | **10344 MiB** | **16.7** (16.5–16.9) | 5.5902 |
-| **Qwen3-8B** | ~15620 MiB | **does not fit** (out of memory) | 10834 MiB | **11528 MiB** | **15.4** (15.35–15.36) | 5.8158 |
-| **Qwen3.5-9B** | ~17400 MiB | **does not fit** (out of memory) | 11681 MiB | **12104 MiB** | **15.2** (one run) | 5.4372 |
+| **Qwen2.5-7B-Instruct** | 14525 MiB | **does not fit** | 9990 MiB | **10344 MiB** | **16.7** (16.5–16.9) | 5.6715 |
+| **Qwen3-8B** | ~15620 MiB | **does not fit** (out of memory) | 10834 MiB | **11528 MiB** | **15.4** (15.35–15.36) | 6.9200 |
+| **Qwen3.5-9B** | ~17400 MiB | **does not fit** (out of memory) | 11681 MiB | **12104 MiB** | **15.2** (one run) | 5.5244 |
 
 BF16 GEMV sizes marked ~ are computed from the shapes: the BF16 run stops before printing them.
 
@@ -140,9 +140,9 @@ passes. Every token streams the layers twice, so per token it reads about as muc
 
 | Variant | Load | VRAM (total) | GEMV weights | Decode, tok/s | vs BF16 | PPL | Logits vs BF16 |
 | :--- | ---: | ---: | ---: | :--- | ---: | ---: | :--- |
-| safetensors → BF16 | 43.1 s | 8914 MiB | 7953 MiB | 18.7 (18.70–18.73) | — | 25.0031 | — |
+| safetensors → BF16 | 43.1 s | 8914 MiB | 7953 MiB | 18.7 (18.70–18.73) | — | 21.5205 | — |
 | `.amaf` → BF16 | 41.3 s | 8914 MiB | 7953 MiB | 18.7 (18.69–18.70) | −0.1 % | — | identical |
-| `.amaf` → `--hz` | 76.9 s | **6706 MiB** | 5487 MiB | 15.0 (15.00–15.04) | −19.8 % | 25.0031 | identical |
+| `.amaf` → `--hz` | 76.9 s | **6706 MiB** | 5487 MiB | 15.0 (15.00–15.04) | −19.8 % | 21.5205 | identical |
 
 - 💾 **`--hz` saves 2.2 GB of VRAM** (GEMV weights −31 %). Decode is 20 % slower on the T4: each weight is
   decoded twice per token, and the T4 is compute-bound on the Huffman stream (see above). On GPUs with more
@@ -150,7 +150,7 @@ passes. Every token streams the layers twice, so per token it reads about as muc
   fit in 4 GB even with `--hz` (6.7 GB), so it was measured on the T4 only.
 - 🧾 **`transformers` on the same T4** (BF16, eager attention): the same top-5 next tokens for the default
   prompt (the 4th and 5th swapped), logits within 0.83 (mean 0.19) at a top logit of 26.9, perplexity
-  24.7929 vs 25.0031 over the same 1023 tokens (NLL +0.3 %), after 44 layer passes with a different
+  21.5536 vs 21.5205 over the same 1023 tokens (NLL −0.05 %), after 44 layer passes with a different
   summation order. On a small random Nanbeige (3 layers × 2 loops) the megakernel is as close to the `fp32`
   model as `transformers` BF16 itself (NLL 12.8998 vs fp32 12.8995, BF16 12.9024), for decode, batched
   prefill, `--hz` and `--kvz`.
@@ -171,13 +171,13 @@ RoPE on 96 of its 128 head dims and a 200k vocabulary with a tied embedding.
 
 | Model | Variant | Load | VRAM (total) | GEMV weights | Decode, tok/s | vs BF16 | PPL | Logits vs BF16 |
 | :--- | :--- | ---: | ---: | ---: | :--- | ---: | ---: | :--- |
-| **Phi-4-mini-instruct** | safetensors → BF16 | 24–36 s | 8050 MiB | 7316 MiB | 33.7 (33.61–33.70) | — | 6.3268 | — |
+| **Phi-4-mini-instruct** | safetensors → BF16 | 24–36 s | 8050 MiB | 7316 MiB | 33.7 (33.61–33.70) | — | 6.5479 | — |
 | | `.amaf` → BF16 | 31–36 s | 8050 MiB | 7316 MiB | 33.6 (33.59–33.69) | 0.0 % | — | identical |
-| | `.amaf` → `--hz` | 50–62 s | **5938 MiB** | 5024 MiB | 29.1 (28.91–29.40) | −13.4 % | 6.3268 | identical |
+| | `.amaf` → `--hz` | 50–62 s | **5938 MiB** | 5024 MiB | 29.1 (28.91–29.40) | −13.4 % | 6.5479 | identical |
 | | `.amaf` → `--hz --kvz` | 59 s | **5874 MiB** | 5024 MiB | 28.3 (one run) | | | argmax same ¹ |
-| **Phi-3.5-mini-instruct** | safetensors → BF16 | 27–35 s | 9042 MiB | 7288 MiB | 34.5 (34.51–34.54) | — | 4.6669 | — |
+| **Phi-3.5-mini-instruct** | safetensors → BF16 | 27–35 s | 9042 MiB | 7288 MiB | 34.5 (34.51–34.54) | — | 4.4566 | — |
 | | `.amaf` → BF16 | 32–35 s | 9042 MiB | 7288 MiB | 34.5 (34.50–34.51) | 0.0 % | — | identical |
-| | `.amaf` → `--hz` | 48–53 s | **6930 MiB** | 4977 MiB | 29.8 (29.70–29.92) | −13.7 % | 4.6669 | identical |
+| | `.amaf` → `--hz` | 48–53 s | **6930 MiB** | 4977 MiB | 29.8 (29.70–29.92) | −13.7 % | 4.4566 | identical |
 | | `.amaf` → `--hz --kvz` | 48 s | **6642 MiB** | 4977 MiB | 29.0 (one run) | | | identical |
 
 ¹ The KVZ decode attention splits the keys in another order (logits within 0.25); the cache itself is lossless.
@@ -186,9 +186,9 @@ RoPE on 96 of its 128 head dims and a 200k vocabulary with a tied embedding.
   `512 → 406 MiB` (Phi-4-mini) and `1536 → 1222 MiB` (Phi-3.5-mini). Decode is 13–14 % slower on the T4, as for
   the other models there: the Huffman stream, not memory, is the limit. Neither fits in 4 GB even with `--hz`,
   so both were measured on the T4 only.
-- 🧾 **`transformers` 5.24.1 on the same T4** (BF16, eager attention): the same next token (` Paris`) for the
-  default prompt, logits within 0.375 / 0.25 (mean 0.045 / 0.058), perplexity `6.3303` vs `6.3268` (Phi-4-mini,
-  NLL −0.03 %) and `4.6634` vs `4.6669` (Phi-3.5-mini, NLL +0.05 %) over the same 1023 tokens. The engine uses
+- 🧾 **`transformers` 5.27.1 on the same T4** (BF16, eager attention): the same next token (` Paris`) for the
+  default prompt, logits within 0.375 / 0.25 (mean 0.045 / 0.058), perplexity `6.5616` vs `6.5479` (Phi-4-mini,
+  NLL −0.11 %) and `4.4608` vs `4.4566` (Phi-3.5-mini, NLL −0.06 %) over the same 1023 tokens. The engine uses
   the short longrope factors up to `--ctx 4096` (the default), as `transformers` does for such sequences; a larger
   `--ctx` uses the long factors for the whole context.
 - 📥 Ready to download: [AmaLS367/Phi-4-mini-instruct-AmaFloat](https://huggingface.co/AmaLS367/Phi-4-mini-instruct-AmaFloat),
@@ -200,15 +200,15 @@ RoPE on 96 of its 128 head dims and a 200k vocabulary with a tied embedding.
 
 BF16 cache vs `--kvz`, `--ctx 8192`, a 3255-token WikiText-2 prompt (batched prefill), then 256 decode
 tokens. SM clock locked at 1590 MHz (`nvidia-smi -lgc 1590`); without the lock the same run varied by up
-to 35 % between rounds. Binary `95f6fc7`.
+to 35 % between rounds. Decode: binary `95f6fc7`; perplexity re-measured on `wiki.test.raw` with `cf90abe`.
 
 | Model | KV cache at `--ctx 8192` | Decode at ~3.3k context, ms/token | PPL BF16 cache → `--kvz` | Overflow pool |
 | :--- | ---: | :--- | :--- | ---: |
-| Qwen3-0.6B | 896 → 704 MiB (0.79×) | 8.33 → 9.63 (+15.6 %) | 15.511 → 15.489 | 0.24 MiB |
-| Llama-3.2-3B-Instruct | 896 → 705 MiB (0.79×) | 30.93 → 31.81 (+2.9 %) | 9.624 → 9.611 | 0 |
-| Qwen2.5-7B-Instruct (`--hz`) | 448 → 356 MiB (0.80×) | 70.91 → 71.17 (+0.4 %) | 4.488 → 4.493 | 0.03 MiB |
-| Qwen3-8B (`--hz`) | 1152 → 909 MiB (0.79×) | 76.79 → 77.51 (+0.9 %) | 7.574 → 7.580 | 0.67 MiB |
-| Qwen3.5-9B (`--hz`) | 256 → 198 MiB (0.77×) | 75.25 → 76.42 (+1.6 %) | 6.780 → 6.781 | 0.01 MiB |
+| Qwen3-0.6B | 896 → 704 MiB (0.79×) | 8.33 → 9.63 (+15.6 %) | 15.175 → 15.152 | 0.24 MiB |
+| Llama-3.2-3B-Instruct | 896 → 705 MiB (0.79×) | 30.93 → 31.81 (+2.9 %) | 9.022 → 9.022 | 0 |
+| Qwen2.5-7B-Instruct (`--hz`) | 448 → 356 MiB (0.80×) | 70.91 → 71.17 (+0.4 %) | 4.557 → 4.556 | 0.03 MiB |
+| Qwen3-8B (`--hz`) | 1152 → 909 MiB (0.79×) | 76.79 → 77.51 (+0.9 %) | 7.271 → 7.271 | 0.67 MiB |
+| Qwen3.5-9B (`--hz`) | 256 → 198 MiB (0.77×) | 75.25 → 76.42 (+1.6 %) | 6.640 → 6.631 | 0.01 MiB |
 
 - 📉 **The bigger the model, the less `--kvz` costs**: attention is a smaller share of the step, so
   decoding the cache rows is lost in the weight reads (+0.4–1.6 % on 7–9B, +15.6 % on Qwen3-0.6B).
@@ -244,10 +244,10 @@ rest of the model, the cache and the CUDA context bring the total to ~28 GB.
 
 | Variant | Experts: VRAM + host RAM | VRAM (ours) | Host RAM (ours) | Load | Decode, tok/s | vs BF16 | PPL | Logits vs BF16 |
 | :--- | :--- | ---: | ---: | ---: | :--- | ---: | ---: | :--- |
-| safetensors → BF16, 5090 budget | 23040 + 38400 MiB | 28583 MiB | 38400 MiB | 34 s | 15.3 (14.3–15.9) | — | 4.3787 | — |
+| safetensors → BF16, 5090 budget | 23040 + 38400 MiB | 28583 MiB | 38400 MiB | 34 s | 15.3 (14.3–15.9) | — | 3.9453 | — |
 | `.amaf` → BF16, 5090 budget | 23040 + 38400 MiB | 28583 MiB | 38400 MiB | 47 s | 15.4 (14.6–15.8) | +0.5 % | — | identical |
 | safetensors → `--hz`, 5090 budget | 23583 + 21337 MiB | 27712 MiB | **21337 MiB** | 60 s | **22.3** (22.31–22.35) | +46 % | — | identical |
-| `.amaf` → `--hz`, 5090 budget | 23583 + 21337 MiB | 27712 MiB | **21337 MiB** | 62 s | **22.3** (22.27–22.29) | +45 % | 4.3787 | identical |
+| `.amaf` → `--hz`, 5090 budget | 23583 + 21337 MiB | 27712 MiB | **21337 MiB** | 62 s | **22.3** (22.27–22.29) | +45 % | 3.9453 | identical |
 | `.amaf` → `--hz`, VRAM full (85 % of experts) | 38179 + 6741 MiB | 42308 MiB | 6741 MiB | 61 s | **42.6** (42.52–42.62) | | | identical |
 | `.amaf` → `--hz`, all experts in host RAM | 0 + 44920 MiB | **4129 MiB** | 44920 MiB | 67 s | 12.6 (12.57–12.59) | | | identical |
 
@@ -353,7 +353,7 @@ The Gemma 4 file includes the vision and audio towers; the megakernel loads only
   the same logits as `--hz` from the original `.safetensors`. Qwen3.5-9B uses grouped DeltaNet heads
   (32 value heads on 16 key heads); the same kernel path was checked on Qwen3.5-4B, which has the same
   grouping and fits in BF16, against `transformers` on the T4: the same top-5 next tokens, logits within
-  0.16 (BF16 rounding at logit ~18), perplexity 5.6205 vs 5.6339 over 1023 WikiText tokens.
+  0.16 (BF16 rounding at logit ~18), perplexity 6.4536 vs 6.4487 (`transformers` 5.27.1) over the same 1023 tokens.
 
 <a id="methodology"></a>
 
@@ -375,8 +375,8 @@ The Gemma 4 file includes the vision and audio towers; the megakernel loads only
   llama.cpp scores), first 1024 tokens, 1023 scored (`--ppl models/wikitext-2-raw/wiki.test.raw --ppl-tokens 1024`;
   `scripts/benchmark.py --ppl wikitext2` downloads and checks it).
   Until 2026-12-19 the suite used a copy of the same test split with the articles in another order (the same
-  text, other first 1024 tokens); the RTX 3050 values above are re-measured, the T4 and L40S values are being
-  re-measured.
+  text, other first 1024 tokens); every perplexity on this page is re-measured on `wiki.test.raw` (T4: Colab,
+  `cf90abe`; L40S: Modal), decode and VRAM numbers are unchanged.
 - **Logits**: last-position logits of the default prompt, compared with the safetensors BF16 run
   (`--dump-logits` / `--ref-logits`). For Qwen4 the BF16 run uses the same expert placement.
 

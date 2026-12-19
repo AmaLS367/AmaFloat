@@ -14,6 +14,9 @@ Benchmark numbers come from the commits that introduced them; current results li
   `scripts/benchmark.py --ppl wikitext2` downloads and checks it.
 - RTX 3050, 1023 tokens, BF16 = `--hz` on every model: SmolLM2-360M 9.1807, Qwen2.5-0.5B 8.6705, Qwen3-0.6B
   12.5496, Qwen3.5-0.8B 10.8164, LFM3-1.7B 9.6590, Gemma-4-E2B-it (`--hz`) 62.23.
+- T4 (`--hz`): Qwen2.5-7B-Instruct 5.6715, Qwen3-8B 6.9200, Qwen3.5-9B 5.5244; BF16 = `--hz`: Nanbeige4.3-3B 21.5205,
+  Phi-4-mini 6.5479, Phi-3.5-mini 4.4566; `transformers` 5.27.1 on the same tokens within 0.11 % NLL. `--kvz` table:
+  every model within 0.15 % of the BF16 cache. L40S: Qwen4-35B-A3B 3.9453, BF16 = `--hz`.
 
 ### 🎯 2026-12-19 — Prompt logprobs in `/v1/completions` (`echo`)
 - `amafloat-serve`: `echo: true` returns the prompt with the completion; with `logprobs`, the prompt's tokens get
