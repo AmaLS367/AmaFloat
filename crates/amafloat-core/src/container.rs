@@ -1,4 +1,5 @@
-//! `.amaf` container, format versions 1 to 3 (written: 3).
+//! `.amaf` container, format versions 1 to 4 (written: 3, or 4 when a tensor uses the
+//! `row_int` encoding, so files without it stay readable by v3 builds).
 //!
 //! ```text
 //! "AMAF" | version u32 | zero pad to 64
@@ -28,12 +29,16 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::codec::{self, Bf16View};
+use crate::rowint::{self, Layout};
 use crate::safetensors::SafeTensorsFile;
-use crate::varbit::{self, EncodedPlane, PlaneSpec, PlaneView, VarBitView};
+use crate::varbit::{self, EncodedPlane, EncodedVarBit, PlaneSpec, PlaneView, VarBitView};
 
 pub const MAGIC: &[u8; 4] = b"AMAF";
 pub const TAIL: &[u8; 8] = b"AMAFTAIL";
-pub const VERSION: u32 = 3;
+/// Newest format version this build reads and writes.
+pub const VERSION: u32 = 4;
+/// Version written when no tensor needs a v4 encoding.
+const BASE_VERSION: u32 = 3;
 /// Oldest format version this build reads.
 pub const MIN_VERSION: u32 = 1;
 const ALIGN: u64 = 64;
@@ -78,6 +83,21 @@ pub enum Payload {
         block_size: u32,
         planes: Vec<PlanePayload>,
     },
+    /// Integer codes times a shared `f32` scale per row, column or group, see
+    /// [`crate::rowint`] (format v4).
+    RowInt {
+        n: u64,
+        layout: Layout,
+        rows: u64,
+        cols: u64,
+        unit_len: u64,
+        code_min: i32,
+        block_size: u32,
+        codes: Vec<PlanePayload>,
+        scales: Section,
+        exc_idx: Section,
+        exc_val: Section,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -111,6 +131,9 @@ impl TensorEntry {
             Payload::Raw { .. } => "raw",
             Payload::Bf16HiHuff { .. } => "bf16_hi_huff",
             Payload::VarBit { .. } => "var_bit",
+            Payload::RowInt { layout: Layout::Row, .. } => "row_int",
+            Payload::RowInt { layout: Layout::Col, .. } => "col_int",
+            Payload::RowInt { layout: Layout::Group, .. } => "group_int",
         }
     }
 
@@ -118,16 +141,25 @@ impl TensorEntry {
         match &self.payload {
             Payload::Raw { data } => vec![*data],
             Payload::Bf16HiHuff { offsets, stream, lo, .. } => vec![*offsets, *stream, *lo],
-            Payload::VarBit { planes, .. } => planes
-                .iter()
-                .flat_map(|p| match p {
-                    PlanePayload::Constant { .. } => vec![],
-                    PlanePayload::Raw { data, .. } => vec![*data],
-                    PlanePayload::Huffman { offsets, stream, .. } => vec![*offsets, *stream],
-                })
-                .collect(),
+            Payload::VarBit { planes, .. } => plane_sections(planes),
+            Payload::RowInt { codes, scales, exc_idx, exc_val, .. } => {
+                let mut v = plane_sections(codes);
+                v.extend([*scales, *exc_idx, *exc_val]);
+                v
+            }
         }
     }
+}
+
+fn plane_sections(planes: &[PlanePayload]) -> Vec<Section> {
+    planes
+        .iter()
+        .flat_map(|p| match p {
+            PlanePayload::Constant { .. } => vec![],
+            PlanePayload::Raw { data, .. } => vec![*data],
+            PlanePayload::Huffman { offsets, stream, .. } => vec![*offsets, *stream],
+        })
+        .collect()
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -161,6 +193,48 @@ impl Out {
     }
 }
 
+impl Out {
+    fn planes(&mut self, enc: &EncodedVarBit) -> Result<Vec<PlanePayload>> {
+        let mut planes = Vec::with_capacity(enc.planes.len());
+        for p in &enc.planes {
+            planes.push(match p {
+                EncodedPlane::Constant { spec, value } => PlanePayload::Constant { bit_offset: spec.bit_offset, bit_width: spec.bit_width, value: *value },
+                EncodedPlane::Raw { spec, data } => PlanePayload::Raw { bit_offset: spec.bit_offset, bit_width: spec.bit_width, data: self.section(data)? },
+                EncodedPlane::Huffman { spec, lengths, offsets, stream } => PlanePayload::Huffman {
+                    bit_offset: spec.bit_offset,
+                    bit_width: spec.bit_width,
+                    lengths: lengths.to_vec(),
+                    offsets: self.section(bytemuck::cast_slice(offsets))?,
+                    stream: self.section(bytemuck::cast_slice(stream))?,
+                },
+            });
+        }
+        Ok(planes)
+    }
+}
+
+/// Rows and columns of a tensor seen as a matrix (first axis × the rest).
+fn matrix_shape(shape: &[u64]) -> Option<(usize, usize)> {
+    let (&r, rest) = shape.split_first()?;
+    (!rest.is_empty()).then(|| (r as usize, rest.iter().product::<u64>() as usize))
+}
+
+/// Grid-code a BF16 tensor if that beats `limit` bytes and decodes back exactly.
+fn try_rowint(data: &[u8], shape: &[u64], block_size: u32, limit: u64) -> Result<Option<rowint::EncodedRowInt>> {
+    let Some((rows, cols)) = matrix_shape(shape) else { return Ok(None) };
+    let Some(e) = rowint::encode(data, rows, cols, block_size)? else { return Ok(None) };
+    if e.encoded_bytes() >= limit {
+        return Ok(None);
+    }
+    // Round trip before trusting it: a fitter bug must cost bytes, never the original data.
+    let mut syms = vec![0u8; rows * cols];
+    varbit::decode_packed(&e.codes.view(), &mut syms)?;
+    let mut back = vec![0u8; data.len()];
+    let sh = rowint::Shape { layout: e.layout, rows, cols, unit_len: e.unit_len as usize };
+    rowint::decode(sh, &syms, e.code_min, &e.scales, &e.exc_idx, &e.exc_val, &mut back)?;
+    Ok((back == data).then_some(e))
+}
+
 pub struct CompressReport {
     pub src_bytes: u64,
     pub out_bytes: u64,
@@ -176,8 +250,10 @@ pub fn compress(src: &SafeTensorsFile, dst: &Path, block_size: u32) -> Result<Co
     let file = File::create(dst).with_context(|| format!("create {}", dst.display()))?;
     let mut out = Out { w: BufWriter::with_capacity(8 << 20, file), pos: 0 };
     out.write(MAGIC)?;
-    out.write(&VERSION.to_le_bytes())?;
+    out.write(&BASE_VERSION.to_le_bytes())?;
     out.align()?;
+    // Raised to VERSION by the first tensor that needs it; patched into the header at the end.
+    let mut version = BASE_VERSION;
 
     let (mut bf16_src, mut bf16_out) = (0u64, 0u64);
     let (mut comp_src, mut comp_out) = (0u64, 0u64);
@@ -189,7 +265,28 @@ pub fn compress(src: &SafeTensorsFile, dst: &Path, block_size: u32) -> Result<Co
         let mut was_compressed = false;
         let payload = if t.dtype == "BF16" && !data.is_empty() {
             let enc = codec::encode_bf16(data, block_size)?;
-            if enc.encoded_bytes() < data.len() as u64 {
+            let limit = enc.encoded_bytes().min(data.len() as u64);
+            if let Some(g) = try_rowint(data, &t.shape, block_size, limit)? {
+                let codes = out.planes(&g.codes)?;
+                let scales = out.section(bytemuck::cast_slice(&g.scales))?;
+                let exc_idx = out.section(bytemuck::cast_slice(&g.exc_idx))?;
+                let exc_val = out.section(bytemuck::cast_slice(&g.exc_val))?;
+                was_compressed = true;
+                version = VERSION;
+                Payload::RowInt {
+                    n: g.rows * g.cols,
+                    layout: g.layout,
+                    rows: g.rows,
+                    cols: g.cols,
+                    unit_len: g.unit_len,
+                    code_min: g.code_min,
+                    block_size,
+                    codes,
+                    scales,
+                    exc_idx,
+                    exc_val,
+                }
+            } else if enc.encoded_bytes() < data.len() as u64 {
                 let offsets = out.section(bytemuck::cast_slice(&enc.offsets))?;
                 let stream = out.section(bytemuck::cast_slice(&enc.stream))?;
                 let lo = out.section(&enc.lo)?;
@@ -201,25 +298,7 @@ pub fn compress(src: &SafeTensorsFile, dst: &Path, block_size: u32) -> Result<Co
         } else if let Some(bw) = varbit::dtype_bit_width(&t.dtype).filter(|_| !data.is_empty()) {
             let enc = varbit::encode_bytes(data, bw, block_size)?;
             if enc.encoded_bytes() < data.len() as u64 {
-                let mut planes = Vec::with_capacity(enc.planes.len());
-                for p in &enc.planes {
-                    let pp = match p {
-                        EncodedPlane::Constant { spec, value } => {
-                            PlanePayload::Constant { bit_offset: spec.bit_offset, bit_width: spec.bit_width, value: *value }
-                        }
-                        EncodedPlane::Raw { spec, data } => {
-                            PlanePayload::Raw { bit_offset: spec.bit_offset, bit_width: spec.bit_width, data: out.section(data)? }
-                        }
-                        EncodedPlane::Huffman { spec, lengths, offsets, stream } => PlanePayload::Huffman {
-                            bit_offset: spec.bit_offset,
-                            bit_width: spec.bit_width,
-                            lengths: lengths.to_vec(),
-                            offsets: out.section(bytemuck::cast_slice(offsets))?,
-                            stream: out.section(bytemuck::cast_slice(stream))?,
-                        },
-                    };
-                    planes.push(pp);
-                }
+                let planes = out.planes(&enc)?;
                 was_compressed = true;
                 Payload::VarBit { n: enc.n, bit_width: enc.bit_width, block_size, planes }
             } else {
@@ -251,7 +330,7 @@ pub fn compress(src: &SafeTensorsFile, dst: &Path, block_size: u32) -> Result<Co
         });
     }
 
-    let manifest = Manifest { format_version: VERSION, source_header: src.header.clone(), source_data_len: src.data_len(), tensors };
+    let manifest = Manifest { format_version: version, source_header: src.header.clone(), source_data_len: src.data_len(), tensors };
     let json = serde_json::to_vec(&manifest)?;
     out.align()?;
     let moff = out.pos;
@@ -262,6 +341,13 @@ pub fn compress(src: &SafeTensorsFile, dst: &Path, block_size: u32) -> Result<Co
     out.write(&0u32.to_le_bytes())?;
     out.write(TAIL)?;
     out.w.flush()?;
+    if version != BASE_VERSION {
+        use std::io::{Seek, SeekFrom};
+        let f = out.w.get_mut();
+        f.seek(SeekFrom::Start(4))?;
+        f.write_all(&version.to_le_bytes())?;
+        f.flush()?;
+    }
     Ok(CompressReport {
         src_bytes: src.file_len(),
         out_bytes: out.pos,
@@ -350,6 +436,15 @@ impl AmafFile {
                     let packed = (*n as u128 * *bit_width as u128).div_ceil(8);
                     ensure!(packed == size as u128, "tensor {name}: element count mismatch");
                 }
+                Payload::RowInt { n, layout, rows, cols, unit_len, block_size, scales, exc_idx, exc_val, .. } => {
+                    ensure!(m.format_version >= 4, "tensor {name}: row_int needs format v4");
+                    ensure!(n.checked_mul(2) == Some(size), "tensor {name}: element count mismatch");
+                    ensure!(rows.checked_mul(*cols) == Some(*n), "tensor {name}: rows × cols ≠ element count");
+                    ensure!(*block_size > 0, "tensor {name}: block_size is 0");
+                    let units = rowint_shape(*layout, *rows, *cols, *unit_len)?.units().with_context(|| format!("tensor {name}"))?;
+                    ensure!(scales.len == units as u64 * 4, "tensor {name}: scale table size mismatch");
+                    ensure!(exc_idx.len % 4 == 0 && exc_val.len * 2 == exc_idx.len, "tensor {name}: exception tables mismatch");
+                }
             }
         }
         ensure!(pos == m.source_data_len, "tensors do not cover the data section");
@@ -400,6 +495,30 @@ impl AmafFile {
         Ok(())
     }
 
+    fn plane_views<'a>(&'a self, planes: &'a [PlanePayload]) -> Result<Vec<PlaneView<'a>>> {
+        let mut views = Vec::with_capacity(planes.len());
+        for p in planes {
+            views.push(match p {
+                PlanePayload::Constant { bit_offset, bit_width, value } => {
+                    PlaneView::Constant { spec: PlaneSpec { bit_offset: *bit_offset, bit_width: *bit_width }, value: *value }
+                }
+                PlanePayload::Raw { bit_offset, bit_width, data } => {
+                    PlaneView::Raw { spec: PlaneSpec { bit_offset: *bit_offset, bit_width: *bit_width }, data: self.bytes(*data)? }
+                }
+                PlanePayload::Huffman { bit_offset, bit_width, lengths, offsets, stream } => {
+                    let lengths: &[u8; 256] = lengths.as_slice().try_into().context("codebook must have 256 lengths")?;
+                    PlaneView::Huffman {
+                        spec: PlaneSpec { bit_offset: *bit_offset, bit_width: *bit_width },
+                        lengths,
+                        offsets: self.words(*offsets)?,
+                        stream: self.words(*stream)?,
+                    }
+                }
+            });
+        }
+        Ok(views)
+    }
+
     fn decode_payload(&self, t: &TensorEntry, out: &mut [u8]) -> Result<()> {
         match &t.payload {
             Payload::Raw { data } => out.copy_from_slice(self.bytes(*data)?),
@@ -410,29 +529,17 @@ impl AmafFile {
                 codec::decode_bf16(&v, out)?;
             }
             Payload::VarBit { n, bit_width, block_size, planes } => {
-                let mut views = Vec::with_capacity(planes.len());
-                for p in planes {
-                    let pv = match p {
-                        PlanePayload::Constant { bit_offset, bit_width, value } => {
-                            PlaneView::Constant { spec: PlaneSpec { bit_offset: *bit_offset, bit_width: *bit_width }, value: *value }
-                        }
-                        PlanePayload::Raw { bit_offset, bit_width, data } => {
-                            PlaneView::Raw { spec: PlaneSpec { bit_offset: *bit_offset, bit_width: *bit_width }, data: self.bytes(*data)? }
-                        }
-                        PlanePayload::Huffman { bit_offset, bit_width, lengths, offsets, stream } => {
-                            let lengths: &[u8; 256] = lengths.as_slice().try_into().context("codebook must have 256 lengths")?;
-                            PlaneView::Huffman {
-                                spec: PlaneSpec { bit_offset: *bit_offset, bit_width: *bit_width },
-                                lengths,
-                                offsets: self.words(*offsets)?,
-                                stream: self.words(*stream)?,
-                            }
-                        }
-                    };
-                    views.push(pv);
-                }
-                let v = VarBitView { n: *n, bit_width: *bit_width, block_size: *block_size, planes: views };
+                let v = VarBitView { n: *n, bit_width: *bit_width, block_size: *block_size, planes: self.plane_views(planes)? };
                 varbit::decode_packed(&v, out)?;
+            }
+            Payload::RowInt { n, layout, rows, cols, unit_len, code_min, block_size, codes, scales, exc_idx, exc_val } => {
+                let v = VarBitView { n: *n, bit_width: 8, block_size: *block_size, planes: self.plane_views(codes)? };
+                let mut syms = vec![0u8; *n as usize];
+                varbit::decode_packed(&v, &mut syms)?;
+                let scales: Vec<f32> = self.bytes(*scales)?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+                let idx: Vec<u32> = self.bytes(*exc_idx)?.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+                let val: Vec<u16> = self.bytes(*exc_val)?.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
+                rowint::decode(rowint_shape(*layout, *rows, *cols, *unit_len)?, &syms, *code_min, &scales, &idx, &val, out)?;
             }
         }
         Ok(())
@@ -478,6 +585,11 @@ impl AmafFile {
         })?;
         Ok(self.manifest.tensors.len())
     }
+}
+
+fn rowint_shape(layout: Layout, rows: u64, cols: u64, unit_len: u64) -> Result<rowint::Shape> {
+    let u = |x: u64| usize::try_from(x).context("rowint: size does not fit in memory");
+    Ok(rowint::Shape { layout, rows: u(rows)?, cols: u(cols)?, unit_len: u(unit_len)? })
 }
 
 /// Header, footer and manifest of a mapped file.
@@ -590,6 +702,53 @@ mod tests {
         amaf.decompress_to(&dst_path).unwrap();
         assert_eq!(std::fs::read(&src_path).unwrap(), std::fs::read(&dst_path).unwrap());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grid_tensors_use_row_int_and_v4() {
+        let (rows, cols) = (96usize, 256usize);
+        let mut x = 42u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        // int2 codes times a scale per row, one value off the grid.
+        let mut grid = Vec::with_capacity(rows * cols * 2);
+        for _ in 0..rows {
+            let scale = 1e-3 * (1.0 + (next() % 500) as f32 / 50.0);
+            for _ in 0..cols {
+                let c = (next() % 4) as i64 - 2;
+                grid.extend(rowint::bf16_rne(c as f32 * scale).to_le_bytes());
+            }
+        }
+        grid[100..102].copy_from_slice(&0x3f80u16.to_le_bytes());
+        let plain = crate::codec::tests::fake_weights(rows * cols, 9);
+
+        let dir = std::env::temp_dir().join(format!("amaf_rowint_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, amaf, back) = (dir.join("g.safetensors"), dir.join("g.amaf"), dir.join("back.safetensors"));
+        let shape = [rows as u64, cols as u64];
+        write_test_safetensors(&src, &[("grid", "BF16", &shape, &grid), ("plain", "BF16", &shape, &plain)]);
+        let st = SafeTensorsFile::open(&src).unwrap();
+        compress(&st, &amaf, DEFAULT_BLOCK_SIZE).unwrap();
+        let f = AmafFile::open(&amaf).unwrap();
+        assert_eq!(f.version(), 4);
+        assert_eq!(f.manifest.tensors[0].encoding(), "row_int");
+        assert_eq!(f.manifest.tensors[1].encoding(), "bf16_hi_huff");
+        assert!(f.manifest.tensors[0].stored_bytes() * 8 < (rows * cols * 3) as u64);
+        assert_eq!(f.verify_against(&st).unwrap(), 2);
+        f.check().unwrap();
+        f.decompress_to(&back).unwrap();
+        assert_eq!(std::fs::read(&src).unwrap(), std::fs::read(&back).unwrap());
+
+        // Without a grid tensor the file stays v3.
+        write_test_safetensors(&src, &[("plain", "BF16", &shape, &plain)]);
+        let st = SafeTensorsFile::open(&src).unwrap();
+        compress(&st, &amaf, DEFAULT_BLOCK_SIZE).unwrap();
+        assert_eq!(AmafFile::open(&amaf).unwrap().version(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

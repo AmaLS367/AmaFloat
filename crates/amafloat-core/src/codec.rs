@@ -172,7 +172,7 @@ pub fn decode_bf16_range(v: &Bf16View, cb: &Codebook, start: u64, out: &mut [u16
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Gaussian-ish BF16 weights from a tiny PRNG (no external deps).
