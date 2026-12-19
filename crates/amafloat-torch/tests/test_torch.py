@@ -85,7 +85,7 @@ def test_budget():
     x = torch.randn(2, 4, 16, 16, device="cuda", dtype=torch.bfloat16)
     want = run(ref, x)
     m = copy.deepcopy(ref).cpu()
-    cm = amafloat.compress(m, min_numel=1024, unit_elems=1 << 17, budget=150_000)
+    cm = amafloat.compress(m, min_numel=1024, unit_elems=1 << 17, budget=150_000, pin_large=False)
     m.cuda()
     assert cm.stats()["resident_layers"] == 0  # deferred until the first pass has run
     for step, budget in enumerate([None, 0, 10**9, 150_000, 0]):
@@ -220,3 +220,59 @@ def test_genuine_f32_is_left_alone():
     except ValueError:
         return
     raise AssertionError("genuine F32 weights were compressed")
+
+
+class TiedLM(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.emb = nn.Embedding(500, 64)
+        self.mid = nn.Linear(64, 64)
+        self.head = nn.Linear(64, 500, bias=False)
+        self.head.weight = self.emb.weight
+
+    def forward(self, ids):
+        return self.head(torch.tanh(self.mid(self.emb(ids))))
+
+
+def test_tied_weights_share_one_entry(tmp_path):
+    torch.manual_seed(3)
+    ref = TiedLM().to(torch.bfloat16).cuda()
+    ids = torch.randint(0, 500, (2, 9), device="cuda")
+    want = run(ref, ids)
+    m = copy.deepcopy(ref).cpu()
+    cm = amafloat.compress(m, min_numel=1024)
+    m.cuda()
+    assert cm.stats()["layers"] == 2
+    for a, b in zip(want, run(m, ids)):
+        assert torch.equal(a, b)
+    path = tmp_path / "tied.amaf.safetensors"
+    amafloat.save(m, path)
+    with torch.device("meta"):
+        m2 = TiedLM()
+    amafloat.load(m2, path)
+    m2.cuda()
+    for a, b in zip(want, run(m2, ids)):
+        assert torch.equal(a, b)
+    m2._amafloat.remove()
+    assert m2.head.weight is m2.emb.weight and torch.equal(m2.emb.weight, ref.emb.weight)
+
+
+def test_large_weights_are_pinned_when_streaming_costs_more():
+    """A tied embedding far larger than the other weights stays decoded: two scratch slots
+    of its size would cost more VRAM than its compression saves."""
+    torch.manual_seed(4)
+    ref = TiedLM()
+    ref.emb = ref.head.weight = None
+    ref.emb = nn.Embedding(20000, 64)
+    ref.head.weight = ref.emb.weight
+    ref = ref.to(torch.bfloat16).cuda()
+    ids = torch.randint(0, 20000, (2, 9), device="cuda")
+    want = run(ref, ids)
+    m = copy.deepcopy(ref).cpu()
+    cm = amafloat.compress(m, min_numel=1024)
+    m.cuda()
+    st = cm.stats()
+    assert any(e.pin and e.name == "emb" for e in cm.entries), st
+    assert st["vram_bytes"] <= 20000 * 64 * 2 + 64 * 64 * 2, st
+    for a, b in zip(want, run(m, ids)):
+        assert torch.equal(a, b)

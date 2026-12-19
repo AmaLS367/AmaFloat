@@ -26,7 +26,15 @@ EXC_VAL_PREFIX = "amaf_exc_val::"
 
 
 class _Entry:
-    __slots__ = ("name", "module", "shape", "stride", "n", "rows", "slices", "offsets", "blob", "unit", "idx", "pos", "dense", "keep", "dtype", "src", "exc_idx", "exc_val")
+    __slots__ = ("name", "module", "shape", "stride", "n", "rows", "slices", "offsets", "blob", "unit", "idx", "pos", "dense", "keep", "dtype", "src", "exc_idx", "exc_val", "tied", "pin")
+
+    def mods(self):
+        """The module and the modules that share (tie) its weight."""
+        return [self.module] + [m for _, m in self.tied]
+
+    def set_weight(self, w):
+        for m in self.mods():
+            m.__dict__["weight"] = w
 
     def padded(self):
         return self.rows * _C.K
@@ -42,7 +50,7 @@ class _Entry:
         return FORMATS[(self.src, self.dtype)]
 
     def meta(self):
-        return {"shape": list(self.shape), "stride": list(self.stride), "n": self.n, "rows": self.rows, "slices": self.slices, "offsets": list(self.offsets), "src": self.src}
+        return {"shape": list(self.shape), "stride": list(self.stride), "n": self.n, "rows": self.rows, "slices": self.slices, "offsets": list(self.offsets), "src": self.src, "tied": [n for n, _ in self.tied]}
 
 
 def _weight(m, dtypes):
@@ -75,16 +83,18 @@ def _narrow_f32(flat):
 
 
 def _targets(root, min_numel, exclude, dtypes):
+    """[(name, module, [(name, module) sharing its weight])] in registration order."""
     seen, out = {}, []
-    for name, m in root.named_modules():
+    for name, m in root.named_modules(remove_duplicate=False):
         w = _weight(m, dtypes)
         if w is None or w.numel() < min_numel or any(e in name for e in exclude):
             continue
-        if id(w) in seen:  # tied weight: leave both copies alone
-            out = [t for t in out if t[1] is not seen[id(w)]]
+        if id(w) in seen:  # tied weight (e.g. embedding and LM head): one entry for all
+            if all(t is not m for _, t in seen[id(w)][2]) and seen[id(w)][1] is not m:
+                seen[id(w)][2].append((name, m))
             continue
-        seen[id(w)] = m
-        out.append((name, m))
+        seen[id(w)] = (name, m, [])
+        out.append(seen[id(w)])
     return out
 
 
@@ -135,7 +145,7 @@ class CompressedModel:
     cost no decode time. Weights with the least compute per weight byte (measured on the
     first forward pass) become resident first, since their decode is the hardest to hide."""
 
-    def __init__(self, root, entries, device, slots=2, prefetch=True, unit_elems=UNIT_ELEMS, block=64, side_grid=None, budget=None, offloaded=False):
+    def __init__(self, root, entries, device, slots=2, prefetch=True, unit_elems=UNIT_ELEMS, block=64, side_grid=None, budget=None, offloaded=False, pin_large=True):
         assert slots >= 2
         self.block, self.nslots, self.unit_elems = block, slots, unit_elems
         sms = torch.cuda.get_device_properties(device).multi_processor_count
@@ -143,8 +153,11 @@ class CompressedModel:
         self.root, self.entries, self.device, self.prefetch = root, entries, torch.device(device), prefetch
         self.side = torch.cuda.Stream(self.device, priority=int(os.environ.get("AMAF_SIDE_PRIO", "0")))
         for e in entries:
-            e.dense, e.keep = None, False
-            e.module._parameters.pop("weight", None)
+            e.dense, e.keep, e.pin = None, False, False
+            for m in e.mods():
+                m._parameters.pop("weight", None)
+        if pin_large:
+            self._pin_large()
         # Activation rows per weight row (≈ FLOPs per weight byte), recorded on the first pass.
         self.rows_seen, self.profiling, self.pending = {}, True, None
         self.hooks, self.units, self.scratch, self.table = [], [], [], None
@@ -159,6 +172,27 @@ class CompressedModel:
 
     # --- layout ---------------------------------------------------------------------------
 
+    def _slot_bytes(self, streamed):
+        """Bytes of one scratch slot for these streamed entries (as `_build` sizes it)."""
+        if not streamed:
+            return 0
+        total = sum(e.nbytes() for e in streamed)
+        return min(max(2 * self.unit_elems, max(e.nbytes() for e in streamed)), max(max(e.nbytes() for e in streamed), total // 8))
+
+    def _pin_large(self):
+        """Keep the largest weights decoded (*pinned*) when streaming them costs more VRAM
+        (their share of the scratch slots) than their compression saves: e.g. a large tied
+        embedding in a small model. Picks the size threshold with the least total VRAM."""
+        by_size = sorted(self.entries, key=lambda e: -e.nbytes())
+        best, best_k = None, 0
+        for k in range(len(by_size) + 1):
+            pinned, streamed = by_size[:k], by_size[k:]
+            v = sum(e.nbytes() for e in pinned) + sum(e.blob.numel() + e.exc_bytes() for e in streamed) + self.nslots * self._slot_bytes(streamed)
+            if best is None or v < best:
+                best, best_k = v, k
+        for e in by_size[:best_k]:
+            e.pin = e.keep = True
+
     def _build(self):
         """(Re)build units, scratch slots, descriptors and hooks for the streamed entries."""
         for h in self.hooks:
@@ -168,7 +202,9 @@ class CompressedModel:
         # Units: consecutive entries (registration order ~ execution order) up to unit_elems
         # BF16 values (in bytes: F32 weights count double). Slots are byte buffers; `e.pos`
         # is a byte offset (a multiple of 512, so every dtype view is aligned).
-        unit_bytes = 2 * self.unit_elems
+        # Small models: units of at most 1/8 of the streamed bytes (but at least the largest
+        # weight), so the two scratch slots do not outweigh what compression saves.
+        unit_bytes = self._slot_bytes(streamed)
         self.units, cur, size = [], [], 0
         for e in streamed:
             if cur and size + e.nbytes() > unit_bytes:
@@ -215,10 +251,11 @@ class CompressedModel:
         self.active, self.active_slot, self.next_of = None, None, {}
         for e in self.entries:
             if e.dense is not None:
-                e.module.__dict__["weight"] = e.dense.as_strided(e.shape, e.stride, 0)
+                e.set_weight(e.dense.as_strided(e.shape, e.stride, 0))
             else:
-                e.module.__dict__["weight"] = self.views[e.unit][0][e.idx]
-                self.hooks.append(e.module.register_forward_pre_hook(self._pre_hook(e)))
+                e.set_weight(self.views[e.unit][0][e.idx])
+                for m in e.mods():
+                    self.hooks.append(m.register_forward_pre_hook(self._pre_hook(e, m)))
         torch.cuda.synchronize(self.device)
 
     def _blocks(self, e):
@@ -242,7 +279,8 @@ class CompressedModel:
     # --- budget ---------------------------------------------------------------------------
 
     def resident_bytes(self):
-        return sum(self._cost(e) for e in self.entries if e.dense is not None)
+        """Extra VRAM of the resident weights chosen by the budget (pinned ones excluded)."""
+        return sum(self._cost(e) for e in self.entries if e.dense is not None and not e.pin)
 
     def set_budget(self, nbytes):
         """Keep weights decoded within `nbytes` of extra VRAM (0 = stream everything;
@@ -259,8 +297,8 @@ class CompressedModel:
         changed = False
         for e in order:
             c = self._cost(e)
-            keep = used + c <= nbytes
-            used += c if keep else 0
+            keep = e.pin or used + c <= nbytes  # pinned weights stay, outside the budget
+            used += c if keep and not e.pin else 0
             changed |= keep != e.keep
             e.keep = keep
         if changed and self.on_gpu:
@@ -276,7 +314,7 @@ class CompressedModel:
             h.remove()
         self.hooks, self.units, self.scratch, self.views, self.fixups, self.table = [], [], [], [], [], None
         for e in self.entries:  # drop the views, so the memory behind them can be freed
-            e.module.__dict__["weight"] = torch.empty(e.shape, dtype=e.dtype, device="meta")
+            e.set_weight(torch.empty(e.shape, dtype=e.dtype, device="meta"))
 
     def offload(self):
         """Free all VRAM held for the weights: compressed blobs go to pinned host memory.
@@ -291,7 +329,7 @@ class CompressedModel:
                 e.exc_idx, e.exc_val = e.exc_idx.cpu(), e.exc_val.cpu()
             if not e.blob.is_pinned() and torch.cuda.is_available():
                 e.blob = e.blob.pin_memory()
-            e.module.__dict__["weight"] = torch.empty(e.shape, dtype=e.dtype, device="meta")
+            e.set_weight(torch.empty(e.shape, dtype=e.dtype, device="meta"))
         self.on_gpu = False
 
     def onload(self):
@@ -338,7 +376,7 @@ class CompressedModel:
         for e, d in zip(self.entries, new):
             if e.dtype != d:
                 e.dense, e.dtype = None, d
-            e.module.__dict__["weight"] = torch.empty(e.shape, dtype=e.dtype, device="meta")
+            e.set_weight(torch.empty(e.shape, dtype=e.dtype, device="meta"))
         if was_on_gpu:
             self.on_gpu = False
             self.onload()
@@ -362,7 +400,7 @@ class CompressedModel:
 
     def _set_views(self, u, slot):
         for e, v in zip(self.units[u], self.views[u][slot]):
-            e.module.__dict__["weight"] = v
+            e.set_weight(v)
 
     def _activate(self, u):
         if u == self.active:  # fast path: the rest of the current unit
@@ -401,10 +439,10 @@ class CompressedModel:
         self.ready[s2].record(self.side)
         self.resident[s2], self.waited[s2] = j, False
 
-    def _pre_hook(self, e):
+    def _pre_hook(self, e, module):
         activate, u, key, rows = self._activate, e.unit, id(e), self.rows_seen
-        conv = isinstance(e.module, nn.modules.conv._ConvNd)
-        emb = isinstance(e.module, nn.Embedding)
+        conv = isinstance(module, nn.modules.conv._ConvNd)
+        emb = isinstance(module, nn.Embedding)
 
         def hook(_m, args):
             if self.profiling and args and isinstance(args[0], torch.Tensor):
@@ -437,6 +475,7 @@ class CompressedModel:
             "ratio": comp / orig if orig else 1.0,
             "scratch_bytes": sum(t.numel() for t in self.scratch),
             "resident_layers": len(res),
+            "pinned_layers": sum(e.pin for e in self.entries),
             "resident_bytes": sum(e.nbytes() for e in res),
             "vram_bytes": sum(e.blob.numel() for e in self.entries if e.dense is None)
             + sum(e.exc_bytes() for e in self.entries)
@@ -460,8 +499,10 @@ class CompressedModel:
             else:
                 self._launch(e.unit, 0, cs)
                 w = self.views[e.unit][0][e.idx].clone()
-            e.module.__dict__.pop("weight", None)
-            e.module.weight = nn.Parameter(w, requires_grad=False)
+            p = nn.Parameter(w, requires_grad=False)
+            for m in e.mods():
+                m.__dict__.pop("weight", None)
+                m.weight = p
         del self.root._amafloat
 
 
@@ -484,12 +525,13 @@ def compress(module, device="cuda", min_numel=1 << 16, exclude=(), gps=0, offloa
     CompressedModel). `offloaded=True` keeps them in host memory until `onload()`."""
     torch.cuda.init()
     entries = []
-    for name, m in _targets(module, min_numel, exclude, dtypes):
+    for name, m, tied in _targets(module, min_numel, exclude, dtypes):
         e = _Entry()
-        e.name, e.module = name, m
+        e.name, e.module, e.tied = name, m, tied
         if not _encode(e, m._parameters["weight"], gps, "cpu" if offloaded else device):
             continue
-        m._parameters["weight"] = None  # free the original copy as soon as possible
+        for t in e.mods():
+            t._parameters["weight"] = None  # free the original copy as soon as possible
         entries.append(e)
     if not entries:
         raise ValueError("no weights to compress")
@@ -520,7 +562,8 @@ def save(module, path):
     from safetensors.torch import save_file
 
     cm = module._amafloat
-    names = {e.name + ("." if e.name else "") + "weight" for e in cm.entries}
+    wname = lambda n: n + ("." if n else "") + "weight"
+    names = {wname(n) for e in cm.entries for n in [e.name] + [t for t, _ in e.tied]}
     sd = {k: v.detach().contiguous() for k, v in module.state_dict().items() if k not in names}
     meta = {}
     for e in cm.entries:
@@ -546,11 +589,12 @@ def load(module, path, device="cuda", offloaded=False, state=True, **kw):
         rest = {k: f.get_tensor(k) for k in f.keys() if state and not k.startswith(ours)}
         blobs = {k[len(BLOB_PREFIX) :]: f.get_tensor(k) for k in f.keys() if k.startswith(BLOB_PREFIX)}
         exc = {k[len(EXC_IDX_PREFIX) :]: (f.get_tensor(k), f.get_tensor(EXC_VAL_PREFIX + k[len(EXC_IDX_PREFIX) :])) for k in f.keys() if k.startswith(EXC_IDX_PREFIX)}
-    mods = dict(module.named_modules())
+    mods = dict(module.named_modules(remove_duplicate=False))
     entries = []
     for name, md in meta.items():
         e = _Entry()
         e.name, e.module = name, mods[name]
+        e.tied = [(t, mods[t]) for t in md.get("tied", [])]
         e.shape, e.n, e.rows, e.slices, e.offsets = tuple(md["shape"]), md["n"], md["rows"], md["slices"], tuple(md["offsets"])
         e.stride = tuple(md.get("stride") or torch.empty(e.shape, device="meta").stride())
         e.src = md.get("src", "bf16")
@@ -561,11 +605,13 @@ def load(module, path, device="cuda", offloaded=False, state=True, **kw):
             idx, val = exc[name]
             e.exc_idx, e.exc_val = (idx, val) if offloaded else (idx.to(device), val.to(device))
         # A placeholder, so lazy-init loaders do not allocate the missing weight.
-        e.module._parameters["weight"] = nn.Parameter(torch.empty(e.shape, dtype=e.dtype, device="meta"), requires_grad=False)
+        ph = nn.Parameter(torch.empty(e.shape, dtype=e.dtype, device="meta"), requires_grad=False)
+        for m in e.mods():
+            m._parameters["weight"] = ph
         entries.append(e)
     if state:
         missing, unexpected = module.load_state_dict(rest, strict=False, assign=True)
-        compressed = {e.name + ("." if e.name else "") + "weight" for e in entries}
+        compressed = {n + ("." if n else "") + "weight" for e in entries for n in [e.name] + [t for t, _ in e.tied]}
         missing = [k for k in missing if k not in compressed]
         if missing or unexpected:
             raise RuntimeError(f"state mismatch: missing {missing[:8]}, unexpected {unexpected[:8]}")
