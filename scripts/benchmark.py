@@ -611,6 +611,29 @@ def download(repo: str, dest: Path, revision: str = "main") -> None:
         tmp.replace(p)
 
 
+# WikiText-2 test as released (wikitext-2-raw-v1, 2016), the file llama.cpp scores too.
+WIKITEXT2_URL = "https://huggingface.co/datasets/ggml-org/ci/resolve/main/wikitext-2-raw-v1.zip"
+WIKITEXT2_SHA256 = "173c87a53759e0201f33e0ccf978e510c2042d7f2cb78229d9a50d79b9e7dd08"
+
+
+def wikitext2() -> Path:
+    """models/wikitext-2-raw/wiki.test.raw, downloaded once and checked by SHA-256."""
+    import hashlib
+    import io
+    import zipfile
+
+    p = ROOT / "models" / "wikitext-2-raw" / "wiki.test.raw"
+    if not (p.exists() and hashlib.sha256(p.read_bytes()).hexdigest() == WIKITEXT2_SHA256):
+        log(f"downloading WikiText-2 ({WIKITEXT2_URL})")
+        with hf_get(WIKITEXT2_URL) as r:
+            data = zipfile.ZipFile(io.BytesIO(r.read())).read("wikitext-2-raw/wiki.test.raw")
+        if (h := hashlib.sha256(data).hexdigest()) != WIKITEXT2_SHA256:
+            sys.exit(f"wiki.test.raw: SHA-256 {h}, expected {WIKITEXT2_SHA256}")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+    return p
+
+
 def find_existing_model_dir(hf_repo: str) -> Path | None:
     """Reuse an existing case-insensitive directory match under `models/` if present."""
     models_root = ROOT / "models"
@@ -1228,7 +1251,7 @@ def main() -> None:
     ap.add_argument("--rounds", type=int, default=None, help="gpu: interleaved rounds per variant (default 3, or 2 on slow iGPUs)")
     ap.add_argument("--ctx", type=int, help="gpu: KV cache length (default 4096, auto-reduced to 2048 when VRAM is tight)")
     ap.add_argument("--cool-to", type=float, help="gpu: wait until the GPU is at most this hot (°C) before each run")
-    ap.add_argument("--ppl", help="gpu: also measure perplexity on this text file (e.g. WikiText-2 test)")
+    ap.add_argument("--ppl", help="gpu: also measure perplexity: 'wikitext2' (WikiText-2 test, downloaded and checked) or a text file")
     ap.add_argument("--ppl-tokens", type=int, default=1024)
     ap.add_argument("--cpu-iters", type=int, default=10, help="cpu: timed passes per variant (default 10)")
     ap.add_argument("--threads", type=int, help="cpu: worker threads (default all)")
@@ -1240,6 +1263,8 @@ def main() -> None:
     doc.add_argument("--issue", type=int, help="GitHub issue number with the submission")
     doc.add_argument("--by", help="who submitted it, e.g. @user")
     a = ap.parse_args()
+    if a.ppl == "wikitext2":
+        a.ppl = str(wikitext2())
     if a.section:
         print_doc_section(a.section, a.number, a.issue, a.by)
         return

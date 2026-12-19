@@ -24,24 +24,24 @@ These are measured results for these models and GPUs, not a general speedup clai
 
 | Model | Variant | Load | VRAM (total) | GEMV weights | Decode, tok/s | vs BF16 | PPL | Logits vs BF16 |
 | :--- | :--- | ---: | ---: | ---: | :--- | ---: | ---: | :--- |
-| **SmolLM2-360M** | safetensors → BF16 | 0.54 s | 936 MiB | 690 MiB | 195.5 (195.2–195.6) | — | 9.2644 | — |
+| **SmolLM2-360M** | safetensors → BF16 | 0.54 s | 936 MiB | 690 MiB | 195.5 (195.2–195.6) | — | 9.1807 | — |
 | | `.amaf` → BF16 | 0.73 s | 936 MiB | 690 MiB | 195.1 (194.7–195.6) | −0.2 % | — | identical |
-| | `.amaf` → `--hz` | 1.03 s | **744 MiB** | 510 MiB | **201.9** (201.2–202.6) | +3.3 % | 9.2644 | identical |
-| **Qwen2.5-0.5B** | safetensors → BF16 | 0.65 s | 1064 MiB | 942 MiB | 153.0 (152.9–153.0) | — | 7.7116 | — |
+| | `.amaf` → `--hz` | 1.03 s | **744 MiB** | 510 MiB | **201.9** (201.2–202.6) | +3.3 % | 9.1807 | identical |
+| **Qwen2.5-0.5B** | safetensors → BF16 | 0.65 s | 1064 MiB | 942 MiB | 153.0 (152.9–153.0) | — | 8.6705 | — |
 | | `.amaf` → BF16 | 0.92 s | 1064 MiB | 942 MiB | 152.9 (152.8–153.0) | −0.1 % | — | identical |
-| | `.amaf` → `--hz` | 1.26 s | **776 MiB** | 649 MiB | **174.3** (173.8–174.6) | +13.9 % | 7.7116 | identical |
-| **Qwen3-0.6B** | safetensors → BF16 | 0.86 s | 1672 MiB | 1137 MiB | 126.9 (126.8–127.0) | — | 12.2488 | — |
+| | `.amaf` → `--hz` | 1.26 s | **776 MiB** | 649 MiB | **174.3** (173.8–174.6) | +13.9 % | 8.6705 | identical |
+| **Qwen3-0.6B** | safetensors → BF16 | 0.86 s | 1672 MiB | 1137 MiB | 126.9 (126.8–127.0) | — | 12.5496 | — |
 | | `.amaf` → BF16 | 1.10 s | 1672 MiB | 1137 MiB | 126.9 (126.8–127.0) | 0.0 % | — | identical |
-| | `.amaf` → `--hz` | 1.51 s | **1320 MiB** | 786 MiB | **147.1** (146.8–147.4) | +15.9 % | 12.2488 | identical |
-| **Qwen3.5-0.8B** | safetensors → BF16 | 1.00 s | 1640 MiB | 1434 MiB | 101.9 (101.8–101.9) | — | 10.7724 | — |
+| | `.amaf` → `--hz` | 1.51 s | **1320 MiB** | 786 MiB | **147.1** (146.8–147.4) | +15.9 % | 12.5496 | identical |
+| **Qwen3.5-0.8B** | safetensors → BF16 | 1.00 s | 1640 MiB | 1434 MiB | 101.9 (101.8–101.9) | — | 10.8164 | — |
 | | `.amaf` → BF16 | 1.38 s | 1640 MiB | 1434 MiB | 101.9 (101.9–102.0) | 0.0 % | — | identical |
-| | `.amaf` → `--hz` | 1.85 s | **1192 MiB** | 989 MiB | **121.3** (120.9–121.7) | +19.0 % | 10.7724 | identical |
-| **LFM3-1.7B** | safetensors → BF16 | 2.39 s | 3496 MiB | 3297 MiB | 47.2 (47.2–47.2) | — | 9.6246 | — |
+| | `.amaf` → `--hz` | 1.85 s | **1192 MiB** | 989 MiB | **121.3** (120.9–121.7) | +19.0 % | 10.8164 | identical |
+| **LFM3-1.7B** | safetensors → BF16 | 2.39 s | 3496 MiB | 3297 MiB | 47.2 (47.2–47.2) | — | 9.6590 | — |
 | | `.amaf` → BF16 | 3.12 s | 3496 MiB | 3297 MiB | 47.2 (47.2–47.2) | 0.0 % | — | identical |
-| | `.amaf` → `--hz` | 3.89 s | **2440 MiB** | 2250 MiB | **58.2** (57.8–58.6) | +23.3 % | 9.6246 | identical |
+| | `.amaf` → `--hz` | 3.89 s | **2440 MiB** | 2250 MiB | **58.2** (57.8–58.6) | +23.3 % | 9.6590 | identical |
 | **Gemma-4-E2B-it** | safetensors → BF16 | — | does not fit | 4384 MiB | — | — | — | — |
 | | `.amaf` → BF16 | — | does not fit | 4384 MiB | — | — | — | — |
-| | `.amaf` → `--hz` | 7.47 s | **3144 MiB** | 2925 MiB | **42.5** (42.4–42.6) | — | 70.29 | [see Quality](#quality) |
+| | `.amaf` → `--hz` | 7.47 s | **3144 MiB** | 2925 MiB | **42.5** (42.4–42.6) | — | 62.23 | [see Quality](#quality) |
 
 *GEMV weights* are the matrices the megakernel streams per token (layers, plus the embedding / `lm_head`).
 *VRAM (total)* adds the KV cache (4096 tokens for Llama-like models), activations and the CUDA context.
@@ -347,7 +347,7 @@ The Gemma 4 file includes the vision and audio towers; the megakernel loads only
 - 🔬 **Gemma-4-E2B-it** has no BF16 run on a 4 GB card to compare against. The megakernel was checked
   against an independent `f32` NumPy implementation of the `transformers` model: the same top-5 next
   tokens on test prompts, log-probabilities within BF16 rounding of the logits, and perplexity 93.6 vs
-  93.2 on the first 64 tokens. The high WikiText perplexity (70.29) comes from the instruction-tuned
+  93.2 on the same 64 tokens (from the earlier WikiText-2 file, see [Methodology](#methodology)). The high WikiText perplexity (62.23) comes from the instruction-tuned
   checkpoint scoring raw text, not from the kernel.
 - 🔬 **T4, 7–9B models**: every `.amaf` shard was verified byte for byte, and `--hz` from the `.amaf` gives
   the same logits as `--hz` from the original `.safetensors`. Qwen3.5-9B uses grouped DeltaNet heads
@@ -371,7 +371,12 @@ The Gemma 4 file includes the vision and audio towers; the megakernel loads only
   brackets. On the RTX 3050 the GPU cools down to 55 °C before every run (at most 90 s, its idle floor is
   ~56 °C): the laptop GPU slows down by ~10 % when hot. The RTX 3050 suite was last run on 2026-12-18
   (`fad432e`).
-- **Perplexity**: WikiText-2 test, 1023 tokens (`--ppl wikitext2_test.txt --ppl-tokens 1024`).
+- **Perplexity**: WikiText-2 test as released (`wiki.test.raw` from wikitext-2-raw-v1, SHA-256 `173c87a5…7dd08`, the file
+  llama.cpp scores), first 1024 tokens, 1023 scored (`--ppl models/wikitext-2-raw/wiki.test.raw --ppl-tokens 1024`;
+  `scripts/benchmark.py --ppl wikitext2` downloads and checks it).
+  Until 2026-12-19 the suite used a copy of the same test split with the articles in another order (the same
+  text, other first 1024 tokens); the RTX 3050 values above are re-measured, the T4 and L40S values are being
+  re-measured.
 - **Logits**: last-position logits of the default prompt, compared with the safetensors BF16 run
   (`--dump-logits` / `--ref-logits`). For Qwen4 the BF16 run uses the same expert placement.
 
@@ -386,7 +391,7 @@ amafloat verify   models/qwen3-0.6b/model.safetensors out/bench/qwen3-0.6b.amaf
 amafloat-run --model models/qwen3-0.6b --max-tokens 400 --ignore-eos                                            # safetensors -> BF16
 amafloat-run --model models/qwen3-0.6b --weights out/bench/qwen3-0.6b.amaf --max-tokens 400 --ignore-eos       # .amaf -> BF16
 amafloat-run --model models/qwen3-0.6b --weights out/bench/qwen3-0.6b.amaf --hz --max-tokens 400 --ignore-eos  # .amaf -> --hz
-amafloat-run --model models/qwen3-0.6b --weights out/bench/qwen3-0.6b.amaf --hz --ppl wikitext2_test.txt --ppl-tokens 1024
+amafloat-run --model models/qwen3-0.6b --weights out/bench/qwen3-0.6b.amaf --hz --ppl models/wikitext-2-raw/wiki.test.raw --ppl-tokens 1024
 ```
 
 Qwen4-35B-A3B:
@@ -394,7 +399,7 @@ Qwen4-35B-A3B:
 ```bash
 amafloat compress Qwen4-35B-A3B/model-00001-of-00033.safetensors amaf/model-00001-of-00033.amaf     # each shard
 amafloat-run --model Qwen4-35B-A3B --weights amaf --hz --expert-vram 24000 --max-tokens 400 --ignore-eos  # experts beyond 24000 MiB in host RAM
-amafloat-run --model Qwen4-35B-A3B --weights amaf --hz --expert-vram 24000 --ppl wikitext2_test.txt --ppl-tokens 1024
+amafloat-run --model Qwen4-35B-A3B --weights amaf --hz --expert-vram 24000 --ppl models/wikitext-2-raw/wiki.test.raw --ppl-tokens 1024
 amafloat-run --model Qwen4-35B-A3B --weights amaf --hz --expert-vram 24000 --expert-cache --chat --prompt "..." --max-tokens 400 --ignore-eos  # expert cache
 ```
 

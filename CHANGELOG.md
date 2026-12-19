@@ -7,11 +7,19 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+### 📏 2026-12-19 — Perplexity on the canonical WikiText-2 test file
+- The suite scored a copy of the WikiText-2 test split with the articles out of order (the same 1287657 bytes
+  rearranged, no blank lines), so its perplexities did not compare with llama.cpp or other tools. Now it scores
+  `wiki.test.raw` from wikitext-2-raw-v1 as released (SHA-256 `173c87a5…7dd08`), the file llama.cpp uses;
+  `scripts/benchmark.py --ppl wikitext2` downloads and checks it.
+- RTX 3050, 1023 tokens, BF16 = `--hz` on every model: SmolLM2-360M 9.1807, Qwen2.5-0.5B 8.6705, Qwen3-0.6B
+  12.5496, Qwen3.5-0.8B 10.8164, LFM3-1.7B 9.6590, Gemma-4-E2B-it (`--hz`) 62.23.
+
 ### 🎯 2026-12-19 — Prompt logprobs in `/v1/completions` (`echo`)
 - `amafloat-serve`: `echo: true` returns the prompt with the completion; with `logprobs`, the prompt's tokens get
   log probabilities (the first `null`), and `max_tokens: 0` scores the prompt without generating anything.
 - Scored prompts are fed token by token from an empty cache, as `amafloat-run --ppl` does: Qwen3-0.6B `--hz`,
-  WikiText-2 test, 1023 tokens: `12.2488` from both.
+  WikiText-2 `wiki.test.raw`, 1023 tokens: `12.5496` from both.
 
 ### ⚡ 2026-12-17 — Faster 8-bit Huffman GEMV (fused LUT, `LB = 10`)
 - CUDA `hgemv8`: one `u32` LUT entry holds the decoded value and the code length (`bf16 << 16 | len`, exact for

@@ -222,7 +222,7 @@ Qwen3.5-0.8B decode, batch 1, BF16, RTX 3050 Laptop 4 GB (~172 GB/s measured pea
 
 - **Roofline**: 1.505 GB of weights read per token / 172 GB/s = 8.75 ms; DeltaNet states add ~36 MB of `f32` reads and writes per token (8.96 ms, of which the megakernel reaches 91%). Mean of 3 interleaved rounds × 400 tokens, 2026-12-18.
 - **Bit-exactness & VRAM (`--hz`)**: Logits and 400-token greedy text are bit-identical to BF16; VRAM `1640 → 1192 MiB` (matrices `1434 → 989 MiB` with the default HZ2 layout), **+19.0% decode speed** (`101.9 vs 121.3 tok/s` in the [benchmark suite](docs/model-benchmarks.md#rtx-3050)).
-- **WikiText-2 perplexity**: `9.52` megakernel, `9.52` `--hz`, `9.52` per-op, `9.48` candle (2048 tokens; `10.7724` in [model-benchmarks.md](docs/model-benchmarks.md#rtx-3050) uses the 1023-token suite).
+- **WikiText-2 perplexity** (`wiki.test.raw`, 2047 tokens): `12.6243` megakernel, `12.6243` `--hz`, `12.6377` per-op, `12.6363` candle (`10.8164` in [model-benchmarks.md](docs/model-benchmarks.md#rtx-3050) scores the first 1023 tokens).
 
 ---
 

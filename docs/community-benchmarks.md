@@ -414,7 +414,7 @@ the binaries, runs every suite the machine supports (5–10 min on a laptop, mos
 | `--vk-device N` | Vulkan: device index (as `gpu-bench list`; default: first discrete GPU). |
 | `--kvz` | GPU / Vulkan: pass `--kvz` (lossless compressed KV cache). |
 | `--cool-to 55` | GPU: wait until the GPU cools to 55 °C before every run. Recommended on laptops. |
-| `--ppl FILE --ppl-tokens 1024` | GPU: also compute perplexity of a text file (e.g. WikiText-2 test) with both variants. |
+| `--ppl wikitext2 --ppl-tokens 1024` | GPU: also compute perplexity with both variants: `wikitext2` downloads WikiText-2 test (`wiki.test.raw`, SHA-256 checked); or give a text file. |
 | `--tokens 400 --rounds 3` | GPU: tokens decoded per run, interleaved rounds per variant (auto-lowered to `128` × `2` on slow iGPUs when unset). |
 | `--ctx N` | GPU: KV cache length (engine default 4096, auto-reduced to 2048 when VRAM headroom is tight). |
 | `--threads N`, `--cpu-iters 10` | CPU: worker threads (default all), timed passes. |

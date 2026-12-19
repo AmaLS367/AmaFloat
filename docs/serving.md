@@ -489,7 +489,7 @@ in llguidance's dialect). Other fields are ignored.
   prompt's tokens get log probabilities too (the first one `null`), and `max_tokens: 0`
   returns only those: a perplexity scorer. The prompt is then fed one token at a time
   from an empty cache, like `amafloat-run --ppl`, so both give the same perplexity
-  (Qwen3-0.6B `--hz`, WikiText-2: `12.2488` either way).
+  (Qwen3-0.6B `--hz`, WikiText-2 `wiki.test.raw`, 1023 tokens: `12.5496` either way).
 - **`logit_bias`:** `{"<token id>": bias}`, added to the logits; `-100` bans a token.
   `/tokenize` gives the ids.
 
