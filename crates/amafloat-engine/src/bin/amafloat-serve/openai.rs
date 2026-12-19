@@ -128,8 +128,14 @@ fn completion_lps(lps: &[TokLp], mut offset: usize) -> Value {
     let mut off = Vec::new();
     for t in lps {
         tokens.push(json!(t.text));
-        lp.push(json!(t.logprob));
-        top.push(Value::Object(t.top.iter().map(|(x, l)| (x.clone(), json!(l))).collect::<Map<_, _>>()));
+        // An echoed prompt's first token has no log probability.
+        if t.logprob.is_nan() {
+            lp.push(Value::Null);
+            top.push(Value::Null);
+        } else {
+            lp.push(json!(t.logprob));
+            top.push(Value::Object(t.top.iter().map(|(x, l)| (x.clone(), json!(l))).collect::<Map<_, _>>()));
+        }
         off.push(json!(offset));
         offset += t.text.len();
     }
@@ -196,6 +202,7 @@ pub async fn chat_completions(State(s): State<Arc<AppState>>, h: HeaderMap, Json
     let head: Vec<SseEvent> = (0..n).map(|i| sse_json(&chunk(i, json!({"role": "assistant", "content": ""}), None, None))).collect();
     let usage_head = chunk(0, json!({}), None, None);
     let body = event_stream(rx, move |ev| match ev {
+        Event::Prompt { .. } => vec![],
         Event::Delta { i, content, reasoning, logprobs } => {
             let mut d = Map::new();
             if !reasoning.is_empty() {
@@ -250,6 +257,9 @@ pub async fn completions(State(s): State<Arc<AppState>>, h: HeaderMap, Json(b): 
     if g.max_tokens.is_none() {
         g.max_tokens = Some(16); // OpenAI's default for completions
     }
+    // `echo` + `max_tokens: 0` + `logprobs`: score the prompt (perplexity).
+    g.echo = b["echo"].as_bool().unwrap_or(false);
+    let echo = g.echo.then(|| text.clone());
     let (n, want_lp) = (g.n.max(1), g.logprobs.is_some());
     let stream = b["stream"].as_bool().unwrap_or(false);
     let include_usage = b["stream_options"]["include_usage"].as_bool().unwrap_or(false);
@@ -260,12 +270,18 @@ pub async fn completions(State(s): State<Arc<AppState>>, h: HeaderMap, Json(b): 
     let (model, created) = (s.model_id.clone(), now());
     if !stream {
         let (outs, u) = collect(rx, n).await?;
+        let prompt_lps = &outs[0].prompt_logprobs;
         let choices: Vec<Value> = outs
             .iter()
             .enumerate()
             .map(|(i, o)| {
-                let lp = if want_lp { completion_lps(&o.logprobs, 0) } else { Value::Null };
-                json!({"index": i, "text": o.content, "logprobs": lp, "finish_reason": o.finish})
+                let lp = match (want_lp, &echo) {
+                    (false, _) => Value::Null,
+                    (true, None) => completion_lps(&o.logprobs, 0),
+                    (true, Some(_)) => completion_lps(&prompt_lps.iter().chain(&o.logprobs).cloned().collect::<Vec<_>>(), 0),
+                };
+                let text = echo.as_ref().map_or_else(|| o.content.clone(), |p| format!("{p}{}", o.content));
+                json!({"index": i, "text": text, "logprobs": lp, "finish_reason": o.finish})
             })
             .collect();
         return Ok(Json(json!({
@@ -280,6 +296,17 @@ pub async fn completions(State(s): State<Arc<AppState>>, h: HeaderMap, Json(b): 
     };
     let mut offsets = vec![0usize; n];
     let body = event_stream(rx, move |ev| match ev {
+        Event::Prompt { logprobs } => {
+            // The prompt opens every choice.
+            let p = echo.clone().unwrap_or_default();
+            (0..n)
+                .map(|i| {
+                    let lp = if want_lp { completion_lps(&logprobs, 0) } else { Value::Null };
+                    offsets[i] = logprobs.iter().map(|t| t.text.len()).sum();
+                    sse_json(&chunk(i, p.clone(), None, lp))
+                })
+                .collect()
+        }
         Event::Delta { i, content, logprobs, .. } => {
             let lp = if want_lp { completion_lps(&logprobs, offsets[i]) } else { Value::Null };
             offsets[i] += logprobs.iter().map(|t| t.text.len()).sum::<usize>();

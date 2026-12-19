@@ -221,6 +221,7 @@ async fn respond(s: &AppState, kind: Kind, p: Prepared, g: Gen, stream: bool) ->
     }
     let mut reason = "stop";
     let body = event_stream(rx, move |ev| match ev {
+        Event::Prompt { .. } => vec![],
         Event::Delta { content, reasoning, .. } => vec![line(&{
             let mut v = piece(&content, &reasoning, None);
             v["done"] = false.into();

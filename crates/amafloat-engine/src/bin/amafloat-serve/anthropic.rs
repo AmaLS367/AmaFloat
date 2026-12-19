@@ -254,6 +254,7 @@ pub async fn messages(State(s): State<Arc<AppState>>, h: HeaderMap, Json(b): Jso
                     index += 1;
                 }
             }
+            Event::Prompt { .. } => {}
             Event::End { finish: f, .. } => finish = f,
             Event::Done { completion_tokens, .. } => {
                 switch(&mut out, Block::None, &mut open, &mut index);

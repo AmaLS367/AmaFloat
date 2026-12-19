@@ -7,6 +7,12 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+### 🎯 2026-12-19 — Prompt logprobs in `/v1/completions` (`echo`)
+- `amafloat-serve`: `echo: true` returns the prompt with the completion; with `logprobs`, the prompt's tokens get
+  log probabilities (the first `null`), and `max_tokens: 0` scores the prompt without generating anything.
+- Scored prompts are fed token by token from an empty cache, as `amafloat-run --ppl` does: Qwen3-0.6B `--hz`,
+  WikiText-2 test, 1023 tokens: `12.2488` from both.
+
 ### ⚡ 2026-12-17 — Faster 8-bit Huffman GEMV (fused LUT, `LB = 10`)
 - CUDA `hgemv8`: one `u32` LUT entry holds the decoded value and the code length (`bf16 << 16 | len`, exact for
   E4M3 / E5M2 / I8 / U8), one shared-memory load per weight instead of two.

@@ -168,6 +168,30 @@ def openai_logprobs(s, oa, an, ol):
 
 
 @test("main")
+def openai_echo_scores_the_prompt(s, oa, an, ol):
+    prompt = "The quick brown fox " + say("jumps")
+    n = len(httpx.post(f"{s.url}/tokenize", json={"content": prompt}, headers=auth()).json()["tokens"])
+    # max_tokens 0: a perplexity scorer, every prompt token but the first has a logprob.
+    r = oa.completions.create(model="x", prompt=prompt, echo=True, logprobs=2, max_tokens=0)
+    c = r.choices[0]
+    assert c.text == prompt and c.finish_reason == "length" and r.usage.completion_tokens == 0, r
+    lp = c.logprobs
+    assert len(lp.tokens) == n and "".join(lp.tokens) == prompt, lp.tokens
+    assert lp.token_logprobs[0] is None and lp.top_logprobs[0] is None
+    assert all(x is not None and x <= 0 for x in lp.token_logprobs[1:])
+    assert all(len(t) >= 1 for t in lp.top_logprobs[1:])
+    # With a completion: prompt, then the answer.
+    r = oa.completions.create(model="x", prompt=prompt, echo=True, logprobs=1, max_tokens=8)
+    c = r.choices[0]
+    assert c.text == prompt + "jumps", c.text
+    assert len(c.logprobs.tokens) == n + r.usage.completion_tokens
+    # Streaming: the first chunk is the prompt.
+    chunks = list(oa.completions.create(model="x", prompt=prompt, echo=True, max_tokens=8, stream=True))
+    assert chunks[0].choices[0].text == prompt
+    assert "".join(ch.choices[0].text for ch in chunks if ch.choices) == prompt + "jumps"
+
+
+@test("main")
 def openai_logit_bias(s, oa, an, ol):
     # Ban the scripted first token: the "model" must say something else.
     ids = httpx.post(f"{s.url}/tokenize", json={"content": "Hello"}, headers=auth()).json()["tokens"]

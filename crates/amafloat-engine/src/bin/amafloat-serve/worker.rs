@@ -35,6 +35,9 @@ pub struct Job {
     pub save_at: Option<usize>,
     /// Log probabilities: the chosen token's and this many alternatives.
     pub logprobs: Option<usize>,
+    /// Send the prompt back first (`Event::Prompt`), with its tokens' log probabilities
+    /// when `logprobs` is set.
+    pub echo: bool,
     pub logit_bias: Vec<(u32, f32)>,
     /// Choices (generated one after the other, seeds seed, seed + 1, ...).
     pub n: usize,
@@ -48,6 +51,7 @@ pub struct Call {
 }
 
 /// A generated token's log probability and the most likely alternatives.
+#[derive(Clone)]
 pub struct TokLp {
     pub text: String,
     pub logprob: f32,
@@ -55,6 +59,11 @@ pub struct TokLp {
 }
 
 pub enum Event {
+    /// The prompt's tokens (echo), once, before the first choice. The first token has no
+    /// log probability (NaN, no alternatives); without `logprobs` the list is empty.
+    Prompt {
+        logprobs: Vec<TokLp>,
+    },
     Delta {
         i: usize,
         content: String,
@@ -244,7 +253,9 @@ impl Worker {
     fn generate(&mut self, job: &Job, i: usize) -> Result<Option<(usize, f64, f64)>> {
         let ctx = self.r.context();
         let t0 = Instant::now();
-        let reuse = self.prepare(&job.prompt)?;
+        // Prompt log probabilities need the logits after every prompt token: start over.
+        let score = job.echo && job.logprobs.is_some() && i == 0;
+        let reuse = self.prepare(if score { &[] } else { &job.prompt })?;
         if i == 0 {
             self.metrics.cached_tokens.fetch_add(reuse as u64, Ordering::Relaxed);
         }
@@ -255,17 +266,48 @@ impl Worker {
         let rest = &job.prompt[reuse..];
         let split = if save { at - reuse } else { rest.len() };
         let mut next = 0;
-        for (k, chunk) in rest[..split].chunks(512).chain(rest[split..].chunks(512)).enumerate() {
-            if job.tx.is_closed() {
-                return Ok(None);
+        if score {
+            // One token at a time, like `amafloat-run --ppl`: the same logits it scores.
+            let k = job.logprobs.unwrap_or(0);
+            let mut lps = Vec::with_capacity(rest.len());
+            for (j, &t) in rest.iter().enumerate() {
+                if job.tx.is_closed() {
+                    return Ok(None);
+                }
+                if save && j == split {
+                    self.stash(true)?;
+                }
+                if j == 0 {
+                    lps.push(TokLp { text: self.tok.decode(&[t], false).unwrap_or_default(), logprob: f32::NAN, top: Vec::new() });
+                } else {
+                    let l = self.r.logits()?;
+                    lps.push(self.token_lp(&l, log_softmax_norm(&l), t, k));
+                }
+                next = self.r.feed(&[t])?;
+                self.fed.push(t);
             }
-            if save && k == split.div_ceil(512) {
-                self.stash(true)?;
+            let _ = job.tx.send(Event::Prompt { logprobs: lps });
+        } else {
+            if job.echo && i == 0 {
+                let _ = job.tx.send(Event::Prompt { logprobs: Vec::new() });
             }
-            next = self.r.feed(chunk)?;
-            self.fed.extend_from_slice(chunk);
+            for (k, chunk) in rest[..split].chunks(512).chain(rest[split..].chunks(512)).enumerate() {
+                if job.tx.is_closed() {
+                    return Ok(None);
+                }
+                if save && k == split.div_ceil(512) {
+                    self.stash(true)?;
+                }
+                next = self.r.feed(chunk)?;
+                self.fed.extend_from_slice(chunk);
+            }
         }
         let t1 = Instant::now();
+        if job.max_tokens == 0 {
+            // Prompt only (scoring with echo): nothing to generate.
+            let _ = job.tx.send(Event::End { i, finish: "length", tokens: 0 });
+            return Ok(Some((0, (t1 - t0).as_secs_f64(), 0.0)));
+        }
 
         let mut sp = job.sampling.clone();
         sp.seed = sp.seed.wrapping_add(i as u64);
@@ -735,6 +777,72 @@ mod cache_tests {
         assert_eq!(prefill(&mut w, &b2), 0, "B was evicted when A's state was saved");
         assert_eq!(w.slots[0].tokens, a2);
         assert!(w.metrics.slots.load(Ordering::Relaxed) == 1 && w.metrics.slot_bytes.load(Ordering::Relaxed) > 0);
+    }
+
+    fn job(prompt: Vec<u32>, max_tokens: usize, logprobs: Option<usize>, echo: bool) -> (Job, mpsc::UnboundedReceiver<Event>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let job = Job {
+            prompt,
+            sampling: SamplingParams { temperature: 0.0, ..SamplingParams::default() },
+            max_tokens,
+            stop: Vec::new(),
+            split_think: false,
+            think_open: false,
+            tools: None,
+            grammar: None,
+            save_at: None,
+            logprobs,
+            echo,
+            logit_bias: Vec::new(),
+            n: 1,
+            tx,
+        };
+        (job, rx)
+    }
+
+    #[test]
+    fn echo_scores_every_prompt_token() {
+        let mut w = worker(8);
+        let p = prompt(3, 200);
+        // A cached state must not hide prompt tokens from the scorer.
+        prefill(&mut w, &p);
+        let (j, mut rx) = job(p.clone(), 0, Some(2), true);
+        w.job(&j).unwrap();
+        let Ok(Event::Prompt { logprobs }) = rx.try_recv() else { panic!("Prompt first") };
+        assert_eq!(logprobs.len(), p.len());
+        assert!(logprobs[0].logprob.is_nan() && logprobs[0].top.is_empty());
+        // Reference: the same model fed one token at a time, as amafloat-run --ppl does.
+        let tok = byte_tokenizer(&["<|im_end|>"]);
+        let mut m = MockModel::new(tok, EOS, 1 << 16);
+        m.feed(&p[..1]).unwrap();
+        for (k, &t) in p.iter().enumerate().skip(1) {
+            let l = m.logits();
+            let want = l[t as usize] - log_softmax_norm(&l);
+            assert_eq!(logprobs[k].logprob, want, "token {k}");
+            assert_eq!(logprobs[k].top.len(), 2);
+            m.feed(&[t]).unwrap();
+        }
+        assert!(matches!(rx.try_recv(), Ok(Event::End { finish: "length", tokens: 0, .. })), "max_tokens 0: no generation");
+        assert!(matches!(rx.try_recv(), Ok(Event::Done { prompt_tokens: 200, completion_tokens: 0, .. })));
+        assert_eq!(w.fed, p, "the live state is the whole prompt");
+    }
+
+    #[test]
+    fn echo_without_logprobs_keeps_the_cache() {
+        let mut w = worker(8);
+        let p = prompt(1, 100);
+        prefill(&mut w, &p);
+        let (j, mut rx) = job(p.clone(), 3, None, true);
+        w.job(&j).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Event::Prompt { logprobs }) if logprobs.is_empty()));
+        assert_eq!(w.metrics.cached_tokens.load(Ordering::Relaxed), 99);
+        let mut out = 0;
+        while let Ok(ev) = rx.try_recv() {
+            if let Event::End { tokens, .. } = ev {
+                out = tokens;
+            }
+        }
+        assert!(out > 0, "generates as usual");
     }
 
     #[test]

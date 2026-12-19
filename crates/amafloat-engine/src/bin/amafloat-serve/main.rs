@@ -498,6 +498,8 @@ pub struct Gen {
     pub stop: Vec<String>,
     pub n: usize,
     pub logprobs: Option<usize>,
+    /// Return the prompt too (OpenAI completions `echo`).
+    pub echo: bool,
     pub logit_bias: Vec<(u32, f32)>,
 }
 
@@ -505,7 +507,7 @@ impl Gen {
     pub fn new(s: &AppState) -> Self {
         let mut sampling = s.defaults.clone();
         sampling.seed = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
-        Gen { sampling, max_tokens: None, stop: Vec::new(), n: 1, logprobs: None, logit_bias: Vec::new() }
+        Gen { sampling, max_tokens: None, stop: Vec::new(), n: 1, logprobs: None, echo: false, logit_bias: Vec::new() }
     }
 }
 
@@ -634,6 +636,7 @@ pub fn submit(s: &AppState, p: Prepared, g: Gen, tx: mpsc::UnboundedSender<Event
         grammar: p.grammar,
         save_at: p.save_at,
         logprobs: g.logprobs,
+        echo: g.echo,
         logit_bias: g.logit_bias,
         n: g.n.clamp(1, 16),
         tx,
@@ -657,6 +660,8 @@ pub struct Out {
     pub finish: &'static str,
     pub logprobs: Vec<TokLp>,
     pub tokens: usize,
+    /// The prompt's tokens (echo; on the first choice only).
+    pub prompt_logprobs: Vec<TokLp>,
 }
 
 pub struct Usage {
@@ -671,6 +676,7 @@ pub async fn collect(mut rx: mpsc::UnboundedReceiver<Event>, n: usize) -> Result
     let mut outs: Vec<Out> = (0..n.max(1)).map(|_| Out::default()).collect();
     while let Some(ev) = rx.recv().await {
         match ev {
+            Event::Prompt { logprobs } => outs[0].prompt_logprobs = logprobs,
             Event::Delta { i, content, reasoning, logprobs } => {
                 let o = &mut outs[i];
                 o.content.push_str(&content);

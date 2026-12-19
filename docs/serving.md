@@ -476,7 +476,7 @@ options:
 `repetition_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, `stop` (a string
 or a list), `stream`, `stream_options.include_usage`, `chat_template_kwargs`, `tools`,
 `tool_choice`, `response_format`, `n` (up to 16), `logprobs`, `top_logprobs` (up to 20),
-`logit_bias`, and two non-OpenAI fields: `json_schema` (a schema, as in llama.cpp) and
+`logit_bias`, `echo` (`/v1/completions`), and two non-OpenAI fields: `json_schema` (a schema, as in llama.cpp) and
 `grammar` (a [Lark grammar](https://github.com/guidance-ai/llguidance/blob/main/docs/syntax.md)
 in llguidance's dialect). Other fields are ignored.
 
@@ -485,6 +485,11 @@ in llguidance's dialect). Other fields are ignored.
 - **`logprobs`:** log probabilities of the model's own distribution (before sampling
   settings, `logit_bias` and constraints). `/v1/completions` takes `logprobs: <k>` as in
   the legacy API.
+- **`echo`** (`/v1/completions`): the text starts with the prompt. With `logprobs`, the
+  prompt's tokens get log probabilities too (the first one `null`), and `max_tokens: 0`
+  returns only those: a perplexity scorer. The prompt is then fed one token at a time
+  from an empty cache, like `amafloat-run --ppl`, so both give the same perplexity
+  (Qwen3-0.6B `--hz`, WikiText-2: `12.2488` either way).
 - **`logit_bias`:** `{"<token id>": bias}`, added to the logits; `-100` bans a token.
   `/tokenize` gives the ids.
 
