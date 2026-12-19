@@ -1,0 +1,29 @@
+# Line endings
+* text=auto eol=lf
+*.sh text eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary files
+*.webp binary
+*.png binary
+*.jpg binary
+*.gz binary
+*.so binary
+*.wasm binary
+
+# GitHub Linguist
+research/** linguist-vendored
+bench-results/** linguist-generated=true
+Cargo.lock linguist-generated=true
+*.svg linguist-generated=true
+docs/** linguist-documentation
+
+# Improved diff hunk headers
+*.rs diff=rust
+*.py diff=python
+*.c diff=cpp
+*.h diff=cpp
+*.cpp diff=cpp
+*.cu diff=cpp
+*.cuh diff=cpp
