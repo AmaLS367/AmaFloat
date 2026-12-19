@@ -10,32 +10,74 @@ from . import _amafloat as _C
 # Elements of one decode unit (a run of consecutive layers decoded in one launch, and the
 # size of a scratch slot) unless a single weight is larger.
 UNIT_ELEMS = 1 << 24
-# Output formats of the decode kernel: weights can be decoded straight into the compute dtype
-# (BF16 -> FP16 rounds to nearest even, exactly like `tensor.to(torch.float16)`).
-FORMATS = {torch.bfloat16: 0, torch.float16: 1}
+# What a compressed weight was: its 16-bit symbols are BF16 or FP16 values; "f32_*" weights
+# are F32 tensors whose values are (all but a few exceptions) BF16 or FP16 values.
+SRC_DTYPE = {"bf16": torch.bfloat16, "f16": torch.float16, "f32_bf16": torch.float32, "f32_f16": torch.float32}
+# Output formats of the decode kernel per (source, output dtype). BF16 weights can be decoded
+# straight into FP16 (rounded to nearest even, exactly like `tensor.to(torch.float16)`); F32
+# weights are decoded into F32, so the model computes in its own precision.
+FORMATS = {("bf16", torch.bfloat16): 0, ("bf16", torch.float16): 1, ("f16", torch.float16): 0, ("f32_bf16", torch.float32): 2, ("f32_f16", torch.float32): 3}
+# An F32 weight is compressed only if at most this share of its values are exceptions.
+MAX_EXCEPTIONS = 0.01
 META_KEY = "amafloat"
 BLOB_PREFIX = "amaf::"
+EXC_IDX_PREFIX = "amaf_exc_idx::"
+EXC_VAL_PREFIX = "amaf_exc_val::"
 
 
 class _Entry:
-    __slots__ = ("name", "module", "shape", "stride", "n", "rows", "slices", "offsets", "blob", "unit", "idx", "pos", "dense", "keep", "dtype")
+    __slots__ = ("name", "module", "shape", "stride", "n", "rows", "slices", "offsets", "blob", "unit", "idx", "pos", "dense", "keep", "dtype", "src", "exc_idx", "exc_val")
 
     def padded(self):
         return self.rows * _C.K
 
+    def nbytes(self):
+        """Bytes of the decoded (padded) weight in its output dtype."""
+        return self.padded() * self.dtype.itemsize
+
+    def exc_bytes(self):
+        return 0 if self.exc_idx is None else self.exc_idx.numel() * 12
+
+    def fmt(self):
+        return FORMATS[(self.src, self.dtype)]
+
     def meta(self):
-        return {"shape": list(self.shape), "stride": list(self.stride), "n": self.n, "rows": self.rows, "slices": self.slices, "offsets": list(self.offsets)}
+        return {"shape": list(self.shape), "stride": list(self.stride), "n": self.n, "rows": self.rows, "slices": self.slices, "offsets": list(self.offsets), "src": self.src}
 
 
-def _bf16_weight(m):
+def _weight(m, dtypes):
     w = m._parameters.get("weight") if hasattr(m, "_parameters") else None
-    return w if isinstance(w, torch.Tensor) and w.dtype == torch.bfloat16 else None
+    return w if isinstance(w, torch.Tensor) and w.dtype in dtypes else None
 
 
-def _targets(root, min_numel, exclude):
+def _narrow_f32(flat):
+    """An F32 tensor (CPU, 1-D) as 16-bit symbols: ("f32_bf16" | "f32_f16", symbols as int16,
+    exception indices (int64), exception values (int32 bits)), or None if too many values are
+    neither BF16 nor FP16 values."""
+    bits = flat.view(torch.int32)
+    limit = int(flat.numel() * MAX_EXCEPTIONS)
+    best = None
+    bad = (bits & 0xFFFF) != 0
+    nb = int(bad.sum())
+    if nb <= limit:
+        best = ("f32_bf16", nb, bad, lambda: (bits >> 16).to(torch.int16))
+    if best is None or nb > 0:
+        h = flat.to(torch.float16)
+        badh = h.float().view(torch.int32) != bits
+        nh = int(badh.sum())
+        if nh <= limit and (best is None or nh < nb):
+            best = ("f32_f16", nh, badh, lambda: h.view(torch.int16))
+    if best is None:
+        return None
+    src, _, bad, syms = best
+    idx = bad.nonzero().flatten()
+    return src, syms().contiguous(), idx, bits[idx].clone()
+
+
+def _targets(root, min_numel, exclude, dtypes):
     seen, out = {}, []
     for name, m in root.named_modules():
-        w = _bf16_weight(m)
+        w = _weight(m, dtypes)
         if w is None or w.numel() < min_numel or any(e in name for e in exclude):
             continue
         if id(w) in seen:  # tied weight: leave both copies alone
@@ -57,6 +99,8 @@ def _dense(w):
 
 
 def _encode(e, w, gps, device):
+    """Encode weight `w` into `e`; False (nothing done) for an F32 weight with too many values
+    that are neither BF16 nor FP16 values."""
     w = w.detach()
     if w.device.type != "cpu":
         w = w.cpu()
@@ -64,22 +108,34 @@ def _encode(e, w, gps, device):
     # decoded view gets the same strides (kernel selection in cuBLAS / cuDNN depends on them).
     if not _dense(w):
         w = w.contiguous()
-    e.stride = tuple(w.stride())
     flat = w.as_strided((w.numel(),), (1,))
+    e.exc_idx = e.exc_val = None
+    if w.dtype == torch.float32:
+        nar = _narrow_f32(flat)
+        if nar is None:
+            return False
+        e.src, flat, idx, val = nar
+        if idx.numel():
+            e.exc_idx, e.exc_val = idx.to(device), val.to(device)
+    else:
+        e.src = "bf16" if w.dtype == torch.bfloat16 else "f16"
+    e.dtype = SRC_DTYPE[e.src]
+    e.stride = tuple(w.stride())
     blob, e.rows, e.slices, e.offsets = _C.encode(flat.data_ptr(), flat.numel(), gps)
     e.shape, e.n = tuple(w.shape), w.numel()
     e.blob = torch.frombuffer(bytearray(blob), dtype=torch.uint8).to(device)
+    return True
 
 
 class CompressedModel:
     """Compressed weights of a module tree and the decode schedule (attached as `root._amafloat`).
 
     Streamed weights are decoded before every use into two scratch slots. With a VRAM budget
-    (`set_budget`), some weights are instead decoded once and kept as BF16 (*resident*): they
+    (`set_budget`), some weights are instead decoded once and kept decoded (*resident*): they
     cost no decode time. Weights with the least compute per weight byte (measured on the
     first forward pass) become resident first, since their decode is the hardest to hide."""
 
-    def __init__(self, root, entries, device, slots=2, prefetch=True, unit_elems=UNIT_ELEMS, block=64, side_grid=None, budget=None, offloaded=False, dtype=torch.bfloat16):
+    def __init__(self, root, entries, device, slots=2, prefetch=True, unit_elems=UNIT_ELEMS, block=64, side_grid=None, budget=None, offloaded=False):
         assert slots >= 2
         self.block, self.nslots, self.unit_elems = block, slots, unit_elems
         sms = torch.cuda.get_device_properties(device).multi_processor_count
@@ -87,7 +143,7 @@ class CompressedModel:
         self.root, self.entries, self.device, self.prefetch = root, entries, torch.device(device), prefetch
         self.side = torch.cuda.Stream(self.device, priority=int(os.environ.get("AMAF_SIDE_PRIO", "0")))
         for e in entries:
-            e.dense, e.keep, e.dtype = None, False, dtype
+            e.dense, e.keep = None, False
             e.module._parameters.pop("weight", None)
         # Activation rows per weight row (≈ FLOPs per weight byte), recorded on the first pass.
         self.rows_seen, self.profiling, self.pending = {}, True, None
@@ -109,35 +165,41 @@ class CompressedModel:
             h.remove()
         self.hooks = []
         streamed = [e for e in self.entries if e.dense is None]
-        # Units: consecutive entries (registration order ~ execution order) up to unit_elems.
+        # Units: consecutive entries (registration order ~ execution order) up to unit_elems
+        # BF16 values (in bytes: F32 weights count double). Slots are byte buffers; `e.pos`
+        # is a byte offset (a multiple of 512, so every dtype view is aligned).
+        unit_bytes = 2 * self.unit_elems
         self.units, cur, size = [], [], 0
         for e in streamed:
-            if cur and size + e.padded() > self.unit_elems:
+            if cur and size + e.nbytes() > unit_bytes:
                 self.units.append(cur)
                 cur, size = [], 0
             e.unit, e.idx, e.pos = len(self.units), len(cur), size
             cur.append(e)
-            size += e.padded()
+            size += e.nbytes()
         if cur:
             self.units.append(cur)
         self.scratch, self.table = [], None  # free the old slots before allocating new ones
         slots = self.nslots if self.units else 0
-        self.slot_elems = max((sum(e.padded() for e in u) for u in self.units), default=0)
-        self.scratch = [torch.empty(self.slot_elems, dtype=torch.bfloat16, device=self.device) for _ in range(slots)]
-        # Descriptors for every (unit, slot), and the weight views.
-        table, self.launch_args, self.views = bytearray(), [], []
+        self.slot_bytes = max((sum(e.nbytes() for e in u) for u in self.units), default=0)
+        self.scratch = [torch.empty(self.slot_bytes, dtype=torch.uint8, device=self.device) for _ in range(slots)]
+        # Descriptors for every (unit, slot), the weight views and the exception scatters.
+        table, self.launch_args, self.views, self.fixups = bytearray(), [], [], []
         for u in self.units:
-            args, views = [], []
+            args, views, fixups = [], [], []
             for s in range(slots):
                 start, block0 = len(table), 0
                 out = self.scratch[s].data_ptr()
                 for e in u:
-                    table += _C.desc(e.blob.data_ptr(), tuple(e.offsets), out + 2 * e.pos, e.slices, e.rows // _C.HR, block0, FORMATS[e.dtype])
+                    table += _C.desc(e.blob.data_ptr(), tuple(e.offsets), out + e.pos, e.slices, e.rows // _C.HR, block0, e.fmt())
                     block0 += self._blocks(e)
                 args.append((start, len(u), block0))
-                views.append([self.scratch[s].view(e.dtype).as_strided(e.shape, e.stride, e.pos) for e in u])
+                region = [self.scratch[s][e.pos : e.pos + e.nbytes()] for e in u]
+                views.append([r.view(e.dtype).as_strided(e.shape, e.stride) for r, e in zip(region, u)])
+                fixups.append([(r.view(torch.int32), e.exc_idx, e.exc_val) for r, e in zip(region, u) if e.exc_idx is not None])
             self.launch_args.append(args)
             self.views.append(views)
+            self.fixups.append(fixups)
         if table:
             self.table = torch.frombuffer(table, dtype=torch.uint8).to(self.device)
             base = self.table.data_ptr()
@@ -163,16 +225,19 @@ class CompressedModel:
         return (e.slices * 32 * _C.HR + self.block - 1) // self.block
 
     def _decode_one(self, e, out, stream):
-        """Decode entry `e` into `out` (BF16 or FP16; its blob must be on the GPU)."""
-        d = _C.desc(e.blob.data_ptr(), tuple(e.offsets), out.data_ptr(), e.slices, e.rows // _C.HR, 0, FORMATS[out.dtype])
+        """Decode entry `e` into `out` (its output dtype; its blob must be on the GPU)."""
+        d = _C.desc(e.blob.data_ptr(), tuple(e.offsets), out.data_ptr(), e.slices, e.rows // _C.HR, 0, FORMATS[(e.src, out.dtype)])
         d = torch.frombuffer(bytearray(d), dtype=torch.uint8).to(self.device)
         _C.launch(d.data_ptr(), 1, self._blocks(e), self.block, 0, stream.cuda_stream)
+        if e.exc_idx is not None:
+            with torch.cuda.stream(stream):
+                out.view(torch.int32).index_copy_(0, e.exc_idx.to(self.device), e.exc_val.to(self.device))
         stream.synchronize()  # keeps `d` alive until the kernel has run
 
     @staticmethod
     def _cost(e):
-        """Extra VRAM of keeping `e` resident: its BF16 copy minus the compressed blob."""
-        return 2 * e.padded() - e.blob.numel()
+        """Extra VRAM of keeping `e` resident: its decoded copy minus the compressed blob."""
+        return e.nbytes() - e.blob.numel()
 
     # --- budget ---------------------------------------------------------------------------
 
@@ -180,7 +245,7 @@ class CompressedModel:
         return sum(self._cost(e) for e in self.entries if e.dense is not None)
 
     def set_budget(self, nbytes):
-        """Keep weights decoded as BF16 within `nbytes` of extra VRAM (0 = stream everything;
+        """Keep weights decoded within `nbytes` of extra VRAM (0 = stream everything;
         a callable is evaluated when the budget is applied). Before the first forward pass the
         choice is deferred until that pass has run."""
         if self.profiling:
@@ -209,7 +274,7 @@ class CompressedModel:
         torch.cuda.synchronize(self.device)
         for h in self.hooks:
             h.remove()
-        self.hooks, self.units, self.scratch, self.views, self.table = [], [], [], [], None
+        self.hooks, self.units, self.scratch, self.views, self.fixups, self.table = [], [], [], [], [], None
         for e in self.entries:  # drop the views, so the memory behind them can be freed
             e.module.__dict__["weight"] = torch.empty(e.shape, dtype=e.dtype, device="meta")
 
@@ -222,6 +287,8 @@ class CompressedModel:
             e.dense = None
             if e.blob.device.type != "cpu":
                 e.blob = e.blob.to("cpu")
+            if e.exc_idx is not None and e.exc_idx.device.type != "cpu":
+                e.exc_idx, e.exc_val = e.exc_idx.cpu(), e.exc_val.cpu()
             if not e.blob.is_pinned() and torch.cuda.is_available():
                 e.blob = e.blob.pin_memory()
             e.module.__dict__["weight"] = torch.empty(e.shape, dtype=e.dtype, device="meta")
@@ -243,21 +310,26 @@ class CompressedModel:
                     blob = e.blob.to(self.device, non_blocking=True)
                     e.blob, keep_cpu = blob, e.blob
                     e.dense = torch.empty(e.padded(), dtype=e.dtype, device=self.device)
+                    if e.exc_idx is not None and e.exc_idx.device != self.device:
+                        e.exc_idx, e.exc_val = e.exc_idx.to(self.device), e.exc_val.to(self.device)
                     self._decode_one(e, e.dense, cs)
                     e.blob = keep_cpu if keep_cpu.device.type == "cpu" else blob.to("cpu")
             elif e.blob.device.type == "cpu":
                 e.blob = e.blob.to(self.device, non_blocking=True)
+            if e.exc_idx is not None and e.exc_idx.device.type == "cpu":
+                e.exc_idx, e.exc_val = e.exc_idx.to(self.device), e.exc_val.to(self.device)
         self.on_gpu = True
         self._build()
 
     def set_dtype(self, dtype):
-        """Decode into `dtype` (torch.bfloat16 or torch.float16) from now on: the layers then
-        see weights already cast to their compute dtype, exactly as `weight.to(dtype)` gives.
-        `dtype` may be a function of the module, for a dtype per layer."""
-        new = [dtype(e.module) if callable(dtype) else dtype for e in self.entries]
-        for d in new:
-            if d not in FORMATS:
-                raise ValueError(f"unsupported dtype {d}: one of {list(FORMATS)}")
+        """Decode BF16 weights into `dtype` (torch.bfloat16 or torch.float16) from now on: the
+        layers then see weights already cast to their compute dtype, exactly as
+        `weight.to(dtype)` gives. `dtype` may be a function of the module, for a dtype per
+        layer. FP16 and F32 weights keep their own dtype."""
+        new = [(dtype(e.module) if callable(dtype) else dtype) if e.src == "bf16" else e.dtype for e in self.entries]
+        for e, d in zip(self.entries, new):
+            if (e.src, d) not in FORMATS:
+                raise ValueError(f"unsupported dtype {d} for {e.src} weights")
         if all(e.dtype == d for e, d in zip(self.entries, new)):
             return
         was_on_gpu = self.on_gpu
@@ -282,6 +354,11 @@ class CompressedModel:
     def _launch(self, u, slot, stream, grid=0):
         p, nd, blocks = self.launch_args[u][slot]
         _C.launch(p, nd, blocks, self.block, grid, stream.cuda_stream)
+        fix = self.fixups[u][slot]
+        if fix:  # F32 values that are neither BF16 nor FP16 values: written over the decode
+            with torch.cuda.stream(stream):
+                for flat, idx, val in fix:
+                    flat.index_copy_(0, idx, val)
 
     def _set_views(self, u, slot):
         for e, v in zip(self.units[u], self.views[u][slot]):
@@ -346,24 +423,29 @@ class CompressedModel:
     # --- info -----------------------------------------------------------------------------
 
     def stats(self):
-        orig = sum(e.n * 2 for e in self.entries)
-        comp = sum(e.blob.numel() for e in self.entries)
+        orig = sum(e.n * SRC_DTYPE[e.src].itemsize for e in self.entries)
+        comp = sum(e.blob.numel() + e.exc_bytes() for e in self.entries)
         res = [e for e in self.entries if e.dense is not None]
         return {
             "layers": len(self.entries),
             "units": len(self.units),
-            "bf16_bytes": orig,
+            "sources": {s: sum(e.src == s for e in self.entries) for s in SRC_DTYPE if any(e.src == s for e in self.entries)},
+            "exceptions": sum(0 if e.exc_idx is None else e.exc_idx.numel() for e in self.entries),
+            "orig_bytes": orig,
+            "bf16_bytes": orig,  # older name
             "compressed_bytes": comp,
             "ratio": comp / orig if orig else 1.0,
-            "scratch_bytes": sum(t.numel() * 2 for t in self.scratch),
+            "scratch_bytes": sum(t.numel() for t in self.scratch),
             "resident_layers": len(res),
-            "resident_bytes": sum(2 * e.padded() for e in res),
+            "resident_bytes": sum(e.nbytes() for e in res),
             "vram_bytes": sum(e.blob.numel() for e in self.entries if e.dense is None)
-            + sum(2 * e.padded() for e in res) + sum(t.numel() * 2 for t in self.scratch),
+            + sum(e.exc_bytes() for e in self.entries)
+            + sum(e.nbytes() for e in res) + sum(t.numel() for t in self.scratch),
         }
 
     def remove(self):
-        """Decode every weight back into a regular BF16 parameter and drop the hooks."""
+        """Decode every weight back into a regular parameter of its original dtype and drop
+        the hooks."""
         self.set_dtype(torch.bfloat16)
         if not self.on_gpu:
             self.onload()
@@ -391,27 +473,31 @@ def _attach(root, entries, device, **kw):
     return cm
 
 
-def compress(module, device="cuda", min_numel=1 << 16, exclude=(), gps=0, offloaded=False, **kw):
-    """Compress the BF16 `weight` of every submodule with at least `min_numel` values
-    (Linear, Conv, ...): encoded on the CPU, stored on `device`, decoded before each use.
+def compress(module, device="cuda", min_numel=1 << 16, exclude=(), gps=0, offloaded=False, dtypes=(torch.bfloat16, torch.float16, torch.float32), **kw):
+    """Compress the `weight` of every submodule with at least `min_numel` values (Linear,
+    Conv, ...): encoded on the CPU, stored on `device`, decoded before each use. BF16 and FP16
+    weights always; F32 weights when their values are BF16 or FP16 values (bar at most 1%
+    exceptions, kept aside and written back exactly), decoded into F32 so the model computes
+    in its own precision. `dtypes` limits which weight dtypes are tried.
     Other parameters are left where they are (move the model with `.to()` as usual; the
     compressed weights do not move; use `offload()` / `onload()` of the returned
     CompressedModel). `offloaded=True` keeps them in host memory until `onload()`."""
     torch.cuda.init()
     entries = []
-    for name, m in _targets(module, min_numel, exclude):
+    for name, m in _targets(module, min_numel, exclude, dtypes):
         e = _Entry()
         e.name, e.module = name, m
-        _encode(e, m._parameters["weight"], gps, "cpu" if offloaded else device)
-        m._parameters["weight"] = None  # free the BF16 copy as soon as possible
+        if not _encode(e, m._parameters["weight"], gps, "cpu" if offloaded else device):
+            continue
+        m._parameters["weight"] = None  # free the original copy as soon as possible
         entries.append(e)
     if not entries:
-        raise ValueError("no BF16 weights to compress")
+        raise ValueError("no weights to compress")
     return _attach(module, entries, device, offloaded=offloaded, **kw)
 
 
 def set_budget(module, nbytes=None, reserve=1 << 30):
-    """Let `module` keep weights decoded as BF16 (no decode cost) within `nbytes` of extra
+    """Let `module` keep weights decoded (no decode cost) within `nbytes` of extra
     VRAM. `nbytes=None`: use what is free on the device now (plus what resident weights
     already hold) minus `reserve` for activations. Call it after moving the rest of the
     pipeline to the GPU. Returns the extra bytes in use."""
@@ -439,6 +525,9 @@ def save(module, path):
     meta = {}
     for e in cm.entries:
         sd[BLOB_PREFIX + e.name] = e.blob
+        if e.exc_idx is not None:
+            sd[EXC_IDX_PREFIX + e.name] = e.exc_idx
+            sd[EXC_VAL_PREFIX + e.name] = e.exc_val
         meta[e.name] = e.meta()
     save_file(sd, str(path), metadata={META_KEY: json.dumps(meta)})
 
@@ -453,8 +542,10 @@ def load(module, path, device="cuda", offloaded=False, state=True, **kw):
     torch.cuda.init()
     with safe_open(str(path), framework="pt", device="cpu") as f:
         meta = json.loads(f.metadata()[META_KEY])
-        rest = {k: f.get_tensor(k) for k in f.keys() if state and not k.startswith(BLOB_PREFIX)}
+        ours = (BLOB_PREFIX, EXC_IDX_PREFIX, EXC_VAL_PREFIX)
+        rest = {k: f.get_tensor(k) for k in f.keys() if state and not k.startswith(ours)}
         blobs = {k[len(BLOB_PREFIX) :]: f.get_tensor(k) for k in f.keys() if k.startswith(BLOB_PREFIX)}
+        exc = {k[len(EXC_IDX_PREFIX) :]: (f.get_tensor(k), f.get_tensor(EXC_VAL_PREFIX + k[len(EXC_IDX_PREFIX) :])) for k in f.keys() if k.startswith(EXC_IDX_PREFIX)}
     mods = dict(module.named_modules())
     entries = []
     for name, md in meta.items():
@@ -462,9 +553,15 @@ def load(module, path, device="cuda", offloaded=False, state=True, **kw):
         e.name, e.module = name, mods[name]
         e.shape, e.n, e.rows, e.slices, e.offsets = tuple(md["shape"]), md["n"], md["rows"], md["slices"], tuple(md["offsets"])
         e.stride = tuple(md.get("stride") or torch.empty(e.shape, device="meta").stride())
+        e.src = md.get("src", "bf16")
+        e.dtype = SRC_DTYPE[e.src]
         e.blob = blobs[name] if offloaded else blobs[name].to(device)
+        e.exc_idx = e.exc_val = None
+        if name in exc:
+            idx, val = exc[name]
+            e.exc_idx, e.exc_val = (idx, val) if offloaded else (idx.to(device), val.to(device))
         # A placeholder, so lazy-init loaders do not allocate the missing weight.
-        e.module._parameters["weight"] = nn.Parameter(torch.empty(e.shape, dtype=torch.bfloat16, device="meta"), requires_grad=False)
+        e.module._parameters["weight"] = nn.Parameter(torch.empty(e.shape, dtype=e.dtype, device="meta"), requires_grad=False)
         entries.append(e)
     if state:
         missing, unexpected = module.load_state_dict(rest, strict=False, assign=True)

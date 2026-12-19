@@ -19,10 +19,15 @@ struct Desc {
     const unsigned* off;        // S + 1 word offsets
     const unsigned char* lo;    // low bytes, row-major
     const unsigned short* lut;  // 256 entries: len | sym << 8
-    unsigned short* out;        // N * 256 output values
+    void* out;                  // N * 256 output values
     int S, G;
     int block0;  // first block of this tensor in the launch
-    int fmt;     // output: 0 = BF16, 1 = FP16 (rounded to nearest even, like a PyTorch cast)
+    // Output, from the decoded 16-bit symbols:
+    // 0 = the symbols as they are (BF16 or FP16 weights),
+    // 1 = FP16 from BF16 symbols (rounded to nearest even, like a PyTorch cast),
+    // 2 = F32 from BF16 symbols (exact: BF16 values stored as F32),
+    // 3 = F32 from FP16 symbols (exact: FP16 values stored as F32).
+    int fmt;
 };
 
 // Tensors d[0..nd) in one launch; blockIdx.x in [d[i].block0, d[i + 1].block0) decodes d[i].
@@ -96,6 +101,23 @@ __device__ __forceinline__ void decode_block(const Desc& d, int vb, const unsign
             const unsigned w = e < 4 ? l.x : l.y;
             o[e / 2] = (v[e] | (w >> (8 * (e & 3)) & 0xff)) | (v[e + 1] | (w >> (8 * ((e + 1) & 3)) & 0xff)) << 16;
         }
+        if (d.fmt >= 2) {
+            unsigned f[8];
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                if (d.fmt == 2) {
+                    f[2 * e] = o[e] << 16;
+                    f[2 * e + 1] = o[e] & 0xffff0000u;
+                } else {
+                    f[2 * e] = __float_as_uint(__half2float(__ushort_as_half((unsigned short)(o[e] & 0xffff))));
+                    f[2 * e + 1] = __float_as_uint(__half2float(__ushort_as_half((unsigned short)(o[e] >> 16))));
+                }
+            }
+            uint4* dst = (uint4*)((unsigned*)d.out + base);
+            dst[0] = make_uint4(f[0], f[1], f[2], f[3]);
+            dst[1] = make_uint4(f[4], f[5], f[6], f[7]);
+            continue;
+        }
         if (d.fmt == 1) {
 #pragma unroll
             for (int e = 0; e < 4; e++) {
@@ -104,7 +126,7 @@ __device__ __forceinline__ void decode_block(const Desc& d, int vb, const unsign
                 o[e] = (unsigned)__half_as_ushort(lo) | (unsigned)__half_as_ushort(hi) << 16;
             }
         }
-        *(uint4*)(d.out + base) = make_uint4(o[0], o[1], o[2], o[3]);
+        *(uint4*)((unsigned short*)d.out + base) = make_uint4(o[0], o[1], o[2], o[3]);
     }
 }
 

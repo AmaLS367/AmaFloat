@@ -141,7 +141,8 @@ fn function(nt: usize) -> Result<sys::CUfunction> {
 pub const DESC_BYTES: usize = 56;
 
 /// Descriptor of one tensor: device addresses of its blob parts, the output, its first block,
-/// and the output format (0 = BF16, 1 = FP16).
+/// and the output format (0 = the 16-bit symbols as they are, 1 = FP16 from BF16, 2 = F32 from
+/// BF16, 3 = F32 from FP16; see `kernels/flat.cu`).
 #[allow(clippy::too_many_arguments)]
 pub fn desc(base: u64, e_off: [usize; 4], out: u64, slices: usize, groups: usize, block0: usize, fmt: usize) -> [u8; DESC_BYTES] {
     let [off_lut, off_off, off_stream, off_lo] = e_off;

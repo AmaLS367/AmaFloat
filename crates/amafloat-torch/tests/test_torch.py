@@ -164,3 +164,59 @@ def test_fp16_output():
         cm.set_dtype(torch.bfloat16)
     cm.remove()
     assert m[0].weight.dtype == torch.bfloat16 and torch.equal(m[0].weight.view(torch.int16), want.cuda().view(torch.int16))
+
+
+def f32_model(kind, seed=1):
+    """F32 model whose weights hold BF16 or FP16 values (`kind`), a few values made exact F32."""
+    m = model(seed).float()
+    with torch.no_grad():
+        for p in m.parameters():
+            p.normal_(0, 0.02)  # F32 values first (BF16 values are FP16 values too)
+            p.copy_(p.to(torch.float16 if kind == "f16" else torch.bfloat16).float())
+            flat = p.view(-1)
+            flat[:: max(1, flat.numel() // 5)] += 1e-7  # exceptions: neither BF16 nor FP16
+    return m
+
+
+def test_f32_weights_decode_exactly_in_f32(tmp_path):
+    for kind, src in [("bf16", "f32_bf16"), ("f16", "f32_f16")]:
+        ref = f32_model(kind).cuda()
+        x = torch.randn(2, 4, 16, 16, device="cuda")
+        want = run(ref, x)
+        for kw in [dict(), dict(prefetch=False), dict(unit_elems=1 << 16)]:
+            m = copy.deepcopy(ref).cpu()
+            cm = amafloat.compress(m, min_numel=1024, **kw)
+            m.cuda()
+            st = cm.stats()
+            assert st["sources"] == {src: 8} and st["exceptions"] > 0, st
+            # 16-bit symbols, Huffman-coded, vs 32-bit weights (FP16 symbols code worse)
+            assert st["ratio"] < (0.4 if kind == "bf16" else 0.47), st
+            for a, b in zip(want, run(m, x)):
+                assert a.dtype == torch.float32 and torch.equal(a, b), (kind, kw)
+            cm.set_budget(1 << 40)  # everything resident (decoded once, exceptions included)
+            for a, b in zip(want, run(m, x)):
+                assert torch.equal(a, b), (kind, "resident")
+
+        path = tmp_path / f"{kind}.amaf.safetensors"
+        amafloat.save(m, path)
+        with torch.device("meta"):
+            m2 = f32_model(kind)
+        amafloat.load(m2, path)
+        m2.cuda()
+        for a, b in zip(want, run(m2, x)):
+            assert torch.equal(a, b)
+        m2._amafloat.remove()
+        for (k, a), (k2, b) in zip(sorted(ref.state_dict().items()), sorted(m2.state_dict().items())):
+            assert k == k2 and a.dtype == b.dtype and torch.equal(a, b), k
+
+
+def test_genuine_f32_is_left_alone():
+    m = model(2).float()  # random F32 values: neither BF16 nor FP16
+    with torch.no_grad():
+        for p in m.parameters():
+            p.normal_(0, 0.02)
+    try:
+        amafloat.compress(m, min_numel=1024)
+    except ValueError:
+        return
+    raise AssertionError("genuine F32 weights were compressed")
