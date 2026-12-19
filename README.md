@@ -86,7 +86,7 @@ Point any OpenAI client to `http://127.0.0.1:8080/v1` (the same server also hand
 > [!TIP]
 > **Want the CUDA megakernel (`--spec`, `--mtp`, maximum NVIDIA throughput)?** Build from source with `cargo build --release -p amafloat-cli -p amafloat-engine` — see [Source builds](docs/cli.md#source-builds).
 >
-> **[CLI package guide](docs/cli.md)** · [Standalone ZIP downloads](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Server & clients guide](docs/serving.md) · [Diffusion & ComfyUI](docs/diffusion.md)
+> **[CLI package guide](docs/cli.md)** · [Standalone ZIP downloads](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Server & clients guide](docs/serving.md) · [Diffusion & ComfyUI](docs/diffusion.md) · [Hidden quantization](docs/hidden-quantization.md) *(experimental)*
 
 ---
 
