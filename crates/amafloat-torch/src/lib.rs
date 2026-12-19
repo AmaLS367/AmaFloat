@@ -167,7 +167,11 @@ pub struct Grid {
 impl Grid {
     /// VRAM bytes of all parts.
     pub fn bytes(&self) -> usize {
-        self.sym.len() + self.scale.len() * 4 + self.offset.as_ref().map_or(0, |o| o.len() * 2) + self.table.as_ref().map_or(0, |_| 1024) + self.exc_idx.len() * 12
+        self.sym.len()
+            + self.scale.len() * 4
+            + self.offset.as_ref().map_or(0, |o| o.len() * 2)
+            + self.table.as_ref().map_or(0, |_| 1024)
+            + self.exc_idx.len() * 12
     }
 }
 
@@ -177,7 +181,7 @@ pub fn grid_encode(w: &[u16], shape: &[u64]) -> Result<Option<Grid>> {
     let data: &[u8] = bytemuck::cast_slice(w);
     let mut best: Option<Grid> = None;
     for (rows, cols) in container::matrix_shapes(shape) {
-        let Some(e) = rowint::encode(data, rows, cols, amafloat_core::codec::DEFAULT_BLOCK_SIZE)? else { continue };
+        let Some((e, _)) = rowint::encode_by(data, rows, cols, amafloat_core::codec::DEFAULT_BLOCK_SIZE, rowint::Metric::Packed)? else { continue };
         let mut syms = vec![0u8; rows * cols];
         varbit::decode_packed(&e.codes.view(), &mut syms)?;
         let sh = rowint::Shape { layout: e.layout, codebook: e.codebook, rows, cols, unit_len: e.unit_len as usize, tile_h: e.tile_h as usize };
@@ -189,7 +193,13 @@ pub fn grid_encode(w: &[u16], shape: &[u64]) -> Result<Option<Grid>> {
         }
         let rm = sh.row_major(&syms)?;
         let top = rm.iter().copied().max().unwrap_or(0);
-        let bits = if top < 4 { 2 } else if top < 16 { 4 } else { 8 };
+        let bits = if top < 4 {
+            2
+        } else if top < 16 {
+            4
+        } else {
+            8
+        };
         let per_byte = 8 / bits;
         let mut sym = vec![0u8; rm.len().div_ceil(per_byte)];
         for (i, &s) in rm.iter().enumerate() {
@@ -253,7 +263,8 @@ pub fn grid_launch(
         d[48 + i * 4..52 + i * 4].copy_from_slice(&v.to_le_bytes());
     }
     let f = kernel("grid_decode")?;
-    let blocks = n.div_ceil(8 * 256);
+    let per = if cols.is_multiple_of(8) { 8 } else { 1 };
+    let blocks = n.div_ceil(per * 256);
     let mut params = [d.as_mut_ptr() as *mut c_void];
     // The struct is passed by value: its bytes are the one kernel parameter.
     unsafe {

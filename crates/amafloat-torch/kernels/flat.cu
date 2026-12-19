@@ -151,35 +151,76 @@ struct GridDesc {
     int fmt;                    // 0 = BF16, 1 = FP16, 2 = F32
 };
 
-__device__ __forceinline__ unsigned grid_bf16(const GridDesc& d, long long i, unsigned sym) {
-    const int r = (int)(i / d.cols), c = (int)(i % d.cols);
-    const int u = (r / d.th) * d.per_row + c / d.tw;
-    float v;
-    if (d.table) {
-        v = d.table[sym];
-    } else {
-        if ((int)sym == d.neg_zero) return 0x8000u;
-        v = (float)((int)sym + (d.offset ? (int)d.offset[u] : d.code_min));
+// One thread per 8 consecutive weights (cols % 8 == 0: all in one row; the host falls back
+// to 1 weight per thread otherwise via `per` = 1). The unit is computed once and again only
+// when the 8 weights cross into the next tile column.
+template <int PER>
+__device__ __forceinline__ void grid_run(const GridDesc& d, const float* table) {
+    const long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long i0 = t * PER;
+    if (i0 >= d.n) return;
+    const int r = (int)(i0 / d.cols), c0 = (int)(i0 - (long long)r * d.cols);
+    const int tr = r / d.th;
+    int tc = c0 / d.tw, next = (tc + 1) * d.tw;
+    int u = tr * d.per_row + tc;
+    float sc = d.scale[u];
+    int base = d.offset ? (int)d.offset[u] : d.code_min;
+    // PER weights' symbols in one load (bits * PER <= 64, aligned since i0 % PER == 0).
+    unsigned long long w;
+    const int nbits = d.bits * PER;
+    const unsigned char* p = d.sym + (i0 * d.bits) / 8;
+    if (nbits == 64) w = *(const unsigned long long*)p;
+    else if (nbits == 32) w = *(const unsigned*)p;
+    else if (nbits == 16) w = *(const unsigned short*)p;
+    else w = (*p >> ((i0 * d.bits) % 8));
+    const unsigned mask = (1u << d.bits) - 1;
+    unsigned o[PER];
+#pragma unroll
+    for (int k = 0; k < PER; k++) {
+        if (c0 + k == next) {
+            tc++;
+            next += d.tw;
+            u++;
+            sc = d.scale[u];
+            base = d.offset ? (int)d.offset[u] : d.code_min;
+        }
+        const unsigned sym = (unsigned)(w >> (k * d.bits)) & mask;
+        unsigned b;
+        if (table) {
+            const unsigned x = __float_as_uint(__fmul_rn(table[sym], sc));
+            b = (x + 0x7fffu + ((x >> 16) & 1u)) >> 16;
+        } else if ((int)sym == d.neg_zero) {
+            b = 0x8000u;
+        } else {
+            const unsigned x = __float_as_uint(__fmul_rn((float)((int)sym + base), sc));
+            b = (x + 0x7fffu + ((x >> 16) & 1u)) >> 16;
+        }
+        o[k] = b;
     }
-    const unsigned x = __float_as_uint(__fmul_rn(v, d.scale[u]));
-    return (x + 0x7fffu + ((x >> 16) & 1u)) >> 16;
+    if (d.fmt == 2) {
+        unsigned* out = (unsigned*)d.out + i0;
+#pragma unroll
+        for (int k = 0; k < PER; k++) out[k] = o[k] << 16;
+        return;
+    }
+    if (d.fmt == 1) {
+#pragma unroll
+        for (int k = 0; k < PER; k++) o[k] = __half_as_ushort(__float2half_rn(__uint_as_float(o[k] << 16)));
+    }
+    if (PER == 8) {
+        *(uint4*)((unsigned short*)d.out + i0) = make_uint4(o[0] | o[1] << 16, o[2] | o[3] << 16, o[4] | o[5] << 16, o[6] | o[7] << 16);
+    } else {
+#pragma unroll
+        for (int k = 0; k < PER; k++) ((unsigned short*)d.out)[i0 + k] = (unsigned short)o[k];
+    }
 }
 
 extern "C" __global__ void __launch_bounds__(256) grid_decode(GridDesc d) {
-    const long long i0 = ((long long)blockIdx.x * blockDim.x + threadIdx.x) * 8;
-    if (i0 >= d.n) return;
-    const int per_byte = 8 / d.bits;
-    const unsigned mask = (1u << d.bits) - 1;
-    for (int k = 0; k < 8 && i0 + k < d.n; k++) {
-        const long long i = i0 + k;
-        const unsigned sym = (d.sym[i / per_byte] >> ((i % per_byte) * d.bits)) & mask;
-        const unsigned b = grid_bf16(d, i, sym);
-        if (d.fmt == 0) {
-            ((unsigned short*)d.out)[i] = (unsigned short)b;
-        } else if (d.fmt == 1) {
-            ((__half*)d.out)[i] = __float2half_rn(__uint_as_float(b << 16));
-        } else {
-            ((unsigned*)d.out)[i] = b << 16;
-        }
+    __shared__ float table[256];
+    if (d.table) {
+        table[threadIdx.x] = d.table[threadIdx.x];
+        __syncthreads();
     }
+    if (d.cols % 8 == 0) grid_run<8>(d, d.table ? table : nullptr);
+    else grid_run<1>(d, d.table ? table : nullptr);
 }

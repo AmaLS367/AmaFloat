@@ -130,7 +130,39 @@ pub struct EncodedRowInt {
     pub exc_val: Vec<u16>,
 }
 
+/// What a fit is judged by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Metric {
+    /// Bytes as stored in a file (codes entropy-coded).
+    Coded,
+    /// Bytes in VRAM: codes packed at a fixed 2, 4 or 8 bits by the largest symbol.
+    Packed,
+}
+
+/// Bits per code when packed at a fixed width, by the largest symbol.
+pub fn packed_bits(syms_max: u8) -> u32 {
+    if syms_max < 4 {
+        2
+    } else if syms_max < 16 {
+        4
+    } else {
+        8
+    }
+}
+
 impl EncodedRowInt {
+    /// Bytes of a fit by `metric` (`syms_max`: largest code symbol, for [`Metric::Packed`]).
+    pub fn bytes_by(&self, metric: Metric, syms_max: u8) -> u64 {
+        match metric {
+            Metric::Coded => self.encoded_bytes(),
+            Metric::Packed => {
+                let n = self.rows * self.cols;
+                let offs = self.offsets.as_ref().map_or(0, |o| o.len() as u64 * 2);
+                (n * packed_bits(syms_max) as u64).div_ceil(8) + self.scales.len() as u64 * 4 + offs + self.exc_idx.len() as u64 * 6
+            }
+        }
+    }
+
     /// Bytes of all sections.
     pub fn encoded_bytes(&self) -> u64 {
         let offs = self.offsets.as_ref().map_or(0, |o| o.len() as u64 * 2);
@@ -450,7 +482,7 @@ fn build(
     fits: &[UnitFit],
     data: &[u8],
     block_size: u32,
-) -> Result<Option<EncodedRowInt>> {
+) -> Result<Option<(EncodedRowInt, u8)>> {
     let mut syms = Vec::with_capacity(t.rows * t.cols);
     let mut scales = Vec::with_capacity(fits.len());
     let mut exc_idx = Vec::new();
@@ -490,7 +522,8 @@ fn build(
     exc_idx.sort_unstable();
     let exc_val = exc_idx.iter().map(|&i| u16::from_le_bytes([data[2 * i as usize], data[2 * i as usize + 1]])).collect();
     let codes = varbit::encode_bytes(&syms, 8, block_size)?;
-    Ok(Some(EncodedRowInt {
+    let top = syms.iter().copied().max().unwrap_or(0);
+    let e = EncodedRowInt {
         layout,
         codebook: cb,
         rows: t.rows as u64,
@@ -504,12 +537,19 @@ fn build(
         codes,
         exc_idx,
         exc_val,
-    }))
+    };
+    Ok(Some((e, top)))
 }
 
 /// Fit `data` (BF16, `rows × cols`, row-major) as codebook codes times shared scales,
 /// trying every [`Layout`] and [`Codebook`]. `None` if nothing fits.
 pub fn encode(data: &[u8], rows: usize, cols: usize, block_size: u32) -> Result<Option<EncodedRowInt>> {
+    encode_by(data, rows, cols, block_size, Metric::Coded).map(|r| r.map(|(e, _)| e))
+}
+
+/// [`encode`], keeping the fit that is smallest by `metric`; also returns the largest code
+/// symbol.
+pub fn encode_by(data: &[u8], rows: usize, cols: usize, block_size: u32, metric: Metric) -> Result<Option<(EncodedRowInt, u8)>> {
     ensure!(data.len() == rows * cols * 2, "rowint: size mismatch");
     let n = rows * cols;
     if rows == 0 || cols < 2 || n > u32::MAX as usize {
@@ -535,17 +575,18 @@ pub fn encode(data: &[u8], rows: usize, cols: usize, block_size: u32) -> Result<
             candidates.push((Layout::Tile, Codebook::E2m1, 1, g));
         }
     }
-    let mut best: Option<EncodedRowInt> = None;
+    let mut best: Option<(EncodedRowInt, u8, u64)> = None;
     for (layout, cb, len, th) in candidates {
         let t = Tiles::new(layout, rows, cols, len, th);
         let Some(fits) = fit_units(data, &t, cb) else { continue };
-        if let Some(e) = build(layout, cb, &t, len, th, &fits, data, block_size)?
-            && best.as_ref().is_none_or(|b| e.encoded_bytes() < b.encoded_bytes())
-        {
-            best = Some(e);
+        if let Some((e, top)) = build(layout, cb, &t, len, th, &fits, data, block_size)? {
+            let b = e.bytes_by(metric, top);
+            if best.as_ref().is_none_or(|x| b < x.2) {
+                best = Some((e, top, b));
+            }
         }
     }
-    Ok(best)
+    Ok(best.map(|(e, t, _)| (e, t)))
 }
 
 /// Shape of an encoded tensor, as stored in the container.
