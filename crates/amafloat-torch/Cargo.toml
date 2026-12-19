@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "PyTorch bindings: Huffman-coded BF16 weights in VRAM, decoded whole before use (diffusion models)"
+description = "PyTorch bindings: lossless Huffman-coded BF16/FP16/F32 and packed pre-quantized grid weights in VRAM, decoded whole before use"
 
 [lib]
 name = "_amafloat"

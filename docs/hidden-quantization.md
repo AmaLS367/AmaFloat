@@ -10,9 +10,9 @@ really are: small codes plus shared scales. Decoding rebuilds every value bit fo
 (`.amaf` v4) and in VRAM (`amafloat-torch`).
 
 > [!NOTE]
-> **Experimental branch `feat/rowint`.** The `.amaf` v4 format and the APIs below may still
-> change. Full-model GPU benchmarks are still to come; the numbers here are whole files on disk,
-> single tensors cut out of large checkpoints, and small models run on an RTX 3050 Laptop GPU (4 GB).
+> Full-model GPU benchmarks for checkpoints larger than 4 GB are still to come; the numbers here
+> are whole files on disk, single tensors cut out of large checkpoints, and small models run on an
+> RTX 3050 Laptop GPU (4 GB).
 
 [What it finds](#what-it-finds) · [Results on disk](#results-on-disk) · [Results in VRAM](#results-in-vram) · [Under the hood](#under-the-hood) · [Limitations](#limitations) · [Reproduce](#reproduce)
 
@@ -69,8 +69,9 @@ int8 rows **~6.35** (Huffman: 10.8); 0–0.08% exceptions.
   checkpoint, the saving jumps from ~33% to **57–71%**: the file shrinks to roughly the size of the
   original quantized model, yet it still restores the exact `BF16` bytes.
 - 📦 **`BF16` stored as `F32`** was already ~66% smaller with the plane codec (zero low halves cost
-  nothing). `f32_wide` keeps that size; its gain is in VRAM (below), and any grid found in the high
-  halves comes on top.
+  nothing). `f32_wide` activates only when it strictly beats `var_bit` (for example, low-half
+  exceptions or a grid in the high halves), while plain 0-exception BF16-in-F32 stays `.amaf` v3.
+  Its VRAM gain is shown below.
 - ✅ **Every file is verified.** Each grid is decoded back and compared before it is written; a
   per-tensor CRC-32 is checked on every read.
 
@@ -175,7 +176,6 @@ save (`pin_large=True`).
 
 ## ⚠️ Limitations
 
-- **Experimental.** Branch `feat/rowint`, format v4 not final.
 - **Fully quantized checkpoints were measured on single tensors**, not whole files (gpt-oss-20b,
   Gemma 4 12B QAT, Qwen3-32B FP8). Z-Image-Turbo was checked on shard 3 of 3.
 - **No full-model GPU benchmark yet** for the large cases (Z-Image-Turbo `F32`, gpt-oss-20b): the

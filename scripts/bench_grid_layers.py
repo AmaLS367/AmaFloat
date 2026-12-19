@@ -54,7 +54,7 @@ def main():
         lin = nn.Linear(in_f, out_f, bias=False, dtype=torch.bfloat16)
         lin.weight.data.copy_(w)
         res = {"tensor": name, "shape": [out_f, in_f], "bf16_mib": w.numel() * 2 / 2**20}
-        for mode in (["huffman", "grid"] if "--swap" in __import__("sys").argv else ["grid", "huffman"]):
+        for mode in (["huffman", "grid"] if args.swap else ["grid", "huffman"]):
             m = nn.Sequential(nn.Linear(in_f, out_f, bias=False, dtype=torch.bfloat16))
             m[0].weight.data.copy_(w)
             cm = amafloat.compress(m, min_numel=1, grid=mode == "grid", pin_large=False, prefetch=False)

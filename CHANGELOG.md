@@ -7,6 +7,30 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+### 🕵️ 2026-12-19 — Hidden quantization detection (`.amaf` v4 & `amafloat-torch`)
+- `amafloat-core::rowint`: automatic bit-exact detection of dequantized BF16 weights stored as
+  `bf16(value(code) × scale[unit])` with no metadata — integer codes (symmetric or GPTQ zero points,
+  per-unit `i16` offsets, `-0.0` symbol, partial last groups), **FP8 E4M3** (128 × 128 tiles / rows),
+  and **FP4 E2M1** (MXFP4/NVFP4 groups of 16 / 32 along rows or columns). 3D tensors are tried as both
+  `[d0, d1·d2]` and `[d0·d1, d2]`. Two selection metrics: `Metric::Coded` (disk) and `Metric::Packed` (VRAM).
+- `.amaf` v4 (`amafloat-core::container`): new `row_int` (row/col/group/tile × int/e4m3/e2m1) and
+  `f32_wide` (BF16 values stored as F32, inner BF16 payload + low-half exceptions) encodings.
+  `f32_wide` is chosen only when it strictly beats `var_bit`, and files without v4 encodings stay v3.
+- Results on disk (bit-identical roundtrip): Gemma 4 E2B-it `6.868 → 6.494 GB` (−374 MB over Huffman),
+  EdgeDiffusion GPTQ UNet `0.867 → 0.805 GB` (all 152 layers found); single tensors from fully quantized
+  checkpoints save **57–71%** (gpt-oss-20b MXFP4 `tile_e2m1` 69.3%, Gemma 4 12B QAT `group_int/32` 71%,
+  Qwen3-32B FP8 `tile_e4m3` 57%). No false positives on LFM3-1.7B or Qwen3.5-0.8B.
+- `amafloat-torch`: supports native `FP16`, `F32` holding `BF16`/`FP16` values (decoded straight to `F32`),
+  packed 2/4/8-bit grid weights (including `f32_bf16`) via the fast 8-weights/thread `grid_decode` CUDA kernel
+  (0.12–0.19 ms, 1.01–1.03× at 4096-token GEMM), tied-weight sharing, model-sized scratch slots, and
+  `pin_large`. RTX 3050: CLIP ViT-L/14 weights `1631 → 881 MiB` (−46%), whisper-tiny `144 → 123 MiB`,
+  Qwen3-0.6B `1137 → 957 MiB`, all bit-identical; genuine F32 (taesd) untouched.
+- `comfyui/nodes.py`: updated for `(src, dtype)` `FORMATS` keys, exception tensor filtering
+  (`amaf_exc_idx::` / `amaf_exc_val::`), `SRC_DTYPE` meta placeholders, and tied weights.
+- Docs & scripts: [docs/hidden-quantization.md](docs/hidden-quantization.md), `rowint_scan` example,
+  `scripts/bench_torch_wide.py`, `scripts/bench_grid_layers.py`; v4 corruption and hostile-manifest tests
+  in `crates/amafloat-core/tests/robustness.rs`.
+
 ### 🌟 2026-12-19 — Muse Glimmer 1.5 30B (`muse_glimmer`)
 - `--backend vulkan` / `metal`: Muse Glimmer on the Vulkan engine and its Metal translation (the same
   gate, norms, embedding norm and logit multiplier in `ops.comp`; `VkOp` gains `f2` / `f3`, 176 bytes).

@@ -287,6 +287,197 @@ fn reads_format_v2() {
     assert_eq!(rebuild(&f).unwrap(), src);
 }
 
+/// Format v4 tensors: RowInt (int4 w/ -0.0 & exceptions, asymmetric w/ offsets, FP8 tiles)
+/// and F32Wide (wrapping bf16_hi_huff and wrapping row_int).
+fn sample_v4_tensors() -> Vec<(String, &'static str, Vec<u64>, Vec<u8>)> {
+    use amafloat_core::rowint::{Codebook, bf16_rne};
+    let mut r = Rng(0x2026_1219);
+    // 1. int4 group grid with -0.0 and exceptions.
+    let (rows, cols, g) = (32usize, 256usize, 64usize);
+    let mut int4 = Vec::with_capacity(rows * cols * 2);
+    for i in 0..rows {
+        for j in 0..cols {
+            let s = 1e-3 * (1.0 + ((i * (cols / g) + j / g) % 23) as f32 * 0.27);
+            let c = (r.next() % 16) as i64 - 8;
+            let b = bf16_rne(c as f32 * s);
+            let b = if b == 0 && r.next().is_multiple_of(2) { 0x8000u16 } else { b };
+            int4.extend(b.to_le_bytes());
+        }
+    }
+    int4[100..102].copy_from_slice(&0x3f81u16.to_le_bytes());
+    // 2. Asymmetric int8 groups (uses per-unit offsets).
+    let (ar, ac, ag) = (16usize, 256usize, 128usize);
+    let mut asym = Vec::with_capacity(ar * ac * 2);
+    for _ in 0..ar * ac / ag {
+        let s = 1e-4 * (1.0 + (r.next() % 300) as f32 / 10.0);
+        let z = if r.next().is_multiple_of(2) { 20 + (r.next() % 40) as i64 } else { 195 + (r.next() % 40) as i64 };
+        for _ in 0..ag {
+            let bell: i64 = (0..4).map(|_| (r.next() % 101) as i64).sum::<i64>() - 200;
+            let q = (z + bell).clamp(0, 254);
+            asym.extend(bf16_rne((q - z) as f32 * s).to_le_bytes());
+        }
+    }
+    // 3. FP8 E4M3 128x128 tile grid.
+    let (fr, fc) = (128usize, 256usize);
+    let mut fp8 = Vec::with_capacity(fr * fc * 2);
+    for i in 0..fr {
+        for j in 0..fc {
+            let s = 2.1e-4 * (1.0 + (j / 128) as f32 * 0.31 + (i / 128) as f32 * 0.1);
+            let v = loop {
+                let v = Codebook::E4m3.value((r.next() % 256) as u8);
+                if v.is_finite() {
+                    break v;
+                }
+            };
+            fp8.extend(bf16_rne(v * s).to_le_bytes());
+        }
+    }
+    // 4. F32Wide wrapping bf16_hi_huff with low-half exceptions.
+    let n4 = 2048usize;
+    let mut wide_huff: Vec<u8> = (0..n4)
+        .flat_map(|_| {
+            let x = (r.gauss() * 0.02) as f32;
+            let h = ((x.to_bits() >> 16) as u16).to_le_bytes();
+            [0, 0, h[0], h[1]]
+        })
+        .collect();
+    wide_huff[16..18].copy_from_slice(&0x1234u16.to_le_bytes());
+    wide_huff[400..402].copy_from_slice(&0x0001u16.to_le_bytes());
+    // 5. F32Wide wrapping row_int.
+    let (wr, wc) = (32usize, 128usize);
+    let mut wide_grid = Vec::with_capacity(wr * wc * 4);
+    for _ in 0..wr {
+        let s = 1e-3 * (1.0 + (r.next() % 500) as f32 / 50.0);
+        for _ in 0..wc {
+            let c = (r.next() % 4) as i64 - 2;
+            let h = bf16_rne(c as f32 * s).to_le_bytes();
+            wide_grid.extend([0, 0, h[0], h[1]]);
+        }
+    }
+    vec![
+        ("v4.int4".into(), "BF16", vec![rows as u64, cols as u64], int4),
+        ("v4.asym".into(), "BF16", vec![ar as u64, ac as u64], asym),
+        ("v4.fp8".into(), "BF16", vec![fr as u64, fc as u64], fp8),
+        ("v4.wide_huff".into(), "F32", vec![n4 as u64], wide_huff),
+        ("v4.wide_grid".into(), "F32", vec![wr as u64, wc as u64], wide_grid),
+    ]
+}
+
+#[test]
+fn corrupted_and_hostile_v4_files_fail_cleanly() {
+    let tensors = sample_v4_tensors();
+    let (amaf, src) = compress_bytes("v4_robust", &tensors, 256);
+    let f = AmafFile::from_bytes(&amaf).unwrap();
+    assert_eq!(f.version(), 4);
+    let encs: Vec<String> = f.manifest.tensors.iter().map(|t| t.encoding()).collect();
+    assert_eq!(encs[0], "group_int");
+    assert_eq!(encs[1], "group_int");
+    assert_eq!(encs[2], "tile_e4m3");
+    assert_eq!(encs[3], "f32_wide+bf16_hi_huff");
+    assert_eq!(encs[4], "f32_wide+row_int");
+    assert_eq!(try_decode(&amaf).unwrap().as_deref(), Some(&src[..]));
+
+    // 1. Corruption fuzzing.
+    let mut r = Rng(0x5eed_4f4b_0004);
+    let (mut rejected, mut survived) = (0, 0);
+    for i in 0..1500 {
+        let mut b = amaf.clone();
+        match i % 4 {
+            0 | 1 => {
+                for _ in 0..1 + r.below(4) {
+                    let p = r.below(b.len());
+                    b[p] ^= 1 << r.below(8);
+                }
+            }
+            2 => {
+                let p = r.below(b.len());
+                let n = (1 + r.below(64)).min(b.len() - p);
+                b[p..p + n].iter_mut().for_each(|x| *x = r.next() as u8);
+            }
+            _ => b.truncate(r.below(b.len())),
+        }
+        match try_decode(&b) {
+            Err(msg) => panic!("v4 iteration {i}: panic on corrupt input: {msg}"),
+            Ok(None) => rejected += 1,
+            Ok(Some(out)) => {
+                assert_eq!(out, src, "v4 iteration {i}: corrupt file decoded to wrong bytes");
+                survived += 1;
+            }
+        }
+    }
+    assert!(rejected > 1200, "v4 rejected {rejected}, survived {survived}");
+
+    // 2. Random digit edits in the manifest.
+    let (moff, mlen) = manifest_range(&amaf);
+    let json = &amaf[moff..moff + mlen];
+    let digits: Vec<usize> = (0..json.len()).filter(|&i| json[i].is_ascii_digit()).collect();
+    for i in 0..1500 {
+        let mut j = json.to_vec();
+        let p = digits[r.below(digits.len())];
+        match i % 3 {
+            0 => j[p] = b'0' + r.below(10) as u8,
+            1 => j.splice(p..p, std::iter::repeat_n(b'9', 1 + r.below(19))).for_each(drop),
+            _ => {
+                j.remove(p);
+            }
+        }
+        if let Err(msg) = try_decode(&with_manifest(&amaf, &j)) {
+            panic!("v4 iteration {i}: panic on manifest edit: {msg}");
+        }
+    }
+
+    // 3. Targeted structural hostile edits on v4 fields.
+    let v: serde_json::Value = serde_json::from_slice(json).unwrap();
+    let mut edits = Vec::new();
+    // Claim format_version 3 while carrying v4 payloads.
+    let mut downgraded = v.clone();
+    downgraded["format_version"] = serde_json::json!(3);
+    edits.push(("downgrade_v3".to_string(), downgraded));
+    // Nested f32_wide inside f32_wide.
+    let mut nested = v.clone();
+    let inner_clone = nested["tensors"][3]["inner"].clone();
+    nested["tensors"][3]["inner"] = serde_json::json!({
+        "encoding": "f32_wide",
+        "n": nested["tensors"][3]["n"],
+        "inner": inner_clone,
+        "exc_idx": nested["tensors"][3]["exc_idx"],
+        "exc_lo": nested["tensors"][3]["exc_lo"],
+    });
+    edits.push(("nested_f32_wide".to_string(), nested));
+    for k in 0..v["tensors"].as_array().unwrap().len() {
+        for field in [
+            "layout", "codebook", "tile_h", "rows", "cols", "unit_len", "code_min", "neg_zero", "offsets", "codes", "scales", "exc_idx", "exc_val", "inner",
+            "exc_lo",
+        ] {
+            let mut e = v.clone();
+            if let Some(o) = e["tensors"][k].as_object_mut()
+                && o.remove(field).is_some()
+            {
+                // Removing optional fields like codebook/neg_zero/offsets can still be valid JSON,
+                // so only assert rejection for required fields; for all of them assert no panic.
+                let is_optional = matches!(field, "codebook" | "neg_zero" | "offsets" | "tile_h");
+                if !is_optional {
+                    edits.push((format!("t{k}_remove_{field}"), e));
+                } else {
+                    let res = try_decode(&with_manifest(&amaf, &serde_json::to_vec(&e).unwrap()));
+                    assert!(res.is_ok(), "panic on removing optional {field} from tensor {k}: {res:?}");
+                }
+            }
+        }
+        for field in ["rows", "cols", "unit_len", "tile_h", "block_size"] {
+            if v["tensors"][k].get(field).is_some() {
+                let mut e = v.clone();
+                e["tensors"][k][field] = serde_json::json!(0);
+                edits.push((format!("t{k}_zero_{field}"), e));
+            }
+        }
+    }
+    for (label, e) in edits {
+        let res = try_decode(&with_manifest(&amaf, &serde_json::to_vec(&e).unwrap()));
+        assert_eq!(res.unwrap(), None, "hostile edit {label} should be rejected cleanly");
+    }
+}
+
 fn bf16_data() -> impl Strategy<Value = Vec<u8>> {
     prop_oneof![
         // Arbitrary bit patterns.

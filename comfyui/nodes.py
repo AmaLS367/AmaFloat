@@ -21,10 +21,11 @@ import comfy.utils
 import folder_paths
 
 import amafloat
-from amafloat._model import BLOB_PREFIX, FORMATS, META_KEY
+from amafloat._model import BLOB_PREFIX, EXC_IDX_PREFIX, EXC_VAL_PREFIX, FORMATS, META_KEY, SRC_DTYPE
 
 CB_KEY = "amafloat"
 SUFFIX = ".amaf.safetensors"
+_OUR_PREFIXES = (BLOB_PREFIX, EXC_IDX_PREFIX, EXC_VAL_PREFIX)
 
 
 def _cast(t, x):
@@ -63,13 +64,13 @@ def _detach_from_comfy_ops(cm):
     """Compressed layers run as plain torch modules: ComfyUI's cast path would copy the
     decoded weight into its own buffers (or keep the BF16 weight resident)."""
     for e in cm.entries:
-        m = e.module
-        plain = _plain_class(type(m))
-        if plain is not type(m):
-            m.__class__ = plain
-        for attr in ("_v", "_v_weight", "_v_signature", "comfy_cast_weights", "weight_function", "bias_function",
-                     "weight_lowvram_function", "bias_lowvram_function"):
-            m.__dict__.pop(attr, None)
+        for m in e.mods():
+            plain = _plain_class(type(m))
+            if plain is not type(m):
+                m.__class__ = plain
+            for attr in ("_v", "_v_weight", "_v_signature", "comfy_cast_weights", "weight_function", "bias_function",
+                         "weight_lowvram_function", "bias_lowvram_function"):
+                m.__dict__.pop(attr, None)
 
 
 def _auto_budget(cm, reserve_mb):
@@ -93,12 +94,12 @@ def _auto_budget(cm, reserve_mb):
 
 def _layer_dtype(m):
     d = getattr(m, "weight_comfy_model_dtype", None)
-    return d if d in FORMATS else torch.bfloat16
+    return d if ("bf16", d) in FORMATS else torch.bfloat16
 
 
 def _install(patcher, cm, budget_mb, reserve_mb):
     """Keep the compressed weights in step with ComfyUI's loading / unloading of the model."""
-    names = {e.name + ".weight" for e in cm.entries}
+    names = {(n + "." if n else "") + "weight" for e in cm.entries for n in [e.name] + [t for t, _ in e.tied]}
 
     def on_load(mp, device_to, *args, **kw):
         patched = [k for k in mp.patches if k.startswith("diffusion_model.") and k[len("diffusion_model."):] in names]
@@ -165,8 +166,8 @@ class AmaFloatCompress:
             try:
                 cm = amafloat.compress(dm, device=device, min_numel=min_numel, offloaded=True)
             except ValueError:
-                raise RuntimeError("AmaFloat: the model has no BF16 weights (load it with weight_dtype 'default' "
-                                   "on a GPU with BF16 support, or start ComfyUI with --bf16-unet)")
+                raise RuntimeError("AmaFloat: the model has no compressible weights (BF16, FP16, or BF16/FP16 values in F32; "
+                                   "load it with weight_dtype 'default' on a GPU with BF16 support, or start ComfyUI with --bf16-unet)")
             _detach_from_comfy_ops(cm)
             st = cm.stats()
             logging.info(f"AmaFloat: {st['layers']} layers, {st['bf16_bytes'] / 2**20:.0f} -> {st['compressed_bytes'] / 2**20:.0f} MiB")
@@ -212,10 +213,12 @@ def load_compressed(path, budget_mb=0, reserve_mb=1024):
 
     with safe_open(path, framework="pt", device="cpu") as f:
         meta = json.loads(f.metadata()[META_KEY])
-        sd = {k: f.get_slice(k) for k in f.keys() if not k.startswith(BLOB_PREFIX)}
+        sd = {k: f.get_slice(k) for k in f.keys() if not k.startswith(_OUR_PREFIXES)}
         sd = {k: torch.empty(v.get_shape(), dtype=_st_dtype(v.get_dtype()), device="meta") for k, v in sd.items()}
     for name, md in meta.items():
-        sd[name + ".weight"] = torch.empty(md["shape"], dtype=torch.bfloat16, device="meta")
+        dt = SRC_DTYPE[md.get("src", "bf16")]
+        for n in [name] + md.get("tied", []):
+            sd[(n + "." if n else "") + "weight"] = torch.empty(md["shape"], dtype=dt, device="meta")
 
     model_config = comfy.model_detection.model_config_from_unet(sd, "")
     if model_config is None:
@@ -235,7 +238,7 @@ def load_compressed(path, budget_mb=0, reserve_mb=1024):
     cm = amafloat.load(model.diffusion_model, path, device=load_device, offloaded=True, state=False)
     # The other tensors go through ComfyUI's own loading (dtype handling, lazy init).
     with safe_open(path, framework="pt", device="cpu") as f:
-        rest = {k: f.get_tensor(k) for k in f.keys() if not k.startswith(BLOB_PREFIX)}
+        rest = {k: f.get_tensor(k) for k in f.keys() if not k.startswith(_OUR_PREFIXES)}
     model.load_model_weights(rest, "", assign=patcher.is_dynamic())
     _detach_from_comfy_ops(cm)
     _install(patcher, cm, budget_mb, reserve_mb)

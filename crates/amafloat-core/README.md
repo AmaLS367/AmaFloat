@@ -9,8 +9,9 @@ the original bits exactly.
 
 ## What's in the crate
 
-- `codec`, `varbit`, `container`, `safetensors`: compress safetensors into the `.amaf` v3 container
-  (arbitrary 1–64 bit widths, CRC-32 per tensor and manifest) and restore them bit for bit.
+- `codec`, `varbit`, `rowint`, `container`, `safetensors`: compress safetensors into the `.amaf` v3/v4
+  container (arbitrary 1–64 bit widths, hidden-quantization grid codes & `f32_wide`, CRC-32 per
+  tensor and manifest; stays v3 when no v4 encoding is needed) and restore them bit for bit.
 - `hgemv`, `hgemv2`: the GPU weight layouts (single-stream v1 and paired-stream v2). Rows are
   grouped and split into slices that decode independently, so a GEMV kernel can decode weights
   while it reads them.

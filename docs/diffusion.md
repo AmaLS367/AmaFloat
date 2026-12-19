@@ -59,7 +59,7 @@ amafloat.load(model, "transformer.amaf.safetensors")
 
 | Call | What it does |
 | :--- | :--- |
-| `compress(module, min_numel=65536, exclude=(), offloaded=False, budget=None)` | Compresses the BF16 `weight` of every submodule with at least `min_numel` values (`Linear`, `Conv1d/2d/3d`, `Embedding`, ...). |
+| `compress(module, min_numel=65536, exclude=(), offloaded=False, dtypes=(bf16, f16, f32), grid=True, pin_large=True, budget=None)` | Compresses the `weight` of every submodule with at least `min_numel` values (`Linear`, `Conv1d/2d/3d`, `Embedding`, ...): BF16, FP16, and F32 weights holding BF16/FP16 values (≤1% exceptions, decoded straight to F32). Tied weights share one entry, `grid` packs pre-quantized weights (`int`/`FP8`/`FP4` codes + scales, see [hidden-quantization.md](hidden-quantization.md)), and `pin_large` keeps the largest weights decoded when streaming them would cost more VRAM than they save. |
 | `set_budget(module, nbytes=None, reserve=1 << 30)` | Keeps layers decoded within a VRAM budget, see [below](#vram-budget). |
 | `save(module, path)` / `load(module, path)` | One `.safetensors` file with the compressed weights and everything else. |
 | `cm.offload()` / `cm.onload()` | Moves the compressed weights to pinned host RAM and back; `offload()` frees all their VRAM. |
@@ -279,7 +279,9 @@ What was tried on the 3050:
 
 ## ⚠️ Limitations
 
-- 🔤 **BF16 weights only.** FP16-native checkpoints (SD 1.5 / SDXL in FP16) are not compressed.
+- 🔤 **FP16 & F32-padded weights.** Native `BF16` and `FP16` weights are always compressed; `F32`
+  weights holding `BF16` or `FP16` values (≤1% exceptions) are decoded straight back to `F32`, while
+  genuine `F32` weights are left untouched. Pre-quantized grids require row-major contiguous tensors.
 - 🧩 **ComfyUI's legacy patcher** (`--disable-dynamic-vram`) converts BF16 checkpoints to FP16 at load
   on GPUs where it computes in FP16: start it with `--bf16-unet` then. The default dynamic VRAM mode
   needs nothing.

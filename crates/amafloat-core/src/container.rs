@@ -315,49 +315,78 @@ pub struct CompressReport {
     pub by_dtype: BTreeMap<String, (u64, u64)>,
 }
 
-/// Code BF16 bytes: grid codec if it fits, else the hi-byte Huffman codec, else raw.
-/// Returns the payload and whether it is compressed.
-fn encode_bf16_payload(out: &mut Out, data: &[u8], shape: &[u64], block_size: u32, version: &mut u32) -> Result<(Payload, bool)> {
+enum EncodedBf16 {
+    RowInt(rowint::EncodedRowInt),
+    HiHuff(codec::EncodedBf16),
+    Raw,
+}
+
+impl EncodedBf16 {
+    fn encoded_bytes(&self, raw_len: u64) -> u64 {
+        match self {
+            EncodedBf16::RowInt(g) => g.encoded_bytes(),
+            EncodedBf16::HiHuff(enc) => enc.encoded_bytes(),
+            EncodedBf16::Raw => raw_len,
+        }
+    }
+}
+
+/// Code BF16 bytes in memory: grid codec if it fits, else hi-byte Huffman codec, else raw.
+fn encode_bf16(data: &[u8], shape: &[u64], block_size: u32) -> Result<EncodedBf16> {
     let enc = codec::encode_bf16(data, block_size)?;
     let limit = enc.encoded_bytes().min(data.len() as u64);
     if let Some(g) = try_rowint(data, shape, block_size, limit)? {
-        let codes = out.planes(&g.codes)?;
-        let offsets = g.offsets.as_ref().map(|o| out.section(bytemuck::cast_slice(o))).transpose()?;
-        let scales = out.section(bytemuck::cast_slice(&g.scales))?;
-        let exc_idx = out.section(bytemuck::cast_slice(&g.exc_idx))?;
-        let exc_val = out.section(bytemuck::cast_slice(&g.exc_val))?;
-        *version = VERSION;
-        let p = Payload::RowInt {
-            n: g.rows * g.cols,
-            layout: g.layout,
-            codebook: g.codebook,
-            tile_h: (g.tile_h > 0).then_some(g.tile_h),
-            rows: g.rows,
-            cols: g.cols,
-            unit_len: g.unit_len,
-            code_min: g.code_min,
-            neg_zero: g.neg_zero,
-            offsets,
-            block_size,
-            codes,
-            scales,
-            exc_idx,
-            exc_val,
-        };
-        Ok((p, true))
+        Ok(EncodedBf16::RowInt(g))
     } else if enc.encoded_bytes() < data.len() as u64 {
-        let offsets = out.section(bytemuck::cast_slice(&enc.offsets))?;
-        let stream = out.section(bytemuck::cast_slice(&enc.stream))?;
-        let lo = out.section(&enc.lo)?;
-        Ok((Payload::Bf16HiHuff { n: enc.n, block_size, lengths: enc.lengths.to_vec(), offsets, stream, lo }, true))
+        Ok(EncodedBf16::HiHuff(enc))
     } else {
-        Ok((Payload::Raw { data: out.section(data)? }, false))
+        Ok(EncodedBf16::Raw)
+    }
+}
+
+/// Write an encoded BF16 payload to `out`; returns the payload and whether it is compressed.
+fn write_bf16_payload(out: &mut Out, enc: EncodedBf16, data: &[u8], block_size: u32, version: &mut u32) -> Result<(Payload, bool)> {
+    match enc {
+        EncodedBf16::RowInt(g) => {
+            let codes = out.planes(&g.codes)?;
+            let offsets = g.offsets.as_ref().map(|o| out.section(bytemuck::cast_slice(o))).transpose()?;
+            let scales = out.section(bytemuck::cast_slice(&g.scales))?;
+            let exc_idx = out.section(bytemuck::cast_slice(&g.exc_idx))?;
+            let exc_val = out.section(bytemuck::cast_slice(&g.exc_val))?;
+            *version = VERSION;
+            let p = Payload::RowInt {
+                n: g.rows * g.cols,
+                layout: g.layout,
+                codebook: g.codebook,
+                tile_h: (g.tile_h > 0).then_some(g.tile_h),
+                rows: g.rows,
+                cols: g.cols,
+                unit_len: g.unit_len,
+                code_min: g.code_min,
+                neg_zero: g.neg_zero,
+                offsets,
+                block_size,
+                codes,
+                scales,
+                exc_idx,
+                exc_val,
+            };
+            Ok((p, true))
+        }
+        EncodedBf16::HiHuff(enc) => {
+            let offsets = out.section(bytemuck::cast_slice(&enc.offsets))?;
+            let stream = out.section(bytemuck::cast_slice(&enc.stream))?;
+            let lo = out.section(&enc.lo)?;
+            Ok((Payload::Bf16HiHuff { n: enc.n, block_size, lengths: enc.lengths.to_vec(), offsets, stream, lo }, true))
+        }
+        EncodedBf16::Raw => Ok((Payload::Raw { data: out.section(data)? }, false)),
     }
 }
 
 /// An F32 tensor holding BF16 values (low halves zero, bar a few): its high halves as a
-/// BF16 tensor plus exceptions. `None` if too many low halves are non-zero.
-fn try_f32_wide(out: &mut Out, data: &[u8], shape: &[u64], block_size: u32, version: &mut u32) -> Result<Option<Payload>> {
+/// BF16 tensor plus exceptions. `None` if too many low halves are non-zero or it does not
+/// strictly beat `limit_bytes` (so constant/plain F32 tensors stay `var_bit` and format v3).
+fn try_f32_wide(out: &mut Out, data: &[u8], shape: &[u64], block_size: u32, limit_bytes: u64, version: &mut u32) -> Result<Option<Payload>> {
     let words = data.as_chunks::<4>().0;
     let n = words.len();
     let limit = (n as f64 * F32_WIDE_MAX_EXCEPTIONS) as usize;
@@ -374,7 +403,12 @@ fn try_f32_wide(out: &mut Out, data: &[u8], shape: &[u64], block_size: u32, vers
         }
     }
     let hi: Vec<u8> = words.iter().flat_map(|w| [w[2], w[3]]).collect();
-    let (inner, _) = encode_bf16_payload(out, &hi, shape, block_size, version)?;
+    let inner = encode_bf16(&hi, shape, block_size)?;
+    let total = inner.encoded_bytes(hi.len() as u64) + exc_idx.len() as u64 * 6;
+    if total >= limit_bytes {
+        return Ok(None);
+    }
+    let (inner, _) = write_bf16_payload(out, inner, &hi, block_size, version)?;
     let exc_idx = out.section(bytemuck::cast_slice(&exc_idx))?;
     let exc_lo = out.section(bytemuck::cast_slice(&exc_lo))?;
     *version = VERSION;
@@ -399,14 +433,23 @@ pub fn compress(src: &SafeTensorsFile, dst: &Path, block_size: u32) -> Result<Co
         let start = out.pos;
         let mut was_compressed = false;
         let payload = if t.dtype == "BF16" && !data.is_empty() {
-            let (p, c) = encode_bf16_payload(&mut out, data, &t.shape, block_size, &mut version)?;
+            let enc = encode_bf16(data, &t.shape, block_size)?;
+            let (p, c) = write_bf16_payload(&mut out, enc, data, block_size, &mut version)?;
             was_compressed = c;
             p
-        } else if let Some(p) =
-            (t.dtype == "F32" && !data.is_empty()).then(|| try_f32_wide(&mut out, data, &t.shape, block_size, &mut version)).transpose()?.flatten()
-        {
-            was_compressed = true;
-            p
+        } else if t.dtype == "F32" && !data.is_empty() {
+            let vb = varbit::encode_bytes(data, 32, block_size)?;
+            let vb_limit = vb.encoded_bytes().min(data.len() as u64);
+            if let Some(p) = try_f32_wide(&mut out, data, &t.shape, block_size, vb_limit, &mut version)? {
+                was_compressed = true;
+                p
+            } else if vb.encoded_bytes() < data.len() as u64 {
+                let planes = out.planes(&vb)?;
+                was_compressed = true;
+                Payload::VarBit { n: vb.n, bit_width: vb.bit_width, block_size, planes }
+            } else {
+                Payload::Raw { data: out.section(data)? }
+            }
         } else if let Some(bw) = varbit::dtype_bit_width(&t.dtype).filter(|_| !data.is_empty()) {
             let enc = varbit::encode_bytes(data, bw, block_size)?;
             if enc.encoded_bytes() < data.len() as u64 {
@@ -988,6 +1031,62 @@ mod tests {
         assert_eq!(f.manifest.tensors[0].encoding(), "tile_e4m3");
         assert_eq!(f.manifest.tensors[1].encoding(), "tile_e2m1");
         assert_eq!(f.verify_against(&st).unwrap(), 2);
+        f.check().unwrap();
+        f.decompress_to(&back).unwrap();
+        assert_eq!(std::fs::read(&src).unwrap(), std::fs::read(&back).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn constant_f32_stays_var_bit_and_v3() {
+        let n = 1024usize;
+        let ones: Vec<u8> = (0..n).flat_map(|_| 1.0f32.to_le_bytes()).collect();
+        let zeros: Vec<u8> = (0..n).flat_map(|_| 0.0f32.to_le_bytes()).collect();
+        let dir = std::env::temp_dir().join(format!("amaf_f32const_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, amaf) = (dir.join("c.safetensors"), dir.join("c.amaf"));
+        let shape = [n as u64];
+        write_test_safetensors(&src, &[("ones", "F32", &shape, &ones), ("zeros", "F32", &shape, &zeros)]);
+        let st = SafeTensorsFile::open(&src).unwrap();
+        compress(&st, &amaf, DEFAULT_BLOCK_SIZE).unwrap();
+        let f = AmafFile::open(&amaf).unwrap();
+        assert_eq!(f.version(), 3);
+        assert_eq!(f.manifest.tensors[0].encoding(), "var_bit");
+        assert_eq!(f.manifest.tensors[1].encoding(), "var_bit");
+        assert_eq!(f.verify_against(&st).unwrap(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grid_bf16_in_f32_uses_f32_wide_row_int_and_v4() {
+        let (rows, cols) = (96usize, 256usize);
+        let mut x = 123u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut wide = Vec::with_capacity(rows * cols * 4);
+        for _ in 0..rows {
+            let scale = 1e-3 * (1.0 + (next() % 500) as f32 / 50.0);
+            for _ in 0..cols {
+                let c = (next() % 4) as i64 - 2;
+                let h = rowint::bf16_rne(c as f32 * scale).to_le_bytes();
+                wide.extend([0, 0, h[0], h[1]]);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("amaf_f32wide_grid_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, amaf, back) = (dir.join("wg.safetensors"), dir.join("wg.amaf"), dir.join("back.safetensors"));
+        let shape = [rows as u64, cols as u64];
+        write_test_safetensors(&src, &[("grid_f32", "F32", &shape, &wide)]);
+        let st = SafeTensorsFile::open(&src).unwrap();
+        compress(&st, &amaf, DEFAULT_BLOCK_SIZE).unwrap();
+        let f = AmafFile::open(&amaf).unwrap();
+        assert_eq!(f.version(), 4);
+        assert_eq!(f.manifest.tensors[0].encoding(), "f32_wide+row_int");
+        assert_eq!(f.verify_against(&st).unwrap(), 1);
         f.check().unwrap();
         f.decompress_to(&back).unwrap();
         assert_eq!(std::fs::read(&src).unwrap(), std::fs::read(&back).unwrap());

@@ -152,7 +152,7 @@ def _encode(e, w, gps, device, grid=True):
     e.grid = None
     # Pre-quantized BF16 weights (codes times shared scales): a grid is smaller than the
     # Huffman blob and decodes much faster. Row-major layouts only (the fit is per row).
-    g = _C.grid_encode(flat.data_ptr(), list(e.shape)) if grid and e.src == "bf16" and w.is_contiguous() and w.dim() >= 2 else None
+    g = _C.grid_encode(flat.data_ptr(), list(e.shape)) if grid and e.src in ("bf16", "f32_bf16") and w.is_contiguous() and w.dim() >= 2 else None
     if g is not None:
         parts, gblob = {}, bytearray()
         for k in ("sym", "scale", "offset", "table"):
@@ -167,8 +167,18 @@ def _encode(e, w, gps, device, grid=True):
             e.grid = dict(parts, geom=list(g["geom"]), bits=g["bits"], code_min=g["code_min"], neg_zero=g["neg_zero"], kind=g["kind"])
             blob = bytes(gblob)
             if g["exc_idx"]:
-                e.exc_idx = torch.frombuffer(bytearray(g["exc_idx"]), dtype=torch.int32).long().to(device)
-                e.exc_val = torch.frombuffer(bytearray(g["exc_val"]), dtype=torch.int16).to(device)
+                g_idx = (torch.frombuffer(bytearray(g["exc_idx"]), dtype=torch.int32).long() & 0xFFFFFFFF).to(device)
+                g_val = torch.frombuffer(bytearray(g["exc_val"]), dtype=torch.int16)
+                if e.src == "f32_bf16":
+                    g_val = ((g_val.to(torch.int32) & 0xFFFF) << 16).to(device)
+                else:
+                    g_val = g_val.to(device)
+                if e.exc_idx is None:
+                    e.exc_idx, e.exc_val = g_idx, g_val
+                else:
+                    keep = ~torch.isin(g_idx, e.exc_idx)
+                    e.exc_idx = torch.cat([e.exc_idx, g_idx[keep]])
+                    e.exc_val = torch.cat([e.exc_val, g_val[keep]])
     e.blob = torch.frombuffer(bytearray(blob), dtype=torch.uint8).to(device)
     return True
 

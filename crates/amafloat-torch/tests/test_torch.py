@@ -333,3 +333,42 @@ def test_grid_weights_decode_exactly(tmp_path):
     m2._amafloat.remove()
     for (k, a), (k2, b) in zip(sorted(ref.state_dict().items()), sorted(m2.state_dict().items())):
         assert k == k2 and torch.equal(a, b), k
+
+
+def test_f32_wide_grid_weights_decode_exactly(tmp_path):
+    """Pre-quantized BF16 weights widened to F32 (with a few exact-F32 exceptions) use the
+    grid codec and decode straight to F32 bit-identically (streamed, resident, save/load)."""
+    ref = quantized_model().float()
+    with torch.no_grad():
+        for layer in (ref[0], ref[2], ref[4]):
+            flat = layer.weight.view(-1)
+            # Off-grid BF16 value (grid exception) plus exact-F32 values (non-zero low
+            # 16 bits: F32 exceptions, including index 0 and strided indices).
+            flat[1] = (flat[1] + 2e-4).to(torch.bfloat16).float()
+            bits = flat.view(torch.int32)
+            bits[0] |= 0x1234
+            bits[:: max(1, flat.numel() // 4)] |= 0x0001
+    ref = ref.cuda()
+    x = torch.randn(3, 256, device="cuda", dtype=torch.float32)
+    want = run(ref, x)
+    m = copy.deepcopy(ref).cpu()
+    cm = amafloat.compress(m, min_numel=1024, pin_large=False)
+    m.cuda()
+    st = cm.stats()
+    assert st["grid_layers"] == 3 and st["sources"] == {"f32_bf16": 3}, st
+    for a, b in zip(want, run(m, x)):
+        assert a.dtype == torch.float32 and torch.equal(a, b), st["grid_kinds"]
+    cm.set_budget(1 << 40)
+    for a, b in zip(want, run(m, x)):
+        assert a.dtype == torch.float32 and torch.equal(a, b), "resident"
+    path = tmp_path / "q_f32.amaf.safetensors"
+    amafloat.save(m, path)
+    with torch.device("meta"):
+        m2 = quantized_model().float()
+    amafloat.load(m2, path)
+    m2.cuda()
+    for a, b in zip(want, run(m2, x)):
+        assert a.dtype == torch.float32 and torch.equal(a, b), "reloaded"
+    m2._amafloat.remove()
+    for (k, a), (k2, b) in zip(sorted(ref.state_dict().items()), sorted(m2.state_dict().items())):
+        assert k == k2 and a.dtype == b.dtype and torch.equal(a, b), k
