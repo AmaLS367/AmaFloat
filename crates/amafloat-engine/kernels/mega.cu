@@ -459,7 +459,82 @@ __device__ void hz_row(const HMat* mp, int K, unsigned t, bf16* ebuf) {
     }
 }
 
-#define XCH 2  // 16-byte chunks of x per thread: K <= NT * 8 * XCH = 4096
+#define XCH 2  // 16-byte chunks of x per thread: K <= NT * 8 * XCH = 4096 (else stage_wide)
+
+#ifdef SW
+// The RMS / EMBED / SANDWICH input stage for K > NT * 8 * XCH (Muse Glimmer: hidden 6656),
+// without the row in registers: every pass recomputes a position's value from its sources
+// (L2 / shared memory). Same arithmetic as stage_x's; K-wide norms have one group.
+template <int IN, bool ALL>
+__device__ __noinline__ void stage_wide(const Op& op, float* xs, float* red, int tk) {
+    const int K = op.K, t = threadIdx.x, Kt = op.i0 ? op.i0 : K;
+    const float eps = op.f0;
+    const bool rw = op.i1 & 1;
+    const bf16* x;
+    bool smem = false;  // x is the Huffman-decoded embedding row in shared memory
+    if (IN == IN_EMBED) {
+        const unsigned tok = __ldcg((const unsigned*)op.p[0] + tk);
+#ifdef HZ
+#ifdef SPEC
+        bf16* ebuf = (bf16*)(xs + (SPEC_T - tk) * (K >> 1));
+#else
+        bf16* ebuf = (bf16*)(xs + K);
+#endif
+        hz_row((const HMat*)op.x, K, tok, ebuf);
+        __syncthreads();
+        x = ebuf;
+        smem = true;
+#else
+        x = (const bf16*)op.x + (size_t)tok * K;
+#endif
+    } else {
+        x = TOKP(const bf16*, op.x, tk);
+    }
+    const bf16* hres = IN == IN_SANDWICH ? TOKP(const bf16*, op.s[0], tk) : nullptr;
+    const float* w2 = (const float*)op.s[2];
+    float inv2 = 0.0f, inve = 0.0f;
+    if (IN == IN_SANDWICH || (IN == IN_EMBED && (op.i1 & 2))) {
+        float ss = 0.0f;
+        for (int i = t; i < K; i += NT) {
+            const float f = smem ? bf2f(x[i]) : ldf(x + i);
+            ss += f * f;
+        }
+        const float iv = rsqrtf(block_sum(ss, red) / (float)Kt + (IN == IN_SANDWICH && op.f2 != 0.0f ? op.f2 : eps));
+        if (IN == IN_SANDWICH) inv2 = iv;
+        else inve = iv;
+    }
+    // The value to be normed: the sandwich sum / the (normed, scaled) embedding row.
+    auto val = [&](int i) -> float {
+        float f = smem ? bf2f(x[i]) : ldf(x + i);
+        if (IN == IN_SANDWICH) {
+            const float n = rw ? bfr(bfr(f * inv2) * w2[i]) : bfr(f * inv2 * w2[i]);
+            f = bfr(ldf(hres + i) + n);
+            if (op.f1 != 0.0f) f = bfr(f * op.f1);  // Gemma 4 layer_scalar
+        }
+        if (IN == IN_EMBED) {
+            if (op.i1 & 2) f = bfr(f * inve);
+            if (op.f1 != 0.0f) f = bfr(f * op.f1);
+        }
+        return f;
+    };
+    bf16* out = IN == IN_SANDWICH ? TOKP(bf16*, op.s[1], tk) : IN == IN_EMBED ? TOKP(bf16*, op.p[1], tk) : nullptr;
+    float ss = 0.0f;
+    for (int i = t; i < K; i += NT) {
+        const float v = val(i);
+        ss += v * v;
+        if (IN != IN_RMS && (ALL || blockIdx.x == 0)) out[i] = f2bf(v);
+    }
+    const float inv = rsqrtf(block_sum(ss, red) / (float)Kt + eps);
+    const float* w1 = (const float*)op.p[2];
+    for (int i = t; i < K; i += NT) {
+        const float v = val(i);
+        const float n = !w1 ? v : rw ? bfr(bfr(v * inv) * w1[i]) : bfr(v * inv * w1[i]);
+        if (PACKED(IN)) ((bf16*)xs)[i] = f2bf(n);
+        else xs[i] = n;
+    }
+    __syncthreads();
+}
+#endif
 
 // Stage the GEMV input into shared memory as f32. All loads are 16-byte vectors
 // issued up front: this runs right after a grid barrier, on the critical path.
@@ -538,6 +613,12 @@ __device__ void stage_x(const Op& op, float* xs, float* red, int tk = 0) {
         __syncthreads();
         return;
     }
+#ifdef SW
+    if ((IN == IN_RMS || IN == IN_EMBED || IN == IN_SANDWICH) && kc > NT * XCH) {
+        stage_wide<IN, ALL>(op, xs, red, tk);
+        return;
+    }
+#endif
     // RMS / EMBED / GATED / SANDWICH: K <= NT * 8 * XCH, all loads up front.
     uint4 a[XCH], b[XCH];
 #ifdef HZ
@@ -583,7 +664,7 @@ __device__ void stage_x(const Op& op, float* xs, float* red, int tk = 0) {
                 for (int e = 0; e < 8; e++) ss += f[e] * f[e];
             }
         }
-        const float inv = rsqrtf(block_sum(ss, red) / (float)(op.i0 ? op.i0 : K) + eps);
+        const float inv = rsqrtf(block_sum(ss, red) / (float)(op.i0 ? op.i0 : K) + (op.f2 != 0.0f ? op.f2 : eps));
         const float* w2 = (const float*)op.s[2];
         const bool rw = op.i1 & 1;
 #pragma unroll
@@ -609,6 +690,33 @@ __device__ void stage_x(const Op& op, float* xs, float* red, int tk = 0) {
             }
         }
     }
+#ifdef SW
+    if (IN == IN_EMBED && (op.i1 & 2)) {
+        // Muse Glimmer: the embedding row through a weightless RMSNorm, bf16(x * inv) (eps f0).
+        float ss = 0.0f;
+#pragma unroll
+        for (int j = 0; j < XCH; j++) {
+            if (t + j * NT < kc) {
+                float f[8];
+                unpack8(a[j], f);
+#pragma unroll
+                for (int e = 0; e < 8; e++) ss += f[e] * f[e];
+            }
+        }
+        const float inv = rsqrtf(block_sum(ss, red) / (float)(op.i0 ? op.i0 : K) + eps);
+#pragma unroll
+        for (int j = 0; j < XCH; j++) {
+            if (t + j * NT < kc) {
+                float f[8];
+                unpack8(a[j], f);
+                unsigned u[4];
+#pragma unroll
+                for (int e = 0; e < 8; e += 2) u[e / 2] = (unsigned)f2bf(f[e] * inv) | (unsigned)f2bf(f[e + 1] * inv) << 16;
+                a[j] = make_uint4(u[0], u[1], u[2], u[3]);
+            }
+        }
+    }
+#endif
     if (IN == IN_EMBED && op.f1 != 0.0f) {
         // Gemma: the embedding row times sqrt(hidden), rounded (f1).
 #pragma unroll
@@ -725,6 +833,7 @@ __device__ __forceinline__ void store_row(const Op& op, int row, float a, float&
     if (OUT == OUT_LOGITS) {
         float l = bfr(a);
 #ifdef SW
+        if (op.f3 != 0.0f) l = bfr(l * op.f3);  // Muse Glimmer output_multiplier
         if (op.i4) l = bfr(bfr(tanhf(bfr(l / (float)op.i4))) * (float)op.i4);  // final logit softcap
 #endif
         if ((threadIdx.x & 31) == 0) TOKP(float*, op.y, tk)[row] = l;
@@ -1135,7 +1244,7 @@ __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
 template <int IN>
 __device__ __forceinline__ void stage_all(const Op& op, float* xs, float* red) {
     const int K = op.K, kc = K >> 3, t = threadIdx.x, xst = K >> 1;
-    const bool batched = IN == IN_PLAIN || IN == IN_SWIGLU || IN == IN_GATED || (IN == IN_RMS && (op.i1 >> 8) <= 1);
+    const bool batched = IN == IN_PLAIN || IN == IN_SWIGLU || IN == IN_GATED || (IN == IN_RMS && (op.i1 >> 8) <= 1 && kc <= NT * XCH);
     if (!batched) {
 #pragma unroll 1
         for (int tk = 0; tk < SPEC_T; tk++) stage_x<IN>(op, xs + tk * xst, red, tk);
@@ -2003,8 +2112,9 @@ void attn_op(const Op& op, float* sm, float* red) {
 // p2 = inv_freq (hd / 2; zeros = partial rotary); p3 = pos; p4 = kc; p5 = vc; i0 = nh,
 // i1 = nkv, i2 = hd; i3 bit 0: q/k norm rounds once (bf16(x * inv * w)); i3 >> 16 = rd != 0:
 // Phi-3 RoPE, rotate-half on the first rd dims only (inv_freq rd / 2, cos / sin times
-// inv_freq[hd / 2], longrope's attention factor); hd 96: a key on 16 lanes (12 used); i4: per-head output
-// gate (LFM3: out = bf16(bf16(o) * bf16(sigmoid(gate)))); N = max context; K = window
+// inv_freq[hd / 2], longrope's attention factor); hd 96: a key on 16 lanes (12 used); i4: output gate,
+// 1: per head (LFM3: out = bf16(bf16(o) * bf16(sigmoid(gate)))), 2: per channel (Muse Glimmer,
+// gate rows nh * hd); N = max context; K = window
 // (0: none); f0 = eps, f1 = scale.
 // ---------------------------------------------------------------------------
 __device__ float norm_rope(float x, const float* w, float eps, int t, int hd, const float* inv_freq, int pos, float* buf, float* red,
@@ -2178,7 +2288,7 @@ __device__ __forceinline__ void attn_std_head(const Op& op, float* sm, float* re
         }
         if (fin && t < hd) {
             const float o = ov / Ssum;
-            ((bf16*)op.y)[h * hd + t] = op.i4 ? f2bf(bfr(o) * bfr(sigm(ldf(proj + (nh + 2 * nkv) * hd + h)))) : f2bf(o);
+            ((bf16*)op.y)[h * hd + t] = op.i4 ? f2bf(bfr(o) * bfr(sigm(ldf(proj + (nh + 2 * nkv) * hd + (op.i4 == 2 ? h * hd + t : h))))) : f2bf(o);
         }
         __syncthreads();
     }
@@ -2346,7 +2456,7 @@ __device__ __forceinline__ void attn_std_pair(const Op& op, float* sm, float* re
             const int h = h0 + i;
             const float o = ovs[i] / Ss[i];
             if (GATED) ((bf16*)op.y)[h * hd + t] = f2bf(bfr(o) * bfr(sigm(ldf(proj + h * 2 * hd + hd + t))));
-            else ((bf16*)op.y)[h * hd + t] = op.i4 ? f2bf(bfr(o) * bfr(sigm(ldf(proj + (nh + 2 * nkv) * hd + h)))) : f2bf(o);
+            else ((bf16*)op.y)[h * hd + t] = op.i4 ? f2bf(bfr(o) * bfr(sigm(ldf(proj + (nh + 2 * nkv) * hd + (op.i4 == 2 ? h * hd + t : h))))) : f2bf(o);
         }
     }
     __syncthreads();
@@ -3324,7 +3434,7 @@ __device__ void pf_flash(const Op* ops, const float* qbuf, int T, float* sm) {
             const float o = acc[e][k] / ssum[e];
             if (GATED) y[d] = f2bf(bfr(o) * bfr(sigm(ldf(proj + h * 2 * HD + HD + d))));
             else if (KIND == 2) y[d] = f2bf(o);
-            else y[d] = op.i4 ? f2bf(bfr(o) * bfr(sigm(ldf(proj + (nh + 2 * nkv) * HD + h)))) : f2bf(o);
+            else y[d] = op.i4 ? f2bf(bfr(o) * bfr(sigm(ldf(proj + (nh + 2 * nkv) * HD + (op.i4 == 2 ? h * HD + d : h))))) : f2bf(o);
         }
     }
 }

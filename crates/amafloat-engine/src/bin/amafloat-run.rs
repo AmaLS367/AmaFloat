@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use amafloat_engine::runtime::{self, EngineArgs, Runner, encode};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use tokenizers::Tokenizer;
 
@@ -127,7 +127,10 @@ fn main() -> Result<()> {
     } else if tok.token_to_id("<|start_header_id|>").is_some() {
         format!("<|start_header_id|>user<|end_header_id|>\n\n{}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n", a.prompt)
     } else {
-        anyhow::bail!("--chat: unknown chat format for this tokenizer");
+        // Any other tokenizer (Muse Glimmer, ...): the model's own chat template.
+        let t = amafloat_engine::chat::ChatTemplate::from_dir(&a.engine.model, &tok, &model_type).context("--chat")?;
+        chat_rendered = true;
+        t.render(&serde_json::json!([{"role": "user", "content": a.prompt}]), None, &serde_json::Map::new())?
     };
     let ids = runtime::encode_with(&tok, &text, &model_type, !chat_rendered)?;
     ensure!(!ids.is_empty(), "empty prompt");

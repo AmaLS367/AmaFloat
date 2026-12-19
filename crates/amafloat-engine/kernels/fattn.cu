@@ -211,7 +211,7 @@ __device__ void fa(const Op* ops, const float* qbuf, int T, bf16* sm) {
         const bf16* proj = (const bf16*)op.x;
         bf16* y = (bf16*)op.y + h * HD;
         const float inv = 1.0f / sum;
-        const float g = (KIND == 0 && op.i4) ? bfr(sigm(ldf(proj + (nh + 2 * nkv) * HD + h))) : 1.0f;
+        const float g = (KIND == 0 && op.i4 == 1) ? bfr(sigm(ldf(proj + (nh + 2 * nkv) * HD + h))) : 1.0f;
 #pragma unroll
         for (int n = 0; n < NO; n++) {
             const int d = 8 * n + 2 * (lane & 3);
@@ -219,6 +219,7 @@ __device__ void fa(const Op* ops, const float* qbuf, int T, bf16* sm) {
 #pragma unroll
             for (int e = 0; e < 2; e++) {
                 if (KIND == 1) v[e] = bfr(v[e]) * bfr(sigm(ldf(proj + h * 2 * HD + HD + d + e)));
+                else if (op.i4 == 2) v[e] = bfr(v[e]) * bfr(sigm(ldf(proj + (nh + 2 * nkv) * HD + h * HD + d + e)));  // per channel
                 else if (op.i4) v[e] = bfr(v[e]) * g;
             }
             *reinterpret_cast<unsigned*>(y + d) = (unsigned)f2bf(v[0]) | (unsigned)f2bf(v[1]) << 16;

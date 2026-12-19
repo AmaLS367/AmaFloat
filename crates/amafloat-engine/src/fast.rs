@@ -114,6 +114,10 @@ struct Dims {
     loops: usize,
     /// OP_ATTN_STD RoPE bits (Phi-3: rotary dims << 16; llama::Config::rope_mode).
     rope_mode: i32,
+    /// Muse Glimmer: post-norm eps (IN_SANDWICH f2), logit multiplier (lm_head f3), tanh
+    /// softcap (lm_head i4), weightless embedding norm (IN_EMBED i1 bit 1) and q / k norms
+    /// rounded twice (bf16(bf16(x * inv) * w)) under once-rounded hidden norms.
+    muse: Option<(f32, f32, i32)>,
 }
 
 struct Kernels {
@@ -246,8 +250,9 @@ struct StdAttnLayer {
     /// Attention window (0: none) and RoPE table (`FastModel::ropes`).
     window: usize,
     rope: usize,
-    /// Per-head sigmoid output gate (rows after v in w_in).
-    gate: bool,
+    /// Sigmoid output gate, rows after v in w_in (OP_ATTN_STD i4): 0 none, 1 per head
+    /// (LFM3), 2 per channel (Muse Glimmer).
+    gate: i32,
     /// head_dim of this layer (Gemma 4: global layers differ).
     hd: usize,
     /// Gemma 4: KV of this earlier layer (w_in = q only; kc / vc unused).
@@ -594,6 +599,9 @@ pub(crate) struct Op {
     pub(crate) part: u64,
     /// Verify tables (`Spec`): byte stride between the tokens' activation regions.
     pub(crate) ts: i64,
+    /// IN_SANDWICH post-norm eps (0: f0); OUT_LOGITS multiplier before the softcap (0: none).
+    pub(crate) f2: f32,
+    pub(crate) f3: f32,
 }
 
 /// mega.cu SPLIT_GMAX / SPLIT_CMAX: row groups and slices per group of a split-K GEMV.
@@ -865,6 +873,7 @@ impl FastModel {
                     conv_width: 0,
                     loops: 1,
                     rope_mode: 0,
+                    muse: None,
                 }
             }
             Arch::Llama(c) => {
@@ -880,7 +889,12 @@ impl FastModel {
                 ensure!(nh % nkv == 0, "num_attention_heads must be a multiple of num_key_value_heads");
                 ensure!(c.loops == 1 || c.family == Family::Llama, "looped layer stacks need the pre-norm Llama path");
                 ensure!(c.hidden_size % 8 == 0 && c.intermediate_size % 8 == 0, "dims must be multiples of 8");
-                ensure!(c.hidden_size <= 4096, "hidden_size > 4096 not supported yet (RMS staging)");
+                // RMS staging: K <= 4096, 8192 in the sandwich builds (mega.cu XCH).
+                let hmax = if c.family == Family::Llama { 4096 } else { 8192 };
+                ensure!(c.hidden_size <= hmax, "hidden_size > {hmax} not supported yet (RMS staging)");
+                if let Some(m) = &c.muse {
+                    ensure!(m.softcap == m.softcap.round() && m.softcap >= 0.0, "Muse Glimmer: non-integer logit softcap {}", m.softcap);
+                }
                 ensure!(
                     (1..=8).contains(&c.norm_groups) && c.hidden_size % (8 * c.norm_groups) == 0,
                     "RMSNorm groups: 1..=8 groups of a multiple of 8 (got {})",
@@ -910,6 +924,7 @@ impl FastModel {
                     conv_width: c.conv_width,
                     loops: c.loops,
                     rope_mode: c.rope_mode(),
+                    muse: c.muse.as_ref().map(|m| (m.post_eps as f32, m.output_multiplier, m.softcap as i32)),
                 }
             }
         };
@@ -1260,7 +1275,7 @@ impl FastModel {
                         n_in: n_in as i32,
                         window,
                         rope,
-                        gate: false,
+                        gate: 0,
                         hd: lhd,
                         donor,
                         kv_loops: Vec::new(),
@@ -1348,14 +1363,25 @@ impl FastModel {
                 }
                 let hp = d.hp;
                 let lfm = c.family == Family::Lfm3;
+                let muse = c.family == Family::Muse;
+                let pre = if muse { "model.language_model" } else { "model" };
+                // Muse Glimmer: centred hidden norms (1 + w), zero-padded to hp.
+                let hnorm = |n: &str| -> Result<CudaSlice<f32>> {
+                    if !muse {
+                        return norm_w(n, hp);
+                    }
+                    let mut v: Vec<f32> = g(n)?.f32()?.iter().map(|x| 1.0 + x).collect();
+                    v.resize(hp, 0.0);
+                    Ok(up32(&v)?)
+                };
                 for (i, kind) in c.layers.iter().enumerate() {
-                    let l = format!("model.layers.{i}");
+                    let l = format!("{pre}.layers.{i}");
                     let a = format!("{l}.self_attn");
                     let mixer = match *kind {
                         LayerKind::Attn { window, rope } => {
                             let qkv = |s: &str| ["q", "k", "v"].map(|x| format!("{a}.{x}_proj.{s}"));
                             let mut names = if c.fused { vec![format!("{a}.qkv_proj.weight")] } else { qkv("weight").to_vec() };
-                            if lfm {
+                            if lfm || muse {
                                 names.push(format!("{a}.gate_proj.weight"));
                             }
                             let (w_in, n_in) = load_mat_k(&names, d.hidden, hp, false, None)?;
@@ -1371,6 +1397,12 @@ impl FastModel {
                             };
                             let (w_out, _) = load_mat_k(&[format!("{a}.o_proj.weight")], nh * hd, d.qp, false, None)?;
                             let qk = |x: &str| -> Result<Option<CudaSlice<f32>>> {
+                                if let Some(m) = &c.muse {
+                                    // Weightless q / k norms; q then times qk_scale_factor
+                                    // (bf16(bf16(x * inv) * s), as transformers rounds).
+                                    let s = if x == "q" { m.qk_scale } else { 1.0 };
+                                    return Ok(Some(up32(&vec![s; hd])?));
+                                }
                                 let n = format!("{a}.{x}_norm.weight");
                                 if w.contains_key(&n) { Ok(Some(norm_w(&n, hd)?)) } else { Ok(None) }
                             };
@@ -1385,7 +1417,7 @@ impl FastModel {
                                 n_in: n_in as i32,
                                 window,
                                 rope,
-                                gate: lfm,
+                                gate: if muse { 2 } else { lfm as i32 },
                                 hd,
                                 donor: None,
                                 kv_loops: (1..d.loops)
@@ -1412,6 +1444,8 @@ impl FastModel {
                     let gu_rows = (d.ip != d.inter).then_some(d.ip);
                     let (gate, up, down, ln1, ln2) = if lfm {
                         ("feed_forward.w1", "feed_forward.w3", "feed_forward.w2", "operator_norm", "ffn_norm")
+                    } else if muse {
+                        ("mlp.gate_proj", "mlp.up_proj", "mlp.down_proj", "input_layernorm", "pre_feedforward_layernorm")
                     } else {
                         ("mlp.gate_proj", "mlp.up_proj", "mlp.down_proj", "input_layernorm", "post_attention_layernorm")
                     };
@@ -1420,14 +1454,14 @@ impl FastModel {
                     ensure!(!c.fused || gu_rows.is_none(), "fused gate_up_proj with padded rows");
                     let (w_gate_up, _) = load_mat_k(&gu_names, d.hidden, hp, false, gu_rows)?;
                     let (w_down, _) = load_mat_k(&[format!("{l}.{down}.weight")], d.inter, d.ip, false, None)?;
-                    let post =
-                        |n: &str| -> Result<Option<CudaSlice<f32>>> { if d.sandwich { Ok(Some(norm_w(&format!("{l}.{n}.weight"), hp)?)) } else { Ok(None) } };
+                    let post = |n: &str| -> Result<Option<CudaSlice<f32>>> { if d.sandwich { Ok(Some(hnorm(&format!("{l}.{n}.weight"))?)) } else { Ok(None) } };
+                    let (p1, p2) = if muse { ("post_attention_layernorm", "post_feedforward_layernorm") } else { ("post_operator_norm", "post_ffn_norm") };
                     layers.push(Layer {
                         mixer,
-                        ln1: norm_w(&format!("{l}.{ln1}.weight"), hp)?,
-                        ln2: norm_w(&format!("{l}.{ln2}.weight"), hp)?,
-                        post1: post("post_operator_norm")?,
-                        post2: post("post_ffn_norm")?,
+                        ln1: hnorm(&format!("{l}.{ln1}.weight"))?,
+                        ln2: hnorm(&format!("{l}.{ln2}.weight"))?,
+                        post1: post(p1)?,
+                        post2: post(p2)?,
                         w_gate_up,
                         w_down,
                         inter: d.ip,
@@ -1439,9 +1473,10 @@ impl FastModel {
                     ropes.push(up32(&c.kernel_rope(i, hd))?);
                 }
                 act_len = d.qp.max(d.hidden);
-                embed = load_mat_k(&["model.embed_tokens.weight".into()], d.hidden, hp, true, None)?.0;
+                embed = load_mat_k(&[format!("{pre}.embed_tokens.weight")], d.hidden, hp, true, None)?.0;
                 lm_head = if c.tie_word_embeddings { None } else { Some(load_mat_k(&["lm_head.weight".into()], d.hidden, hp, false, None)?.0) };
-                final_norm = norm_w(if lfm { "model.embedding_norm.weight" } else { "model.norm.weight" }, hp)?;
+                // (Muse Glimmer: the final norm is a plain w * x * inv.)
+                final_norm = norm_w(&if lfm { "model.embedding_norm.weight".to_string() } else { format!("{pre}.norm.weight") }, hp)?;
             }
         }
 
@@ -1829,6 +1864,9 @@ impl FastModel {
             }
         };
         let (out_res, res_y) = if sw { (OUT_BF16, ab.tmp) } else { (OUT_RES, ab.h) };
+        // Muse Glimmer: q / k norms round twice (i3 bit 0 clear), the embedding row is normed.
+        let qk_once = c.norm_once && c.muse.is_none();
+        let embed_bits = if c.muse.is_some() { 2 } else { 0 };
         let mut ops: Vec<Op> = Vec::new();
         let mut labels: Vec<&'static str> = Vec::new();
         if let Some(gs) = &self.gemma {
@@ -2040,7 +2078,7 @@ impl FastModel {
                         n: n_in,
                         k: hp,
                         i0: rk,
-                        i1: rw,
+                        i1: rw | embed_bits,
                         f0: eps,
                         w: w_in.ptr(s),
                         x: self.embed.ptr(s),
@@ -2143,8 +2181,8 @@ impl FastModel {
                             f1: 1.0 / (hd as f32).sqrt(),
                             x: ab.proj,
                             y: ab.act,
-                            i3: c.norm_once as i32 | c.rope_mode,
-                            i4: at.gate as i32,
+                            i3: qk_once as i32 | c.rope_mode,
+                            i4: at.gate,
                             p: {
                                 let (kc, vc) = if pass == 0 { (&at.kc, &at.vc) } else { (&at.kv_loops[pass - 1].0, &at.kv_loops[pass - 1].1) };
                                 [opt(&at.q_norm), opt(&at.k_norm), a!(self.ropes[at.rope]), ab.pos, a!(kc), a!(vc), 0]
@@ -2237,6 +2275,8 @@ impl FastModel {
                 y: ab.logits,
                 p: [ab.tok, ab.pos, a!(self.final_norm), pv, pi, done, 0],
                 s: sv,
+                i4: c.muse.map_or(0, |m| m.2),
+                f3: c.muse.map_or(0.0, |m| m.1),
                 ..Default::default()
             });
             labels.push("lm_head");
@@ -2248,6 +2288,9 @@ impl FastModel {
             }
         }
 
+        if let Some((pe, ..)) = c.muse {
+            ops.iter_mut().filter(|o| o.ty == OP_GEMV && o.in_mode == IN_SANDWICH).for_each(|o| o.f2 = pe);
+        }
         if c.kpad {
             // Zero-padded K under --hz: BF16 GEMVs keep lane = chunk % 32 (op.i2).
             ops.iter_mut().filter(|o| o.ty == OP_GEMV).for_each(|o| o.i2 = 1);

@@ -68,7 +68,7 @@ impl Arch {
     pub fn prefix(&self) -> &'static str {
         match self {
             Arch::Qwen35 { .. } | Arch::Qwen4(_) => "model.language_model.",
-            Arch::Llama(c) if c.family == llama::Family::Gemma4 => "model.language_model.",
+            Arch::Llama(c) if matches!(c.family, llama::Family::Gemma4 | llama::Family::Muse) => "model.language_model.",
             Arch::Llama(_) => "",
         }
     }

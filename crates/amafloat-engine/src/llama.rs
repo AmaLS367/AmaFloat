@@ -9,7 +9,7 @@ use candle_nn::{Embedding, Linear, VarBuilder, linear_b, linear_no_bias};
 use serde::Deserialize;
 
 /// Model types this module (and the megakernel) accept; `lfm3` runs only in the megakernel.
-pub const MODEL_TYPES: &[&str] = &["llama", "mistral", "qwen2", "qwen3", "lfm3", "gemma4", "k2_horizon", "nanbeige", "phi3"];
+pub const MODEL_TYPES: &[&str] = &["llama", "mistral", "qwen2", "qwen3", "lfm3", "gemma4", "k2_horizon", "nanbeige", "phi3", "muse_glimmer"];
 
 /// Decoder family: tensor names, norm placement and rounding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +23,21 @@ pub enum Family {
     /// Gemma 4 (text decoder of `gemma4`, dense): sandwich norms, GeGLU, per-layer inputs,
     /// KV shared by the last layers, global layers with their own head_dim.
     Gemma4,
+    /// Muse Glimmer 1.5 (text decoder of `muse_glimmer`): sandwich norms with (1 + w)
+    /// weights, a weightless norm on the embeddings, weightless q / k norms (q times
+    /// qk_scale_factor), a per-channel sigmoid gate on the attention output, NoPE global
+    /// layers, output_multiplier and tanh softcap on the logits.
+    Muse,
+}
+
+/// Muse Glimmer specifics.
+#[derive(Debug, Clone)]
+pub struct Muse {
+    pub qk_scale: f32,
+    /// eps of the post-attention / post-feedforward norms.
+    pub post_eps: f64,
+    pub output_multiplier: f32,
+    pub softcap: f32,
 }
 
 /// Gemma 4 specifics.
@@ -93,6 +108,7 @@ pub struct Config {
     /// LFM3 short convolution width.
     pub conv_width: usize,
     pub gemma: Option<Gemma4>,
+    pub muse: Option<Muse>,
     /// Hidden-size RMSNorms normalize this many equal groups separately (K2 Horizon; else 1).
     pub norm_groups: usize,
     /// Hidden-size RMSNorms round once: bf16(w * x * inv) (K2 Horizon) instead of
@@ -139,6 +155,9 @@ impl Config {
         }
         if v["model_type"] == "gemma4" {
             return Self::gemma4(&v["text_config"]);
+        }
+        if v["model_type"] == "muse_glimmer" {
+            return Self::muse(&v["text_config"]);
         }
         if v["model_type"] == "k2_horizon" {
             // Dense K2 Horizon = Llama with grouped RMSNorms (modeling_k2_horizon.py).
@@ -204,6 +223,7 @@ impl Config {
             family: Family::Llama,
             conv_width: 0,
             gemma: None,
+            muse: None,
             norm_groups: r.layernorm_num_groups.unwrap_or(1),
             norm_once,
             loops,
@@ -335,6 +355,7 @@ impl Config {
             ropes,
             conv_width: v["conv_L_cache"].as_u64().unwrap_or(3) as usize,
             gemma: None,
+            muse: None,
             norm_groups: 1,
             norm_once: true,
             loops: 1,
@@ -414,6 +435,86 @@ impl Config {
                 kv_donor,
                 layer_inter,
                 ple_dim: v["hidden_size_per_layer_input"].as_u64().unwrap_or(0) as usize,
+                softcap: v["final_logit_softcapping"].as_f64().unwrap_or(0.0) as f32,
+            }),
+            norm_groups: 1,
+            norm_once: true,
+            loops: 1,
+            rope_dim: 0,
+            rope_mscale: 1.0,
+            longrope: None,
+            fused: false,
+            muse: None,
+        })
+    }
+
+    /// Muse Glimmer 1.5 text decoder (`text_config`, `transformers` `modeling_muse_glimmer`):
+    /// `sliding_attention` layers with default RoPE (`layer_rope_theta`), `full_attention`
+    /// layers with `layer_rope_theta` 0 (NoPE: an all-zero RoPE table).
+    fn muse(v: &serde_json::Value) -> Result<Self> {
+        let u = |k: &str| v[k].as_u64().map(|x| x as usize).with_context(|| format!("text_config: {k}"));
+        let f = |k: &str| v[k].as_f64().with_context(|| format!("text_config: {k}"));
+        ensure!(v["model_type"] == "muse_glimmer_text", "muse_glimmer: text_config.model_type {}", v["model_type"]);
+        ensure!(!v["attention_bias"].as_bool().unwrap_or(false), "Muse Glimmer attention bias is not supported");
+        ensure!(v["hidden_activation"].as_str().unwrap_or("silu") == "silu", "Muse Glimmer activation {}", v["hidden_activation"]);
+        ensure!(v["rope_parameters"]["rope_type"].as_str().unwrap_or("default") == "default", "Muse Glimmer: only default RoPE");
+        let (hidden, nh, nl) = (u("hidden_size")?, u("num_attention_heads")?, u("num_hidden_layers")?);
+        let hd = v["head_dim"].as_u64().map_or(hidden / nh, |x| x as usize);
+        let window = u("sliding_window")?;
+        let types: Vec<&str> = v["layer_types"].as_array().context("text_config: layer_types")?.iter().map(|t| t.as_str().unwrap_or("")).collect();
+        ensure!(types.len() == nl, "layer_types length");
+        let default_theta = v["rope_parameters"]["rope_theta"].as_f64().unwrap_or(10000.0);
+        let thetas: Vec<f64> = match v["layer_rope_theta"].as_array() {
+            Some(a) => a.iter().map(|x| x.as_f64().unwrap_or(f64::NAN)).collect(),
+            None => vec![default_theta; nl],
+        };
+        ensure!(thetas.len() == nl && thetas.iter().all(|t| t.is_finite() && *t >= 0.0), "text_config: layer_rope_theta");
+        // ropes: 0 = NoPE (zeros: the kernels then leave q / k as they are), then one per theta.
+        let mut ropes = vec![vec![0.0f32; hd / 2]];
+        let mut uniq: Vec<f64> = Vec::new();
+        let mut layers = Vec::with_capacity(nl);
+        for (i, &t) in types.iter().enumerate() {
+            let w = match t {
+                "full_attention" => 0,
+                "sliding_attention" => window,
+                other => bail!("Muse Glimmer layer type {other}"),
+            };
+            let rope = if thetas[i] == 0.0 {
+                0
+            } else {
+                match uniq.iter().position(|&x| x == thetas[i]) {
+                    Some(j) => j + 1,
+                    None => {
+                        uniq.push(thetas[i]);
+                        ropes.push(inv_freq(hd, thetas[i], None)?);
+                        uniq.len()
+                    }
+                }
+            };
+            layers.push(LayerKind::Attn { window: w, rope });
+        }
+        Ok(Self {
+            model_type: "muse_glimmer".into(),
+            hidden_size: hidden,
+            intermediate_size: u("intermediate_size")?,
+            num_hidden_layers: nl,
+            num_attention_heads: nh,
+            num_key_value_heads: u("num_key_value_heads")?,
+            head_dim: hd,
+            rms_norm_eps: f("rms_norm_eps")?,
+            vocab_size: u("vocab_size")?,
+            tie_word_embeddings: v["tie_word_embeddings"].as_bool().unwrap_or(false),
+            sliding_window: Some(window),
+            inv_freq: ropes.get(1).cloned().unwrap_or_else(|| ropes[0].clone()),
+            family: Family::Muse,
+            layers,
+            ropes,
+            conv_width: 0,
+            gemma: None,
+            muse: Some(Muse {
+                qk_scale: f("qk_scale_factor")? as f32,
+                post_eps: v["post_norm_eps"].as_f64().unwrap_or(f("rms_norm_eps")?),
+                output_multiplier: v["output_multiplier"].as_f64().unwrap_or(1.0) as f32,
                 softcap: v["final_logit_softcapping"].as_f64().unwrap_or(0.0) as f32,
             }),
             norm_groups: 1,
