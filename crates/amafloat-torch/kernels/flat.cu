@@ -133,3 +133,53 @@ __device__ __forceinline__ void decode_block(const Desc& d, int vb, const unsign
 extern "C" __global__ void __launch_bounds__(64) flat_decode_64(const Desc* __restrict__ d, int nd, int blocks) { flat_decode<64>(d, nd, blocks); }
 extern "C" __global__ void __launch_bounds__(128) flat_decode_128(const Desc* __restrict__ d, int nd, int blocks) { flat_decode<128>(d, nd, blocks); }
 extern "C" __global__ void __launch_bounds__(256) flat_decode_256(const Desc* __restrict__ d, int nd, int blocks) { flat_decode<256>(d, nd, blocks); }
+
+// Grid weights (amafloat-core rowint): value = bf16_rne(v(sym) * scale[unit]), where v(sym) is
+// sym + base (integer codebook; base = code_min or offset[unit]) or table[sym] (FP8 / FP4).
+// Symbols are packed row-major, `bits` (2, 4 or 8) per weight. One thread per 8 weights.
+struct GridDesc {
+    const unsigned char* sym;   // packed symbols, row-major
+    const float* scale;         // per unit
+    const short* offset;        // per unit, or null (then code_min)
+    const float* table;         // 256 values (float codebooks), or null (integer codes)
+    void* out;
+    long long n;                // weights
+    int cols, th, tw, per_row;  // unit geometry: tiles of th x tw, per_row tiles per tile row
+    int code_min;
+    int neg_zero;               // symbol of -0.0, or -1
+    int bits;
+    int fmt;                    // 0 = BF16, 1 = FP16, 2 = F32
+};
+
+__device__ __forceinline__ unsigned grid_bf16(const GridDesc& d, long long i, unsigned sym) {
+    const int r = (int)(i / d.cols), c = (int)(i % d.cols);
+    const int u = (r / d.th) * d.per_row + c / d.tw;
+    float v;
+    if (d.table) {
+        v = d.table[sym];
+    } else {
+        if ((int)sym == d.neg_zero) return 0x8000u;
+        v = (float)((int)sym + (d.offset ? (int)d.offset[u] : d.code_min));
+    }
+    const unsigned x = __float_as_uint(__fmul_rn(v, d.scale[u]));
+    return (x + 0x7fffu + ((x >> 16) & 1u)) >> 16;
+}
+
+extern "C" __global__ void __launch_bounds__(256) grid_decode(GridDesc d) {
+    const long long i0 = ((long long)blockIdx.x * blockDim.x + threadIdx.x) * 8;
+    if (i0 >= d.n) return;
+    const int per_byte = 8 / d.bits;
+    const unsigned mask = (1u << d.bits) - 1;
+    for (int k = 0; k < 8 && i0 + k < d.n; k++) {
+        const long long i = i0 + k;
+        const unsigned sym = (d.sym[i / per_byte] >> ((i % per_byte) * d.bits)) & mask;
+        const unsigned b = grid_bf16(d, i, sym);
+        if (d.fmt == 0) {
+            ((unsigned short*)d.out)[i] = (unsigned short)b;
+        } else if (d.fmt == 1) {
+            ((__half*)d.out)[i] = __float2half_rn(__uint_as_float(b << 16));
+        } else {
+            ((unsigned*)d.out)[i] = b << 16;
+        }
+    }
+}

@@ -106,8 +106,8 @@ pub fn decode_cpu(blob: &[u8], n: usize, rows: usize, slices: usize, off: [usize
 
 const PTX: &str = concat!(include_str!(concat!(env!("OUT_DIR"), "/flat.ptx")), "\0");
 
-/// `flat_decode_<nt>` per (CUDA context, nt): the caller's current context, e.g. PyTorch's.
-static FUNCS: Mutex<Option<HashMap<(usize, usize), usize>>> = Mutex::new(None);
+/// Kernels per (CUDA context, name): the caller's current context, e.g. PyTorch's.
+static FUNCS: Mutex<Option<HashMap<(usize, String), usize>>> = Mutex::new(None);
 
 fn check(r: sys::CUresult, what: &str) -> Result<()> {
     if r != sys::CUresult::CUDA_SUCCESS {
@@ -118,22 +118,149 @@ fn check(r: sys::CUresult, what: &str) -> Result<()> {
 
 fn function(nt: usize) -> Result<sys::CUfunction> {
     ensure!(BLOCK_SIZES.contains(&nt), "block size must be 64, 128 or 256");
+    kernel(&format!("flat_decode_{nt}"))
+}
+
+fn kernel(name: &str) -> Result<sys::CUfunction> {
     unsafe {
         let mut ctx: sys::CUcontext = std::ptr::null_mut();
         check(sys::cuCtxGetCurrent(&mut ctx), "cuCtxGetCurrent")?;
         ensure!(!ctx.is_null(), "no current CUDA context (initialize CUDA in PyTorch first)");
         let mut g = FUNCS.lock().unwrap();
         let map = g.get_or_insert_with(HashMap::new);
-        if let Some(&f) = map.get(&(ctx as usize, nt)) {
+        if let Some(&f) = map.get(&(ctx as usize, name.to_string())) {
             return Ok(f as sys::CUfunction);
         }
+        // One module per context holds every kernel.
         let mut m: sys::CUmodule = std::ptr::null_mut();
         check(sys::cuModuleLoadData(&mut m, PTX.as_ptr() as *const c_void), "cuModuleLoadData")?;
         let mut f: sys::CUfunction = std::ptr::null_mut();
-        let name = std::ffi::CString::new(format!("flat_decode_{nt}")).unwrap();
-        check(sys::cuModuleGetFunction(&mut f, m, name.as_ptr()), "cuModuleGetFunction")?;
-        map.insert((ctx as usize, nt), f as usize);
+        let cname = std::ffi::CString::new(name).unwrap();
+        check(sys::cuModuleGetFunction(&mut f, m, cname.as_ptr()), "cuModuleGetFunction")?;
+        map.insert((ctx as usize, name.to_string()), f as usize);
         Ok(f)
+    }
+}
+
+/// A BF16 tensor found to be a grid ([`amafloat_core::rowint`]), laid out for `grid_decode`:
+/// row-major symbols packed `bits` per weight, a scale (and code offset) per unit, the
+/// float codebook's values if any, and the exceptions (row-major index, BF16 bits).
+pub struct Grid {
+    pub rows: usize,
+    pub cols: usize,
+    pub th: usize,
+    pub tw: usize,
+    pub per_row: usize,
+    pub bits: usize,
+    pub code_min: i32,
+    pub neg_zero: i32,
+    pub sym: Vec<u8>,
+    pub scale: Vec<f32>,
+    pub offset: Option<Vec<i16>>,
+    pub table: Option<Vec<f32>>,
+    pub exc_idx: Vec<u32>,
+    pub exc_val: Vec<u16>,
+    /// Name of the fit, e.g. `group_int/32` or `tile_e2m1/32x1`.
+    pub kind: String,
+}
+
+impl Grid {
+    /// VRAM bytes of all parts.
+    pub fn bytes(&self) -> usize {
+        self.sym.len() + self.scale.len() * 4 + self.offset.as_ref().map_or(0, |o| o.len() * 2) + self.table.as_ref().map_or(0, |_| 1024) + self.exc_idx.len() * 12
+    }
+}
+
+/// Fit BF16 bits `w` (shape `shape`, row-major) as a grid; `None` if it is not one.
+pub fn grid_encode(w: &[u16], shape: &[u64]) -> Result<Option<Grid>> {
+    use amafloat_core::{container, rowint, varbit};
+    let data: &[u8] = bytemuck::cast_slice(w);
+    let mut best: Option<Grid> = None;
+    for (rows, cols) in container::matrix_shapes(shape) {
+        let Some(e) = rowint::encode(data, rows, cols, amafloat_core::codec::DEFAULT_BLOCK_SIZE)? else { continue };
+        let mut syms = vec![0u8; rows * cols];
+        varbit::decode_packed(&e.codes.view(), &mut syms)?;
+        let sh = rowint::Shape { layout: e.layout, codebook: e.codebook, rows, cols, unit_len: e.unit_len as usize, tile_h: e.tile_h as usize };
+        // Check the fit decodes back exactly before trusting it.
+        let mut back = vec![0u8; data.len()];
+        rowint::decode(sh, &syms, e.code_min, e.offsets.as_deref(), e.neg_zero, &e.scales, &e.exc_idx, &e.exc_val, &mut back)?;
+        if back != data {
+            continue;
+        }
+        let rm = sh.row_major(&syms)?;
+        let top = rm.iter().copied().max().unwrap_or(0);
+        let bits = if top < 4 { 2 } else if top < 16 { 4 } else { 8 };
+        let per_byte = 8 / bits;
+        let mut sym = vec![0u8; rm.len().div_ceil(per_byte)];
+        for (i, &s) in rm.iter().enumerate() {
+            sym[i / per_byte] |= s << ((i % per_byte) * bits);
+        }
+        let (th, tw, per_row) = sh.geometry();
+        let cb = e.codebook;
+        let g = Grid {
+            rows,
+            cols,
+            th,
+            tw,
+            per_row,
+            bits,
+            code_min: e.code_min,
+            neg_zero: e.neg_zero.map_or(-1, i32::from),
+            sym,
+            scale: e.scales,
+            offset: e.offsets,
+            table: (!cb.is_int()).then(|| (0..=255u8).map(|s| cb.value(s)).collect()),
+            exc_idx: e.exc_idx,
+            exc_val: e.exc_val,
+            kind: format!("{:?}_{:?}/{}x{}", e.layout, cb, th, tw).to_lowercase(),
+        };
+        if best.as_ref().is_none_or(|b| g.bytes() < b.bytes()) {
+            best = Some(g);
+        }
+    }
+    Ok(best)
+}
+
+/// Launch `grid_decode` for one tensor on `stream`; device addresses of its parts (`offset`,
+/// `table` 0 = none) and of `out` (`fmt` 0 = BF16, 1 = FP16, 2 = F32). Asynchronous.
+#[allow(clippy::too_many_arguments)]
+pub fn grid_launch(
+    sym: u64,
+    scale: u64,
+    offset: u64,
+    table: u64,
+    out: u64,
+    n: usize,
+    geom: (usize, usize, usize, usize),
+    code_min: i32,
+    neg_zero: i32,
+    bits: usize,
+    fmt: usize,
+    stream: u64,
+) -> Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
+    ensure!(matches!(bits, 2 | 4 | 8) && fmt <= 2, "grid_launch: bad bits or format");
+    let (cols, th, tw, per_row) = geom;
+    // struct GridDesc in flat.cu: 5 pointers, n, then 8 ints.
+    let mut d = [0u8; 5 * 8 + 8 + 8 * 4];
+    for (i, p) in [sym, scale, offset, table, out].iter().enumerate() {
+        d[i * 8..i * 8 + 8].copy_from_slice(&p.to_le_bytes());
+    }
+    d[40..48].copy_from_slice(&(n as i64).to_le_bytes());
+    for (i, v) in [cols as i32, th as i32, tw as i32, per_row as i32, code_min, neg_zero, bits as i32, fmt as i32].iter().enumerate() {
+        d[48 + i * 4..52 + i * 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let f = kernel("grid_decode")?;
+    let blocks = n.div_ceil(8 * 256);
+    let mut params = [d.as_mut_ptr() as *mut c_void];
+    // The struct is passed by value: its bytes are the one kernel parameter.
+    unsafe {
+        check(
+            sys::cuLaunchKernel(f, blocks as u32, 1, 1, 256, 1, 1, 0, stream as sys::CUstream, params.as_mut_ptr(), std::ptr::null_mut()),
+            "cuLaunchKernel grid_decode",
+        )
     }
 }
 
@@ -232,8 +359,53 @@ mod py {
         super::launch(descs, nd, blocks, nt, grid, stream).map_err(err)
     }
 
+    /// grid_encode(ptr, shape) -> None | dict: a BF16 tensor (`ptr`: host address of its
+    /// contiguous values) fitted as codebook codes times shared scales; see `Grid`.
+    #[pyfunction]
+    fn grid_encode<'py>(py: Python<'py>, ptr: usize, shape: Vec<u64>) -> PyResult<Option<Bound<'py, pyo3::types::PyDict>>> {
+        let n: u64 = shape.iter().product();
+        let w: &[u16] = unsafe { std::slice::from_raw_parts(ptr as *const u16, n as usize) };
+        let Some(g) = py.detach(|| super::grid_encode(w, &shape)).map_err(err)? else { return Ok(None) };
+        let d = pyo3::types::PyDict::new(py);
+        let b = |v: &[u8]| PyBytes::new(py, v);
+        d.set_item("geom", (g.cols, g.th, g.tw, g.per_row))?;
+        d.set_item("bits", g.bits)?;
+        d.set_item("code_min", g.code_min)?;
+        d.set_item("neg_zero", g.neg_zero)?;
+        d.set_item("kind", &g.kind)?;
+        d.set_item("sym", b(&g.sym))?;
+        d.set_item("scale", b(bytemuck::cast_slice(&g.scale)))?;
+        d.set_item("offset", g.offset.as_ref().map(|o| b(bytemuck::cast_slice(o))))?;
+        d.set_item("table", g.table.as_ref().map(|t| b(bytemuck::cast_slice(t))))?;
+        d.set_item("exc_idx", b(bytemuck::cast_slice(&g.exc_idx)))?;
+        d.set_item("exc_val", b(bytemuck::cast_slice(&g.exc_val)))?;
+        Ok(Some(d))
+    }
+
+    /// grid_launch(sym, scale, offset, table, out, n, geom, code_min, neg_zero, bits, fmt, stream)
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    fn grid_launch(
+        sym: u64,
+        scale: u64,
+        offset: u64,
+        table: u64,
+        out: u64,
+        n: usize,
+        geom: (usize, usize, usize, usize),
+        code_min: i32,
+        neg_zero: i32,
+        bits: usize,
+        fmt: usize,
+        stream: u64,
+    ) -> PyResult<()> {
+        super::grid_launch(sym, scale, offset, table, out, n, geom, code_min, neg_zero, bits, fmt, stream).map_err(err)
+    }
+
     #[pymodule]
     fn _amafloat(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(grid_encode, m)?)?;
+        m.add_function(wrap_pyfunction!(grid_launch, m)?)?;
         m.add_function(wrap_pyfunction!(encode, m)?)?;
         m.add_function(wrap_pyfunction!(decode_cpu, m)?)?;
         m.add_function(wrap_pyfunction!(desc, m)?)?;

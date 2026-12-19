@@ -579,6 +579,31 @@ impl Shape {
     }
 }
 
+impl Shape {
+    /// Tile height and width of the units, and tiles per tile row (unit of element (r, c):
+    /// `(r / th) · per_row + c / tw`).
+    pub fn geometry(&self) -> (usize, usize, usize) {
+        let t = self.tiles();
+        (t.th, t.tw, t.per_row())
+    }
+
+    /// Code symbols (in unit order, as stored) rearranged into row-major element order.
+    pub fn row_major(&self, syms: &[u8]) -> Result<Vec<u8>> {
+        let t = self.tiles();
+        ensure!(syms.len() == t.rows * t.cols, "rowint: symbol count mismatch");
+        let mut out = vec![0u8; syms.len()];
+        let mut k = 0;
+        for u in 0..t.count() {
+            let (r0, c0, h, w) = t.unit(u);
+            for r in r0..r0 + h {
+                out[r * t.cols + c0..r * t.cols + c0 + w].copy_from_slice(&syms[k..k + w]);
+                k += w;
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Rebuild the BF16 bytes from decoded code symbols, scales and exceptions.
 #[allow(clippy::too_many_arguments)]
 pub fn decode(

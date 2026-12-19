@@ -276,3 +276,60 @@ def test_large_weights_are_pinned_when_streaming_costs_more():
     assert st["vram_bytes"] <= 20000 * 64 * 2 + 64 * 64 * 2, st
     for a, b in zip(want, run(m, ids)):
         assert torch.equal(a, b)
+
+
+def quantized_model(seed=5):
+    """BF16 model whose Linear weights are pre-quantized: int4 per group of 32 (asymmetric),
+    FP8 E4M3 per 128 x 128 block, FP4 E2M1 times 2^e per 32 down a column (MXFP4)."""
+    torch.manual_seed(seed)
+    m = nn.Sequential(nn.Linear(256, 384), nn.GELU(), nn.Linear(384, 256), nn.GELU(), nn.Linear(256, 512))
+    e2m1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])
+    with torch.no_grad():
+        w = m[0].weight  # [384, 256]: int4, zero point per group
+        q = torch.randint(0, 16, w.shape).float()
+        s = torch.rand(384, 8, 1) * 0.01 + 0.001
+        z = torch.randint(4, 12, (384, 8, 1)).float()
+        w.copy_(((q.view(384, 8, 32) - z) * s).view(384, 256))
+        w = m[2].weight  # [256, 384]: FP8 E4M3 blocks
+        f8 = torch.randn(w.shape).to(torch.float8_e4m3fn).float()
+        sc = (torch.rand(2, 1, 3, 1) * 0.001 + 1e-4).expand(2, 128, 3, 128).reshape(256, 384)
+        w.copy_(f8 * sc)
+        w = m[4].weight  # [512, 256]: MXFP4 down columns
+        f4 = e2m1[torch.randint(0, 16, w.shape)]
+        ex = (2.0 ** -torch.randint(4, 12, (16, 1, 256)).float()).expand(16, 32, 256).reshape(512, 256)
+        w.copy_(f4 * ex)
+    return m.to(torch.bfloat16)
+
+
+def test_grid_weights_decode_exactly(tmp_path):
+    ref = quantized_model().cuda()
+    x = torch.randn(3, 256, device="cuda", dtype=torch.bfloat16)
+    want = run(ref, x)
+    for kw in [dict(), dict(prefetch=False)]:
+        m = copy.deepcopy(ref).cpu()
+        cm = amafloat.compress(m, min_numel=1024, pin_large=False, **kw)
+        m.cuda()
+        st = cm.stats()
+        assert st["grid_layers"] == 3, st
+        assert st["ratio"] < 0.45, st
+        for a, b in zip(want, run(m, x)):
+            assert torch.equal(a, b), (kw, st["grid_kinds"])
+    # Decoded straight into FP16, exactly like weight.to(float16).
+    cm.set_dtype(torch.float16)
+    m.half()  # the uncompressed parameters (biases)
+    want16 = run(copy.deepcopy(ref).half(), x.half())
+    for a, b in zip(want16, run(m, x.half())):
+        assert torch.equal(a, b)
+    cm.set_dtype(torch.bfloat16)
+    m.bfloat16()
+    path = tmp_path / "q.amaf.safetensors"
+    amafloat.save(m, path)
+    with torch.device("meta"):
+        m2 = quantized_model()
+    amafloat.load(m2, path)
+    m2.cuda()
+    for a, b in zip(want, run(m2, x)):
+        assert torch.equal(a, b)
+    m2._amafloat.remove()
+    for (k, a), (k2, b) in zip(sorted(ref.state_dict().items()), sorted(m2.state_dict().items())):
+        assert k == k2 and torch.equal(a, b), k
