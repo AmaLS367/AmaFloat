@@ -1,6 +1,7 @@
 //! Chat prompts: the model's Jinja chat template (as Hugging Face renders it), or a
 //! built-in ChatML / Llama 3 template for models that ship none.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -23,6 +24,53 @@ const CHATML: &str = "{%- for m in messages %}<|im_start|>{{ m.role }}\n{{ m.con
 
 const LLAMA3: &str = "{{- bos_token }}{%- for m in messages %}<|start_header_id|>{{ m.role }}<|end_header_id|>\n\n{{ m.content | trim }}<|eot_id|>{% endfor %}\
 {%- if add_generation_prompt %}<|start_header_id|>assistant<|end_header_id|>\n\n{% endif %}";
+
+/// Minijinja environment configured as transformers renders chat templates, with `src`
+/// compiled as the `chat` template.
+fn template_env(src: &str) -> Result<Environment<'static>> {
+    let mut env = Environment::new();
+    // As transformers renders them.
+    env.set_trim_blocks(true);
+    env.set_lstrip_blocks(true);
+    env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+    env.add_function("raise_exception", |msg: String| -> Result<Value, Error> { Err(Error::new(ErrorKind::InvalidOperation, msg)) });
+    env.add_function("strftime_now", strftime_now);
+    env.add_filter("tojson", tojson);
+    env.add_template_owned("chat", src.to_owned()).map_err(|e| anyhow::anyhow!("chat template: {e:#}"))?;
+    Ok(env)
+}
+
+/// Rewrite transformers-only statement tags as comments (minijinja rejects them as unknown
+/// statements): `{% generation %}` / `{% endgeneration %}` only mark assistant spans for
+/// training, and render nothing. Whitespace controls (`-`/`+`) are kept in place, so trimming
+/// matches the Python rendering.
+fn normalize_template(src: &str) -> Cow<'_, str> {
+    if !src.contains("{%") {
+        return Cow::Borrowed(src);
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(i) = rest.find("{%") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 2..];
+        let Some(end) = after.find("%}") else {
+            out.push_str(&rest[i..]);
+            return Cow::Owned(out);
+        };
+        let body = &after[..end];
+        match body.trim_matches([' ', '\t', '\r', '\n', '-', '+']) {
+            "generation" | "endgeneration" => {
+                out.push_str("{#");
+                out.push_str(body);
+                out.push_str("#}");
+            }
+            _ => out.push_str(&rest[i..i + 2 + end + 2]),
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    if out == src { Cow::Borrowed(src) } else { Cow::Owned(out) }
+}
 
 impl ChatTemplate {
     /// The template of the model in `dir`: `chat_template.jinja`, else tokenizer_config.json's
@@ -60,16 +108,9 @@ impl ChatTemplate {
             bail!("no chat template in {} and none built in for this tokenizer", dir.display());
         };
 
-        let mut env = Environment::new();
-        // As transformers renders them.
-        env.set_trim_blocks(true);
-        env.set_lstrip_blocks(true);
-        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-        env.add_function("raise_exception", |msg: String| -> Result<Value, Error> { Err(Error::new(ErrorKind::InvalidOperation, msg)) });
-        env.add_function("strftime_now", strftime_now);
-        env.add_filter("tojson", tojson);
+        let src = normalize_template(&src).into_owned();
         let tool_format = crate::tools::ToolFormat::from_template(&src);
-        env.add_template_owned("chat", src).map_err(|e| anyhow::anyhow!("chat template: {e:#}"))?;
+        let env = template_env(&src)?;
         Ok(ChatTemplate { env, bos, eos, source, tool_format })
     }
 
@@ -263,6 +304,55 @@ mod tests {
             let name = d.file_name().unwrap().to_string_lossy().to_string();
             std::fs::write(format!("{out}/{name}.json"), serde_json::to_string_pretty(&json_obj(&t.source, r)).unwrap()).unwrap();
         }
+    }
+
+    fn render_raw(src: &str) -> Result<String> {
+        let env = template_env(src)?;
+        let ctx = Json::Object(Map::new());
+        Ok(env.get_template("chat")?.render(Value::from_serialize(&ctx))?)
+    }
+
+    /// Renders `src` the way `ChatTemplate::from_dir` compiles a model template.
+    fn render_src(src: &str) -> Result<String> {
+        render_raw(&normalize_template(src))
+    }
+
+    #[test]
+    fn generation_tags_become_comments() {
+        let n = |s: &str| normalize_template(s).into_owned();
+        assert_eq!(n("a{% generation %}b{% endgeneration %}c"), "a{# generation #}b{# endgeneration #}c");
+        assert_eq!(n("a{%- generation -%}b{%- endgeneration -%}c"), "a{#- generation -#}b{#- endgeneration -#}c");
+        assert_eq!(n("a{% generation %}b"), "a{# generation #}b");
+        assert_eq!(n("plain {{ x }} text"), "plain {{ x }} text");
+        // Close, but not a generation tag: copied as is (and still a syntax error).
+        assert_eq!(n("{% generation_count %}"), "{% generation_count %}");
+    }
+
+    #[test]
+    fn generation_tags_render() {
+        let r = |s: &str| render_src(s).unwrap();
+        assert_eq!(r("a{% generation %}b{% endgeneration %}c"), "abc");
+        assert_eq!(r("a {%- generation -%} b {%- endgeneration -%} c"), "abc");
+        // trim_blocks / lstrip_blocks behave as for any other block.
+        assert_eq!(r("A\n{% generation %}\nB{% endgeneration %}\nC"), "A\nBC");
+        assert_eq!(r("A\n  {%- generation -%}\n  B\n  {%- endgeneration %}\nC"), "ABC");
+    }
+
+    #[test]
+    fn unknown_statement_still_errors() {
+        assert!(render_src("{% not_a_tag %}").is_err());
+        assert!(render_src("{% generation_count %}").is_err());
+    }
+
+    #[test]
+    fn from_dir_normalizes_template() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("chat_template.jinja"), "A{% generation %}{{ messages[0].content }}{% endgeneration %}").unwrap();
+        let tok_json = r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"</w>":0},"unk_token":"</w>"}}"#;
+        let tok = Tokenizer::from_bytes(tok_json).unwrap();
+        let t = ChatTemplate::from_dir(dir.path(), &tok, "qwen4").unwrap();
+        let msgs = serde_json::json!([{"role": "user", "content": "hi"}]);
+        assert_eq!(t.render(&msgs, None, &Map::new()).unwrap(), "Ahi");
     }
 
     #[test]
