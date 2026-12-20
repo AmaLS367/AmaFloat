@@ -1239,10 +1239,20 @@ __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
 // to a decode step. Inputs are staged as packed bf16, token t at xs + t * K / 2; outputs
 // and per-token inputs are op.ts bytes apart (TOKP). Split-K (op.sp): Huffman builds only.
 // ---------------------------------------------------------------------------
+// Token t's staged input: shared memory, or with XG (op.xg) for t >= op.xg_t this block's
+// slot in global memory (written and read by this block only, after __syncthreads).
+template <bool XG>
+__device__ __forceinline__ float* xtok(const Op& op, float* xs, int t) {
+    if (!XG || t < op.xg_t) return xs + t * (op.K >> 1);
+    return (float*)((char*)op.xg + ((size_t)blockIdx.x * (SPEC_T - op.xg_t) + (t - op.xg_t)) * (size_t)op.K * 2);
+}
+
 // All SPEC_T tokens' inputs: loads issued together, one reduction pass for all RMSNorms
 // (each token's sum in block_sum's order). Other modes: stage_x token by token.
-template <int IN>
+// XG (IN_PLAIN / IN_SWIGLU only): some tokens staged in global memory (xtok).
+template <int IN, bool XG = false>
 __device__ __forceinline__ void stage_all(const Op& op, float* xs, float* red) {
+    static_assert(!XG || IN == IN_PLAIN || IN == IN_SWIGLU, "global staging: IN_PLAIN / IN_SWIGLU only");
     const int K = op.K, kc = K >> 3, t = threadIdx.x, xst = K >> 1;
     const bool batched = IN == IN_PLAIN || IN == IN_SWIGLU || IN == IN_GATED || (IN == IN_RMS && (op.i1 >> 8) <= 1 && kc <= NT * XCH);
     if (!batched) {
@@ -1268,7 +1278,7 @@ __device__ __forceinline__ void stage_all(const Op& op, float* xs, float* red) {
 #pragma unroll
                     for (int e = 0; e < 8; e++) f[e] = bfr(bfr(silu(f[e])) * u[e]);
                 }
-                put8<true>(xs + tk * xst, c, f);
+                put8<true>(xtok<XG>(op, xs, tk), c, f);
             }
         }
         __syncthreads();
@@ -1366,10 +1376,10 @@ __device__ __forceinline__ void tail_all(const Op& op, const float (&best)[SPEC_
         }
 }
 
-template <int IN, int OUT>
+template <int IN, int OUT, bool XG = false>
 __device__ void gemv_op_t(const Op& op, float* xs, float* red, unsigned* cnt) {
-    stage_all<IN>(op, xs, red);
-    const int N = op.N, K = op.K, kc = K >> 3, lane = threadIdx.x & 31, xst = K >> 1;
+    stage_all<IN, XG>(op, xs, red);
+    const int N = op.N, K = op.K, kc = K >> 3, lane = threadIdx.x & 31;
     const int nw = gridDim.x * WPB;
     float best[SPEC_T];
     int bi[SPEC_T];
@@ -1402,7 +1412,7 @@ __device__ void gemv_op_t(const Op& op, float* xs, float* red, unsigned* cnt) {
 #pragma unroll
                     for (int t = 0; t < SPEC_T; t++) {
                         float4 xv[2];
-                        load_x8<true>(xs + t * xst, c, xv[0], xv[1]);
+                        load_x8<true>(xtok<XG>(op, xs, t), c, xv[0], xv[1]);
                         const float* xp = reinterpret_cast<const float*>(xv);
 #pragma unroll
                         for (int r = 0; r < ROWS; r++) acc[t][r] += dot8(v[u][r], xp);
@@ -1422,10 +1432,10 @@ __device__ void gemv_op_t(const Op& op, float* xs, float* red, unsigned* cnt) {
 
 #ifdef SPLIT
 // gemv_split for SPEC_T tokens (the _sp builds: BF16 on wide GPUs, sums in split-K order).
-template <int IN, int OUT>
+template <int IN, int OUT, bool XG = false>
 __device__ void gemv_split_t(const Op& op, float* xs, float* red, unsigned* cnt) {
-    stage_all<IN>(op, xs, red);
-    const int N = op.N, K = op.K, lane = threadIdx.x & 31, nw = gridDim.x * WPB, xst = K >> 1;
+    stage_all<IN, XG>(op, xs, red);
+    const int N = op.N, K = op.K, lane = threadIdx.x & 31, nw = gridDim.x * WPB;
     float best[SPEC_T];
     int bi[SPEC_T];
 #pragma unroll
@@ -1448,7 +1458,7 @@ __device__ void gemv_split_t(const Op& op, float* xs, float* red, unsigned* cnt)
 #pragma unroll
             for (int t = 0; t < SPEC_T; t++) {
                 float4 xv[2];
-                load_x8<true>(xs + t * xst, c, xv[0], xv[1]);
+                load_x8<true>(xtok<XG>(op, xs, t), c, xv[0], xv[1]);
                 const float* xp = reinterpret_cast<const float*>(xv);
 #pragma unroll
                 for (int r = 0; r < HR; r++) acc[t][r] += dot8(w[r], xp);
@@ -1553,7 +1563,7 @@ __device__ __forceinline__ void hz_half_t(HzStream (&st)[HR], const unsigned* sb
     }
 }
 
-template <int IN, int OUT>
+template <int IN, int OUT, bool XG = false>
 __device__ void gemv_hz_t(const Op& op, float* xs, float* red, unsigned* cnt) {
 #ifdef HZ2
     unsigned short* const lut = hz2_lut;
@@ -1573,8 +1583,8 @@ __device__ void gemv_hz_t(const Op& op, float* xs, float* red, unsigned* cnt) {
 #else
     if (threadIdx.x < 128) ((unsigned*)lut)[threadIdx.x] = __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->lut) + threadIdx.x);
 #endif
-    stage_all<IN>(op, xs, red);  // ends with __syncthreads
-    const int N = op.N, K = op.K, lane = threadIdx.x & 31, xst = K >> 1;
+    stage_all<IN, XG>(op, xs, red);  // ends with __syncthreads
+    const int N = op.N, K = op.K, lane = threadIdx.x & 31;
 #ifdef HZ_ANYK
     const int kc = K >> 3;
 #else
@@ -1643,7 +1653,7 @@ __device__ void gemv_hz_t(const Op& op, float* xs, float* red, unsigned* cnt) {
             for (int t = 0; t < SPEC_T; t++) {
                 float4 xb;
                 if (dummy) load_x8<false>(xzero, 0, xh[t], xb);
-                else load_x8<true>(xs + t * xst, lp, xh[t], xb);
+                else load_x8<true>(xtok<XG>(op, xs, t), lp, xh[t], xb);
             }
 #pragma unroll
             for (int r = 0; r < HR; r++) lw[r] = cl[r].x;
@@ -1652,7 +1662,7 @@ __device__ void gemv_hz_t(const Op& op, float* xs, float* red, unsigned* cnt) {
             for (int t = 0; t < SPEC_T; t++) {
                 float4 xa;
                 if (dummy) load_x8<false>(xzero, 0, xa, xh[t]);
-                else load_x8<true>(xs + t * xst, lp, xa, xh[t]);
+                else load_x8<true>(xtok<XG>(op, xs, t), lp, xa, xh[t]);
             }
 #pragma unroll
             for (int r = 0; r < HR; r++) lw[r] = cl[r].y;
@@ -1712,7 +1722,7 @@ __device__ void gemv_hz_t(const Op& op, float* xs, float* red, unsigned* cnt) {
             const int c = lane + 32 * u;
 #pragma unroll
             for (int t = 0; t < SPEC_T; t++) {  // elements 0..3 of the token's chunk c (packed bf16)
-                const float4 w = reinterpret_cast<const float4*>(xs + t * xst)[c];
+                const float4 w = reinterpret_cast<const float4*>(xtok<XG>(op, xs, t))[c];
                 xh[t] = make_float4(__uint_as_float(__float_as_uint(w.x) << 16), __uint_as_float(__float_as_uint(w.x) & 0xffff0000u),
                                     __uint_as_float(__float_as_uint(w.y) << 16), __uint_as_float(__float_as_uint(w.y) & 0xffff0000u));
             }
@@ -1721,7 +1731,7 @@ __device__ void gemv_hz_t(const Op& op, float* xs, float* red, unsigned* cnt) {
             hz_half_t<true>(st, sb, lut, lw, xh, f);
 #pragma unroll
             for (int t = 0; t < SPEC_T; t++) {
-                const float4 w = reinterpret_cast<const float4*>(xs + t * xst)[c];
+                const float4 w = reinterpret_cast<const float4*>(xtok<XG>(op, xs, t))[c];
                 xh[t] = make_float4(__uint_as_float(__float_as_uint(w.z) << 16), __uint_as_float(__float_as_uint(w.z) & 0xffff0000u),
                                     __uint_as_float(__float_as_uint(w.w) << 16), __uint_as_float(__float_as_uint(w.w) & 0xffff0000u));
             }
@@ -2980,11 +2990,25 @@ extern "C" __global__ void __launch_bounds__(NT, SPEC_MINB) mega_step(const Op* 
         default: __trap();                                                                                \
     }
 #endif
+#if defined(SPEC) && defined(SPEC_XG) && !defined(SW) && !defined(Q4)
+// Global staging (op.xg, the _xg verify builds): only the MLP down projection (IN_SWIGLU,
+// OUT_RES) uses it; the other builds leave op.xg unread.
+#define XG_CASE(F)                                                                    \
+    if (op.xg) {                                                                      \
+        if (op.in_mode == IN_SWIGLU && op.out_mode == OUT_RES) F<IN_SWIGLU, OUT_RES, true>(op, sm, red, cnts + i); \
+        else __trap();                                                                \
+    } else
+#else
+#define XG_CASE(F)
+#endif
 #if defined(SPEC) && defined(HZ)
+                XG_CASE(gemv_hz_t)
                 GEMV_CASES(gemv_hz_t)
 #elif defined(SPEC) && defined(SPLIT)
+                XG_CASE(gemv_split_t)
                 GEMV_CASES(gemv_split_t)
 #elif defined(SPEC)
+                XG_CASE(gemv_op_t)
                 GEMV_CASES(gemv_op_t)
 #elif defined(HZ)  // both paths in one kernel spill: a build has one or the other
                 GEMV_CASES(gemv_hz)

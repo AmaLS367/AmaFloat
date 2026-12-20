@@ -92,6 +92,14 @@ fn main() {
         ("mega_hz_anyk_sw_spec", "mega", "-DHZ -DHZ_ANYK -DSW -DSPEC=4"),
         ("mega_hz2_sw_spec", "mega", "-DHZ -DHZ2 -DSW -DSPEC=4"),
         ("mega_hz2_anyk_sw_spec", "mega", "-DHZ -DHZ2 -DHZ_ANYK -DSW -DSPEC=4"),
+        // _xg: verify builds that stage the MLP down projection's inputs partly in global memory
+        // (SPEC_T x intermediate size beyond shared memory: Nanbeige 4.3 on sm_75).
+        ("mega_spec_xg", "mega", "-DSPEC=4 -DSPEC_XG"),
+        ("mega_hz_spec_xg", "mega", "-DHZ -DSPEC=4 -DSPEC_XG"),
+        ("mega_hz_anyk_spec_xg", "mega", "-DHZ -DHZ_ANYK -DSPEC=4 -DSPEC_XG"),
+        ("mega_hz2_spec_xg", "mega", "-DHZ -DHZ2 -DSPEC=4 -DSPEC_XG"),
+        ("mega_hz2_anyk_spec_xg", "mega", "-DHZ -DHZ2 -DHZ_ANYK -DSPEC=4 -DSPEC_XG"),
+        ("mega_sp_spec_xg", "mega", "-DSPLIT -DSPEC=4 -DSPEC_XG"),
         ("hgemv", "hgemv", ""),
         // DFlash 2 draft models (dflash.rs).
         ("dflash", "dflash", ""),

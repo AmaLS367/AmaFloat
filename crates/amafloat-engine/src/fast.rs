@@ -477,6 +477,8 @@ pub struct FastModel {
     cap_pf: Option<CudaSlice<u16>>,
     /// DFlash draft model fed the captures (`attach_dflash`).
     dflash: Option<Box<crate::dflash::Dflash>>,
+    /// Staged GEMV inputs a verify keeps in shared memory at most (`set_spec_xcap`).
+    spec_xcap: Option<usize>,
     /// Speculative verify (`verify`), set up on first use (`spec_tried`).
     spec: Option<Spec>,
     spec_tried: bool,
@@ -612,6 +614,11 @@ pub(crate) struct Op {
     /// IN_SANDWICH post-norm eps (0: f0); OUT_LOGITS multiplier before the softcap (0: none).
     pub(crate) f2: f32,
     pub(crate) f3: f32,
+    /// Verify tables: global staging of tokens `xg_t ..` of a GEMV whose inputs do not fit in
+    /// shared memory (per block: `(SPEC_T - xg_t) * K` bf16), 0: all in shared memory.
+    pub(crate) xg: u64,
+    pub(crate) xg_t: i32,
+    pub(crate) xg_pad: i32,
 }
 
 /// mega.cu SPLIT_GMAX / SPLIT_CMAX: row groups and slices per group of a split-K GEMV.
@@ -824,6 +831,8 @@ struct Spec {
     cnts: CudaSlice<u32>,
     _region: CudaSlice<u8>,
     _split_part: Option<CudaSlice<f32>>,
+    /// Global staging of the GEMVs beyond shared memory (`Op::xg`).
+    _xg: Option<CudaSlice<u8>>,
     module: Arc<CudaModule>,
     /// Input ids; lm_head overwrites each with the argmax after it.
     tok: CudaSlice<u32>,
@@ -1535,6 +1544,7 @@ impl FastModel {
             cap_step: None,
             cap_pf: None,
             dflash: None,
+            spec_xcap: None,
             spec: None,
             spec_tried: false,
             gemma,
@@ -2752,6 +2762,12 @@ impl FastModel {
         Ok(())
     }
 
+    /// Keep at most `bytes` of a verify GEMV's staged inputs in shared memory (the rest in
+    /// global memory, `_xg` builds), as on a GPU with less shared memory. Before `spec_tokens`.
+    pub fn set_spec_xcap(&mut self, bytes: usize) {
+        self.spec_xcap = Some(bytes);
+    }
+
     /// Tokens a `verify` call checks (`SPEC_T`), or 0 when this model cannot verify: needs the
     /// megakernel, attention / DeltaNet layers, no KVZ / split-K / sandwich norms
     /// (AMAF_SPEC_DBG prints why not).
@@ -2792,25 +2808,62 @@ impl FastModel {
         let (s, c) = (self.stream.clone(), self.d.clone());
         // AMAF_SPEC_PTX: an alternative build of the same kernel (A/B tests).
         let alt = std::env::var("AMAF_SPEC_PTX").ok().map(std::fs::read_to_string).transpose()?;
-        let module = load_ptx(&self._ctx, alt.as_deref().unwrap_or(ptx))?;
-        let func = module.load_function("mega_step")?;
+        let mut module = load_ptx(&self._ctx, alt.as_deref().unwrap_or(ptx))?;
+        let mut func = module.load_function("mega_step")?;
+        // Shared memory: SPEC_T packed inputs of the widest K, the embedding GEMV's (K = hp) plus
+        // the Huffman embedding row's scratch past them, or the attention ops' needs.
+        let one = self.mega_ops(&Acts::default(), 0, 0, 0).0;
+        let erow = if self.hz { c.hp * 2 + 32 * 4 * ((4 * c.hp / 8).div_ceil(32) * 2 + 5) + 512 } else { 0 };
+        // attn_std_op: 512 + 64 + 2048 floats; attn_g_op (Gemma 4, head_dim 512): 1088 + 8 * 512;
+        // attn_g_pair (KVZ): 3 * 512 + 64 + 8 * 512, the largest.
+        let att = if self.gemma.is_some() { 3 * 512 + 64 + 8 * 512 } else { 512 + 64 + 2048 };
+        let other = (t * c.hp * 2 + erow).max(att * 4);
+        let shared_of = |f: &CudaFunction| -> Result<usize> { Ok(f.get_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)? as usize) };
+        let limit = self._ctx.attribute(cu::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize;
+        // Staged inputs a GEMV may keep in shared memory (AMAF_SPEC_XCAP / set_spec_xcap: less,
+        // as on a smaller GPU). The GEMVs beyond it (the MLP down projection of a wide FFN:
+        // Nanbeige 4.3's 4 x 10752 bf16 on sm_75) stage their last tokens in global memory, in
+        // the _xg builds; the sums keep their order (bit-identical).
+        let xcap_of = |fixed: usize| {
+            let env = std::env::var("AMAF_SPEC_XCAP").ok().and_then(|v| v.parse().ok());
+            (limit - fixed.min(limit)).min(self.spec_xcap.or(env).unwrap_or(usize::MAX))
+        };
+        let mut xcap = xcap_of(shared_of(&func)?);
+        let gemvs = || one.iter().filter(|o| o.ty == OP_GEMV);
+        let mut xg = None;
+        if gemvs().any(|o| t * o.k as usize * 2 > xcap) {
+            for o in gemvs().filter(|o| t * o.k as usize * 2 > xcap) {
+                ensure!(
+                    o.in_mode == IN_SWIGLU && o.out_mode == OUT_RES,
+                    "{name}: a GEMV (K = {}) needs {} shared bytes for {t} tokens, {xcap} available",
+                    o.k,
+                    t * o.k as usize * 2
+                );
+            }
+            let xname = match name.strip_suffix("_kvz") {
+                Some(b) => format!("{b}_xg_kvz"),
+                None => format!("{name}_xg"),
+            };
+            let xptx = mega_ptx(&xname).ok_or_else(|| anyhow::anyhow!("{name}: inputs beyond shared memory and no {xname} build"))?;
+            ensure!(alt.is_none(), "AMAF_SPEC_PTX: this model needs the {xname} build");
+            module = load_ptx(&self._ctx, xptx)?;
+            func = module.load_function("mega_step")?;
+            xcap = xcap_of(shared_of(&func)?);
+            xg = Some(xname);
+        }
+        // A spilled GEMV keeps its first xg_t tokens in shared memory.
+        let spill = |k: usize| t * k * 2 > xcap;
+        let xg_t = |k: usize| (xcap / (k * 2)).min(t - 1);
+        let xs = gemvs().map(|o| o.k as usize).map(|k| if spill(k) { xg_t(k) * k * 2 } else { t * k * 2 }).max().unwrap_or(0);
+        let smem = xs.max(other) as u32;
+        let fixed = shared_of(&func)? as u32;
+        let name = xg.unwrap_or(name);
+        ensure!(smem + fixed <= limit as u32, "{name}: {smem} + {fixed} shared bytes, limit {limit}");
         // KVZ: the verify module writes the same overflow pool (its counters are synced
         // around every launch, verify()).
         if let Some(kz) = self.kvz.as_mut() {
             kz.add_module(&s, module.clone())?;
         }
-        // Shared memory: SPEC_T packed inputs of the widest K, the embedding GEMV's (K = hp) plus
-        // the Huffman embedding row's scratch past them, or the attention ops' needs.
-        let one = self.mega_ops(&Acts::default(), 0, 0, 0).0;
-        let kmax = one.iter().filter(|o| o.ty == OP_GEMV).map(|o| o.k as usize).max().unwrap_or(0);
-        let erow = if self.hz { c.hp * 2 + 32 * 4 * ((4 * c.hp / 8).div_ceil(32) * 2 + 5) + 512 } else { 0 };
-        // attn_std_op: 512 + 64 + 2048 floats; attn_g_op (Gemma 4, head_dim 512): 1088 + 8 * 512;
-        // attn_g_pair (KVZ): 3 * 512 + 64 + 8 * 512, the largest.
-        let att = if self.gemma.is_some() { 3 * 512 + 64 + 8 * 512 } else { 512 + 64 + 2048 };
-        let smem = (t * kmax * 2).max(t * c.hp * 2 + erow).max(att * 4) as u32;
-        let fixed = func.get_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)? as u32;
-        let limit = self._ctx.attribute(cu::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as u32;
-        ensure!(smem + fixed <= limit, "{name}: {smem} + {fixed} shared bytes, limit {limit}");
         func.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem as i32)?;
         let per_sm = func.occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?;
         ensure!(per_sm > 0, "{name}: occupancy 0");
@@ -2910,10 +2963,19 @@ impl FastModel {
                 i = j;
             }
         }
+        // Global staging: per block, the spilled tokens of the widest spilled GEMV.
+        let xg_len = flat.iter().filter(|o| o.ty == OP_GEMV && spill(o.k as usize)).map(|o| (t - xg_t(o.k as usize)) * o.k as usize * 2).max().unwrap_or(0);
+        let xg_buf = if xg_len > 0 { Some(s.alloc_zeros::<u8>(grid as usize * xg_len)?) } else { None };
+        if let Some(b) = xg_buf.as_ref() {
+            let p = b.device_ptr(&s).0;
+            for o in flat.iter_mut().filter(|o| o.ty == OP_GEMV && spill(o.k as usize)) {
+                (o.xg, o.xg_t) = (p, xg_t(o.k as usize) as i32);
+            }
+        }
         // SAFETY: Op is repr(C) plain data.
         let bytes = unsafe { std::slice::from_raw_parts(flat.as_ptr() as *const u8, std::mem::size_of_val(flat.as_slice())) };
         if std::env::var_os("AMAF_SPEC_DBG").is_some() {
-            eprintln!("{name}: {t} tokens, {} ops, grid {grid}, shared {smem} + {fixed}, region {ts} B", flat.len());
+            eprintln!("{name}: {t} tokens, {} ops, grid {grid}, shared {smem} + {fixed}, region {ts} B, global staging {xg_len} B per block", flat.len());
         }
         self.spec = Some(Spec {
             t,
@@ -2925,6 +2987,7 @@ impl FastModel {
             cnts: s.alloc_zeros(flat.len())?,
             _region: region,
             _split_part: split_part,
+            _xg: xg_buf,
             module,
             tok,
             pos,

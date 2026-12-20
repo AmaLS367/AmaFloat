@@ -447,3 +447,61 @@ fn dflash_until_context_limit() {
     let (got, _) = drafted(&mut runner(d.path(), false, 64, true), &prompt, n);
     assert_eq!(got, want);
 }
+
+/// Verify with the MLP down projection's inputs partly in global memory (`_xg` builds, as
+/// Nanbeige 4.3 on a T4): the same tokens and captures as decoding, bit for bit.
+#[test]
+fn verify_global_staging_matches_decode() {
+    if device().is_none() {
+        return;
+    }
+    let d = nanbeige2();
+    for hz in [false, true] {
+        let mut a = fast(d.path(), hz, Some(&CAP));
+        let mut rows = step_captures(&mut a, &PROMPT);
+        let g0 = *step_captures_ret(&mut fast(d.path(), hz, Some(&CAP)), &PROMPT).last().unwrap();
+        let mut cont = vec![g0];
+        let mut next = a.step(None).unwrap();
+        for _ in 0..5 {
+            rows.push(a.captures(CapBuf::Step, 1).unwrap());
+            cont.push(next);
+            next = a.step(Some(next)).unwrap();
+        }
+        let mut b = fast(d.path(), hz, Some(&CAP));
+        // 2 KiB: the hidden-size GEMVs (4 x 256 bf16) fit, the down projection (4 x 512) not.
+        b.set_spec_xcap(2048);
+        step_captures(&mut b, &PROMPT[..PROMPT.len() - 1]);
+        let t = b.spec_tokens();
+        assert!(t >= 2, "hz {hz}: no verify build");
+        let out = b.verify(*PROMPT.last().unwrap(), &cont[..t - 1]).unwrap();
+        assert_eq!(out, cont[..t], "hz {hz}: oracle drafts all accepted");
+        let got = b.captures(CapBuf::Step, t).unwrap();
+        let w = CAP.len() * H;
+        for i in 0..t {
+            assert_eq!(&got[i * w..(i + 1) * w], &rows[PROMPT.len() - 1 + i][..], "hz {hz}: verify token {i}");
+        }
+        // A whole run of verifies with true drafts (every other cycle one wrong): the plain
+        // decoding's tokens.
+        let p40 = prompt40();
+        let mut want = fast(d.path(), hz, None);
+        let mut truth = vec![want.feed(&p40).unwrap()];
+        while truth.len() < 64 {
+            let n = want.step(Some(*truth.last().unwrap())).unwrap();
+            truth.push(n);
+        }
+        let mut v = fast(d.path(), hz, Some(&CAP));
+        v.set_spec_xcap(2048);
+        let mut seq = vec![v.feed(&p40).unwrap()];
+        let mut cycle = 0;
+        while seq.len() < 48 {
+            let i = seq.len() - 1;
+            let mut drafts = truth[i + 1..i + t].to_vec();
+            if cycle % 2 == 1 {
+                drafts[1] = (drafts[1] + 1) % 500;
+            }
+            cycle += 1;
+            seq.extend(v.verify(seq[i], &drafts).unwrap());
+        }
+        assert_eq!(seq[..], truth[..seq.len()], "hz {hz}: verified tokens");
+    }
+}
