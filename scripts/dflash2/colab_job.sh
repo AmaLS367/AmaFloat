@@ -4,6 +4,7 @@
 #
 # Needs the binaries in /content/amafloat/bin (scripts/colab_setup.sh bin TARBALL) and this
 # repository's scripts/ in /content/scripts. Results: /content/results/dflash2/.
+# SKIP_IDENTITY=1: only the CHAT --hz run the reference check needs; ROUNDS: speed rounds (3).
 set -o pipefail
 S=/content/scripts
 B=/content/amafloat/bin
@@ -35,15 +36,17 @@ run() {  # NAME PROMPT EXTRA...
 
 step identity
 ok=0
-for p in CHAT CODE MATH; do
+ids=(CHAT CODE MATH); [ -n "${SKIP_IDENTITY:-}" ] && ids=(CHAT)
+for p in "${ids[@]}"; do
     for q in bf16 hz; do
+        [ -n "${SKIP_IDENTITY:-}" ] && [ $q = bf16 ] && continue
         hz=(); [ $q = hz ] && hz=(--hz)
         run "id-$p-$q-plain" "${!p}" "${hz[@]}"
         AMAF_DFLASH_DUMP="$R/dump-$p-$q.jsonl" run "id-$p-$q-dflash" "${!p}" "${hz[@]}" --dflash $M/nanbeige-df-amaf
         if cmp -s "$R/id-$p-$q-plain.out" "$R/id-$p-$q-dflash.out"; then ok=$((ok + 1)); else echo "DIFFERENT: $p $q"; fi
     done
 done
-echo "identity: $ok of 6 identical" | tee $R/identity.txt
+echo "identity: $ok of $((${#ids[@]} * 2)) identical" | tee $R/identity.txt
 
 step "reference check"
 bash $S/colab_setup.sh model nanbeige-orig Nanbeige/Nanbeige4.3-3B
@@ -51,7 +54,7 @@ pip install -q -U "transformers>=5.19" 2>&1 | tail -2
 python3 $S/dflash2/ref_check.py $M/nanbeige-orig $M/nanbeige-df $R/dump-CHAT-hz.jsonl | tee $R/ref-check-chat.txt | tail -3
 
 step speed
-for round in 1 2 3; do
+for round in $(seq 1 "${ROUNDS:-3}"); do
     for p in CHAT CODE MATH; do
         for q in bf16 hz; do
             hz=(); [ $q = hz ] && hz=(--hz)
