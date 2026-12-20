@@ -8,7 +8,8 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     ffi::{CStr, c_char},
-    sync::Arc,
+    sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use amafloat_core::hgemv::{Hgemv8Layout, HgemvLayout};
@@ -999,6 +1000,130 @@ pub struct Graph {
     cmd_pool: vk::CommandPool,
     /// Steps (dispatches and copies).
     pub len: usize,
+    /// `AMAF_VK_PROFILE=1`: a timestamp after every step.
+    prof: Option<Prof>,
+}
+
+/// Per-step GPU timestamps of a [`Graph`], summed over its submissions and printed
+/// when the graph is dropped.
+struct Prof {
+    qpool: vk::QueryPool,
+    /// Kernel of each step (with its specialization constants).
+    labels: Vec<String>,
+    /// Barriers between steps were recorded (`AMAF_VK_BARRIERS=0`: not).
+    barriers: bool,
+    period: f64,
+    mask: u64,
+    acc: Mutex<ProfAcc>,
+}
+
+#[derive(Default)]
+struct ProfAcc {
+    /// Submissions and replays (a submission can replay the graph `n` times).
+    submits: usize,
+    replays: usize,
+    /// ns per step summed over replays (the last replay of a submission, times `n`).
+    step_ns: Vec<f64>,
+    /// Smallest time of each step over submissions.
+    step_min: Vec<f64>,
+    /// GPU time from the first to the last timestamp, wall time of the submissions
+    /// (queue submit to fence signalled), host time between consecutive submissions.
+    gpu_ns: f64,
+    wall_ns: f64,
+    gap_ns: f64,
+    gaps: usize,
+    last_end: Option<Instant>,
+}
+
+impl Prof {
+    /// Read the timestamps of the last replay after a submission (`n` replays) that took
+    /// `wall` from `start`.
+    fn add(&self, d: &ash::Device, n: usize, start: Instant, wall: f64) -> Result<()> {
+        let mut ts = vec![0u64; self.labels.len() + 1];
+        unsafe { d.get_query_pool_results(self.qpool, 0, &mut ts, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT)? };
+        let mut a = self.acc.lock().unwrap();
+        if a.step_ns.is_empty() {
+            a.step_ns = vec![0.0; self.labels.len()];
+            a.step_min = vec![f64::INFINITY; self.labels.len()];
+        }
+        for i in 0..self.labels.len() {
+            let t = (ts[i + 1].wrapping_sub(ts[i]) & self.mask) as f64 * self.period;
+            a.step_ns[i] += t * n as f64;
+            a.step_min[i] = a.step_min[i].min(t);
+        }
+        a.gpu_ns += (ts[self.labels.len()].wrapping_sub(ts[0]) & self.mask) as f64 * self.period * n as f64;
+        a.wall_ns += wall;
+        if let Some(e) = a.last_end {
+            a.gap_ns += start.duration_since(e).as_secs_f64() * 1e9;
+            a.gaps += 1;
+        }
+        a.last_end = Some(start + std::time::Duration::from_secs_f64(wall * 1e-9));
+        a.submits += 1;
+        a.replays += n;
+        Ok(())
+    }
+
+    fn report(&self) {
+        let a = self.acc.lock().unwrap();
+        if a.replays == 0 {
+            return;
+        }
+        let r = a.replays as f64;
+        let mut out = format!(
+            "vk profile: graph of {} steps, {} submissions, {} replays{}\n  per replay: GPU {:.3} ms (first to last timestamp), wall {:.3} ms per submission, host gap {:.3} ms between submissions\n",
+            self.labels.len(),
+            a.submits,
+            a.replays,
+            if self.barriers { "" } else { " (AMAF_VK_BARRIERS=0: no barriers between steps, results invalid)" },
+            a.gpu_ns / r * 1e-6,
+            a.wall_ns / a.submits as f64 * 1e-6,
+            if a.gaps > 0 { a.gap_ns / a.gaps as f64 * 1e-6 } else { 0.0 },
+        );
+        // By kernel: steps per replay, ms per replay, share, mean and smallest step.
+        let mut by: Vec<(&str, usize, f64, f64)> = Vec::new();
+        for (i, l) in self.labels.iter().enumerate() {
+            match by.iter_mut().find(|b| b.0 == l) {
+                Some(b) => {
+                    b.1 += 1;
+                    b.2 += a.step_ns[i];
+                    b.3 = b.3.min(a.step_min[i]);
+                }
+                None => by.push((l, 1, a.step_ns[i], a.step_min[i])),
+            }
+        }
+        by.sort_by(|x, y| y.2.total_cmp(&x.2));
+        let total: f64 = a.step_ns.iter().sum();
+        out += &format!("  {:<34} {:>6} {:>10} {:>6} {:>9} {:>9}\n", "kernel [spec]", "steps", "ms/replay", "%", "mean us", "min us");
+        for (l, c, ns, mn) in &by {
+            out += &format!(
+                "  {:<34} {:>6} {:>10.3} {:>5.1}% {:>9.1} {:>9.1}\n",
+                l,
+                c,
+                ns / r * 1e-6,
+                100.0 * ns / total.max(1.0),
+                ns / r / *c as f64 * 1e-3,
+                mn * 1e-3
+            );
+        }
+        // The smallest steps bound the fixed cost of a dispatch + barrier from above.
+        let mut mins: Vec<f64> = a.step_min.clone();
+        mins.sort_by(f64::total_cmp);
+        let floor = mins[mins.len() / 10];
+        out += &format!(
+            "  10th-percentile step {:.1} us: {} steps x {:.1} us = {:.3} ms per replay at most for the fixed dispatch + barrier cost\n",
+            floor * 1e-3,
+            self.labels.len(),
+            floor * 1e-3,
+            floor * self.labels.len() as f64 * 1e-6
+        );
+        let mut top: Vec<usize> = (0..self.labels.len()).collect();
+        top.sort_by(|&x, &y| a.step_ns[y].total_cmp(&a.step_ns[x]));
+        out += "  slowest steps:";
+        for &i in top.iter().take(8) {
+            out += &format!(" #{i} {} {:.1} us;", self.labels[i], a.step_ns[i] / r * 1e-3);
+        }
+        eprintln!("{out}");
+    }
 }
 
 impl Drop for Graph {
@@ -1006,12 +1131,20 @@ impl Drop for Graph {
         unsafe {
             let d = &self.inner.device;
             let _ = d.device_wait_idle();
+            if let Some(p) = &self.prof {
+                p.report();
+                d.destroy_query_pool(p.qpool, None);
+            }
             d.free_command_buffers(self.cmd_pool, &[self.cb]);
             if self.pool != vk::DescriptorPool::null() {
                 d.destroy_descriptor_pool(self.pool, None);
             }
         }
     }
+}
+
+fn env_on(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| !v.is_empty() && v != "0")
 }
 
 impl Vulkan {
@@ -1030,15 +1163,43 @@ impl Vulkan {
             let cb = d.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1),
             )?[0];
-            let g = Graph { cb, pool, inner: self.inner.clone(), cmd_pool: self.pool, len: steps.len() };
+            // AMAF_VK_BARRIERS=0 drops the barriers between steps (an A/B of their cost: the
+            // results are invalid); AMAF_VK_PROFILE=1 writes a timestamp after every step.
+            let barriers = std::env::var("AMAF_VK_BARRIERS").map_or(true, |v| v != "0");
+            if !barriers {
+                eprintln!("warning: AMAF_VK_BARRIERS=0: no barriers between the {} steps of a graph, the output is invalid (timing only)", steps.len());
+            }
+            let prof = if env_on("AMAF_VK_PROFILE") && self.timestamp_mask != 0 && !steps.is_empty() {
+                let n = steps.len() as u32 + 1;
+                let qpool = d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(n), None)?;
+                let labels = steps
+                    .iter()
+                    .map(|s| match s {
+                        Step::Op { kernel, spec, .. } | Step::OpGrid { kernel, spec, .. } => format!("{kernel} {spec:?}"),
+                        Step::Desc(x) => x.kernel.to_string(),
+                        Step::Copy { .. } => "copy".to_string(),
+                    })
+                    .collect();
+                Some(Prof { qpool, labels, barriers, period: self.timestamp_period, mask: self.timestamp_mask, acc: Mutex::new(ProfAcc::default()) })
+            } else {
+                None
+            };
+            let qpool = prof.as_ref().map(|p| p.qpool);
+            let g = Graph { cb, pool, inner: self.inner.clone(), cmd_pool: self.pool, len: steps.len(), prof };
             d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE))?;
+            if let Some(q) = qpool {
+                d.cmd_reset_query_pool(cb, q, 0, steps.len() as u32 + 1);
+            }
             // Everything before (earlier submissions, transfers, host writes) -> this graph.
             let all = vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE;
             let mb0 = [vk::MemoryBarrier::default().src_access_mask(all | vk::AccessFlags::HOST_WRITE).dst_access_mask(all)];
             let stages = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
             d.cmd_pipeline_barrier(cb, stages | vk::PipelineStageFlags::HOST, stages, vk::DependencyFlags::empty(), &mb0, &[], &[]);
+            if let Some(q) = qpool {
+                d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, q, 0);
+            }
             let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(all)];
-            for st in steps {
+            for (si, st) in steps.iter().enumerate() {
                 match st {
                     Step::Op { kernel, spec, idx, groups } => {
                         ensure!(is_op_kernel(kernel), "{kernel} is not an ops kernel");
@@ -1089,7 +1250,12 @@ impl Vulkan {
                         d.cmd_copy_buffer(cb, src.buf, dst.buf, &region);
                     }
                 }
-                d.cmd_pipeline_barrier(cb, stages, stages, vk::DependencyFlags::empty(), &mb, &[], &[]);
+                if barriers || si + 1 == steps.len() {
+                    d.cmd_pipeline_barrier(cb, stages, stages, vk::DependencyFlags::empty(), &mb, &[], &[]);
+                }
+                if let Some(q) = qpool {
+                    d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, q, si as u32 + 1);
+                }
             }
             // -> host reads of mapped buffers.
             let mh = [vk::MemoryBarrier::default()
@@ -1108,12 +1274,22 @@ impl Vulkan {
             return Ok(());
         }
         let d = &self.inner.device;
+        let start = Instant::now();
         unsafe {
             let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
             let r =
                 d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence).and_then(|_| d.wait_for_fences(&[fence], true, u64::MAX));
             d.destroy_fence(fence, None);
             r.context("queue submit")?;
+        }
+        let wall = start.elapsed().as_secs_f64() * 1e9;
+        // A graph submitted more than once in the batch: its queries hold its last replay.
+        for (g, n) in graphs {
+            if let Some(p) = &g.prof
+                && *n > 0
+            {
+                p.add(d, *n, start, wall)?;
+            }
         }
         Ok(())
     }
