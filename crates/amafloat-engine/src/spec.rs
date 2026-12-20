@@ -47,6 +47,9 @@ pub struct SpecDecoder {
     /// AMAF_DFLASH_DUMP: a JSON line per DFlash verify (pos, anchor, drafts, accepted), and
     /// one with the whole sequence when dropped (`tokens`).
     dump: Option<std::fs::File>,
+    /// AMAF_SPEC_TIME: summed ms of drafting, verifies and plain steps, and the step count;
+    /// printed when dropped.
+    time: Option<[f64; 4]>,
 }
 
 const EMA: f64 = 0.15;
@@ -70,6 +73,7 @@ impl SpecDecoder {
             mtp: false,
             dflash: false,
             dump: std::env::var_os("AMAF_DFLASH_DUMP").and_then(|p| std::fs::File::create(p).ok()),
+            time: std::env::var_os("AMAF_SPEC_TIME").map(|_| [0.0; 4]),
         }
     }
 
@@ -95,15 +99,24 @@ impl SpecDecoder {
         } else {
             prompt_lookup(&self.hist, self.t - 1, self.max_n, self.min_n)
         };
+        let t_draft = t0.elapsed().as_secs_f64() * 1e3;
         let got = if drafts.is_empty() {
             let n = r.feed(&[prev])?;
             let ms = t0.elapsed().as_secs_f64() * 1e3;
+            if let Some(t) = self.time.as_mut() {
+                t[2] += ms;
+                t[3] += 1.0;
+            }
             self.step_ms = Some(self.step_ms.map_or(ms, |e| e + EMA * (ms - e)));
             self.skip = self.skip.saturating_sub(1);
             vec![n]
         } else {
             let g = r.verify(prev, &drafts)?;
             let ms = t0.elapsed().as_secs_f64() * 1e3;
+            if let Some(t) = self.time.as_mut() {
+                t[0] += t_draft;
+                t[1] += ms - t_draft;
+            }
             self.verify_ms = Some(self.verify_ms.map_or(ms, |e| e + EMA * (ms - e)));
             self.gain += EMA * (g.len() as f64 - self.gain);
             self.verifies += 1;
@@ -133,6 +146,17 @@ impl SpecDecoder {
 impl Drop for SpecDecoder {
     /// AMAF_DFLASH_DUMP: a last line with the whole sequence (prompt and output).
     fn drop(&mut self) {
+        if let Some(t) = self.time {
+            let v = self.verifies.max(1) as f64;
+            eprintln!(
+                "spec time: {} verifies, draft {:.2} ms + verify {:.2} ms each; {} plain steps, {:.2} ms each",
+                self.verifies,
+                t[0] / v,
+                t[1] / v,
+                t[3],
+                t[2] / t[3].max(1.0)
+            );
+        }
         if let Some(f) = self.dump.as_mut().filter(|_| self.dflash) {
             use std::io::Write;
             let _ = writeln!(f, "{}", serde_json::json!({ "tokens": self.hist }));

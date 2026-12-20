@@ -35,7 +35,7 @@ run() {  # NAME PROMPT EXTRA...
 }
 
 step identity
-ok=0
+ok=0 n=0
 ids=(CHAT CODE MATH); [ -n "${SKIP_IDENTITY:-}" ] && ids=(CHAT)
 for p in "${ids[@]}"; do
     for q in bf16 hz; do
@@ -43,10 +43,11 @@ for p in "${ids[@]}"; do
         hz=(); [ $q = hz ] && hz=(--hz)
         run "id-$p-$q-plain" "${!p}" "${hz[@]}"
         AMAF_DFLASH_DUMP="$R/dump-$p-$q.jsonl" run "id-$p-$q-dflash" "${!p}" "${hz[@]}" --dflash $M/nanbeige-df-amaf
+        n=$((n + 1))
         if cmp -s "$R/id-$p-$q-plain.out" "$R/id-$p-$q-dflash.out"; then ok=$((ok + 1)); else echo "DIFFERENT: $p $q"; fi
     done
 done
-echo "identity: $ok of $((${#ids[@]} * 2)) identical" | tee $R/identity.txt
+echo "identity: $ok of $n identical" | tee $R/identity.txt
 
 step "reference check"
 bash $S/colab_setup.sh model nanbeige-orig Nanbeige/Nanbeige4.3-3B
