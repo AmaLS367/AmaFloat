@@ -800,4 +800,30 @@ impl Model {
         let h = self.norm.forward(&h.narrow(1, t - 1, 1)?)?;
         Ok(h.broadcast_matmul(&self.lm_head.t()?)?.to_dtype(DType::F32)?)
     }
+
+    /// ids: `[b, t]`. The residual stream `[b, t, hidden]` after each of the unrolled layers
+    /// `ids` (Nanbeige loops count every pass), in that order (draft model features).
+    pub fn forward_hidden(&self, ids: &Tensor, cache: &mut Cache, unrolled_ids: &[usize]) -> Result<Vec<Tensor>> {
+        let t = ids.dim(1)?;
+        let mut h = self.embed.forward(ids)?;
+        let nl = self.layers.len();
+        let mut out = vec![None; unrolled_ids.len()];
+        for (i, kv) in cache.kv.iter_mut().enumerate() {
+            if i > 0 && i % nl == 0 {
+                h = self.norm.forward(&h)?;
+            }
+            let layer = &self.layers[i % nl];
+            let a = layer.attn.forward(&layer.ln1.forward(&h)?, &self.inv_freq, cache.pos, kv)?;
+            h = (h + a)?;
+            h = (&h + layer.mlp.forward(&layer.ln2.forward(&h)?)?)?;
+            for (j, _) in unrolled_ids.iter().enumerate().filter(|&(_, &id)| id == i) {
+                out[j] = Some(h.clone());
+            }
+        }
+        cache.pos += t;
+        out.into_iter()
+            .zip(unrolled_ids)
+            .map(|(h, id)| h.ok_or_else(|| anyhow::anyhow!("layer {id}: the model has {} (unrolled) layers", cache.kv.len())))
+            .collect()
+    }
 }

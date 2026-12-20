@@ -470,6 +470,11 @@ pub struct FastModel {
     attn_part: Option<CudaSlice<f32>>,
     /// prefill_setup ran (it may have left `prefill` unset).
     pf_tried: bool,
+    /// Layer captures for draft models (`enable_capture`): unrolled layer ids, the rows of
+    /// the last decode step / verify (`[token][id][hidden]`) and of the last prefill chunk.
+    cap_ids: Vec<usize>,
+    cap_step: Option<CudaSlice<u16>>,
+    cap_pf: Option<CudaSlice<u16>>,
     /// Speculative verify (`verify`), set up on first use (`spec_tried`).
     spec: Option<Spec>,
     spec_tried: bool,
@@ -502,6 +507,8 @@ struct Acts {
     mtok: u64,
     mpos: u64,
     dlog: u64,
+    /// Layer captures (`enable_capture`): rows `[layer][hidden]` of this token (0: none).
+    cap: u64,
 }
 
 impl Acts {
@@ -522,6 +529,7 @@ impl Acts {
             mtok: m.mtp.as_ref().map_or(0, |t| t.mtok.device_ptr(s).0),
             mpos: m.mtp.as_ref().map_or(0, |t| t.mpos.device_ptr(s).0),
             dlog: m.mtp.as_ref().map_or(0, |t| t.dlogits.device_ptr(s).0),
+            cap: m.cap_step.as_ref().map_or(0, |c| c.device_ptr(s).0),
         }
     }
 }
@@ -830,6 +838,17 @@ struct Spec {
 
 /// Tokens per verify of the `_spec` builds (mega.cu SPEC_T).
 pub const SPEC_T: usize = 4;
+/// Most tokens per verify the capture rows hold (`cap_step`).
+const CAP_TOKENS: usize = 16;
+
+/// Which capture rows `FastModel::captures` reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapBuf {
+    /// The last decode step (row 0) or verify (a row per checked token).
+    Step,
+    /// The last batched prefill chunk (a row per prompt token of the chunk).
+    Prefill,
+}
 
 fn grid(n: i32, sms: u32) -> LaunchConfig {
     let blocks = (n as u32).div_ceil(ROWS_PER_BLOCK).min(sms * 64);
@@ -1510,6 +1529,9 @@ impl FastModel {
             split_part: None,
             attn_part: None,
             pf_tried: false,
+            cap_ids: Vec::new(),
+            cap_step: None,
+            cap_pf: None,
             spec: None,
             spec_tried: false,
             gemma,
@@ -2258,6 +2280,13 @@ impl FastModel {
                 });
                 labels.extend(["mlp.gate_up", "mlp.down"]);
                 post2 = opt(&l.post2);
+                if ab.cap != 0
+                    && let Some(j) = self.cap_ids.iter().position(|&id| id == gi)
+                {
+                    // The residual after this unrolled layer, for a draft model (copy, block 0).
+                    ops.push(Op { ty: OP_NORM, k: hidden, i2: 1, x: ab.h, y: ab.cap + (j * c.hidden * 2) as u64, ..Default::default() });
+                    labels.push("capture");
+                }
             }
             let head = self.lm_head.as_ref().unwrap_or(&self.embed).ptr(s);
             let (im, x, sv) = norm_in(post2);
@@ -2607,6 +2636,44 @@ impl FastModel {
         (ops, labels)
     }
 
+    /// Capture the residual stream after the unrolled layers `ids` (Nanbeige loops count
+    /// every pass) in every op table, for a draft model. Call before `enable_mega`.
+    pub fn enable_capture(&mut self, ids: &[usize]) -> Result<()> {
+        ensure!(self.mega.is_none(), "enable_capture after enable_mega");
+        let c = &self.d;
+        ensure!(c.llama && !c.sandwich && self.gemma.is_none(), "layer captures need a pre-norm Llama-like model");
+        ensure!(self.layers.iter().all(|l| matches!(l.mixer, Mixer::Std(_))), "layer captures need attention-only layers");
+        let n = self.layers.len() * c.loops;
+        if let Some(&m) = ids.iter().find(|&&i| i >= n) {
+            anyhow::bail!("capture layer {m}: the model has {n} (unrolled) layers");
+        }
+        self.cap_ids = ids.to_vec();
+        self.cap_step = if ids.is_empty() { None } else { Some(self.stream.alloc_zeros(CAP_TOKENS * ids.len() * c.hidden)?) };
+        Ok(())
+    }
+
+    /// The capture rows of the last decode step / verify (`Step`) or prefill chunk
+    /// (`Prefill`): `rows` x `[capture id][hidden]` BF16.
+    pub fn captures(&self, which: CapBuf, rows: usize) -> Result<Vec<u16>> {
+        let buf = match which {
+            CapBuf::Step => self.cap_step.as_ref(),
+            CapBuf::Prefill => self.cap_pf.as_ref(),
+        }
+        .context("no capture rows (enable_capture, batched prefill)")?;
+        let n = rows * self.cap_ids.len() * self.d.hidden;
+        ensure!(n <= buf.len(), "{rows} capture rows: the buffer holds {}", buf.len() / (self.cap_ids.len() * self.d.hidden));
+        Ok(self.stream.clone_dtoh(&buf.slice(..n))?)
+    }
+
+    /// Device address and row width (values) of the capture rows, for a draft model's append.
+    pub fn capture_ptr(&self, which: CapBuf) -> Option<(u64, usize)> {
+        let buf = match which {
+            CapBuf::Step => self.cap_step.as_ref(),
+            CapBuf::Prefill => self.cap_pf.as_ref(),
+        }?;
+        Some((buf.device_ptr(&self.stream).0, self.cap_ids.len() * self.d.hidden))
+    }
+
     /// Megakernel grid size and op count, if enabled.
     pub fn mega_info(&self) -> Option<(u32, i32)> {
         self.mega.as_ref().map(|m| (m.grid, m.nops))
@@ -2673,6 +2740,7 @@ impl FastModel {
             "conv width {} too wide for {t}-token verify",
             self.d.conv_width
         );
+        ensure!(self.cap_step.is_none() || t <= CAP_TOKENS, "{t}-token verify: captures hold {CAP_TOKENS}");
         let (s, c) = (self.stream.clone(), self.d.clone());
         // AMAF_SPEC_PTX: an alternative build of the same kernel (A/B tests).
         let alt = std::env::var("AMAF_SPEC_PTX").ok().map(std::fs::read_to_string).transpose()?;
@@ -2735,6 +2803,7 @@ impl FastModel {
                 mtok: self.mtp.as_ref().map_or(0, |m| m.mtok.device_ptr(&s).0 + 4 * i as u64),
                 mpos: self.mtp.as_ref().map_or(0, |m| m.mpos.device_ptr(&s).0 + 4 * i as u64),
                 dlog: base + o_logits as u64,
+                cap: self.cap_step.as_ref().map_or(0, |c| c.device_ptr(&s).0 + (i * self.cap_ids.len() * self.d.hidden * 2) as u64),
             };
             mtp_tmp.push(ab.tmp);
             let (tb, lb) = self.mega_ops(&ab, base + o_pv as u64, base + o_pi as u64, base + o_done as u64);
@@ -3224,7 +3293,8 @@ impl FastModel {
             .map(|o| o.i0 as usize * if o.ty == OP_ATTN { 256 } else { o.i2 as usize })
             .max()
             .unwrap_or(0);
-        let per_tok = lens.iter().sum::<usize>() * 2 + kmax * 2 + nmax * 4 + qmax * 4 + one.len() * std::mem::size_of::<Op>() + 8;
+        let cap_row = self.cap_ids.len() * self.d.hidden;
+        let per_tok = (lens.iter().sum::<usize>() + cap_row) * 2 + kmax * 2 + nmax * 4 + qmax * 4 + one.len() * std::mem::size_of::<Op>() + 8;
         let free = self._ctx.mem_get_info()?.0;
         // --hz decodes every matrix once per chunk: longer chunks amortize it (BF16 gains nothing).
         let t0 = if mats.values().any(|m| m.is_some()) { 1024 } else { 512 };
@@ -3243,6 +3313,8 @@ impl FastModel {
         let tok = s.alloc_zeros::<u32>(t + 1)?;
         let pos = s.alloc_zeros::<i32>(t + 1)?;
         let base: Vec<u64> = acts.iter().map(|a| a.device_ptr(&s).0).collect();
+        self.cap_pf = if cap_row == 0 { None } else { Some(s.alloc_zeros::<u16>(t * cap_row)?) };
+        let cap0 = self.cap_pf.as_ref().map_or(0, |c| c.device_ptr(&s).0);
         let mut tables = Vec::with_capacity(t);
         for i in 0..t {
             let at = |k: usize| if lens[k] == 0 { 0 } else { base[k] + (i * lens[k] * 2) as u64 };
@@ -3257,6 +3329,7 @@ impl FastModel {
                 logits: 0,
                 tok: tok.device_ptr(&s).0 + 4 * i as u64,
                 pos: pos.device_ptr(&s).0 + 4 * i as u64,
+                cap: if cap0 == 0 { 0 } else { cap0 + (i * cap_row * 2) as u64 },
                 ..Default::default()
             };
             let mut tb = self.mega_ops(&ab, 0, 0, 0).0;
