@@ -227,3 +227,68 @@ extern "C" __global__ void df_select(const float* vals, const unsigned* ids, con
         __syncthreads();
     }
 }
+
+// y[r][n] = sum_k x[r][k] * w[n][k] for rows <= DF_GR (the block pass and short appends):
+// memory-bound, each weight read once (cuBLAS BF16 GEMMs on sm_75 have no tensor cores and
+// run at a fraction of the bandwidth). x is staged by DF_GKC-column chunks in shared memory;
+// a warp owns DF_GN outputs, its lanes 8 columns each, fp32 sums. y: bf16, or f32 if f32_out.
+// Grid: ceil(N / (8 * DF_GN)), block 256. Needs K % 8 == 0.
+#define DF_GR 8
+#define DF_GN 4
+#define DF_GKC 2048
+extern "C" __global__ void __launch_bounds__(256) df_gemv(const bf16* x, const bf16* w, void* y, int rows, int N, int K, int f32_out) {
+    __shared__ __align__(16) bf16 xs[DF_GR * DF_GKC];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int n0 = (blockIdx.x * 8 + warp) * DF_GN;
+    float acc[DF_GN][DF_GR];
+#pragma unroll
+    for (int j = 0; j < DF_GN; j++)
+#pragma unroll
+        for (int r = 0; r < DF_GR; r++) acc[j][r] = 0.0f;
+    for (int k0 = 0; k0 < K; k0 += DF_GKC) {
+        const int kc = min(DF_GKC, K - k0), c8 = kc >> 3;
+        __syncthreads();
+        for (int i = threadIdx.x; i < DF_GR * c8; i += blockDim.x) {
+            const int r = i / c8, c = i - r * c8;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (r < rows) v = *reinterpret_cast<const uint4*>(x + (size_t)r * K + k0 + c * 8);
+            reinterpret_cast<uint4*>(xs + r * DF_GKC)[c] = v;
+        }
+        __syncthreads();
+        for (int c = lane; c < c8; c += 32) {
+            uint4 wv[DF_GN];
+#pragma unroll
+            for (int j = 0; j < DF_GN; j++)
+                wv[j] = n0 + j < N ? __ldcs(reinterpret_cast<const uint4*>(w + (size_t)(n0 + j) * K + k0) + c) : make_uint4(0, 0, 0, 0);
+            float wf[DF_GN][8];
+#pragma unroll
+            for (int j = 0; j < DF_GN; j++) {
+                const unsigned u[4] = {wv[j].x, wv[j].y, wv[j].z, wv[j].w};
+#pragma unroll
+                for (int e = 0; e < 4; e++) wf[j][2 * e] = __uint_as_float(u[e] << 16), wf[j][2 * e + 1] = __uint_as_float(u[e] & 0xffff0000u);
+            }
+#pragma unroll
+            for (int r = 0; r < DF_GR; r++) {
+                const uint4 xv = reinterpret_cast<const uint4*>(xs + r * DF_GKC)[c];
+                const unsigned u[4] = {xv.x, xv.y, xv.z, xv.w};
+                float xf[8];
+#pragma unroll
+                for (int e = 0; e < 4; e++) xf[2 * e] = __uint_as_float(u[e] << 16), xf[2 * e + 1] = __uint_as_float(u[e] & 0xffff0000u);
+#pragma unroll
+                for (int j = 0; j < DF_GN; j++)
+#pragma unroll
+                    for (int e = 0; e < 8; e++) acc[j][r] = fmaf(wf[j][e], xf[e], acc[j][r]);
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < DF_GN; j++)
+#pragma unroll
+        for (int r = 0; r < DF_GR; r++) {
+            const float v = warp_sum(acc[j][r]);
+            if (lane == 0 && r < rows && n0 + j < N) {
+                if (f32_out) reinterpret_cast<float*>(y)[(size_t)r * N + n0 + j] = v;
+                else reinterpret_cast<bf16*>(y)[(size_t)r * N + n0 + j] = f2bf(v);
+            }
+        }
+}

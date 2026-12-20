@@ -28,6 +28,9 @@ const ATTN_CH: usize = 256;
 const MAX_HD: usize = 256;
 const MAX_TOPK: usize = 32;
 const TOPK_THREADS: u32 = 128;
+/// df_gemv: most rows (DF_GR) and outputs per warp (DF_GN).
+const GEMV_ROWS: usize = 8;
+const GEMV_OUTS: usize = 4;
 /// Context rows projected per append pass.
 const APPEND_ROWS: usize = 256;
 
@@ -145,6 +148,7 @@ struct Kernels {
     merge: CudaFunction,
     topk: CudaFunction,
     select: CudaFunction,
+    gemv: CudaFunction,
 }
 
 /// Scratch of one block pass and of a context append pass.
@@ -196,6 +200,8 @@ pub struct Dflash {
     b: Bufs,
     max_ctx: usize,
     len: usize,
+    /// AMAF_DF_CUBLAS: every GEMM on cuBLAS (else df_gemv up to GEMV_ROWS rows).
+    cublas_only: bool,
     /// AMAF_DF_PROF: GPU time per kernel kind, summed (printed every 50 proposals).
     prof: Option<std::cell::RefCell<Prof>>,
 }
@@ -273,6 +279,7 @@ impl Dflash {
             merge: m.load_function("df_attn_merge")?,
             topk: m.load_function("df_topk")?,
             select: m.load_function("df_select")?,
+            gemv: m.load_function("df_gemv")?,
         };
         // transformers' default RoPE: inv_freq = 1 / theta^(2i / hd), in f32.
         let inv: Vec<f32> = (0..hd / 2).map(|i| 1.0 / (c.rope_theta as f32).powf((2 * i) as f32 / hd as f32)).collect();
@@ -323,6 +330,7 @@ impl Dflash {
             b,
             max_ctx,
             len: 0,
+            cublas_only: std::env::var_os("AMAF_DF_CUBLAS").is_some(),
             prof: std::env::var_os("AMAF_DF_PROF").map(|_| std::cell::RefCell::new(Prof { last: None, acc: Vec::new(), n: 0, pre: "" })),
             cfg,
         })
@@ -380,6 +388,12 @@ impl Dflash {
 
     #[allow(clippy::too_many_arguments)]
     fn gemm_raw(&self, x: u64, w: u64, y: u64, rows: usize, n: usize, k: usize, f32_out: bool) -> Result<()> {
+        if rows <= GEMV_ROWS && k.is_multiple_of(8) && (x | w).is_multiple_of(16) && !self.cublas_only {
+            let (r, ni, ki, fo) = (rows as i32, n as i32, k as i32, f32_out as i32);
+            let cfg = LaunchConfig { grid_dim: (n.div_ceil(8 * GEMV_OUTS) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            unsafe { self.s.launch_builder(&self.f.gemv).arg(&x).arg(&w).arg(&y).arg(&r).arg(&ni).arg(&ki).arg(&fo).launch(cfg)? };
+            return Ok(());
+        }
         let (one, zero) = (1.0f32, 0.0f32);
         unsafe {
             cudarc::cublas::result::gemm_ex(
