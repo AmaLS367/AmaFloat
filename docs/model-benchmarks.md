@@ -85,6 +85,7 @@ the model's built-in `mtp.*` head.
 
 Greedy, `--chat`, up to 400 tokens, mean of 3 interleaved plain / speculative rounds; the output is
 byte-identical in every round. With `--hz` the verify step is ALU-bound, so drafts pay off less on prose.
+The DFlash 2 draft model (`--dflash`) is measured on the T4: [Nanbeige4.3-3B with DFlash 2](#nanbeige-dflash2).
 
 <a id="gemma-4-e2b-in-4-gb"></a>
 
@@ -154,10 +155,43 @@ passes. Every token streams the layers twice, so per token it reads about as muc
   summation order. On a small random Nanbeige (3 layers × 2 loops) the megakernel is as close to the `fp32`
   model as `transformers` BF16 itself (NLL 12.8998 vs fp32 12.8995, BF16 12.9024), for decode, batched
   prefill, `--hz` and `--kvz`.
-- 🧩 **The DFlash2 draft model** ([Nanbeige4.3-3B-Dflash2](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2))
-  compresses the same way (table below); the megakernel's speculative decoding currently uses prompt
-  lookup (`--spec`) or Qwen3.5's built-in MTP head (`--mtp`), not external draft models like DFlash2,
-  so it is not benchmarked. The FP8 / INT8 / INT4 / GGUF variants are already quantized: AmaFloat compresses BF16 only.
+- 🧩 The FP8 / INT8 / INT4 / GGUF variants are already quantized: AmaFloat compresses BF16 only.
+
+<a id="nanbeige-dflash2"></a>
+
+#### ⚡ Speculative decoding with the DFlash 2 draft model (T4)
+
+[Nanbeige4.3-3B-Dflash2](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2) is a 5-layer block-diffusion
+drafter (1.745 GB → **1.173 GB** as `.amaf`, 67.2 %). With `--dflash` it reads the target's hidden states from
+the megakernel and drafts a block of 7 tokens; the 4-token verify checks the first 3. `--spec` (prompt lookup)
+and `--dflash` are separate modes, each against plain decoding of the same target:
+
+| Target | Workload | Plain | `--spec` (prompt lookup) | `--dflash` (DFlash 2) |
+| :--- | :--- | ---: | ---: | ---: |
+| `.amaf` → BF16 | Chat (sky colours) | 18.7 tok/s | 19.0 tok/s · ×1.01 · 1.30 tok/verify | **24.7 tok/s · ×1.32** · 2.19 tok/verify |
+| `.amaf` → BF16 | Code (ISO 8601 parser) | 18.7 tok/s | 24.3 tok/s · ×1.30 · 1.92 tok/verify | **33.4 tok/s · ×1.79** · 2.85 tok/verify |
+| `.amaf` → BF16 | Math (two trains) | 18.6 tok/s | 23.4 tok/s · ×1.26 · 1.79 tok/verify | **35.3 tok/s · ×1.90** · 3.05 tok/verify |
+| `.amaf` → `--hz` | Chat | 16.2 tok/s | 15.5 tok/s · ×0.96 · 1.29 tok/verify | **20.1 tok/s · ×1.24** · 2.17 tok/verify |
+| `.amaf` → `--hz` | Code | 16.1 tok/s | 20.3 tok/s · ×1.26 · 1.93 tok/verify | **28.5 tok/s · ×1.77** · 2.85 tok/verify |
+| `.amaf` → `--hz` | Math | 16.1 tok/s | 19.2 tok/s · ×1.19 · 1.80 tok/verify | **28.8 tok/s · ×1.79** · 3.05 tok/verify |
+
+> [!NOTE]
+> **Reading the numbers.** "tok/verify" is the tokens one verify step produces (the accepted drafts plus
+> the target's own next token, at most 4). A DFlash cycle on the T4 costs about **18 ms of drafting + 68 ms
+> of verify** (BF16; 82–87 ms with `--hz`) against a 53 ms plain step, so it pays off from about 1.6 tokens
+> per verify. Prompt lookup drafts for free and breaks even at about 1.3, which it passes only on code and
+> math. The output is **byte-identical** to plain
+> decoding in all 6 runs (and in 6 more of an earlier build), and the drafts agree with the z-lab PyTorch
+> reference drafter on 95 % of positions.
+
+- 📏 Greedy, `--chat`, 400 tokens, `--ctx 2048`, graphics clock locked at 1590 MHz, one run per cell (plain and
+  `--spec` match an earlier 2-round run within 1 %). VRAM: 8.4 GB plain, 12.1 GB with the drafter (BF16).
+- 🔩 **Two T4 fixes made this work:** the 4-token verify of the MLP down projection (4 × 10752 BF16 inputs,
+  86 KB) exceeded the T4's 64 KB of shared memory, so the tokens that do not fit are staged in global memory
+  (the `_xg` verify builds, same summation order); and cuBLAS BF16 GEMMs on `sm_75` (no BF16 tensor cores)
+  ran at 30–55 GB/s, so the drafter's 8-row GEMMs use an own GEMV kernel (a draft 78 ms → 18 ms).
+- 🧪 **An 8-token verify** (all 7 drafts) produces more tokens per verify (2.44 / 3.84 / 4.16) but takes
+  108–111 ms on the T4, so it is slower on all three prompts (18.8 / 29.7 / 32.4 tok/s): the 4-token verify stays.
 
 <a id="phi-4-mini-and-phi-35-mini"></a>
 
