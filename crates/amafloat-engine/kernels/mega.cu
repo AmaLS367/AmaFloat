@@ -1320,7 +1320,7 @@ __device__ __forceinline__ void stage_all(const Op& op, float* xs, float* red) {
         __syncthreads();
         return;
     }
-    static_assert(SPEC_T * WPB <= 32, "red holds 32 floats");
+    static_assert(SPEC_T * WPB <= 64, "red holds max(32, SPEC_T * WPB) floats");
     const int lane = t & 31, w = t >> 5;
     float ss[SPEC_T];
 #pragma unroll
@@ -2944,7 +2944,11 @@ extern "C" __global__ void __launch_bounds__(NT, SPEC_MINB) mega_step(const Op* 
                                                           unsigned* cnts) {
     if (times && blockIdx.x == 0 && threadIdx.x == 0) times[0] = gtime();
     extern __shared__ float sm[];
+#if defined(SPEC) && SPEC_T * WPB > 32
+    __shared__ float red[SPEC_T * WPB];  // stage_all: one RMS partial per token and warp
+#else
     __shared__ float red[32];
+#endif
     l2_warm(ops[0]);
     for (int i = 0; i < nops; i++) {
         const Op& op = ops[i];

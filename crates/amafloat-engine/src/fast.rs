@@ -2844,10 +2844,12 @@ impl FastModel {
                 Some(b) => format!("{b}_xg_kvz"),
                 None => format!("{name}_xg"),
             };
-            let xptx = mega_ptx(&xname).ok_or_else(|| anyhow::anyhow!("{name}: inputs beyond shared memory and no {xname} build"))?;
-            ensure!(alt.is_none(), "AMAF_SPEC_PTX: this model needs the {xname} build");
-            module = load_ptx(&self._ctx, xptx)?;
-            func = module.load_function("mega_step")?;
+            // AMAF_SPEC_PTX: that build must have been compiled with SPEC_XG.
+            if alt.is_none() {
+                let xptx = mega_ptx(&xname).ok_or_else(|| anyhow::anyhow!("{name}: inputs beyond shared memory and no {xname} build"))?;
+                module = load_ptx(&self._ctx, xptx)?;
+                func = module.load_function("mega_step")?;
+            }
             xcap = xcap_of(shared_of(&func)?);
             xg = Some(xname);
         }
