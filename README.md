@@ -505,6 +505,8 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 ### Next Up
 
 - [ ] `amafloat-serve`: concurrent request batching
+- [ ] Multi-GPU layer splitting
+- [ ] CPU/RAM layer offloading for dense models
 - [ ] Metal: run and tune on Apple Silicon hardware
 - [ ] Vulkan: cooperative-matrix GEMM & prefill attention kernel; run and tune on AMD (Strix Halo)
 - [ ] Vulkan / Metal backends in `mistral.rs`
