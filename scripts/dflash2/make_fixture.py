@@ -2,12 +2,13 @@
 
 A tiny DFlash2DraftModel with random weights (z-lab reference, ref_model.py) drafts for a
 synthetic context: prefill features, then cycles that append a few feature rows and propose
-block - 1 tokens. Weights are stored BF16; the expected values are computed in fp32 from the
-BF16-rounded weights.
+block - 1 tokens. Weights are stored BF16; the expected values are computed in fp32 from them,
+and the same model run in BF16 gives the error a correct BF16 implementation has.
 
     .venv/bin/python -I scripts/dflash2/make_fixture.py crates/amafloat-engine/tests/fixtures/dflash2
 """
 
+import copy
 import json
 import os
 import sys
@@ -89,36 +90,47 @@ def main(out: str) -> None:
     appends = [bf(torch.randn(n, len(IDS) * H)) for n in APPENDS]
     anchors = torch.randint(0, VOCAB - 1, (len(APPENDS) + 1,)).tolist()
 
-    cache = _make_cache(model.config, BLOCK)
-    positions = torch.arange(N0 + sum(APPENDS) + BLOCK + 1)[None]
+    def run(dtype: torch.dtype) -> list:
+        m = copy.deepcopy(model).to(dtype)
+        head_m = copy.deepcopy(lm_head).to(dtype)
+        cache = _make_cache(m.config, BLOCK)
+        positions = torch.arange(N0 + sum(APPENDS) + BLOCK + 1)[None]
+        out = []
+        start, ctx = N0, feats
+        with torch.no_grad():
+            for c in range(len(APPENDS) + 1):
+                if c > 0:
+                    ctx = appends[c - 1]
+                    start += ctx.shape[0]
+                ids = torch.tensor([[anchors[c]] + [MASK] * (BLOCK - 1)])
+                hidden = m(
+                    target_hidden=ctx[None].to(dtype),
+                    noise_embedding=torch.nn.functional.embedding(ids, embed).to(dtype),
+                    position_ids=positions[:, start - ctx.shape[0] : start + BLOCK],
+                    past_key_values=cache,
+                    use_cache=True,
+                )[:, 1 - BLOCK :, :]
+                _crop_to(cache, start)
+                drafts, _, _ = m.propose(hidden, ids[:, 0], head_m, 0.0)
+                out.append((start, ctx, hidden[0].float(), drafts[0].tolist()))
+        return out
+
+    # Expected: fp32 from the BF16 weights. The same model run in BF16 shows how far a correct
+    # BF16 implementation lands from it (bf16_err, bf16_same): the engine's tolerance.
     cycles = []
-    start, ctx = N0, feats
-    with torch.no_grad():
-        for c in range(len(APPENDS) + 1):
-            if c > 0:
-                ctx = appends[c - 1]
-                start += ctx.shape[0]
-            ids = torch.tensor([[anchors[c]] + [MASK] * (BLOCK - 1)])
-            noise = torch.nn.functional.embedding(ids, embed)
-            hidden = model(
-                target_hidden=ctx[None],
-                noise_embedding=noise,
-                position_ids=positions[:, start - ctx.shape[0] : start + BLOCK],
-                past_key_values=cache,
-                use_cache=True,
-            )[:, 1 - BLOCK :, :]
-            _crop_to(cache, start)
-            drafts, _, _ = model.propose(hidden, ids[:, 0], lm_head, 0.0)
-            cycles.append(
-                {
-                    "append": [] if c == 0 else ctx.tolist(),
-                    "pos": start,
-                    "anchor": anchors[c],
-                    "draft_hidden": hidden[0].tolist(),
-                    "drafts": drafts[0].tolist(),
-                }
-            )
-            print(f"cycle {c}: pos {start} anchor {anchors[c]} drafts {drafts[0].tolist()}")
+    for c, ((start, ctx, h32, d32), (_, _, h16, d16)) in enumerate(zip(run(torch.float32), run(torch.bfloat16))):
+        cycles.append(
+            {
+                "append": [] if c == 0 else ctx.tolist(),
+                "pos": start,
+                "anchor": anchors[c],
+                "draft_hidden": h32.tolist(),
+                "drafts": d32,
+                "bf16_err": (h16 - h32).abs().max().item(),
+                "bf16_same": sum(a == b for a, b in zip(d16, d32)),
+            }
+        )
+        print(f"cycle {c}: pos {start} anchor {anchors[c]} drafts {d32} (BF16 run: {d16})")
 
     os.makedirs(os.path.join(out, "draft"), exist_ok=True)
     with open(os.path.join(out, "draft", "config.json"), "w") as f:

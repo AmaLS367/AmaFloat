@@ -3,6 +3,8 @@
 
 pub mod chat;
 #[cfg(feature = "cuda")]
+pub mod dflash;
+#[cfg(feature = "cuda")]
 pub mod fast;
 #[cfg(feature = "cuda")]
 pub mod fast_q4;
