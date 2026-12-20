@@ -196,6 +196,16 @@ pub struct Dflash {
     b: Bufs,
     max_ctx: usize,
     len: usize,
+    /// AMAF_DF_PROF: GPU time per kernel kind, summed (printed every 50 proposals).
+    prof: Option<std::cell::RefCell<Prof>>,
+}
+
+struct Prof {
+    last: Option<cudarc::driver::CudaEvent>,
+    acc: Vec<(String, f64)>,
+    n: usize,
+    /// "append ": ticks inside `append`.
+    pre: &'static str,
 }
 
 fn ptr<T>(x: &CudaSlice<T>, s: &CudaStream) -> u64 {
@@ -313,6 +323,7 @@ impl Dflash {
             b,
             max_ctx,
             len: 0,
+            prof: std::env::var_os("AMAF_DF_PROF").map(|_| std::cell::RefCell::new(Prof { last: None, acc: Vec::new(), n: 0, pre: "" })),
             cfg,
         })
     }
@@ -345,7 +356,30 @@ impl Dflash {
     }
 
     /// Y[rows][n] = X[rows][k] W[n][k]^T (cuBLAS, FP32 accumulate; BF16 or F32 out).
+    /// AMAF_DF_PROF: the GPU time since the last tick goes to `label` (None: restart).
+    fn tick(&self, label: impl FnOnce() -> String, start: bool) -> Result<()> {
+        let Some(p) = self.prof.as_ref() else { return Ok(()) };
+        let mut p = p.borrow_mut();
+        let e = self.s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+        if let (false, Some(l)) = (start, p.last.as_ref()) {
+            let ms = l.elapsed_ms(&e)? as f64;
+            let label = format!("{}{}", p.pre, label());
+            match p.acc.iter_mut().find(|x| x.0 == label) {
+                Some(x) => x.1 += ms,
+                None => p.acc.push((label, ms)),
+            }
+        }
+        p.last = Some(e);
+        Ok(())
+    }
+
     fn gemm(&self, x: u64, w: u64, y: u64, rows: usize, n: usize, k: usize, f32_out: bool) -> Result<()> {
+        self.gemm_raw(x, w, y, rows, n, k, f32_out)?;
+        self.tick(|| format!("gemm {rows}x{n}x{k}"), false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_raw(&self, x: u64, w: u64, y: u64, rows: usize, n: usize, k: usize, f32_out: bool) -> Result<()> {
         let (one, zero) = (1.0f32, 0.0f32);
         unsafe {
             cudarc::cublas::result::gemm_ex(
@@ -377,7 +411,7 @@ impl Dflash {
         let (n, eps) = (self.cfg.hidden as i32, self.cfg.eps);
         let cfg = LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         unsafe { self.s.launch_builder(&self.f.rmsnorm).arg(&x).arg(&y).arg(&w).arg(&n).arg(&eps).launch(cfg)? };
-        Ok(())
+        self.tick(|| "rmsnorm".into(), false)
     }
 
     /// df_head_norm_rope over `rows` rows of `nh` heads; `cache` 0: in place.
@@ -402,7 +436,7 @@ impl Dflash {
                 .arg(&norm)
                 .launch(cfg)?
         };
-        Ok(())
+        self.tick(|| "norm_rope".into(), false)
     }
 
     /// df_conv of the block rows: pre (`post` false, into `y`) or post (added to `res`).
@@ -413,7 +447,7 @@ impl Dflash {
         let (dstride, n, gs) = ((4 * groups) as i32, c.hidden as i32, c.conv_group as i32);
         let cfg = LaunchConfig { grid_dim: (c.block as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         unsafe { self.s.launch_builder(&self.f.conv).arg(&x).arg(&base).arg(&dynb).arg(&dstride).arg(&y).arg(&res).arg(&n).arg(&gs).launch(cfg)? };
-        Ok(())
+        self.tick(|| "conv".into(), false)
     }
 
     /// Append the context features of positions `pos0 ..` (`rows` rows of
@@ -426,6 +460,10 @@ impl Dflash {
         let fw = c.target_layer_ids.len() * h;
         let s = self.s.clone();
         let (craw, cb, ck, cv) = (ptr(&self.b.craw, &s), ptr(&self.b.c, &s), ptr(&self.b.ck, &s), ptr(&self.b.cv, &s));
+        if let Some(p) = self.prof.as_ref() {
+            p.borrow_mut().pre = "append ";
+        }
+        self.tick(String::new, true)?;
         let mut done = 0;
         while done < rows {
             let n = (rows - done).min(APPEND_ROWS);
@@ -461,10 +499,15 @@ impl Dflash {
         let mut ids = vec![c.mask_token; bk];
         ids[0] = anchor;
         s.memcpy_htod(&ids, &mut self.b.ids)?;
+        if let Some(p) = self.prof.as_ref() {
+            p.borrow_mut().pre = "";
+        }
+        self.tick(String::new, true)?;
         let idp = ptr(&self.b.ids, &s);
         let (n, emb) = (h as i32, p(&self.embed));
         let cfg = LaunchConfig { grid_dim: (bk as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         unsafe { s.launch_builder(&self.f.gather).arg(&emb).arg(&idp).arg(&hs).arg(&n).launch(cfg)? };
+        self.tick(|| "gather".into(), false)?;
         let nkeys = pos + bk;
         let splits = nkeys.div_ceil(ATTN_CH);
         let scale = 1.0 / (hd as f32).sqrt();
@@ -500,9 +543,11 @@ impl Dflash {
                     .arg(&pacc)
                     .launch(cfg)?
             };
+            self.tick(|| "attn".into(), false)?;
             let ns = splits as i32;
             let cfg = LaunchConfig { grid_dim: (nh as u32, bk as u32, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
             unsafe { s.launch_builder(&self.f.merge).arg(&pm).arg(&pl).arg(&pacc).arg(&att).arg(&nq).arg(&nhi).arg(&hdi).arg(&ns).launch(cfg)? };
+            self.tick(|| "attn_merge".into(), false)?;
             self.gemm(att, p(&l.o), o, bk, h, nh * hd, false)?;
             self.conv(o, p(&l.base_attn), dynb, true, 0, hs)?;
             self.rmsnorm(hs, x, p(&l.ln2), bk)?;
@@ -513,6 +558,7 @@ impl Dflash {
             let nn = (bk * im) as i32;
             let cfg = LaunchConfig { grid_dim: ((bk * im).div_ceil(256) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
             unsafe { s.launch_builder(&self.f.silu_mul).arg(&g).arg(&u).arg(&a).arg(&nn).launch(cfg)? };
+            self.tick(|| "silu_mul".into(), false)?;
             self.gemm(a, p(&l.down), o, bk, h, im, false)?;
             self.conv(o, p(&l.base_mlp), dynb, true, 0, hs)?;
         }
@@ -524,11 +570,25 @@ impl Dflash {
         let (v, k) = (c.vocab as i32, c.top_k as i32);
         let cfg = LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (TOPK_THREADS, 1, 1), shared_mem_bytes: 0 };
         unsafe { s.launch_builder(&self.f.topk).arg(&lg).arg(&v).arg(&k).arg(&tv).arg(&ti).launch(cfg)? };
+        self.tick(|| "topk".into(), false)?;
         self.gemm(out1, p(&self.hproj), gp, rows, c.rank, h, false)?;
         let (pc, sc, ri, rk) = (p(&self.pred_cb), p(&self.succ_cb), rows as i32, c.rank as i32);
         let cfg = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         unsafe { s.launch_builder(&self.f.select).arg(&tv).arg(&ti).arg(&gp).arg(&pc).arg(&sc).arg(&anchor).arg(&ri).arg(&k).arg(&rk).arg(&toks).launch(cfg)? };
-        Ok(s.clone_dtoh(&self.b.toks)?)
+        self.tick(|| "select".into(), false)?;
+        let out = s.clone_dtoh(&self.b.toks)?;
+        if let Some(p) = self.prof.as_ref() {
+            let mut p = p.borrow_mut();
+            p.n += 1;
+            if p.n % 50 == 0 {
+                let n = p.n as f64;
+                let tot: f64 = p.acc.iter().map(|x| x.1).sum::<f64>() / n;
+                let mut v: Vec<_> = p.acc.iter().map(|(l, ms)| (l.clone(), ms / n)).collect();
+                v.sort_by(|a, b| b.1.total_cmp(&a.1));
+                eprintln!("draft ({}): {tot:.3} ms: {}", p.n, v.iter().map(|(l, ms)| format!("{l} {ms:.3}")).collect::<Vec<_>>().join(", "));
+            }
+        }
+        Ok(out)
     }
 
     /// Layer `l`'s context keys (after k_norm and RoPE), `[kv head][position < len][head_dim]`.
