@@ -44,7 +44,8 @@ pub struct SpecDecoder {
     pub mtp: bool,
     /// Draft with the DFlash draft model (`Runner::dflash_drafts`) instead of prompt lookup.
     pub dflash: bool,
-    /// AMAF_DFLASH_DUMP: a JSON line per DFlash verify (pos, anchor, drafts, accepted).
+    /// AMAF_DFLASH_DUMP: a JSON line per DFlash verify (pos, anchor, drafts, accepted), and
+    /// one with the whole sequence when dropped (`tokens`).
     dump: Option<std::fs::File>,
 }
 
@@ -126,6 +127,16 @@ impl SpecDecoder {
         };
         self.hist.extend_from_slice(&got);
         Ok(got)
+    }
+}
+
+impl Drop for SpecDecoder {
+    /// AMAF_DFLASH_DUMP: a last line with the whole sequence (prompt and output).
+    fn drop(&mut self) {
+        if let Some(f) = self.dump.as_mut().filter(|_| self.dflash) {
+            use std::io::Write;
+            let _ = writeln!(f, "{}", serde_json::json!({ "tokens": self.hist }));
+        }
     }
 }
 
