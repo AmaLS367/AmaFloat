@@ -108,6 +108,11 @@ pub struct EngineArgs {
     /// under --spec (not with --kvz).
     #[arg(long)]
     pub mtp: bool,
+    /// Fast engine (CUDA megakernel): a DFlash 2 draft model directory (config.json and
+    /// *.amaf or *.safetensors) for speculative decoding (implies --spec; greedy; Llama-like
+    /// targets such as Nanbeige 4.3; not with --kvz / --mtp).
+    #[arg(long)]
+    pub dflash: Option<PathBuf>,
 }
 
 /// One interface over the engines.
@@ -261,6 +266,18 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
             }
             let mut m = FastModel::new(&arch, a.hz, a.kvz, a.ctx, &w)?;
             anyhow::ensure!(!a.mtp || !a.no_mega, "--mtp needs the megakernel");
+            let dflash = match &a.dflash {
+                Some(dir) => {
+                    anyhow::ensure!(!a.no_mega && !a.kvz && !a.mtp, "--dflash needs the megakernel, without --kvz / --mtp");
+                    let Arch::Llama(c) = &arch else { anyhow::bail!("--dflash: Llama-like target models only") };
+                    let cfg = crate::dflash::DflashConfig::from_file(&dir.join("config.json"))?;
+                    anyhow::ensure!(cfg.hidden == c.hidden_size, "--dflash: draft hidden size {} != the model's {}", cfg.hidden, c.hidden_size);
+                    anyhow::ensure!(cfg.vocab == c.vocab_size, "--dflash: draft vocab {} != the model's {}", cfg.vocab, c.vocab_size);
+                    m.enable_capture(&cfg.target_layer_ids)?;
+                    Some((dir.clone(), cfg))
+                }
+                None => None,
+            };
             println!("GEMV weights in VRAM: {:.1} MiB", m.weight_bytes() as f64 / (1 << 20) as f64);
             anyhow::ensure!(!a.kvz || (!a.no_mega && !m.is_u8()), "--kvz needs the megakernel (BF16 or --hz weights)");
             if !a.no_mega && !m.is_u8() {
@@ -274,6 +291,19 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                     m.kv_bytes() as f64 / (1 << 20) as f64,
                     if a.kvz { " (KVZ)" } else { "" }
                 );
+                if let Some((dir, cfg)) = dflash {
+                    let (ctx, stream) = m.cuda();
+                    // .amaf files of the draft model when the directory has them, else its safetensors.
+                    let files = expand_weights(std::slice::from_ref(&dir)).or_else(|_| amafloat_core::safetensors::find_files(&dir))?;
+                    let dw = loader::load_raw(&files, "")?;
+                    let bf = |k: &str| -> Result<Vec<u16>> { w.get(k).with_context(|| format!("--dflash: the model has no {k}"))?.bf16() };
+                    let embed = bf("model.embed_tokens.weight")?;
+                    let head = if w.contains_key("lm_head.weight") { bf("lm_head.weight")? } else { embed.clone() };
+                    let (layers, block) = (cfg.layers, cfg.block);
+                    let d = crate::dflash::Dflash::new(&ctx, &stream, cfg, &dw, &embed, &head, m.context() + block)?;
+                    m.attach_dflash(d)?;
+                    println!("dflash: {} ({layers} layers, block {block})", dir.display());
+                }
             } else if a.hz && !m.is_u8() {
                 anyhow::bail!("--hz on BF16 needs the megakernel");
             } else if matches!(arch, Arch::Llama(_)) {
@@ -404,6 +434,27 @@ impl Runner {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.has_mtp(),
             _ => false,
+        }
+    }
+
+    /// Whether `dflash_drafts` drafts (a DFlash draft model is loaded: `--dflash`).
+    pub fn has_dflash(&self) -> bool {
+        match self {
+            #[cfg(feature = "cuda")]
+            Runner::Fast(m) => m.dflash().is_some(),
+            _ => false,
+        }
+    }
+
+    /// Draft tokens after `prev` from the DFlash draft model (empty without one).
+    pub fn dflash_drafts(&mut self, prev: u32) -> Result<Vec<u32>> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Runner::Fast(m) => m.dflash_drafts(prev),
+            _ => {
+                let _ = prev;
+                Ok(Vec::new())
+            }
         }
     }
 
@@ -629,6 +680,7 @@ mod tests {
             reserve: 1024,
             kv_host: false,
             mtp: false,
+            dflash: None,
         }
     }
 

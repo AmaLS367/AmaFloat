@@ -20,8 +20,8 @@ pub fn prompt_lookup(hist: &[u32], k: usize, max_n: usize, min_n: usize) -> Vec<
     Vec::new()
 }
 
-/// Greedy decoding with speculation: prompt-lookup drafts from the context, or the model's MTP
-/// head's (`mtp`), checked by
+/// Greedy decoding with speculation: prompt-lookup drafts from the context, the model's MTP
+/// head's (`mtp`) or a DFlash draft model's (`dflash`), checked by
 /// `Runner::verify`, used only while they pay. Per verify it tracks the tokens gained and the
 /// time against a plain step's (EMAs); when verifies produce fewer tokens per second than plain
 /// steps, it decodes plainly for a while (backoff doubles up to `MAX_BACKOFF` steps) and retries.
@@ -42,6 +42,10 @@ pub struct SpecDecoder {
     pub verified: usize,
     /// Draft with the model's MTP head (`Runner::mtp_drafts`) instead of prompt lookup.
     pub mtp: bool,
+    /// Draft with the DFlash draft model (`Runner::dflash_drafts`) instead of prompt lookup.
+    pub dflash: bool,
+    /// AMAF_DFLASH_DUMP: a JSON line per DFlash verify (pos, anchor, drafts, accepted).
+    dump: Option<std::fs::File>,
 }
 
 const EMA: f64 = 0.15;
@@ -63,6 +67,8 @@ impl SpecDecoder {
             verifies: 0,
             verified: 0,
             mtp: false,
+            dflash: false,
+            dump: std::env::var_os("AMAF_DFLASH_DUMP").and_then(|p| std::fs::File::create(p).ok()),
         }
     }
 
@@ -77,6 +83,10 @@ impl SpecDecoder {
         let t0 = std::time::Instant::now();
         let drafts = if self.t <= 1 || self.skip > 0 {
             Vec::new()
+        } else if self.dflash {
+            let mut d = r.dflash_drafts(prev)?;
+            d.truncate(self.t - 1);
+            d
         } else if self.mtp {
             // (Prompt lookup first when it matches was worse even on code edits: the head
             // attends to the prompt too.)
@@ -97,6 +107,11 @@ impl SpecDecoder {
             self.gain += EMA * (g.len() as f64 - self.gain);
             self.verifies += 1;
             self.verified += g.len();
+            if let Some(f) = self.dump.as_mut().filter(|_| self.dflash) {
+                use std::io::Write;
+                let line = serde_json::json!({"pos": self.hist.len() - 1, "anchor": prev, "drafts": drafts, "accepted": g.len() - 1});
+                writeln!(f, "{line}")?;
+            }
             // Plain steps (assumed 1.4x cheaper until measured) would be faster: back off.
             let step = self.step_ms.unwrap_or(self.verify_ms.unwrap() / 1.4);
             if self.gain * step < self.verify_ms.unwrap() {

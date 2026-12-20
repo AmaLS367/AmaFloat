@@ -475,6 +475,8 @@ pub struct FastModel {
     cap_ids: Vec<usize>,
     cap_step: Option<CudaSlice<u16>>,
     cap_pf: Option<CudaSlice<u16>>,
+    /// DFlash draft model fed the captures (`attach_dflash`).
+    dflash: Option<Box<crate::dflash::Dflash>>,
     /// Speculative verify (`verify`), set up on first use (`spec_tried`).
     spec: Option<Spec>,
     spec_tried: bool,
@@ -1532,6 +1534,7 @@ impl FastModel {
             cap_ids: Vec::new(),
             cap_step: None,
             cap_pf: None,
+            dflash: None,
             spec: None,
             spec_tried: false,
             gemma,
@@ -2674,6 +2677,51 @@ impl FastModel {
         Some((buf.device_ptr(&self.stream).0, self.cap_ids.len() * self.d.hidden))
     }
 
+    /// The CUDA context and stream (a draft model runs on the same stream).
+    pub fn cuda(&self) -> (Arc<CudaContext>, Arc<CudaStream>) {
+        (self._ctx.clone(), self.stream.clone())
+    }
+
+    /// Feed the captures to the DFlash drafter `d` (its target layers captured: `enable_capture`),
+    /// from the next token on. Needs the megakernel.
+    pub fn attach_dflash(&mut self, d: crate::dflash::Dflash) -> Result<()> {
+        ensure!(self.mega.is_some(), "a DFlash draft model needs the megakernel");
+        ensure!(self.cap_ids == d.cfg.target_layer_ids, "the captured layers are not the draft model's");
+        ensure!(self.host_pos == 0, "attach_dflash at position {}", self.host_pos);
+        self.dflash = Some(Box::new(d));
+        Ok(())
+    }
+
+    pub fn dflash(&self) -> Option<&crate::dflash::Dflash> {
+        self.dflash.as_deref()
+    }
+
+    /// Append `rows` capture rows of positions `pos0 ..` to the drafter's context. A drafter
+    /// ahead of `pos0` (after a rewind) is cut back first; one behind it (after `restore`) is
+    /// left out of step: it drafts nothing until `reset`.
+    fn df_append(&mut self, which: CapBuf, rows: usize, pos0: usize) -> Result<()> {
+        let Some((ptr, _)) = self.capture_ptr(which) else { return Ok(()) };
+        let Some(d) = self.dflash.as_mut() else { return Ok(()) };
+        if d.len() > pos0 {
+            d.truncate(pos0);
+        }
+        if d.len() == pos0 && rows > 0 {
+            d.append(ptr, rows, pos0)?;
+        }
+        Ok(())
+    }
+
+    /// Draft tokens after `prev` (the token the last step / verify returned) from the DFlash
+    /// drafter: `block_size - 1` of them, or none without a drafter in step with the position.
+    pub fn dflash_drafts(&mut self, prev: u32) -> Result<Vec<u32>> {
+        let pos = self.host_pos;
+        let Some(d) = self.dflash.as_mut() else { return Ok(Vec::new()) };
+        if d.len() != pos || pos + d.cfg.block > self.d.ctx {
+            return Ok(Vec::new());
+        }
+        d.propose(prev, pos)
+    }
+
     /// Megakernel grid size and op count, if enabled.
     pub fn mega_info(&self) -> Option<(u32, i32)> {
         self.mega.as_ref().map(|m| (m.grid, m.nops))
@@ -2975,6 +3023,7 @@ impl FastModel {
         if let Some(m) = self.mtp.as_mut() {
             m.src = Some((src, a - 1));
         }
+        self.df_append(CapBuf::Step, a, p0)?;
         Ok(out)
     }
 
@@ -3067,6 +3116,9 @@ impl FastModel {
         ensure!(self.can_rewind() && p <= self.host_pos, "rewind not possible");
         self.stream.memcpy_htod(&[p as i32], &mut self.pos)?;
         self.host_pos = p;
+        if let Some(d) = self.dflash.as_mut() {
+            d.truncate(p);
+        }
         Ok(())
     }
 
@@ -3157,6 +3209,13 @@ impl FastModel {
         stream.memcpy_htod(&[s.pos as i32], &mut self.pos)?;
         self.host_pos = s.pos;
         stream.synchronize()?;
+        if let Some(d) = self.dflash.as_mut() {
+            // The snapshot has no draft context: no drafts until the next reset.
+            d.truncate(0);
+            if s.pos > 0 && std::env::var_os("AMAF_SPEC_DBG").is_some() {
+                eprintln!("dflash: state restored at {}: no drafts until the next reset", s.pos);
+            }
+        }
         Ok(())
     }
 
@@ -3176,6 +3235,9 @@ impl FastModel {
         self.stream.memset_zeros(&mut self.pos)?;
         if let Some(k) = self.kvz.as_mut() {
             k.reset(&self.stream)?;
+        }
+        if let Some(d) = self.dflash.as_mut() {
+            d.truncate(0);
         }
         self.host_pos = 0;
         Ok(())
@@ -3204,6 +3266,7 @@ impl FastModel {
             let (head, last) = ids.split_at(ids.len() - 1);
             for (ci, c) in head.chunks(t).enumerate() {
                 self.prefill_chunk(c, ids[ci * t + c.len()])?;
+                self.df_append(CapBuf::Prefill, c.len(), p0 + ci * t)?;
             }
             return self.step(Some(last[0]));
         }
@@ -3213,18 +3276,20 @@ impl FastModel {
             let mut dst = m.feed.slice_mut(p0..p0 + ids.len());
             self.stream.memcpy_htod(ids, &mut dst)?;
         }
-        for _ in 0..ids.len() - 1 {
+        for i in 0..ids.len() - 1 {
             if let Some(k) = self.kvz.as_mut() {
                 let need = k.step;
                 k.reserve(&self.stream, need)?;
             }
             self.launch_mega_table(true)?;
+            self.df_append(CapBuf::Step, 1, p0 + i)?;
         }
         if let Some(k) = self.kvz.as_mut() {
             let need = k.step;
             k.reserve(&self.stream, need)?;
         }
         self.launch_mega()?;
+        self.df_append(CapBuf::Step, 1, p0 + ids.len() - 1)?;
         self.host_pos += ids.len();
         self.mtp_after_step();
         Ok(self.stream.clone_dtoh(&self.tok)?[0])
@@ -3702,6 +3767,7 @@ impl FastModel {
             self.launch_mega()?;
             self.host_pos += 1;
             self.mtp_after_step();
+            self.df_append(CapBuf::Step, 1, self.host_pos - 1)?;
             return Ok(self.stream.clone_dtoh(&self.tok)?[0]);
         }
         if self.graph.is_none() {

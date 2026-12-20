@@ -12,6 +12,8 @@ use std::sync::Arc;
 use amafloat_engine::Arch;
 use amafloat_engine::dflash::{Dflash, DflashConfig};
 use amafloat_engine::fast::{CapBuf, FastModel};
+use amafloat_engine::runtime::{self, Runner};
+use amafloat_engine::spec::SpecDecoder;
 use amafloat_engine::{llama, loader};
 use candle_core::{Device, Tensor};
 use cudarc::driver::{CudaContext, CudaStream, DevicePtr};
@@ -115,8 +117,16 @@ fn nanbeige2() -> tempfile::TempDir {
 const CAP: [usize; 3] = [0, 2, 3];
 const H: usize = 256;
 
+/// 512 embedding rows are too few for split-K under --hz: every test's models without it
+/// (set before any model loads, the same value in every test).
+fn no_split() {
+    // SAFETY: only model loading reads it; every test writes the same value.
+    unsafe { std::env::set_var("AMAF_HZ_SPLIT", "0") };
+}
+
 /// The fast engine on `dir` (megakernel), capturing `cap` when given.
 fn fast(dir: &Path, hz: bool, cap: Option<&[usize]>) -> FastModel {
+    no_split();
     let arch = Arch::from_dir(dir).unwrap();
     let w = loader::load_raw(&[dir.join("model.safetensors")], arch.prefix()).unwrap();
     let mut m = FastModel::new(&arch, hz, false, Some(256), &w).unwrap();
@@ -252,4 +262,188 @@ fn capture_off_tables_unchanged() {
     let cap = fast(d.path(), false, Some(&CAP)).mega_info().unwrap().1;
     assert_eq!(plain, empty);
     assert_eq!(cap, plain + CAP.len() as i32);
+}
+
+// --- `--dflash` in the engine: the fixture's drafter (hidden 256, vocab 512, layers [0, 2, 3]
+// of 4) on the 2-layer Nanbeige-like target looped twice.
+
+fn engine_args(model: &Path, hz: bool, ctx: usize, dflash: bool) -> runtime::EngineArgs {
+    runtime::EngineArgs {
+        model: model.to_path_buf(),
+        weights: Vec::new(),
+        engine: runtime::Engine::Fast,
+        backend: Some(runtime::Backend::Cuda),
+        device: None,
+        no_mega: false,
+        hz,
+        kvz: false,
+        ctx: Some(ctx),
+        cpu: false,
+        expert_vram: None,
+        expert_cache: false,
+        reserve: 0,
+        kv_host: false,
+        mtp: false,
+        dflash: dflash.then(|| fixture().join("draft")),
+    }
+}
+
+fn runner(model: &Path, hz: bool, ctx: usize, dflash: bool) -> Runner {
+    no_split();
+    runtime::load(&engine_args(model, hz, ctx, dflash)).unwrap().runner
+}
+
+/// `n` greedy tokens after `prompt`, step by step.
+fn plain(r: &mut Runner, prompt: &[u32], n: usize) -> Vec<u32> {
+    let mut next = r.feed(prompt).unwrap();
+    let mut out = vec![next];
+    while out.len() < n {
+        next = r.next(next).unwrap();
+        out.push(next);
+    }
+    out
+}
+
+/// `n` greedy tokens after `prompt` with DFlash drafts; the verify count.
+fn drafted(r: &mut Runner, prompt: &[u32], n: usize) -> (Vec<u32>, usize) {
+    let mut next = r.feed(prompt).unwrap();
+    let mut sd = SpecDecoder::new(r.spec_tokens(), prompt);
+    sd.dflash = true;
+    sd.push(next);
+    let mut out = vec![next];
+    while out.len() < n {
+        for t in sd.next(r, next).unwrap() {
+            out.push(t);
+            next = t;
+        }
+    }
+    out.truncate(n);
+    (out, sd.verifies)
+}
+
+fn fast_of(r: &Runner) -> &FastModel {
+    match r {
+        Runner::Fast(m) => m,
+        _ => panic!("not the fast engine"),
+    }
+}
+
+fn prompt40() -> Vec<u32> {
+    (0..40).map(|i| (i * 37 + 11) % 500).collect()
+}
+
+#[test]
+fn dflash_output_identical() {
+    if device().is_none() {
+        return;
+    }
+    let d = nanbeige2();
+    for hz in [false, true] {
+        let want = plain(&mut runner(d.path(), hz, 256, false), &prompt40(), 96);
+        let mut r = runner(d.path(), hz, 256, true);
+        assert!(r.has_dflash());
+        let (got, verifies) = drafted(&mut r, &prompt40(), 96);
+        assert!(verifies > 0, "hz {hz}: no verify ran");
+        assert_eq!(got, want, "hz {hz}: output differs from plain decoding");
+        let m = fast_of(&r);
+        assert_eq!(m.dflash().unwrap().len(), m.position(), "hz {hz}: drafter context length");
+    }
+}
+
+#[test]
+fn dflash_context_consistent() {
+    if device().is_none() {
+        return;
+    }
+    let d = nanbeige2();
+    let mut r = runner(d.path(), false, 256, true);
+    let (out, _) = drafted(&mut r, &prompt40(), 60);
+    // Mix in plain steps and multi-token feeds.
+    let mut next = *out.last().unwrap();
+    for _ in 0..3 {
+        next = r.next(next).unwrap();
+    }
+    r.feed(&[7, 8, 9, next]).unwrap();
+    let m = fast_of(&r);
+    let pos = m.position();
+    assert_eq!(m.dflash().unwrap().len(), pos);
+    // The committed sequence as one prompt into a second model: the same drafter context.
+    let mut seq = prompt40();
+    seq.extend(&out[..out.len() - 1]);
+    let mut n2 = *out.last().unwrap();
+    let mut b = runner(d.path(), false, 256, true);
+    b.feed(&seq).unwrap();
+    for _ in 0..3 {
+        n2 = b.next(n2).unwrap();
+    }
+    b.feed(&[7, 8, 9, n2]).unwrap();
+    let mb = fast_of(&b);
+    assert_eq!(mb.position(), pos);
+    for l in 0..2 {
+        let ka: Vec<f32> = m.dflash().unwrap().context_keys(l).unwrap().iter().map(|&x| f(x)).collect();
+        let kb: Vec<f32> = mb.dflash().unwrap().context_keys(l).unwrap().iter().map(|&x| f(x)).collect();
+        let e = rel(&ka, &kb);
+        assert!(e <= 0.02, "draft layer {l}: context keys off by {e:.4} of max");
+    }
+}
+
+#[test]
+fn dflash_rewind_keeps_context_consistent() {
+    if device().is_none() {
+        return;
+    }
+    let d = nanbeige2();
+    let mut r = runner(d.path(), false, 256, true);
+    let (out, _) = drafted(&mut r, &prompt40(), 30);
+    // Back to 10 tokens after the prompt; continue from there with other tokens.
+    let p = 40 + 10;
+    r.rewind(p).unwrap();
+    assert_eq!(fast_of(&r).dflash().unwrap().len(), p);
+    let mut prefix = prompt40();
+    prefix.extend(&out[..10]);
+    let tail = [5u32, 6, 7];
+    let mut sd = SpecDecoder::new(r.spec_tokens(), &prefix);
+    sd.dflash = true;
+    let mut next = r.feed(&tail).unwrap();
+    sd.push(next);
+    let mut got = vec![next];
+    while got.len() < 40 {
+        for t in sd.next(&mut r, next).unwrap() {
+            got.push(t);
+            next = t;
+        }
+    }
+    got.truncate(40);
+    let mut full = prefix.clone();
+    full.extend(&tail);
+    let want = plain(&mut runner(d.path(), false, 256, false), &full, 40);
+    assert_eq!(got, want);
+    let m = fast_of(&r);
+    assert_eq!(m.dflash().unwrap().len(), m.position());
+}
+
+#[test]
+fn dflash_short_prompt_identical() {
+    if device().is_none() {
+        return;
+    }
+    let d = nanbeige2();
+    for prompt in [&[42u32][..], &[42, 17]] {
+        let want = plain(&mut runner(d.path(), false, 256, false), prompt, 48);
+        let (got, _) = drafted(&mut runner(d.path(), false, 256, true), prompt, 48);
+        assert_eq!(got, want, "prompt {prompt:?}");
+    }
+}
+
+#[test]
+fn dflash_until_context_limit() {
+    if device().is_none() {
+        return;
+    }
+    let d = nanbeige2();
+    let prompt = [1u32, 2, 3, 4];
+    let n = 64 - prompt.len() + 1;
+    let want = plain(&mut runner(d.path(), false, 64, false), &prompt, n);
+    let (got, _) = drafted(&mut runner(d.path(), false, 64, true), &prompt, n);
+    assert_eq!(got, want);
 }

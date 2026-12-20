@@ -278,6 +278,7 @@ fn args(model: &Path, engine: Engine, hz: bool) -> EngineArgs {
         reserve: 0,
         kv_host: false,
         mtp: false,
+        dflash: None,
     }
 }
 

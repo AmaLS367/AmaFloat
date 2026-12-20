@@ -263,6 +263,7 @@ The CUDA megakernel includes a **T-token verify path (`SPEC_T = 4`)** across Lla
 
 - **`--spec` (Prompt Lookup)**: zero-overhead n-gram drafting from the current context with automatic EMA backoff on low acceptance. Works on every supported model.
 - **`--mtp` (Qwen3.5 Multi-Token Prediction)**: loads Qwen3.5's built-in `mtp.*` head (implied `--spec`; BF16 and `--hz`, not `--kvz`) to draft multi-token continuations across free text, summaries, and code.
+- **`--dflash <dir>` (DFlash 2 draft model)**: runs a [DFlash 2](https://github.com/z-lab/dflash) block-diffusion drafter (e.g. [Nanbeige4.3-3B-Dflash2](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2), as `.amaf` or `.safetensors`) next to a Llama-like target; it reads the target's hidden states from the megakernel and drafts 7 tokens per step (implied `--spec`; BF16 and `--hz`, not `--kvz`).
 
 Measured on **RTX 3050 Laptop (4 GB)**, greedy decoding, **byte-identical output**:
 

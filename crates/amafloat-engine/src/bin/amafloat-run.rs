@@ -53,8 +53,8 @@ struct Args {
     /// Fast engine: time every kernel of a decode step (after the prompt) and exit.
     #[arg(long)]
     profile: bool,
-    /// Speculative decoding with prompt-lookup drafts, or with --mtp the model's MTP head's
-    /// (greedy, output identical).
+    /// Speculative decoding with prompt-lookup drafts, or with --mtp the model's MTP head's,
+    /// with --dflash the draft model's (implied by --mtp / --dflash; greedy, output identical).
     #[arg(long)]
     spec: bool,
     /// Prompt lookup: longest suffix n-gram to match.
@@ -157,8 +157,8 @@ fn main() -> Result<()> {
         return profile(&mut r, next);
     }
 
-    let spec = a.spec || a.engine.mtp;
-    ensure!(!(spec && a.dump_trace.is_some()), "--dump-trace does not work with --spec / --mtp");
+    let spec = a.spec || a.engine.mtp || a.engine.dflash.is_some();
+    ensure!(!(spec && a.dump_trace.is_some()), "--dump-trace does not work with --spec / --mtp / --dflash");
     let mut trace = a.dump_trace.map(std::fs::File::create).transpose()?;
     let mut record = |r: &Runner, token: u32| -> Result<()> {
         use std::io::Write;
@@ -177,6 +177,7 @@ fn main() -> Result<()> {
     let mut sd = amafloat_engine::spec::SpecDecoder::new(st, &ids);
     sd.max_n = a.spec_ngram;
     sd.mtp = a.engine.mtp;
+    sd.dflash = r.has_dflash();
     sd.push(next);
     let t2 = Instant::now();
     'decode: while out.len() < a.max_tokens && (a.ignore_eos || !eos.contains(&next)) {
@@ -202,7 +203,14 @@ fn main() -> Result<()> {
     println!("prefill: {} tokens in {:.3}s ({:.1} tok/s)", ids.len(), prefill_s, ids.len() as f64 / prefill_s);
     println!("decode : {n_dec} tokens in {decode_s:.3}s ({:.2} tok/s, {:.3} ms/token)", n_dec as f64 / decode_s, decode_s * 1e3 / n_dec.max(1) as f64);
     if sd.verifies > 0 {
-        println!("spec   : {} verify steps of {st} tokens, {:.2} tokens each", sd.verifies, sd.verified as f64 / sd.verifies as f64);
+        let src = if sd.dflash {
+            " (dflash drafts)"
+        } else if sd.mtp {
+            " (mtp drafts)"
+        } else {
+            ""
+        };
+        println!("spec   : {} verify steps of {st} tokens, {:.2} tokens each{src}", sd.verifies, sd.verified as f64 / sd.verifies as f64);
     }
     println!("VRAM   : {}", vram_mib());
     stats(&r)?;

@@ -336,6 +336,7 @@ impl Worker {
         if let Some(sd) = sd.as_mut() {
             sd.push(next);
             sd.mtp = self.r.has_mtp();
+            sd.dflash = self.r.has_dflash();
         }
         let mut ahead: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
         let mut cur;

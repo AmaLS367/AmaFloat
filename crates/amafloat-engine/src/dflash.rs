@@ -105,8 +105,11 @@ impl DflashConfig {
         ensure!(c.conv_k == 2, "conv_kernel_size {}: only 2", c.conv_k);
         ensure!(c.top_k >= 1 && c.top_k <= MAX_TOPK, "selector_top_k {}: 1..={MAX_TOPK}", c.top_k);
         ensure!(c.block >= 2 && c.block <= MAX_BLOCK, "block_size {}: 2..={MAX_BLOCK}", c.block);
-        ensure!(c.head_dim <= MAX_HD && c.head_dim % 2 == 0, "head_dim {}", c.head_dim);
-        ensure!(c.heads % c.kv_heads == 0 && c.hidden % c.conv_group == 0, "heads / kv heads / conv groups");
+        ensure!(c.head_dim <= MAX_HD && c.head_dim.is_multiple_of(2), "head_dim {}", c.head_dim);
+        ensure!(
+            c.kv_heads > 0 && c.heads.is_multiple_of(c.kv_heads) && c.conv_group > 0 && c.hidden.is_multiple_of(c.conv_group),
+            "heads / kv heads / conv groups"
+        );
         ensure!(!c.target_layer_ids.is_empty(), "empty target_layer_ids");
         Ok(c)
     }
@@ -526,6 +529,14 @@ impl Dflash {
         let cfg = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         unsafe { s.launch_builder(&self.f.select).arg(&tv).arg(&ti).arg(&gp).arg(&pc).arg(&sc).arg(&anchor).arg(&ri).arg(&k).arg(&rk).arg(&toks).launch(cfg)? };
         Ok(s.clone_dtoh(&self.b.toks)?)
+    }
+
+    /// Layer `l`'s context keys (after k_norm and RoPE), `[kv head][position < len][head_dim]`.
+    pub fn context_keys(&self, l: usize) -> Result<Vec<u16>> {
+        let c = &self.cfg;
+        let kc = self.s.clone_dtoh(&self.layers.get(l).context("no such draft layer")?.kc)?;
+        let row = self.max_ctx * c.head_dim;
+        Ok((0..c.kv_heads).flat_map(|h| kc[h * row..h * row + self.len * c.head_dim].to_vec()).collect())
     }
 
     /// The last `propose`'s top-k candidates per draft row: (logits, ids), `[block - 1][top_k]`.

@@ -148,6 +148,7 @@ prefill and decode speed.
 | `--kvz` | off | Lossless compressed KV cache (`~0.77–0.81×` KV VRAM) on Llama-like, LFM3, Qwen3.5, Gemma 4, and Qwen4 |
 | `--spec` | off | Speculative decoding of greedy requests with prompt-lookup drafts (CUDA megakernel, byte-identical output) |
 | `--mtp` | off | Qwen3.5 only (CUDA megakernel, implies `--spec`, not with `--kvz`): draft with the `mtp.*` head |
+| `--dflash <dir>` | off | DFlash 2 draft model (`config.json` + `.amaf` or `.safetensors`) for Llama-like targets such as Nanbeige 4.3 (CUDA megakernel, implies `--spec`, not with `--kvz` / `--mtp`) |
 | `--backend <api>` | `cuda` (if built), else `metal` / `vulkan` | GPU backend: `cuda`, `vulkan`, or `metal` |
 | `--device <n>` | first discrete GPU | Vulkan device index (in `gpu-bench list` order, or `AMAF_VK_DEVICE`) |
 | `--engine <name>` | `fast` | `fast`, `candle` (CPU reference with `--cpu`), or `mock` ([GPU-free client testing](#mock-engine)) |
@@ -677,7 +678,7 @@ uv run scripts/test_serve.py            # -k <name> for one test, --model <dir> 
   model has one).
 - Text only: no images or audio.
 - One request at a time, with no batching.
-- Speculative decoding (`--spec` / `--mtp`) is supported on the CUDA megakernel only, for greedy requests.
+- Speculative decoding (`--spec` / `--mtp` / `--dflash`) is supported on the CUDA megakernel only, for greedy requests. With `--dflash`, a conversation restored from the RAM cache (engines that cannot rewind) decodes without drafts until the next new conversation.
 - Metal (`--backend metal`) is verified in CPU emulation and `aarch64-apple-darwin` builds, not yet tuned on Apple Silicon hardware. `--engine candle --cpu` runs on the CPU, but it is a slow reference implementation.
 
 <a id="11-troubleshooting"></a>
