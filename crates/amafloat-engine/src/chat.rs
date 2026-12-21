@@ -270,9 +270,213 @@ pub fn content_text(c: &Json) -> Result<String> {
     }
 }
 
+/// Where a piece of an addressed reply (Muse Glimmer) goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Channel {
+    /// `to=self`: private reasoning.
+    Reasoning,
+    /// `to=user`: the answer.
+    Answer,
+    /// Any other recipient (`commentary`, a tool name).
+    Other(String),
+}
+
+const START: &str = "<|start|>";
+const MESSAGE: &str = "<|message|>";
+const ENDS: [&str; 3] = ["<|eom|>", "<|eot|>", START];
+
+/// Splits Muse Glimmer's addressed messages, decoded with special tokens kept:
+/// `[<|start|>assistant] to=R<|message|>body<|eom|>` or `...<|eot|>`. The generation prompt
+/// ends with `<|start|>assistant`, so the first header arrives without it. Text is fed in
+/// arbitrary chunks; a marker cut between two chunks is held until it completes.
+#[derive(Default)]
+pub struct Channels {
+    buf: String,
+    /// The current message's recipient, once its header is complete.
+    to: Option<Channel>,
+    /// `push_think`: inside the reasoning.
+    in_think: bool,
+}
+
+impl Channels {
+    /// A splitter for tokenizers with Muse Glimmer's markup, `None` otherwise.
+    pub fn for_tokenizer(tok: &Tokenizer) -> Option<Self> {
+        ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"].iter().all(|t| tok.token_to_id(t).is_some()).then(Self::default)
+    }
+
+    /// Feed decoded text; returns the bodies completed so far, with their channels.
+    pub fn push(&mut self, text: &str) -> Vec<(Channel, String)> {
+        self.buf.push_str(text);
+        self.drain(false)
+    }
+
+    /// The rest at the end of generation (an unclosed body, or a header without a body).
+    pub fn finish(&mut self) -> Vec<(Channel, String)> {
+        self.drain(true)
+    }
+
+    /// As `push`, but as plain text with the reasoning in `<think>...</think>` (the form
+    /// the server's reasoning split reads); `last` closes an open think block.
+    pub fn push_think(&mut self, text: &str, last: bool) -> String {
+        let mut parts = self.push(text);
+        if last {
+            parts.extend(self.finish());
+        }
+        let mut out = String::new();
+        for (ch, body) in parts {
+            let think = ch == Channel::Reasoning;
+            if think != self.in_think {
+                out.push_str(if think { "<think>" } else { "</think>\n\n" });
+                self.in_think = think;
+            }
+            out.push_str(&body);
+        }
+        if last && self.in_think {
+            out.push_str("</think>");
+            self.in_think = false;
+        }
+        out
+    }
+
+    fn drain(&mut self, last: bool) -> Vec<(Channel, String)> {
+        let mut out = Vec::new();
+        loop {
+            match &self.to {
+                None => {
+                    let Some(i) = self.buf.find(MESSAGE) else {
+                        if last && !self.buf.trim().is_empty() {
+                            out.push((Channel::Answer, std::mem::take(&mut self.buf)));
+                        }
+                        break;
+                    };
+                    let head = self.buf[..i].trim_start_matches(START).trim();
+                    let head = head.strip_prefix("assistant").unwrap_or(head).trim();
+                    self.to = Some(match head.strip_prefix("to=").map(str::trim) {
+                        Some("self") => Channel::Reasoning,
+                        Some("user") | None => Channel::Answer,
+                        Some(r) => Channel::Other(r.to_string()),
+                    });
+                    self.buf.drain(..i + MESSAGE.len());
+                }
+                Some(to) => {
+                    let end = ENDS.iter().filter_map(|m| self.buf.find(m).map(|i| (i, m.len()))).min();
+                    let (body, rest) = match end {
+                        Some((i, n)) => (i, i + n),
+                        None if last => (self.buf.len(), self.buf.len()),
+                        None => {
+                            // Emit all but a possible marker prefix at the end.
+                            let keep = ENDS.iter().map(|m| held(&self.buf, m)).max().unwrap_or(0);
+                            let n = self.buf.len() - keep;
+                            if n > 0 {
+                                out.push((to.clone(), self.buf.drain(..n).collect()));
+                            }
+                            break;
+                        }
+                    };
+                    if body > 0 {
+                        out.push((to.clone(), self.buf[..body].to_string()));
+                    }
+                    // `<|start|>` opens the next header; keep it there.
+                    let rest = if self.buf[body..].starts_with(START) { body } else { rest };
+                    self.buf.drain(..rest);
+                    self.to = None;
+                    if last && self.buf.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Length of the longest suffix of `s` that is a proper prefix of `marker`.
+fn held(s: &str, marker: &str) -> usize {
+    (1..marker.len().min(s.len() + 1)).rev().find(|&n| s.is_char_boundary(s.len() - n) && marker.starts_with(&s[s.len() - n..])).unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn split(chunks: &[&str]) -> Vec<(Channel, String)> {
+        let mut c = Channels::default();
+        let mut out: Vec<(Channel, String)> = Vec::new();
+        let mut parts: Vec<_> = chunks.iter().flat_map(|s| c.push(s)).collect();
+        parts.extend(c.finish());
+        for p in parts {
+            match out.last_mut() {
+                Some((ch, s)) if *ch == p.0 => s.push_str(&p.1),
+                _ => out.push(p),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn channels() {
+        let r = |s: &str| (Channel::Reasoning, s.to_string());
+        let a = |s: &str| (Channel::Answer, s.to_string());
+        let whole = " to=self<|message|>Think.<|eom|><|start|>assistant to=user<|message|>Blue.<|eot|>";
+        assert_eq!(split(&[whole]), vec![r("Think."), a("Blue.")]);
+        // Every split point, markers cut in half included.
+        for i in 1..whole.len() {
+            assert_eq!(split(&[&whole[..i], &whole[i..]]), vec![r("Think."), a("Blue.")], "split at {i}");
+        }
+        // Answer only, unclosed at the end (max tokens).
+        assert_eq!(split(&[" to=user<|message|>Bl", "ue"]), vec![a("Blue")]);
+        // A tool recipient, and text after the last message (--ignore-eos).
+        assert_eq!(
+            split(&[" to=get_weather<|message|><atem:function_calls/><|eot|>more"]),
+            vec![(Channel::Other("get_weather".into()), "<atem:function_calls/>".into()), a("more")]
+        );
+        // A header that never gets its body.
+        assert_eq!(split(&[" to=se"]), vec![a(" to=se")]);
+    }
+
+    /// A tool round trip in Muse Glimmer's template (when its tokenizer is under models/):
+    /// the call as the server returns it, then the tool's result.
+    #[test]
+    fn muse_tool_round_trip() {
+        let d = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/muse-glimmer-tok"));
+        let Ok(tok) = Tokenizer::from_file(d.join("tokenizer.json")) else { return };
+        let t = ChatTemplate::from_dir(d, &tok, "muse_glimmer").unwrap();
+        assert_eq!(t.tool_format, Some(crate::tools::ToolFormat::Atem));
+        let tools = serde_json::json!([{"type": "function", "function": {"name": "get_weather", "description": "Weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]);
+        let msgs = serde_json::json!([
+            {"role": "user", "content": "Weather in Paris?"},
+            {"role": "assistant", "content": null, "reasoning_content": "Call the tool.",
+             "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris"}}}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "Sunny, 21 C"}
+        ]);
+        let mut kw = Map::new();
+        kw.insert("current_date".into(), Json::String("2026-12-21".into()));
+        let s = t.render(&msgs, Some(&tools), &kw).unwrap();
+        let call = "<|start|>assistant to=self<|message|>Call the tool.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n\
+                    <atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        assert!(s.contains(call), "{s}");
+        assert!(s.contains("<|start|>tool get_weather<|message|><tool_output name=\"get_weather\">\nSunny, 21 C\n</tool_output><|eot|>"), "{s}");
+        assert!(s.ends_with("<|start|>assistant"));
+        // What the model writes for that call parses back to it.
+        let mut c = Channels::default();
+        let text = c.push_think(" to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>", true);
+        let (calls, rest) = crate::tools::ToolFormat::Atem.parse(&text, &tools).unwrap();
+        assert_eq!((calls[0].name.as_str(), &calls[0].arguments, rest.as_str()), ("get_weather", &serde_json::json!({"city": "Paris"}), ""));
+    }
+
+    #[test]
+    fn channels_as_think() {
+        let whole = " to=self<|message|>Think.<|eom|><|start|>assistant to=user<|message|>Blue.<|eot|>";
+        for i in 1..whole.len() {
+            let mut c = Channels::default();
+            let s = c.push_think(&whole[..i], false) + &c.push_think(&whole[i..], false) + &c.push_think("", true);
+            assert_eq!(s, "<think>Think.</think>\n\nBlue.", "split at {i}");
+        }
+        // Cut off while reasoning (max tokens).
+        let mut c = Channels::default();
+        assert_eq!(c.push_think(" to=self<|message|>Hm", false) + &c.push_think("", true), "<think>Hm</think>");
+    }
 
     /// Renders the conversations of `$AMAF_TEMPLATE_CASES` (JSON: [{messages, kwargs}])
     /// with every model under ../../models into `$AMAF_TEMPLATE_OUT/<model>.json`, for

@@ -538,6 +538,8 @@ pub struct Prepared {
     pub prompt: Vec<u32>,
     pub split_think: bool,
     pub think_open: bool,
+    /// A chat turn (the reply is in the template's markup), not a raw completion.
+    pub chat: bool,
     pub tools: Option<(ToolFormat, Value)>,
     pub grammar: Option<String>,
     /// Prompt length without the generation prompt (where the next turn will diverge).
@@ -596,6 +598,8 @@ pub fn prepare_chat(s: &AppState, c: ChatIn) -> Result<Prepared, ApiError> {
         (Some(_), None) if had_tools => return Err(bad("this model's tool call format is not supported, so tool_choice cannot be enforced")),
         (Some(_), None) => return Err(bad("tool_choice asks for a call but the request has no tools")),
         _ => match (c.schema, c.grammar) {
+            // Muse Glimmer: the JSON is the answer message, after any reasoning.
+            (Some(schema), _) if amafloat_engine::chat::Channels::for_tokenizer(&s.tok).is_some() => Some(grammar::muse_json_lark(&schema)),
             (Some(schema), _) => Some(grammar::json_lark(&schema)),
             (None, g) => g,
         },
@@ -605,7 +609,7 @@ pub fn prepare_chat(s: &AppState, c: ChatIn) -> Result<Prepared, ApiError> {
     let save_at = history.and_then(|h| runtime::encode_with(&s.tok, &h, &s.model_type, false).ok()).map(|h| h.len()).filter(|&n| n < prompt.len());
     let split = s.reasoning == ReasoningFormat::Deepseek;
     let think_open = text.trim_end().ends_with(worker::THINK_OPEN);
-    Ok(Prepared { text, prompt, split_think: split, think_open: split && think_open, tools: tool_fmt, grammar, save_at })
+    Ok(Prepared { text, prompt, split_think: split, think_open: split && think_open, chat: true, tools: tool_fmt, grammar, save_at })
 }
 
 /// Compile a grammar once to report its errors as 400s (the worker compiles its own).
@@ -633,6 +637,7 @@ pub fn submit(s: &AppState, p: Prepared, g: Gen, tx: mpsc::UnboundedSender<Event
         stop: g.stop,
         split_think: p.split_think,
         think_open: p.think_open,
+        chat: p.chat,
         tools: p.tools,
         grammar: p.grammar,
         save_at: p.save_at,
@@ -649,7 +654,16 @@ pub fn submit(s: &AppState, p: Prepared, g: Gen, tx: mpsc::UnboundedSender<Event
 /// A raw-text prompt (no chat template).
 pub fn prepare_raw(s: &AppState, text: &str, grammar: Option<String>) -> Result<Prepared, ApiError> {
     let prompt = runtime::encode(&s.tok, text, &s.model_type).map_err(bad)?;
-    Ok(Prepared { text: text.to_string(), prompt, split_think: false, think_open: false, tools: None, grammar: check_grammar(s, grammar)?, save_at: None })
+    Ok(Prepared {
+        text: text.to_string(),
+        prompt,
+        split_think: false,
+        think_open: false,
+        chat: false,
+        tools: None,
+        grammar: check_grammar(s, grammar)?,
+        save_at: None,
+    })
 }
 
 /// One finished choice.

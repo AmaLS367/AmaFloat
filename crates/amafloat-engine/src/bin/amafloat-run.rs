@@ -198,7 +198,15 @@ fn main() -> Result<()> {
     let decode_s = t2.elapsed().as_secs_f64();
     let n_dec = out.len() - 1;
 
-    println!("\n--- prompt ---\n{text}\n--- output ---\n{}", tok.decode(&out, false).map_err(anyhow::Error::msg)?);
+    let channels = if a.chat { amafloat_engine::chat::Channels::for_tokenizer(&tok) } else { None };
+    if let Some(mut c) = channels {
+        // Muse Glimmer: reasoning and answer are addressed messages; show them apart.
+        let raw = tok.decode(&out, false).map_err(anyhow::Error::msg)?;
+        println!("\n--- prompt ---\n{text}");
+        print_channels(c.push(&raw).into_iter().chain(c.finish()));
+    } else {
+        println!("\n--- prompt ---\n{text}\n--- output ---\n{}", tok.decode(&out, false).map_err(anyhow::Error::msg)?);
+    }
     println!("---");
     println!("prefill: {} tokens in {:.3}s ({:.1} tok/s)", ids.len(), prefill_s, ids.len() as f64 / prefill_s);
     println!("decode : {n_dec} tokens in {decode_s:.3}s ({:.2} tok/s, {:.3} ms/token)", n_dec as f64 / decode_s, decode_s * 1e3 / n_dec.max(1) as f64);
@@ -215,6 +223,28 @@ fn main() -> Result<()> {
     println!("VRAM   : {}", vram_mib());
     stats(&r)?;
     Ok(())
+}
+
+/// Print addressed messages under one heading per channel change.
+fn print_channels(parts: impl IntoIterator<Item = (amafloat_engine::chat::Channel, String)>) {
+    use amafloat_engine::chat::Channel;
+    let mut last = None;
+    for (ch, body) in parts {
+        if last.as_ref() != Some(&ch) {
+            match &ch {
+                Channel::Reasoning => println!("--- reasoning ---"),
+                Channel::Answer => println!("--- output ---"),
+                Channel::Other(to) => println!("--- to {to} ---"),
+            }
+        }
+        if !body.is_empty() {
+            print!("{body}");
+            if !body.ends_with('\n') {
+                println!();
+            }
+        }
+        last = Some(ch);
+    }
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -367,8 +397,9 @@ fn probe(requested: Option<runtime::Backend>) -> Result<()> {
 }
 
 fn conversation(a: &Args, r: &mut Runner, tok: &Tokenizer, model_type: &str) -> Result<()> {
+    use amafloat_engine::chat::Channel;
     use serde_json::json;
-    use std::io::{self, Write};
+    use std::io::{self, IsTerminal, Write};
     let template = amafloat_engine::chat::ChatTemplate::from_dir(&a.engine.model, tok, model_type)?;
     let eos = runtime::eos_ids(tok, &a.engine.model);
     let mut options = serde_json::Map::new();
@@ -401,20 +432,40 @@ fn conversation(a: &Args, r: &mut Runner, tok: &Tokenizer, model_type: &str) -> 
         }
         r.reset()?;
         let mut token = r.feed(&ids)?;
-        let mut stream = tok.decode_stream(true);
+        // Muse Glimmer: keep the markup to tell reasoning (dimmed) from the answer.
+        let mut channels = amafloat_engine::chat::Channels::for_tokenizer(tok);
+        let dim = io::stdout().is_terminal();
+        let mut stream = tok.decode_stream(channels.is_none());
         let mut answer = String::new();
+        let show = |parts: Vec<(Channel, String)>, answer: &mut String| -> io::Result<()> {
+            for (ch, body) in parts {
+                match ch {
+                    Channel::Answer => {
+                        print!("{body}");
+                        answer.push_str(&body);
+                    }
+                    _ if dim => print!("\x1b[2m{body}\x1b[0m"),
+                    _ => print!("{body}"),
+                }
+            }
+            io::stdout().flush()
+        };
         for i in 0..limit {
             if eos.contains(&token) {
                 break;
             }
             if let Some(chunk) = stream.step(token).map_err(anyhow::Error::msg)? {
-                print!("{chunk}");
-                io::stdout().flush()?;
-                answer.push_str(&chunk);
+                match channels.as_mut() {
+                    Some(c) => show(c.push(&chunk), &mut answer)?,
+                    None => show(vec![(Channel::Answer, chunk)], &mut answer)?,
+                }
             }
             if i + 1 < limit {
                 token = r.next(token)?;
             }
+        }
+        if let Some(c) = channels.as_mut() {
+            show(c.finish(), &mut answer)?;
         }
         println!();
         history.push(json!({"role":"assistant","content":answer}));

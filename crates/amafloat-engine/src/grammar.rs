@@ -78,6 +78,21 @@ pub fn json_lark(schema: &Value) -> String {
     format!("start: WS? %json {schema}\nWS: /[ \\t\\n]+/\n")
 }
 
+/// Muse Glimmer's addressed messages before the constrained one: private reasoning
+/// (`to=self`) or commentary, each closed by <|eom|> and followed by the next header. The
+/// generation prompt ends with `<|start|>assistant`.
+const MUSE_PRE: &str = "pre: \" to=\" (\"self\" | \"commentary\") <|message|> FREE? <|eom|> <|start|> \"assistant\"\nFREE: /(?s:.+)/\n";
+
+/// As `json_lark`, for Muse Glimmer: the JSON is the body of the `to=user` message.
+pub fn muse_json_lark(schema: &Value) -> String {
+    format!("start: pre* \" to=user\" <|message|> WS? %json {schema}\nWS: /[ \\t\\n]+/\n{MUSE_PRE}")
+}
+
+/// As the Muse template's `esc_attr`.
+fn esc_attr(s: &str) -> String {
+    s.replace('&', "&amp;").replace('"', "&quot;").replace('\'', "&#39;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
 /// Lark string literal.
 fn lit(s: &str) -> String {
     serde_json::to_string(s).unwrap()
@@ -118,6 +133,25 @@ pub fn tool_lark(fmt: ToolFormat, tools: &Value, only: Option<&str>) -> Result<S
                 } else {
                     g += &format!("p{i}: \"<parameter=\" ({}) \">\\n\" val\n", keys.join(" | "));
                 }
+            }
+            g += &format!("fn: {}\n", alts.join(" | "));
+            g
+        }
+        ToolFormat::Atem => {
+            // Muse Glimmer: each call its own message to the function,
+            // ` to=f<|message|><atem:function_calls>\n<atem:invoke name="f">\n` params
+            // `</atem:invoke>\n</atem:function_calls>`, the next one after <|eom|><|start|>assistant.
+            let mut g = String::from("start: pre* tc (<|eom|> <|start|> \"assistant\" tc)*\ntc: \" to=\" fn\n");
+            g += "val[lazy]: /(?s:.*)/ \"</atem:parameter>\\n\"\n";
+            g += MUSE_PRE;
+            let mut alts = Vec::new();
+            for (i, f) in fns.iter().enumerate() {
+                let n = name(f)?;
+                let keys: Vec<String> = f["parameters"]["properties"].as_object().map(|p| p.keys().map(|k| lit(&esc_attr(k))).collect()).unwrap_or_default();
+                let head = lit(&format!("<atem:function_calls>\n<atem:invoke name=\"{}\">\n", esc_attr(&n)));
+                alts.push(format!("{} <|message|> {head} p{i}* \"</atem:invoke>\\n</atem:function_calls>\"", lit(&n)));
+                let key = if keys.is_empty() { "/[^\"]+/".to_string() } else { format!("({})", keys.join(" | ")) };
+                g += &format!("p{i}: \"<atem:parameter name=\\\"\" {key} \"\\\">\" val\n");
             }
             g += &format!("fn: {}\n", alts.join(" | "));
             g
@@ -168,6 +202,14 @@ mod tests {
         let Some(ok) = passes("qwen3-0.6b", &json_lark(&s), "\n{\"a\": 5}") else { return };
         assert!(ok);
         assert_eq!(passes("qwen3-0.6b", &json_lark(&s), "{\"a\": \"x\"}"), Some(false));
+        let g = muse_json_lark(&s);
+        if let Some(ok) = passes("muse-glimmer-tok", &g, " to=user<|message|>{\"a\": 5}") {
+            assert!(ok);
+        }
+        if let Some(ok) = passes("muse-glimmer-tok", &g, " to=self<|message|>Think {\"a\"}.<|eom|><|start|>assistant to=user<|message|>\n{\"a\": 5}") {
+            assert!(ok);
+        }
+        assert_eq!(passes("muse-glimmer-tok", &g, " to=user<|message|>Five"), Some(false));
     }
 
     #[test]
@@ -184,6 +226,19 @@ mod tests {
         {
             assert!(ok);
         }
+        let g = tool_lark(ToolFormat::Atem, &tools, None).unwrap();
+        let call = "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        for text in [
+            format!(" to=get_weather<|message|>{call}"),
+            format!(
+                " to=self<|message|>The user wants weather.<|eom|><|start|>assistant to=get_weather<|message|>{call}<|eom|><|start|>assistant to=get_weather<|message|>{call}"
+            ),
+        ] {
+            if let Some(ok) = passes("muse-glimmer-tok", &g, &text) {
+                assert!(ok, "{text}");
+            }
+        }
+        assert_ne!(passes("muse-glimmer-tok", &g, " to=user<|message|>Sunny."), Some(true));
         let g = tool_lark(ToolFormat::Gemma, &tools, None).unwrap();
         if let Some(ok) = passes("gemma-4-e2b-it", &g, "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>") {
             assert!(ok);

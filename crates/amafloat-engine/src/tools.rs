@@ -12,6 +12,9 @@ pub enum ToolFormat {
     QwenXml,
     /// `<|tool_call>call:name{k:v,...}<tool_call|>`, strings quoted with `<|"|>` (Gemma 4).
     Gemma,
+    /// `<atem:function_calls>\n<atem:invoke name="f">\n<atem:parameter name="k">v</atem:parameter>\n
+    /// </atem:invoke>\n</atem:function_calls>`, one call per addressed message (Muse Glimmer).
+    Atem,
 }
 
 /// A parsed call: the function name and its arguments (a JSON object).
@@ -26,7 +29,9 @@ const GQ: &str = "<|\"|>";
 impl ToolFormat {
     /// The format a chat template writes tool calls in, if it is one we parse.
     pub fn from_template(src: &str) -> Option<Self> {
-        if src.contains("<|tool_call>") {
+        if src.contains("<atem:function_calls>") {
+            Some(ToolFormat::Atem)
+        } else if src.contains("<|tool_call>") {
             Some(ToolFormat::Gemma)
         } else if src.contains("<tool_call>") && src.contains("<function=") {
             Some(ToolFormat::QwenXml)
@@ -42,6 +47,7 @@ impl ToolFormat {
         match self {
             ToolFormat::QwenJson | ToolFormat::QwenXml => "<tool_call>",
             ToolFormat::Gemma => "<|tool_call>",
+            ToolFormat::Atem => "<atem:function_calls>",
         }
     }
 
@@ -49,6 +55,7 @@ impl ToolFormat {
         match self {
             ToolFormat::QwenJson | ToolFormat::QwenXml => "</tool_call>",
             ToolFormat::Gemma => "<tool_call|>",
+            ToolFormat::Atem => "</atem:function_calls>",
         }
     }
 
@@ -73,6 +80,7 @@ impl ToolFormat {
             calls.push(match self {
                 ToolFormat::QwenJson | ToolFormat::QwenXml => qwen_call(body, tools)?,
                 ToolFormat::Gemma => gemma_call(body)?,
+                ToolFormat::Atem => atem_call(body, tools)?,
             });
             rest = after.trim_start();
         }
@@ -96,7 +104,7 @@ fn qwen_call(body: &str, tools: &Value) -> Option<Call> {
     let i = r.find('>')?;
     let name = r[..i].trim().to_string();
     let mut r = &r[i + 1..];
-    let props = tools.as_array().and_then(|t| t.iter().find(|t| t["function"]["name"] == name.as_str()).map(|t| &t["function"]["parameters"]["properties"]));
+    let props = properties(tools, &name);
     let mut args = Map::new();
     loop {
         r = r.trim_start();
@@ -116,6 +124,45 @@ fn qwen_call(body: &str, tools: &Value) -> Option<Call> {
         let val = if ty == Some("string") { None } else { serde_json::from_str::<Value>(raw).ok() };
         args.insert(key, val.unwrap_or_else(|| Value::String(raw.to_string())));
         r = &p[end + "</parameter>".len()..];
+    }
+    Some(Call { name, arguments: Value::Object(args) })
+}
+
+/// The parameter types of function `name` in the request's tools.
+fn properties<'a>(tools: &'a Value, name: &str) -> Option<&'a Value> {
+    tools.as_array().and_then(|t| t.iter().find(|t| t["function"]["name"] == name).map(|t| &t["function"]["parameters"]["properties"]))
+}
+
+/// An attribute value as the Muse template escapes it (`esc_attr`).
+fn unescape_attr(s: &str) -> String {
+    s.replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+/// `<atem:invoke name="f">` with `<atem:parameter name="k">v</atem:parameter>` values: JSON
+/// for non-string parameters (the template writes objects and lists as JSON, booleans as
+/// true / false, None as null), the text itself otherwise.
+fn atem_call(body: &str, tools: &Value) -> Option<Call> {
+    let r = body.trim().strip_prefix("<atem:invoke name=\"")?;
+    let i = r.find("\">")?;
+    let name = unescape_attr(&r[..i]);
+    let props = properties(tools, &name);
+    let mut r = &r[i + 2..];
+    let mut args = Map::new();
+    loop {
+        r = r.trim_start();
+        if r.is_empty() || r.starts_with("</atem:invoke>") {
+            break;
+        }
+        let p = r.strip_prefix("<atem:parameter name=\"")?;
+        let j = p.find("\">")?;
+        let key = unescape_attr(&p[..j]);
+        let p = &p[j + 2..];
+        let end = p.find("</atem:parameter>")?;
+        let raw = &p[..end];
+        let ty = props.and_then(|p| p[&key]["type"].as_str());
+        let val = if ty == Some("string") { None } else { serde_json::from_str::<Value>(raw).ok() };
+        args.insert(key, val.unwrap_or_else(|| Value::String(raw.to_string())));
+        r = &p[end + "</atem:parameter>".len()..];
     }
     Some(Call { name, arguments: Value::Object(args) })
 }
@@ -245,6 +292,24 @@ mod tests {
         let t = "<tool_call>\n<function=search>\n<parameter=query>\nrust\nlang\n</parameter>\n<parameter=limit>\n5\n</parameter>\n<parameter=code>\n42\n</parameter>\n<parameter=opts>\n{\"a\": [1]}\n</parameter>\n</function>\n</tool_call>";
         let (c, _) = ToolFormat::QwenJson.parse(t, &tools).unwrap();
         assert_eq!(c, vec![call("search", json!({"query": "rust\nlang", "limit": 5, "code": "42", "opts": {"a": [1]}}))]);
+    }
+
+    #[test]
+    fn atem() {
+        let tools = json!([{"type": "function", "function": {"name": "search", "parameters": {"type": "object",
+            "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}, "code": {"type": "string"}}}}}]);
+        // Two calls (each its own message, the markup between them already removed).
+        let t = "<atem:function_calls>\n<atem:invoke name=\"search\">\n<atem:parameter name=\"query\">rust\nlang</atem:parameter>\n\
+                 <atem:parameter name=\"limit\">5</atem:parameter>\n<atem:parameter name=\"code\">42</atem:parameter>\n\
+                 <atem:parameter name=\"opts\">{\"a\": [1]}</atem:parameter>\n<atem:parameter name=\"on\">true</atem:parameter>\n\
+                 </atem:invoke>\n</atem:function_calls><atem:function_calls>\n<atem:invoke name=\"now\">\n</atem:invoke>\n</atem:function_calls>";
+        let (c, rest) = ToolFormat::Atem.parse(t, &tools).unwrap();
+        assert_eq!(c, vec![call("search", json!({"query": "rust\nlang", "limit": 5, "code": "42", "opts": {"a": [1]}, "on": true})), call("now", json!({}))]);
+        assert_eq!(rest, "");
+        // Unclosed at the end (EOS right after the invoke).
+        let (c, _) = ToolFormat::Atem.parse("<atem:function_calls>\n<atem:invoke name=\"a&amp;b\">\n</atem:invoke>\n", &tools).unwrap();
+        assert_eq!(c, vec![call("a&b", json!({}))]);
+        assert!(ToolFormat::Atem.parse("<atem:function_calls>\n<atem:invoke name=\"f\">\n<atem:parameter name=\"k\">v", &tools).is_none());
     }
 
     #[test]

@@ -26,6 +26,8 @@ pub struct Job {
     /// Split <think>...</think> into reasoning; `think_open`: the prompt already opened it.
     pub split_think: bool,
     pub think_open: bool,
+    /// A chat turn: the reply may be in addressed messages (Muse Glimmer) to unwrap.
+    pub chat: bool,
     /// Parse tool calls in this format; the request's tool list.
     pub tools: Option<(ToolFormat, Value)>,
     /// Lark grammar the answer must follow (after any thinking).
@@ -323,7 +325,10 @@ impl Worker {
             _ => 2,
         };
         let need_logits = !sampler.is_greedy() || cons.is_some() || job.logprobs.is_some() || !job.logit_bias.is_empty();
-        let mut decoder = Detok { keep_special: job.tools.as_ref().is_some_and(|(f, _)| f.keeps_special()), ..Detok::default() };
+        // Muse Glimmer: addressed messages, read with their markup and turned into <think> + answer.
+        let mut channels = amafloat_engine::chat::Channels::for_tokenizer(&self.tok).filter(|_| job.chat);
+        let keep_special = channels.is_some() || job.tools.as_ref().is_some_and(|(f, _)| f.keeps_special());
+        let mut decoder = Detok { keep_special, ..Detok::default() };
         let mut filter = Filter::new(job.stop.clone(), job.split_think, job.think_open);
         filter.tool_open = job.tools.as_ref().map(|(f, _)| f.open());
         let mut ids: Vec<u32> = Vec::new();
@@ -381,7 +386,10 @@ impl Worker {
             }
             ids.push(t);
             sampler.accept(t);
-            let piece = decoder.push(&self.tok, &ids)?;
+            let mut piece = decoder.push(&self.tok, &ids)?;
+            if let Some(c) = channels.as_mut() {
+                piece = c.push_think(&piece, false);
+            }
             let (content, reasoning) = filter.push(&piece, false);
             if (!content.is_empty() || !reasoning.is_empty())
                 && job.tx.send(Event::Delta { i, content, reasoning, logprobs: std::mem::take(&mut lps) }).is_err()
@@ -414,7 +422,8 @@ impl Worker {
             let n = ahead.len() - 1;
             self.fed.extend(ahead.iter().take(n));
         }
-        let (mut content, reasoning) = filter.push("", true);
+        let rest = channels.as_mut().map_or_else(String::new, |c| c.push_think("", true));
+        let (mut content, reasoning) = filter.push(&rest, true);
         let mut calls = Vec::new();
         if let (Some(text), Some((fmt, tools))) = (filter.tool.take(), &job.tools) {
             match fmt.parse(&text, tools) {
@@ -653,6 +662,30 @@ mod tests {
         assert_eq!(run(&mut f, &["\n\nx"]), ("\n\nx".into(), String::new(), false));
     }
 
+    /// Muse Glimmer's addressed messages, as the worker feeds them to the filter.
+    #[test]
+    fn muse_channels() {
+        let pieces = [" to=", "self<|mess", "age|>Rayleigh.<|eom|><|start|>assistant to=user<|message|>", "Scattering.", "<|eot|>"];
+        for split in [true, false] {
+            let mut c = amafloat_engine::chat::Channels::default();
+            let mut f = Filter::new(vec![], split, false);
+            let (mut content, mut reasoning) = (String::new(), String::new());
+            for p in pieces {
+                let (a, b) = f.push(&c.push_think(p, false), false);
+                content += &a;
+                reasoning += &b;
+            }
+            let (a, b) = f.push(&c.push_think("", true), true);
+            content += &a;
+            reasoning += &b;
+            if split {
+                assert_eq!((content.as_str(), reasoning.as_str()), ("Scattering.", "Rayleigh."));
+            } else {
+                assert_eq!((content.as_str(), reasoning.as_str()), ("<think>Rayleigh.</think>\n\nScattering.", ""));
+            }
+        }
+    }
+
     #[test]
     fn tool_capture() {
         let mut f = Filter::new(vec![], true, true);
@@ -789,6 +822,7 @@ mod cache_tests {
             stop: Vec::new(),
             split_think: false,
             think_open: false,
+            chat: false,
             tools: None,
             grammar: None,
             save_at: None,
