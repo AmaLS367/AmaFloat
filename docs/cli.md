@@ -60,11 +60,34 @@ target/release/amafloat run Qwen/Qwen3-0.6B --gpus 0,1
 target/release/amafloat benchmark Qwen/Qwen3-0.6B --gpus 0,1 --gpu-layers 10,18
 ```
 
-The same flags work with `serve`, `amafloat-run` and `amafloat-serve`. List at least two distinct CUDA ordinals in execution order, relative to `CUDA_VISIBLE_DEVICES`. By default the engine divides consecutive layers evenly. For unequal cards, give one positive layer count per GPU, totaling the model's layer count. The first GPU holds the embedding and any tied output weights. An untied output head lives on the last GPU. Each card also needs room for its own cache and scratch space.
+The same flags work with `serve`, `amafloat-run` and `amafloat-serve`. List at least two distinct CUDA ordinals in execution order, relative to `CUDA_VISIBLE_DEVICES`. By default the engine divides consecutive layers evenly. For unequal cards, give one positive layer count per GPU, totaling the model's layer count. The first GPU holds the embedding and any tied output weights. An untied output head lives on the last GPU unless MTP needs it on the first GPU. Each card also needs room for its own cache and scratch space.
 
 Stages execute in order for each token. This increases model capacity and can add transfer latency. Use `AMAF_GPU_HOST_COPY=1` to route transfers through host RAM. For a bitwise comparison with a single GPU, set `AMAF_PREFILL=0` on both runs and use matching GPUs. See the [Kaggle notebook](../notebooks/amafloat_kaggle.ipynb) for a trace comparison.
 
-Supported paths include single-pass Llama-like models, Qwen3.5, LFM3 and Muse with BF16 or `--hz`, optionally with `--kvz`. Gemma 4, looped stacks, Qwen4 MoE, 8-bit weights, speculative decoding, per-op profiling and `--no-mega` are outside this path.
+The CUDA pipeline supports BF16 and `--hz` weights with optional `--kvz` for Llama-like models, Qwen3.5, LFM3, Muse, Gemma 4 and Qwen4 MoE.
+
+- For Gemma 4, shared KV rows cross GPU boundaries as needed. With `--kvz`, the automatic split keeps the shared layers and their KV sources on the last GPU. A manual split must do the same.
+- For looped models such as Nanbeige, count each physical layer once in `--gpu-layers`. Each pass reuses the weights and has its own KV state.
+- For Qwen4 MoE, `--expert-vram` and `--reserve` apply per GPU. Each stage manages its own experts and cache.
+
+Use `--spec` with the engine binaries for speculative decoding with prompt lookup. For example,
+
+```bash
+target/release/amafloat-run --model /path/to/model --gpus 0,1 --hz --spec
+```
+
+Qwen3.5 models with MTP weights can use `--mtp`. Compatible pre-norm Llama-like models can use `--dflash /path/to/draft`. Both draft methods use the first GPU and require `--kvz` to be off. Looped models and MTP process prompts token by token on multiple GPUs.
+
+Multi-GPU execution excludes 8-bit weights, per-op profiling and `--no-mega`.
+
+To check speculative verification and rollback from a CUDA checkout, run the synthetic Gemma 4 and looped-model tests. They use CUDA devices 0 and 1 when available. On a single GPU they exercise both stages on the same device, so check the printed ordinals.
+
+```bash
+AMAF_PREFILL=0 cargo test --release -p amafloat-engine --lib split_ -- \
+  --ignored --nocapture --test-threads=1 --skip split_logits --skip split_qwen4
+```
+
+For Qwen4 MoE, set `AMAF_TEST_MODEL` to the absolute path of a small BF16 checkpoint and run `cargo test --release -p amafloat-engine --lib split_qwen4 -- --ignored --nocapture` with `AMAF_PREFILL=0`. The reference model must fit on one GPU with expert offload.
 
 ## Start a local API server
 

@@ -7,7 +7,7 @@
 //! reads the token and position from device memory, so consecutive steps chain on
 //! the GPU without host work in between.
 
-mod pipeline;
+pub(crate) mod pipeline;
 pub use crate::snapshot::Snapshot;
 use crate::snapshot::StateBuf;
 pub use pipeline::Pipeline;
@@ -275,10 +275,13 @@ struct PleLayer {
 /// Gemma 4 model-level state.
 struct GemmaState {
     /// per_layer_model_projection [layers * ple_dim, hidden].
-    proj: Mat,
+    proj: Option<Mat>,
     norm: CudaSlice<f32>,
+    boundary_scale: f32,
+    // One mirror per external donor, shared by all its local consumers.
+    mirrors: HashMap<usize, (CudaSlice<u16>, CudaSlice<u16>)>,
     /// embed_tokens_per_layer, pinned host memory mapped for the device.
-    table: Pinned,
+    table: Option<Pinned>,
     /// projection output; per layer [gate out | per-layer input] (2 x ple_dim).
     raw: CudaSlice<u16>,
     buf: CudaSlice<u16>,
@@ -716,7 +719,9 @@ impl KvzPool {
         Ok(KvzPool { pool: s.alloc_zeros::<u8>(cap * 16)?, cap, used: 0, mods: Vec::new(), step })
     }
 
+    // get_global uses the current CUDA context before the stream copy binds it.
     fn set_globals(&self, s: &Arc<CudaStream>, m: &Arc<CudaModule>) -> Result<()> {
+        s.context().bind_to_thread()?;
         let ptr = self.pool.device_ptr(s).0;
         s.memcpy_htod(&ptr.to_le_bytes(), &mut m.get_global("g_kvz_pool", s)?)?;
         s.memcpy_htod(&(self.cap as u32).to_le_bytes(), &mut m.get_global("g_kvz_cap", s)?)?;
@@ -732,6 +737,7 @@ impl KvzPool {
 
     /// (units allocated, error flag) as the writing module (the first) has them.
     pub(crate) fn counters(&self, s: &Arc<CudaStream>) -> Result<(usize, u32)> {
+        s.context().bind_to_thread()?;
         let m = &self.mods[0];
         let (mut c, mut e) = ([0u8; 4], [0u8; 4]);
         s.memcpy_dtoh(&m.get_global("g_kvz_cnt", s)?, &mut c)?;
@@ -772,6 +778,7 @@ impl KvzPool {
 
     /// Module `to` continues where module `from` left the pool's counters.
     pub(crate) fn copy_counters(&self, s: &Arc<CudaStream>, from: &Arc<CudaModule>, to: &Arc<CudaModule>) -> Result<()> {
+        s.context().bind_to_thread()?;
         for g in ["g_kvz_cnt", "g_kvz_err"] {
             let src = from.get_global(g, s)?;
             s.memcpy_dtod(&src, &mut to.get_global(g, s)?)?;
@@ -780,6 +787,7 @@ impl KvzPool {
     }
 
     pub(crate) fn set_counters(&self, s: &Arc<CudaStream>, cnt: usize) -> Result<()> {
+        s.context().bind_to_thread()?;
         let m = &self.mods[0];
         s.memcpy_htod(&(cnt as u32).to_le_bytes(), &mut m.get_global("g_kvz_cnt", s)?)?;
         s.memcpy_htod(&[0u8; 4], &mut m.get_global("g_kvz_err", s)?)?;
@@ -787,6 +795,7 @@ impl KvzPool {
     }
 
     pub(crate) fn reset(&mut self, s: &Arc<CudaStream>) -> Result<()> {
+        s.context().bind_to_thread()?;
         for m in &self.mods {
             s.memcpy_htod(&[0u8; 4], &mut m.get_global("g_kvz_cnt", s)?)?;
             s.memcpy_htod(&[0u8; 4], &mut m.get_global("g_kvz_err", s)?)?;
@@ -797,6 +806,7 @@ impl KvzPool {
 }
 
 struct Mega {
+    passes: Vec<pipeline::Phase>,
     /// The build's name (build.rs), e.g. `mega_hz2_anyk`.
     build: String,
     func: CudaFunction,
@@ -829,6 +839,9 @@ struct Mega {
 /// bit-identical to a decode step's). Per token an activation region (`ts` bytes: h, h2,
 /// tmp, proj, act, logits, argmax partials); the non-GEMV ops run token by token in order.
 struct Spec {
+    phases: Vec<pipeline::Phase>,
+    ts: usize,
+    offsets: Vec<usize>,
     t: usize,
     func: CudaFunction,
     ops: CudaSlice<u8>,
@@ -1041,8 +1054,7 @@ impl FastModel {
                 return Ok((Mat::Bf(up16(&v)?), n));
             }
             ensure!(kd >= 256, "--hz needs K >= 256 (got {kd})");
-            let sp = split_slices(n, kd, nw, split);
-            ensure!(!rows || sp == 0, "embedding of {n} rows: too few rows for this GPU's split-K (AMAF_HZ_SPLIT=0)");
+            let sp = if rows { 0 } else { split_slices(n, kd, nw, split) };
             let slices = if sp > 0 { sp } else { slices_for(n, kd) };
             let every = if rows { HZ_EVERY } else { 0 };
             let (st, off, lo, lut, go) = if hz2 {
@@ -1249,7 +1261,7 @@ impl FastModel {
                 embed = if shard.first() { Some(load_mat(&[format!("{p}.embed_tokens.weight")], cfg.hidden_size, true, None)?.0) } else { None };
                 lm_head = if !shard.head || *tied { None } else { Some(load_mat(&["lm_head.weight".into()], cfg.hidden_size, false, None)?.0) };
                 final_norm = norm1(&format!("{p}.norm.weight"))?;
-                if w.contains_key("mtp.fc.weight") && !kvz {
+                if shard.first() && w.contains_key("mtp.fc.weight") && !kvz {
                     let h = cfg.hidden_size;
                     // fc [h][2h] = [embedding half | hidden half].
                     let fc = g("mtp.fc.weight")?.bf16()?;
@@ -1294,11 +1306,26 @@ impl FastModel {
                 let gm = c.gemma.as_ref().unwrap();
                 ensure!([d.hidden, d.ip, d.qp].iter().all(|k| k % 256 == 0), "Gemma 4: K % 256 != 0 not wired yet");
                 let (hp, p) = (d.hp, "model.language_model");
-                for (i, kind) in c.layers.iter().enumerate() {
+                let mut mirrors = HashMap::new();
+                let mut boundary_scale = 0.;
+                if !shard.first() || shard.return_head {
+                    let prev = if shard.return_head { c.num_hidden_layers - 1 } else { shard.layers.start - 1 };
+                    let l = format!("{p}.layers.{prev}");
+                    boundary_norm = Some(norm_w(&format!("{l}.post_per_layer_input_norm.weight"), hp)?);
+                    boundary_scale = g(&format!("{l}.layer_scalar"))?.f32()?[0];
+                }
+                for (i, kind) in c.layers.iter().enumerate().filter(|(i, _)| shard.layers.contains(i)) {
                     let l = format!("{p}.layers.{i}");
                     let a = format!("{l}.self_attn");
                     let LayerKind::Attn { window, rope } = *kind else { anyhow::bail!("Gemma 4: layer {i} is not attention") };
                     let (lhd, donor) = (gm.layer_hd[i], gm.kv_donor[i]);
+                    if let Some(dn) = donor.filter(|dn| !shard.layers.contains(dn)) {
+                        ensure!(!kvz, "Gemma KVZ requires shared KV layers and donors on one GPU");
+                        if let std::collections::hash_map::Entry::Vacant(e) = mirrors.entry(dn) {
+                            let n = kv_len(nkv, d.ctx, lhd, false);
+                            e.insert((stream.alloc_zeros(n)?, stream.alloc_zeros(n)?));
+                        }
+                    }
                     let mut names = vec![format!("{a}.q_proj.weight")];
                     if donor.is_none() {
                         names.extend([format!("{a}.k_proj.weight"), format!("{a}.v_proj.weight")]);
@@ -1358,9 +1385,15 @@ impl FastModel {
                 let t = g(&format!("{p}.embed_tokens_per_layer.weight"))?;
                 ensure!(t.dtype == "BF16" && t.shape == [c.vocab_size, nl * gm.ple_dim], "embed_tokens_per_layer: {} {:?}", t.dtype, t.shape);
                 ctx.bind_to_thread()?;
-                let table = Pinned::from_tensor(t, c.vocab_size * nl * gm.ple_dim * 2)?;
+                let table = shard.first().then(|| Pinned::from_tensor(t, c.vocab_size * nl * gm.ple_dim * 2)).transpose()?;
                 gemma = Some(GemmaState {
-                    proj: load_mat_k(&[format!("{p}.per_layer_model_projection.weight")], d.hidden, hp, false, None)?.0,
+                    proj: if shard.first() {
+                        Some(load_mat_k(&[format!("{p}.per_layer_model_projection.weight")], d.hidden, hp, false, None)?.0)
+                    } else {
+                        None
+                    },
+                    boundary_scale,
+                    mirrors,
                     norm: norm_w(&format!("{p}.per_layer_projection_norm.weight"), gm.ple_dim)?,
                     table,
                     raw: stream.alloc_zeros(nl * gm.ple_dim)?,
@@ -1526,7 +1559,7 @@ impl FastModel {
             }
         }
 
-        let max_in = layers.iter().map(|l| l.mixer.mats().2 as usize).chain([2 * d.ip]).max().unwrap();
+        let max_in = layers.iter().map(|l| l.mixer.mats().2 as usize).chain([2 * d.ip]).chain(mtp.iter().map(|t| t.attn.n_in as usize)).max().unwrap();
         Ok(Self {
             shard,
             boundary_norm,
@@ -1880,7 +1913,8 @@ impl FastModel {
     }
 
     /// The megakernel's op table over the activation buffers `ab` (`pv`, `pi`, `done`: lm_head argmax).
-    fn mega_ops(&self, ab: &Acts, pv: u64, pi: u64, done: u64) -> (Vec<Op>, Vec<&'static str>) {
+    fn mega_ops(&self, ab: &Acts, pv: u64, pi: u64, done: u64) -> (Vec<Op>, Vec<&'static str>, Vec<usize>) {
+        let mut ends = Vec::new();
         let c = self.d.clone();
         let (hidden, hp) = (c.hidden as i32, c.hp as i32);
         let eps = c.eps;
@@ -1927,41 +1961,44 @@ impl FastModel {
         if let Some(gs) = &self.gemma {
             // Gemma 4. Token start: e = bf16(embed[tok] * sqrt(hidden)) seeds h; per-layer
             // inputs from per_layer_model_projection(e) and the token's per-layer embedding.
-            let nl = self.layers.len();
             let ple = 256usize;
-            ops.push(Op {
-                ty: OP_GEMV,
-                in_mode: IN_EMBED,
-                out_mode: OUT_BF16,
-                n: (nl * ple) as i32,
-                k: hp,
-                f0: eps,
-                f1: gs.embed_scale,
-                w: gs.proj.ptr(s),
-                x: self.embed.as_ref().unwrap().ptr(s),
-                y: ab.raw,
-                p: [ab.tok, ab.h, 0, 0, 0, 0, 0],
-                ..Default::default()
-            });
-            ops.push(Op {
-                ty: OP_PLE,
-                i0: nl as i32,
-                f0: eps,
-                f1: (c.hidden as f32).powf(-0.5),
-                x: ab.raw,
-                y: ab.buf,
-                p: [gs.table.dev, ab.tok, a!(gs.norm), 0, 0, 0, 0],
-                ..Default::default()
-            });
-            labels.extend(["ple.proj (embed)", "ple"]);
-            let (mut cur, mut other) = (ab.h, ab.h2);
+            let nl = gs.buf.len() / (2 * ple);
+            if self.shard.first() {
+                ops.push(Op {
+                    ty: OP_GEMV,
+                    in_mode: IN_EMBED,
+                    out_mode: OUT_BF16,
+                    n: (nl * ple) as i32,
+                    k: hp,
+                    f0: eps,
+                    f1: gs.embed_scale,
+                    w: gs.proj.as_ref().unwrap().ptr(s),
+                    x: self.embed.as_ref().unwrap().ptr(s),
+                    y: ab.raw,
+                    p: [ab.tok, ab.h, 0, 0, 0, 0, 0],
+                    ..Default::default()
+                });
+                ops.push(Op {
+                    ty: OP_PLE,
+                    i0: nl as i32,
+                    f0: eps,
+                    f1: (c.hidden as f32).powf(-0.5),
+                    x: ab.raw,
+                    y: ab.buf,
+                    p: [gs.table.as_ref().unwrap().dev, ab.tok, a!(gs.norm), 0, 0, 0, 0],
+                    ..Default::default()
+                });
+                labels.extend(["ple.proj (embed)", "ple"]);
+            }
+            // Three swaps per Gemma layer except the first embedding.
+            let (mut cur, mut other) = if !self.shard.first() && self.shard.layers.start % 2 == 0 { (ab.h2, ab.h) } else { (ab.h, ab.h2) };
             // Each block's output (tmp) is post-normed into the residual by the next GEMV.
             let mut sand = |post: u64| {
                 let r = [cur, other, post];
                 std::mem::swap(&mut cur, &mut other);
                 r
             };
-            let mut prev: Option<(u64, f32)> = None;
+            let mut prev = (!self.shard.first()).then(|| (opt(&self.boundary_norm), gs.boundary_scale));
             for (li, l) in self.layers.iter().enumerate() {
                 let Mixer::Std(at) = &l.mixer else { unreachable!() };
                 let pl = l.ple.as_ref().unwrap();
@@ -1987,7 +2024,11 @@ impl FastModel {
                     ..Default::default()
                 });
                 let (kc, vc) = match at.donor {
-                    Some(dn) => match &self.layers[dn].mixer {
+                    Some(dn) if dn < self.shard.layers.start => {
+                        let (k, v) = &gs.mirrors[&dn];
+                        (a!(k), a!(v))
+                    }
+                    Some(dn) => match &self.layers[dn - self.shard.layers.start].mixer {
                         Mixer::Std(d) => (a!(d.kc), a!(d.vc)),
                         _ => unreachable!(),
                     },
@@ -2052,7 +2093,7 @@ impl FastModel {
                 });
                 // Per-layer input: gate GEMV on the raw residual (no norm weight) into the
                 // lower half of this layer's [gate | input] pair, then its GeGLU projection.
-                let pb = ab.buf + (li * 2 * ple * 2) as u64;
+                let pb = ab.buf + ((self.shard.layers.start + li) * 2 * ple * 2) as u64;
                 ops.push(Op {
                     ty: OP_GEMV,
                     in_mode: IN_SANDWICH,
@@ -2081,30 +2122,33 @@ impl FastModel {
                 labels.extend(["attn.in_proj", "attn", "attn.o_proj", "mlp.gate_up", "mlp.down", "ple.gate", "ple.proj"]);
                 prev = Some((a!(pl.norm), pl.scalar));
             }
-            let (post, sc) = prev.unwrap();
-            ops.push(Op {
-                ty: OP_GEMV,
-                in_mode: IN_SANDWICH,
-                out_mode: OUT_LOGITS,
-                n: c.vocab as i32,
-                k: hp,
-                i0: hidden,
-                f0: eps,
-                f1: sc,
-                i4: gs.softcap as i32,
-                w: self.embed.as_ref().unwrap().ptr(s),
-                x: ab.tmp,
-                y: ab.logits,
-                p: [ab.tok, ab.pos, a!(self.final_norm), pv, pi, done, 0],
-                s: sand(post),
-                ..Default::default()
-            });
-            labels.push("lm_head");
+            ends.push(ops.len());
+            if self.shard.head {
+                let (post, sc) = if self.shard.return_head { (opt(&self.boundary_norm), gs.boundary_scale) } else { prev.unwrap() };
+                ops.push(Op {
+                    ty: OP_GEMV,
+                    in_mode: IN_SANDWICH,
+                    out_mode: OUT_LOGITS,
+                    n: c.vocab as i32,
+                    k: hp,
+                    i0: hidden,
+                    f0: eps,
+                    f1: sc,
+                    i4: gs.softcap as i32,
+                    w: self.embed.as_ref().unwrap().ptr(s),
+                    x: ab.tmp,
+                    y: ab.logits,
+                    p: [ab.tok, ab.pos, a!(self.final_norm), pv, pi, done, 0],
+                    s: if self.shard.return_head { [ab.h, ab.h2, post] } else { sand(post) },
+                    ..Default::default()
+                });
+                labels.push("lm_head");
+            }
         } else {
             let nl = self.layers.len();
             for (gi, l) in self.layers.iter().cycle().take(nl * c.loops).enumerate() {
                 let (li, pass) = (gi % nl, gi / nl);
-                if li == 0 && pass > 0 {
+                if li == 0 && pass > 0 && self.shard.first() {
                     // Nanbeige loops: h = final_norm(h) between passes (via h2, one block writes).
                     for (x, y, copy) in [(ab.h, ab.h2, 0), (ab.h2, ab.h, 1)] {
                         ops.push(Op {
@@ -2314,11 +2358,15 @@ impl FastModel {
                 labels.extend(["mlp.gate_up", "mlp.down"]);
                 post2 = opt(&l.post2);
                 if ab.cap != 0
-                    && let Some(j) = self.cap_ids.iter().position(|&id| id == gi)
+                    && let Some(j) =
+                        self.cap_ids.iter().position(|&id| id == if self.shard.split() { pass * self.shard.total + self.shard.layers.start + li } else { gi })
                 {
                     // The residual after this unrolled layer, for a draft model (copy, block 0).
                     ops.push(Op { ty: OP_NORM, k: hidden, i2: 1, x: ab.h, y: ab.cap + (j * c.hidden * 2) as u64, ..Default::default() });
                     labels.push("capture");
+                }
+                if li + 1 == nl {
+                    ends.push(ops.len());
                 }
             }
             if self.shard.head {
@@ -2363,13 +2411,18 @@ impl FastModel {
             ops.iter_mut().filter(|o| o.ty == OP_GEMV).for_each(|o| o.i2 = 1);
         }
         // Split-K: the same slice counts as the Huffman layouts (split_slices).
+        // A tied lm_head shares the embedding matrix, which is stored without split-K.
+        let embed_ptr = self.embed.as_ref().map(|e| e.ptr(s));
         for op in ops.iter_mut().filter(|o| o.ty == OP_GEMV) {
-            op.sp = split_slices(op.n as usize, op.k as usize, self.nw, self.split) as i32;
+            op.sp = if op.out_mode == OUT_LOGITS && Some(op.w) == embed_ptr { 0 } else { split_slices(op.n as usize, op.k as usize, self.nw, self.split) as i32 };
             if op.sp > 0 {
                 op.part = self.split_part.as_ref().expect("split partials").device_ptr(s).0;
             }
         }
-        (ops, labels)
+        if self.shard.head {
+            ends.push(ops.len());
+        }
+        (ops, labels, ends)
     }
 
     /// Build the op table for the persistent megakernel and switch `step` to it.
@@ -2382,11 +2435,12 @@ impl FastModel {
         ensure!(c.llama || c.hd == 256, "megakernel attention assumes head_dim == 256 (= block size)");
         // HZ embedding row: x f32, the row bf16, stream words, LUT (hz_row in mega.cu).
         let embed_row = c.hp * 6 + 32 * 4 * ((4 * c.hp / 8).div_ceil(32) * 2 + 5) + 512;
-        // attn_std_op: 512 + 64 + 2048 floats; attn_op / delta_op fit in that too.
+        // attn_std_op: 512 + 64 + 2048 floats; attn_std_pair (KVZ): 768 + 64 + 2048;
+        // attn_op / delta_op fit in that too.
         // attn_g_op (head_dim 512): 1088 + 8 * 512 floats; attn_g_pair (KVZ): 3 * 512 + 64 + 8 * 512.
         // The MLP input is staged as packed bf16 for Gemma (GeGLU) and in the _pk builds.
         let xs_ip = if self.gemma.is_some() || pk { c.ip / 2 } else { c.ip };
-        let smem = (xs_ip.max(c.hp).max(c.qp).max(512 + 64 + 2048).max(1088 + 8 * 512).max(3 * 512 + 64 + 8 * 512) * 4).max(embed_row) as u32;
+        let smem = (xs_ip.max(c.hp).max(c.qp).max(768 + 64 + 2048).max(1088 + 8 * 512).max(3 * 512 + 64 + 8 * 512) * 4).max(embed_row) as u32;
         let s = &self.stream;
         // Argmax partials per block: the grid is known once the build is chosen (below).
         let pv = s.alloc_zeros::<f32>(self.sms as usize * 8)?;
@@ -2406,6 +2460,7 @@ impl FastModel {
                     Mixer::Attn(_) => Some(c.hd),
                     _ => None,
                 })
+                .chain(self.mtp.iter().map(|_| c.hd))
                 .max()
                 .unwrap_or(0);
             self.attn_part = Some(s.alloc_zeros::<f32>(c.nh + c.nh * ATTN_PARTS * (hd + 2))?);
@@ -2415,7 +2470,7 @@ impl FastModel {
         }
         let ab = Acts::of(self);
         let done = s.alloc_zeros::<u32>(1)?;
-        let (ops, labels) = self.mega_ops(&ab, a!(pv), a!(pi), a!(done));
+        let (ops, labels, ends) = self.mega_ops(&ab, a!(pv), a!(pi), a!(done));
         // SAFETY: Op is repr(C) plain data.
         // Split-K: the same slice counts as the Huffman layouts (split_slices).
         // Split-K GEMVs (wide GPUs): BF16 has its own builds (with the split loop next to the
@@ -2453,6 +2508,7 @@ impl FastModel {
                     _ => {}
                 }
             }
+            let step = step * self.d.loops;
             let mut kz = KvzPool::new(s, step, (step * 16).max(1))?;
             kz.add_module(s, m.clone())?;
             self.kvz = Some(kz);
@@ -2488,18 +2544,37 @@ impl FastModel {
         // A tied head on the first GPU runs separately after the residual returns.
         // End both tables with a NOP so the grid clears the previous GEMV counter
         // before switching tables. Only the head advances this shard's position.
+        let mut passes = if self.shard.split() && c.loops > 1 { pipeline::phases(s, &ops, &ends)? } else { Vec::new() };
         let nop = Op { ty: 5, ..Default::default() };
         let separate;
         let ops = if self.shard.return_head {
-            *pre.last_mut().unwrap() = nop;
-            separate = [ops[head], nop];
+            if self.mtp.is_some() {
+                // The caller supplies the next prompt token after the final
+                // residual returns. OP_FEED only advances the entry position.
+                let mut tail = pre.split_off(head);
+                tail[0].i0 = 0;
+                tail.push(nop);
+                // SAFETY: contiguous C-layout op descriptors.
+                let bytes = unsafe { std::slice::from_raw_parts(tail.as_ptr().cast::<u8>(), std::mem::size_of_val(tail.as_slice())) };
+                passes.push(pipeline::Phase { ops: s.clone_htod(bytes)?, len: tail.len() as i32 });
+                pre.push(nop);
+            } else {
+                *pre.last_mut().unwrap() = nop;
+            }
+            separate = ops[head..].iter().copied().chain([nop]).collect::<Vec<_>>();
             &separate[..]
         } else {
+            // The grid resets the last GEMV counter on entry by table length.
+            // Keep MTP prefill and decode aligned when they share counters.
+            if self.mtp.is_some() {
+                pre.resize(ops.len(), nop);
+            }
             &ops[..]
         };
         let bytes = unsafe { std::slice::from_raw_parts(ops.as_ptr() as *const u8, std::mem::size_of_val(ops)) };
         let pre_bytes = unsafe { std::slice::from_raw_parts(pre.as_ptr() as *const u8, std::mem::size_of_val(pre.as_slice())) };
         let mega = Mega {
+            passes,
             build: name.clone(),
             func,
             ops: s.clone_htod(bytes)?,
@@ -2694,7 +2769,7 @@ impl FastModel {
         let c = &self.d;
         ensure!(c.llama && !c.sandwich && self.gemma.is_none(), "layer captures need a pre-norm Llama-like model");
         ensure!(self.layers.iter().all(|l| matches!(l.mixer, Mixer::Std(_))), "layer captures need attention-only layers");
-        let n = self.layers.len() * c.loops;
+        let n = if self.shard.split() { self.shard.total } else { self.layers.len() } * c.loops;
         if let Some(&m) = ids.iter().find(|&&i| i >= n) {
             anyhow::bail!("capture layer {m}: the model has {n} (unrolled) layers");
         }
@@ -2807,7 +2882,7 @@ impl FastModel {
     }
 
     /// Tokens a `verify` call checks (`SPEC_T`), or 0 when this model cannot verify: needs the
-    /// megakernel, attention / DeltaNet layers, no KVZ / split-K / sandwich norms
+    /// megakernel and a compatible verify build
     /// (AMAF_SPEC_DBG prints why not).
     pub fn spec_tokens(&mut self) -> usize {
         if !self.spec_tried {
@@ -2852,9 +2927,9 @@ impl FastModel {
         // the Huffman embedding row's scratch past them, or the attention ops' needs.
         let one = self.mega_ops(&Acts::default(), 0, 0, 0).0;
         let erow = if self.hz { c.hp * 2 + 32 * 4 * ((4 * c.hp / 8).div_ceil(32) * 2 + 5) + 512 } else { 0 };
-        // attn_std_op: 512 + 64 + 2048 floats; attn_g_op (Gemma 4, head_dim 512): 1088 + 8 * 512;
-        // attn_g_pair (KVZ): 3 * 512 + 64 + 8 * 512, the largest.
-        let att = if self.gemma.is_some() { 3 * 512 + 64 + 8 * 512 } else { 512 + 64 + 2048 };
+        // attn_std_op: 512 + 64 + 2048 floats; attn_std_pair (KVZ): 768 + 64 + 2048;
+        // attn_g_op (Gemma 4, head_dim 512): 1088 + 8 * 512; attn_g_pair (KVZ): 3 * 512 + 64 + 8 * 512.
+        let att = if self.gemma.is_some() { 3 * 512 + 64 + 8 * 512 } else { 768 + 64 + 2048 };
         let other = (t * c.hp * 2 + erow).max(att * 4);
         let shared_of = |f: &CudaFunction| -> Result<usize> { Ok(f.get_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)? as usize) };
         let limit = self._ctx.attribute(cu::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize;
@@ -2927,6 +3002,7 @@ impl FastModel {
         let (rb, tb, pb) = (region.device_ptr(&s).0, tok.device_ptr(&s).0, pos.device_ptr(&s).0);
         let mut tables = Vec::with_capacity(t);
         let mut labels0 = Vec::new();
+        let mut ends0 = Vec::new();
         let mut mtp_tmp = Vec::new();
         for i in 0..t {
             let base = rb + (i * ts) as u64;
@@ -2947,9 +3023,10 @@ impl FastModel {
                 cap: self.cap_step.as_ref().map_or(0, |c| c.device_ptr(&s).0 + (i * self.cap_ids.len() * self.d.hidden * 2) as u64),
             };
             mtp_tmp.push(ab.tmp);
-            let (tb, lb) = self.mega_ops(&ab, base + o_pv as u64, base + o_pi as u64, base + o_done as u64);
+            let (tb, lb, ends) = self.mega_ops(&ab, base + o_pv as u64, base + o_pi as u64, base + o_done as u64);
             tables.push(tb);
             labels0 = lb;
+            ends0 = ends;
         }
         // Split-K GEMVs (Huffman builds): per-token counters and partials (mega.cu SPLIT_PART).
         let any_split = tables[0].iter().any(|o| o.ty == OP_GEMV && o.sp > 0);
@@ -2980,6 +3057,7 @@ impl FastModel {
         // GEMVs once (token 0's op, regions ts apart); runs of other ops token by token.
         let mut flat: Vec<Op> = Vec::new();
         let mut labels: Vec<&'static str> = Vec::new();
+        let mut ends = Vec::new();
         let n0 = tables[0].len();
         let mut i = 0;
         while i < n0 {
@@ -2995,12 +3073,18 @@ impl FastModel {
                 labels.push(labels0[i]);
                 i += 1;
             } else {
-                let j = (i..n0).find(|&j| tables[0][j].ty == OP_GEMV || tables[0][j].ty == OP_DELTA).unwrap_or(n0);
+                // Keep captures at the end of a pass separate from the
+                // next pass's normalization when flattening across tokens.
+                let limit = if self.shard.split() { ends0[ends.len()] } else { n0 };
+                let j = (i..limit).find(|&j| tables[0][j].ty == OP_GEMV || tables[0][j].ty == OP_DELTA).unwrap_or(limit);
                 for tb in &tables {
                     flat.extend_from_slice(&tb[i..j]);
                     labels.extend_from_slice(&labels0[i..j]);
                 }
                 i = j;
+            }
+            if ends0.get(ends.len()) == Some(&i) {
+                ends.push(flat.len());
             }
         }
         // Global staging: per block, the spilled tokens of the widest spilled GEMV.
@@ -3017,14 +3101,18 @@ impl FastModel {
         if std::env::var_os("AMAF_SPEC_DBG").is_some() {
             eprintln!("{name}: {t} tokens, {} ops, grid {grid}, shared {smem} + {fixed}, region {ts} B, global staging {xg_len} B per block", flat.len());
         }
+        let phases = if self.shard.split() { pipeline::phases(&s, &flat, &ends)? } else { Vec::new() };
         self.spec = Some(Spec {
+            phases,
+            ts,
+            offsets: offs,
             t,
             func,
             ops: s.clone_htod(bytes)?,
             nops: flat.len() as i32,
             grid,
             smem,
-            cnts: s.alloc_zeros(flat.len())?,
+            cnts: s.alloc_zeros(flat.len() + 1)?,
             _region: region,
             _split_part: split_part,
             _xg: xg_buf,
@@ -3033,7 +3121,7 @@ impl FastModel {
             pos,
             snaps,
             mtp_tmp,
-            prof: if std::env::var_os("AMAF_SPEC_PROF").is_some() {
+            prof: if !self.shard.split() && std::env::var_os("AMAF_SPEC_PROF").is_some() {
                 Some((s.alloc_zeros(flat.len() + 1)?, labels.clone(), vec![0.0; flat.len()], 0))
             } else {
                 None
@@ -3059,20 +3147,44 @@ impl FastModel {
         while ids.len() < t {
             ids.push(*ids.last().unwrap());
         }
+        self.prepare_verify(&ids)?;
+        self.launch_verify(None)?;
+        let sp = self.spec.as_ref().unwrap();
+        let s = self.stream.clone();
+        let y = s.clone_dtoh(&sp.tok)?;
+        let mut a = 1;
+        while a < t && a <= drafts.len() && ids[a] == y[a - 1] {
+            a += 1;
+        }
+        let out = y[..a].to_vec();
+        self.commit_verify(&out)?;
+        Ok(out)
+    }
+
+    fn prepare_verify(&mut self, ids: &[u32]) -> Result<()> {
+        let sp = self.spec.as_mut().unwrap();
+        let (p0, t) = (self.host_pos, sp.t);
         let posv: Vec<i32> = (0..t).map(|i| (p0 + i) as i32).collect();
         let s = self.stream.clone();
-        s.memcpy_htod(&ids, &mut sp.tok)?;
+        s.memcpy_htod(ids, &mut sp.tok)?;
         s.memcpy_htod(&posv, &mut sp.pos)?;
         if let Some(k) = self.kvz.as_mut() {
             k.reserve(&s, t * k.step)?;
             k.copy_counters(&s, &k.mods[0].clone(), &sp.module)?;
         }
+        Ok(())
+    }
+
+    fn launch_verify(&mut self, phase: Option<usize>) -> Result<()> {
+        let sp = self.spec.as_mut().unwrap();
+        let s = self.stream.clone();
         let m = self.mega.as_mut().unwrap();
+        let (ops, nops) = phase.map_or((&sp.ops, sp.nops), |i| (&sp.phases[i].ops, sp.phases[i].len));
         let cfg = LaunchConfig { grid_dim: (sp.grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: sp.smem };
         unsafe {
             let mut b = s.launch_builder(&sp.func);
             let null = 0u64;
-            b.arg(&sp.ops).arg(&sp.nops).arg(&mut m.bar).arg(&m.bar_base);
+            b.arg(ops).arg(&nops).arg(&mut m.bar).arg(&m.bar_base);
             match sp.prof.as_mut() {
                 Some(p) => b.arg(&mut p.0),
                 None => b.arg(&null),
@@ -3080,7 +3192,7 @@ impl FastModel {
             b.arg(&mut sp.cnts);
             b.launch_cooperative(cfg)?;
         }
-        m.bar_base += (sp.nops as u64 - 1) * sp.grid as u64;
+        m.bar_base += (nops as u64 - 1) * sp.grid as u64;
         if let Some(k) = self.kvz.as_ref() {
             // Rejected tokens' overflow rows stay allocated (the pool only grows).
             k.copy_counters(&s, &sp.module, &k.mods[0])?;
@@ -3103,12 +3215,13 @@ impl FastModel {
                 eprintln!("verify ({n}): {tot:.3} ms: {}", agg.iter().map(|(l, a)| format!("{l} {a:.3}")).collect::<Vec<_>>().join(", "));
             }
         }
-        let y = s.clone_dtoh(&sp.tok)?;
-        let mut a = 1;
-        while a < t && a <= drafts.len() && ids[a] == y[a - 1] {
-            a += 1;
-        }
-        let out = y[..a].to_vec();
+        Ok(())
+    }
+
+    fn commit_verify(&mut self, out: &[u32]) -> Result<()> {
+        let (a, p0) = (out.len(), self.host_pos);
+        let s = self.stream.clone();
+        let t = self.spec.as_ref().unwrap().t;
         // DeltaNet: the state and ring after the last accepted token.
         let sp = self.spec.as_ref().unwrap();
         for (li, st, rg) in &sp.snaps {
@@ -3127,7 +3240,7 @@ impl FastModel {
             m.src = Some((src, a - 1));
         }
         self.df_append(CapBuf::Step, a, p0)?;
-        Ok(out)
+        Ok(())
     }
 
     /// A decode step's table ran: its MTP draft is mtok[0], its residual in tmp.
@@ -3152,6 +3265,7 @@ impl FastModel {
             return Ok(Vec::new());
         }
         let s = self.stream.clone();
+        self._ctx.bind_to_thread()?;
         if n == 1 || self.host_pos + n > self.d.ctx {
             let t = self.mtp.as_ref().unwrap();
             return Ok(vec![s.clone_dtoh(&t.mtok.slice(mi..mi + 1))?[0]]);
@@ -3435,8 +3549,8 @@ impl FastModel {
                     add(&p.proj);
                 }
             }
-            if let Some(g) = &self.gemma {
-                add(&g.proj);
+            if let Some(g) = self.gemma.as_ref().and_then(|g| g.proj.as_ref()) {
+                add(g);
             }
             if let Some(t) = &self.mtp {
                 for m in [&t.fc_e, &t.fc_h, &t.attn.w_in, &t.attn.w_out, &t.w_gate_up, &t.w_down] {
@@ -3929,6 +4043,12 @@ impl FastModel {
     /// Bytes of the KV caches (+ the KVZ overflow pool as allocated now).
     pub fn kv_bytes(&self) -> usize {
         let mut b = self.kvz.as_ref().map_or(0, |k| k.cap * 16);
+        if let Some(t) = &self.mtp {
+            b += (t.attn.kc.len() + t.attn.vc.len()) * 2;
+        }
+        if let Some(g) = &self.gemma {
+            b += g.mirrors.values().map(|(k, v)| (k.len() + v.len()) * 2).sum::<usize>();
+        }
         for l in &self.layers {
             match &l.mixer {
                 Mixer::Std(a) => b += (a.kc.len() + a.vc.len() + a.kv_loops.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()) * 2,

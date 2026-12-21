@@ -1,6 +1,8 @@
 //! AmaFloat inference engine: pure-Rust model code. `qwen35` and `llama` are the
 //! candle reference implementations; `fast` is the hand-written CUDA decode runtime.
 
+#[cfg(test)]
+extern crate self as amafloat_engine;
 pub mod chat;
 #[cfg(feature = "cuda")]
 pub mod dflash;

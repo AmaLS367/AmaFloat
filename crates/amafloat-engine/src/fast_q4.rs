@@ -15,6 +15,7 @@ use cudarc::driver::sys as cu;
 use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
 use rayon::prelude::*;
 
+use crate::fast::pipeline::{plan, transfer};
 use crate::fast::{self, HZ_EVERY, HZ_LB, HZ_ROWS, IN_GATED, IN_PLAIN, KvzPool, OP_DELTA, OP_FEED, OP_GEMV, OUT_BF16, OUT_LOGITS, Op, Pinned};
 use crate::loader::RawTensor;
 use crate::qwen4::{self, Config};
@@ -403,18 +404,20 @@ impl Net {
             ..Default::default()
         };
         let inj = b.hcd + 2 * d.lr as u64;
-        ops.push(Op {
-            ty: OP_HCNORM,
-            i0: hi,
-            i1: nsi,
-            i2: 0,
-            f0: eps,
-            f1: inv_n,
-            x: self.embed,
-            y: b.xn,
-            p: [b.tok, b.hs, first_norm(&self.layers[0]), 0, 0, 0, 0],
-            ..Default::default()
-        });
+        if self.embed != 0 {
+            ops.push(Op {
+                ty: OP_HCNORM,
+                i0: hi,
+                i1: nsi,
+                i2: 0,
+                f0: eps,
+                f1: inv_n,
+                x: self.embed,
+                y: b.xn,
+                p: [b.tok, b.hs, first_norm(&self.layers[0]), 0, 0, 0, 0],
+                ..Default::default()
+            });
+        }
         let qsa = |ty: i32, x: u64, y: u64, p: [u64; 7], s: [u64; 3], f1: f32| Op {
             ty,
             i0: d.nh as i32,
@@ -434,7 +437,7 @@ impl Net {
             s,
             ..Default::default()
         };
-        let mut labels: Vec<&'static str> = vec!["embed"];
+        let mut labels: Vec<&'static str> = if self.embed != 0 { vec!["embed"] } else { vec![] };
         let mut pi = 0;
         for (i, l) in self.layers.iter().enumerate() {
             if let Some(pl) = &l.ple {
@@ -589,6 +592,9 @@ impl Net {
         }
         let body = ops.len();
         let mix = &self.mix;
+        if mix.down == 0 {
+            return (ops, labels, body);
+        }
         ops.push(Op {
             ty: OP_GEMV,
             in_mode: IN_PLAIN,
@@ -1082,7 +1088,25 @@ impl Q4Fast {
         kv_host: bool,
         kvz: bool,
     ) -> Result<Self> {
-        let cctx = CudaContext::new(0)?;
+        Self::stage(cfg, hz, ctx, &mut w, experts, cache, kv_host, kvz, 0, 0..cfg.num_hidden_layers)
+    }
+
+    fn stage(
+        cfg: &Config,
+        hz: bool,
+        ctx: usize,
+        w: &mut HashMap<String, RawTensor>,
+        experts: ExpertMem,
+        cache: bool,
+        kv_host: bool,
+        kvz: bool,
+        device: usize,
+        range: std::ops::Range<usize>,
+    ) -> Result<Self> {
+        let cctx = CudaContext::new(device)?;
+        let first = range.start == 0;
+        let last = range.end == cfg.num_hidden_layers;
+        let nl = range.len();
         fast::check_device(&cctx)?;
         let stream = cctx.default_stream();
         let sms = cctx.attribute(cu::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as u32;
@@ -1110,7 +1134,7 @@ impl Q4Fast {
         let p = "model.language_model";
         // One K or V cache: bf16 [nkv][maxt][hd], or KVZ (1.5 hd + 8 bytes per row).
         let kvb = if kvz { nkv * maxt * (hd * 3 / 2 + 8) } else { nkv * maxt * hd * 2 };
-        let n_attn_layers = (0..c.num_hidden_layers).filter(|&l| c.is_attn(l)).count();
+        let n_attn_layers = range.clone().filter(|&l| c.is_attn(l)).count();
         let kv_bytes = n_attn_layers * (2 * kvb + di * maxt * 2);
 
         // Expert VRAM budget.
@@ -1122,6 +1146,15 @@ impl Q4Fast {
                 let other: usize = w
                     .iter()
                     .filter(|(n, _)| !n.contains(".experts.") && !n.contains("ngram_embedding"))
+                    .filter(|(name, _)| {
+                        if let Some((_, suffix)) = name.split_once(".layers.") {
+                            suffix.split('.').next().and_then(|v| v.parse::<usize>().ok()).is_some_and(|i| range.contains(&i))
+                        } else if name.ends_with("embed_tokens.weight") {
+                            first
+                        } else {
+                            last
+                        }
+                    })
                     .map(|(_, t)| t.shape.iter().product::<usize>() * 2)
                     .sum();
                 free.saturating_sub(reserve + other + if kv_host { 0 } else { kv_bytes })
@@ -1170,13 +1203,13 @@ impl Q4Fast {
         let (mut experts_dev, mut experts_host) = (0usize, 0usize);
         let (mut xls, mut on_dev, mut ples) = (Vec::new(), Vec::new(), Vec::new());
         let trace = std::env::var_os("AMAF_Q4_ROUTES").map(std::fs::File::create).transpose()?.map(std::io::BufWriter::new);
-        let counts = if cache || trace.is_some() { Some(stream.alloc_zeros::<u32>(c.num_hidden_layers * ne)?) } else { None };
+        let counts = if cache || trace.is_some() { Some(stream.alloc_zeros::<u32>(nl * ne)?) } else { None };
         let counts_p = counts.as_ref().map_or(0, |s| s.device_ptr(&stream).0);
-        let mut layers = Vec::with_capacity(c.num_hidden_layers);
-        for i in 0..c.num_hidden_layers {
+        let mut layers = Vec::with_capacity(nl);
+        for i in range.clone() {
             let l = format!("{p}.layers.{i}");
             let ple = if c.ple_layer_ids.contains(&(i + 1)) {
-                let host = qwen4::load_ple(&mut w, &format!("{l}.ple"))?;
+                let host = qwen4::load_ple(w, &format!("{l}.ple"))?;
                 let k_emb = host.key_proj.shape[1];
                 let mut kv = host.key_proj.data().to_vec();
                 kv.extend_from_slice(host.value_proj.data());
@@ -1201,9 +1234,9 @@ impl Q4Fast {
             } else {
                 None
             };
-            let attn_hc = hc(&mut mem, &mut w, &format!("{l}.attn_hyper_connection"), true)?;
-            let mlp_hc = hc(&mut mem, &mut w, &format!("{l}.mlp_hyper_connection"), true)?;
-            let w = &mut w;
+            let attn_hc = hc(&mut mem, w, &format!("{l}.attn_hyper_connection"), true)?;
+            let mlp_hc = hc(&mut mem, w, &format!("{l}.mlp_hyper_connection"), true)?;
+            let w = &mut *w;
             let mut tk = |n: &str| rm(w, n);
             let mixer = if c.is_attn(i) {
                 let a = format!("{l}.self_attn");
@@ -1329,10 +1362,20 @@ impl Q4Fast {
         } else {
             None
         };
-        let routes = counts.map(|counts| Routes { counts, prev: vec![0; c.num_hidden_layers * ne], ne, on_dev, hits: 0, reads: 0, trace });
-        let embed = enc.mat(&mut mem, bf(rm(&mut w, &format!("{p}.embed_tokens.weight"))?)?, h, true)?;
-        let lm_head = enc.mat(&mut mem, bf(rm(&mut w, "lm_head.weight")?)?, h, false)?;
-        let mix = hc(&mut mem, &mut w, &format!("{p}.hyper_connection_mixer"), false)?;
+        let routes = counts.map(|counts| Routes { counts, prev: vec![0; nl * ne], ne, on_dev, hits: 0, reads: 0, trace });
+        let embed = if first { enc.mat(&mut mem, bf(rm(w, &format!("{p}.embed_tokens.weight"))?)?, h, true)? } else { 0 };
+        let lm_head = if last { enc.mat(&mut mem, bf(rm(w, "lm_head.weight")?)?, h, false)? } else { 0 };
+        let mix = if last {
+            hc(&mut mem, w, &format!("{p}.hyper_connection_mixer"), false)?
+        } else {
+            // The MoE injection also normalizes the streams for the next
+            // layer. Keep that small norm here and send both hs and xn.
+            let next = range.end;
+            let norm = if c.ple_layer_ids.contains(&(next + 1)) { "ple.norm_query" } else { "attn_hyper_connection.hc_norm" };
+            let name = format!("{p}.layers.{next}.{norm}.weight");
+            let scale = w.get(&name).with_context(|| format!("missing {name}"))?.f32()?;
+            Hc { norm: mem.f32s(&w1p(&scale, nsh))?, down: 0, up: 0, n_down: 0, sp: 0 }
+        };
 
         // ---- op table ----
         let (tok_p, pos_p) = (tok.device_ptr(&stream).0, pos.device_ptr(&stream).0);
@@ -1352,7 +1395,7 @@ impl Q4Fast {
         // hd / 8 units when they overflow).
         let kvz = if kvz {
             let step = n_attn_layers * nkv * 2 * hd / 8;
-            let mut k = KvzPool::new(&stream, step, step * 64)?;
+            let mut k = KvzPool::new(&stream, step, (step * 64).max(1))?;
             k.add_module(&stream, module.clone())?;
             Some(k)
         } else {
@@ -1400,6 +1443,10 @@ impl Q4Fast {
         });
         labels.push("lm_head");
         let lm = *ops.last().unwrap();
+        if !last {
+            *ops.last_mut().unwrap() = Op { ty: OP_FEED, p: [tok_p, pos_p, 0, 0, 0, 0, 0], ..Default::default() };
+            *labels.last_mut().unwrap() = "advance";
+        }
         let profile = std::env::var_os("AMAF_Q4_PROFILE").is_some();
         // SAFETY: Op is repr(C) plain data.
         let bytes = unsafe { std::slice::from_raw_parts(ops.as_ptr() as *const u8, std::mem::size_of_val(ops.as_slice())) };
@@ -2155,7 +2202,9 @@ impl Q4Fast {
                 let b = Bufs::of(offs.map(|o| base + o as u64), tb + 4 * i as u64, pb + 4 * i as u64, emb_off.iter().map(|&o| base + o as u64).collect());
                 let mut ops = self.net.ops(&b).0;
                 let at = |o: usize| base + o as u64;
-                ops.push(Op { x: b.hcu, y: at(o_logits), p: [b.tok, b.pos, 0, at(o_pv), at(o_pi), at(o_done), 0], s: [b.xn, 0, 0], ..self.lm });
+                if self.net.mix.down != 0 {
+                    ops.push(Op { x: b.hcu, y: at(o_logits), p: [b.tok, b.pos, 0, at(o_pv), at(o_pi), at(o_done), 0], s: [b.xn, 0, 0], ..self.lm });
+                }
                 ops
             })
             .collect();
@@ -2238,8 +2287,24 @@ impl Q4Fast {
         while ids.len() < t {
             ids.push(*ids.last().unwrap());
         }
+        self.launch_verify(&ids)?;
+        let sp = self.spec.as_ref().unwrap();
+        let y = s.clone_dtoh(&sp.tok)?;
+        let mut a = 1;
+        while a < t && a <= drafts.len() && ids[a] == y[a - 1] {
+            a += 1;
+        }
+        let out = y[..a].to_vec();
+        self.commit_verify(&ids, &out)?;
+        Ok(out)
+    }
+
+    fn launch_verify(&mut self, ids: &[u32]) -> Result<()> {
+        let s = self.stream.clone();
+        let sp = self.spec.as_mut().unwrap();
+        let (p0, t) = (self.host_pos, sp.t);
         let posv: Vec<i32> = (0..t).map(|i| (p0 + i) as i32).collect();
-        s.memcpy_htod(&ids, &mut sp.tok)?;
+        s.memcpy_htod(ids, &mut sp.tok)?;
         s.memcpy_htod(&posv, &mut sp.pos)?;
         // n-gram rows of every token (each after the ones before it).
         let mut ctx = self.ple_ctx;
@@ -2270,12 +2335,14 @@ impl Q4Fast {
             // Rejected tokens' overflow rows stay allocated (the pool only grows).
             k.copy_counters(&s, &sp.module, &k.mods[0])?;
         }
-        let y = s.clone_dtoh(&sp.tok)?;
-        let mut a = 1;
-        while a < t && a <= drafts.len() && ids[a] == y[a - 1] {
-            a += 1;
-        }
-        let out = y[..a].to_vec();
+        Ok(())
+    }
+
+    fn commit_verify(&mut self, ids: &[u32], out: &[u32]) -> Result<()> {
+        let s = self.stream.clone();
+        self._ctx.bind_to_thread()?;
+        let sp = self.spec.as_ref().unwrap();
+        let (p0, t, a) = (self.host_pos, sp.t, out.len());
         // DeltaNet: the state and ring after the last accepted token.
         for (st, sn, rg, rn, sts, rgs) in &sp.snaps {
             let (sts, rgs) = (sts.device_ptr(&s).0, rgs.device_ptr(&s).0);
@@ -2296,7 +2363,7 @@ impl Q4Fast {
         s.memcpy_htod(&[out[a - 1]], &mut self.tok)?;
         self.last = Some(out[a - 1]);
         self.after_step()?;
-        Ok(out)
+        Ok(())
     }
 
     /// Read the routing counters (waits for the GPU): hit statistics, trace, expert cache.
@@ -2374,6 +2441,230 @@ impl Q4Fast {
         self.ple_ctx = [self.eos; 2];
         self.host_pos = 0;
         self.last = None;
+        Ok(())
+    }
+}
+
+/// Qwen4 carries both the residual streams and their normalized values.
+/// Expert placement, PLE history, and QSA/DeltaNet state belong to each stage.
+pub struct Q4Pipeline {
+    stages: Vec<Q4Fast>,
+    host: bool,
+}
+
+impl Q4Pipeline {
+    pub(crate) fn new(
+        cfg: &Config,
+        hz: bool,
+        ctx: usize,
+        mut w: HashMap<String, RawTensor>,
+        experts: ExpertMem,
+        cache: bool,
+        kv_host: bool,
+        kvz: bool,
+        devices: &[usize],
+        counts: &[usize],
+    ) -> Result<Self> {
+        ensure!(
+            std::env::var_os("AMAF_Q4_ROUTES").is_none() && std::env::var_os("AMAF_Q4_PROFILE").is_none(),
+            "Qwen4 multi-GPU does not support route tracing or profiling"
+        );
+        let mut stages = Vec::new();
+        for shard in plan(cfg.num_hidden_layers, devices, counts, false)? {
+            let d = shard.device;
+            let m = Q4Fast::stage(cfg, hz, ctx, &mut w, experts, cache, kv_host, kvz, d, shard.layers.clone())
+                .with_context(|| format!("loading Qwen4 on CUDA {d}"))?;
+            println!(
+                "CUDA {d} ({}): layers {:?}, {} MiB VRAM, expert weights {} MiB VRAM + {} MiB host",
+                m._ctx.name()?,
+                shard.layers,
+                m.mem_bytes().0 >> 20,
+                m.experts_dev >> 20,
+                m.experts_host >> 20
+            );
+            stages.push(m);
+        }
+        Ok(Self { stages, host: std::env::var_os("AMAF_GPU_HOST_COPY").is_some() })
+    }
+
+    fn boundary(&mut self, i: usize, verify: bool) -> Result<()> {
+        let [a, b] = self.stages.get_disjoint_mut([i - 1, i]).unwrap();
+        let width = a.net.d.h * a.net.d.ns;
+        if verify {
+            let x = a.spec.as_ref().unwrap();
+            let y = b.spec.as_mut().unwrap();
+            for j in 0..x.t {
+                for offset in [0, (2 * width).next_multiple_of(256) / 2] {
+                    transfer(self.host, &x.region, j * x.ts / 2 + offset, &mut y.region, j * y.ts / 2 + offset, width)?;
+                }
+            }
+        } else {
+            // The first two allocations in Mem are hs and xn (Dims::buf_bytes).
+            for slot in 0..2 {
+                let (Buf::Dev(x), Buf::Dev(y)) = (&a.mem.keep[slot], &mut b.mem.keep[slot]) else { unreachable!() };
+                transfer(self.host, x, 0, y, 0, width * 2)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn prompt_chunks(&mut self, ids: &[u32]) -> Result<()> {
+        let t = self.stages.iter().map(|m| m.pf.as_ref().unwrap().t).min().unwrap();
+        for chunk in ids.chunks(ids.len().div_ceil(ids.len().div_ceil(t))) {
+            for i in 0..self.stages.len() {
+                if i > 0 {
+                    let [a, b] = self.stages.get_disjoint_mut([i - 1, i]).unwrap();
+                    let stride = a.net.d.buf_bytes()[0].next_multiple_of(256);
+                    for slot in 0..2 {
+                        let src = &a.pf.as_ref().unwrap()._acts[slot];
+                        let dst = &mut b.pf.as_mut().unwrap()._acts[slot];
+                        transfer(self.host, src, 0, dst, 0, chunk.len() * stride)?;
+                    }
+                }
+                let m = &mut self.stages[i];
+                m._ctx.bind_to_thread()?;
+                m.prefill_chunk(chunk)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn feed(&mut self, ids: &[u32]) -> Result<u32> {
+        ensure!(!ids.is_empty() && ids.len() <= self.context() - self.stages[0].host_pos, "empty prompt or Qwen4 context limit reached");
+        let (last, prompt) = ids.split_last().unwrap();
+        let batched = prompt.len() >= env_or("AMAF_Q4_PF_MIN", 64usize).max(1) && std::env::var("AMAF_PREFILL").map_or(true, |v| v != "0");
+        if batched && !self.stages[0].pf_tried {
+            self.stages[0].pf_tried = true;
+            let setup = self.stages.iter_mut().try_for_each(|m| -> Result<()> {
+                m._ctx.bind_to_thread()?;
+                ensure!(m._ctx.attribute(cu::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)? >= 8, "BF16 GEMM needs sm_80+");
+                m.prefill_setup()
+            });
+            if let Err(e) = setup {
+                eprintln!("Qwen4 multi-GPU batched prefill off ({e:#})");
+                for m in &mut self.stages {
+                    m._ctx.bind_to_thread()?;
+                    m.pf = None;
+                }
+            }
+        }
+        let ids = if batched && self.stages[0].pf.is_some() {
+            self.prompt_chunks(prompt)?;
+            std::slice::from_ref(last)
+        } else {
+            ids
+        };
+        for (j, &token) in ids.iter().enumerate() {
+            for i in 0..self.stages.len() {
+                if i > 0 {
+                    self.boundary(i, false)?;
+                }
+                let pre = i + 1 < self.stages.len() || j + 1 < ids.len();
+                let m = &mut self.stages[i];
+                m.launch(token, pre)?;
+                if j + 1 == ids.len() || (m.cache.is_some() && (j + 1) % 16 == 0) {
+                    m.after_step()?;
+                }
+            }
+        }
+        let m = self.stages.last().unwrap();
+        Ok(m.stream.clone_dtoh(&m.tok)?[0])
+    }
+    pub(crate) fn spec_tokens(&mut self) -> usize {
+        let mut t = 0;
+        for m in &mut self.stages {
+            if m._ctx.bind_to_thread().is_err() {
+                return 0;
+            }
+            let n = m.spec_tokens();
+            if n == 0 || (t != 0 && n != t) {
+                return 0;
+            }
+            t = n;
+        }
+        t
+    }
+    pub(crate) fn verify(&mut self, prev: u32, drafts: &[u32]) -> Result<Vec<u32>> {
+        let t = self.spec_tokens();
+        if t < 2 || self.stages[0].host_pos + t > self.context() {
+            return Ok(vec![self.feed(&[prev])?]);
+        }
+        let mut ids = vec![prev];
+        ids.extend(drafts.iter().take(t - 1));
+        ids.resize(t, *ids.last().unwrap());
+        for i in 0..self.stages.len() {
+            if i > 0 {
+                self.boundary(i, true)?;
+            }
+            self.stages[i].launch_verify(&ids)?;
+        }
+        let last = self.stages.last().unwrap();
+        let mut out = last.stream.clone_dtoh(&last.spec.as_ref().unwrap().tok)?;
+        out.truncate(1 + drafts.iter().take(t - 1).zip(&out).take_while(|(a, b)| a == b).count());
+        for m in &mut self.stages {
+            m.commit_verify(&ids, &out)?;
+        }
+        Ok(out)
+    }
+    pub(crate) fn reset(&mut self) -> Result<()> {
+        self.stages.iter_mut().try_for_each(Q4Fast::reset)
+    }
+    pub(crate) fn synchronize(&self) -> Result<()> {
+        self.stages.iter().try_for_each(Q4Fast::synchronize)
+    }
+    pub(crate) fn context(&self) -> usize {
+        self.stages[0].context()
+    }
+    pub(crate) fn logits(&self) -> Result<Vec<f32>> {
+        self.stages.last().unwrap().logits()
+    }
+}
+
+#[cfg(test)]
+mod pipeline_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires CUDA and AMAF_TEST_MODEL with Qwen4 weights"]
+    fn split_qwen4() -> Result<()> {
+        let path = std::path::PathBuf::from(std::env::var("AMAF_TEST_MODEL")?);
+        let arch = crate::Arch::from_dir(&path)?;
+        let crate::Arch::Qwen4(c) = &arch else { anyhow::bail!("expected Qwen4") };
+        let load = || crate::loader::load_raw(&amafloat_core::safetensors::find_files(&path)?, arch.prefix());
+        let devices = if CudaContext::device_count()? >= 2 { [0, 1] } else { [0, 0] };
+        let hz = std::env::var_os("AMAF_TEST_HZ").is_some();
+        let kvz = std::env::var_os("AMAF_TEST_KVZ").is_some();
+        let cache = std::env::var_os("AMAF_TEST_CACHE").is_some();
+        let em = ExpertMem::Vram(32 << 20);
+        let prompt: Vec<_> = (1..=23).collect();
+        let mut reference = Vec::new();
+        {
+            let mut m = Q4Fast::new(c, hz, 128, load()?, em, cache, false, kvz)?;
+            let mut t = m.feed(&prompt)?;
+            for _ in 0..6 {
+                reference.push((t, m.logits()?));
+                t = m.step(None)?;
+            }
+        }
+        let mut p = Q4Pipeline::new(c, hz, 128, load()?, em, cache, false, kvz, &devices, &[])?;
+        let mut t = p.feed(&prompt)?;
+        for (expected, logits) in &reference {
+            assert_eq!(t, *expected);
+            assert!(p.logits()?.iter().zip(logits).all(|(a, b)| a.to_bits() == b.to_bits()));
+            t = p.feed(&[t])?;
+        }
+        assert_eq!(p.spec_tokens(), 4);
+        for accepted in 1..=4 {
+            p.reset()?;
+            let prev = p.feed(&prompt)?;
+            let mut draft: Vec<_> = reference[1..4].iter().map(|x| x.0).collect();
+            if accepted < 4 {
+                draft[accepted - 1] ^= 1;
+            }
+            let out = p.verify(prev, &draft)?;
+            assert_eq!(out, reference[1..=accepted].iter().map(|x| x.0).collect::<Vec<_>>());
+            assert_eq!(p.feed(&[*out.last().unwrap()])?, reference[accepted + 1].0);
+            assert!(p.logits()?.iter().zip(&reference[accepted + 1].1).all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
         Ok(())
     }
 }
