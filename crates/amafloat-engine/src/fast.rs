@@ -1991,7 +1991,7 @@ impl FastModel {
                 labels.extend(["ple.proj (embed)", "ple"]);
             }
             // Three swaps per Gemma layer except the first embedding.
-            let (mut cur, mut other) = if !self.shard.first() && self.shard.layers.start % 2 == 0 { (ab.h2, ab.h) } else { (ab.h, ab.h2) };
+            let (mut cur, mut other) = if !self.shard.first() && self.shard.layers.start.is_multiple_of(2) { (ab.h2, ab.h) } else { (ab.h, ab.h2) };
             // Each block's output (tmp) is post-normed into the residual by the next GEMV.
             let mut sand = |post: u64| {
                 let r = [cur, other, post];
@@ -2414,7 +2414,8 @@ impl FastModel {
         // A tied lm_head shares the embedding matrix, which is stored without split-K.
         let embed_ptr = self.embed.as_ref().map(|e| e.ptr(s));
         for op in ops.iter_mut().filter(|o| o.ty == OP_GEMV) {
-            op.sp = if op.out_mode == OUT_LOGITS && Some(op.w) == embed_ptr { 0 } else { split_slices(op.n as usize, op.k as usize, self.nw, self.split) as i32 };
+            op.sp =
+                if op.out_mode == OUT_LOGITS && Some(op.w) == embed_ptr { 0 } else { split_slices(op.n as usize, op.k as usize, self.nw, self.split) as i32 };
             if op.sp > 0 {
                 op.part = self.split_part.as_ref().expect("split partials").device_ptr(s).0;
             }

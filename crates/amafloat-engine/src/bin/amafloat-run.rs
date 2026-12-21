@@ -64,19 +64,18 @@ struct Args {
 
 fn vram_mib(multi: bool) -> String {
     #[cfg(feature = "cuda")]
-    if multi {
-        if let Ok(out) = std::process::Command::new("nvidia-smi").args(["--query-gpu=index,memory.used,memory.total", "--format=csv,noheader,nounits"]).output()
-            && out.status.success()
-        {
-            return String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .filter_map(|line| {
-                    let mut fields = line.split(',').map(str::trim);
-                    Some(format!("GPU {} used {} / {} MiB", fields.next()?, fields.next()?, fields.next()?))
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-        }
+    if multi
+        && let Ok(out) = std::process::Command::new("nvidia-smi").args(["--query-gpu=index,memory.used,memory.total", "--format=csv,noheader,nounits"]).output()
+        && out.status.success()
+    {
+        return String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split(',').map(str::trim);
+                Some(format!("GPU {} used {} / {} MiB", fields.next()?, fields.next()?, fields.next()?))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
     }
     #[cfg(not(feature = "cuda"))]
     let _ = multi;
