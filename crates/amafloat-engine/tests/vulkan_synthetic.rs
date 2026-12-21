@@ -268,6 +268,8 @@ fn args(model: &Path, engine: Engine, hz: bool) -> EngineArgs {
         engine,
         backend: Some(backend()),
         device: None,
+        gpus: vec![],
+        gpu_layers: vec![],
         no_mega: false,
         hz,
         kvz: false,

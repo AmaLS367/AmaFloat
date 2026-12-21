@@ -7,8 +7,11 @@
 //! reads the token and position from device memory, so consecutive steps chain on
 //! the GPU without host work in between.
 
+mod pipeline;
 pub use crate::snapshot::Snapshot;
 use crate::snapshot::StateBuf;
+pub use pipeline::Pipeline;
+use pipeline::Shard;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -439,7 +442,11 @@ pub struct FastModel {
     stream: Arc<CudaStream>,
     k: Kernels,
     layers: Vec<Layer>,
-    embed: Mat,
+    shard: Shard,
+    // Sandwich norms fuse the previous layer's post-FFN norm into the
+    // next projection. Keep its small scale vector on the receiving GPU.
+    boundary_norm: Option<CudaSlice<f32>>,
+    embed: Option<Mat>,
     lm_head: Option<Mat>,
     /// GEMV weights (and the embedding) are Huffman-coded: megakernel only.
     hz: bool,
@@ -872,6 +879,10 @@ impl FastModel {
     /// `ctx`: KV cache length of Llama-like models (default `DEFAULT_CONTEXT`).
     /// `kvz`: lossless compressed KV caches (kvz.cuh; Llama-like models, Gemma 4, Qwen3.5; megakernel only).
     pub fn new(arch: &Arch, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
+        Self::new_shard(arch, hz, kvz, ctx, w, Shard::default())
+    }
+
+    fn new_shard(arch: &Arch, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>, shard: Shard) -> Result<Self> {
         ensure!(!kvz || matches!(arch, Arch::Llama(_) | Arch::Qwen35 { .. }), "--kvz: not for this model yet");
         let mut d = match arch {
             Arch::Qwen4(_) => anyhow::bail!("qwen4 runs in fast_q4::Q4Fast"),
@@ -959,7 +970,7 @@ impl FastModel {
             }
         };
 
-        let ctx = CudaContext::new(0)?;
+        let ctx = CudaContext::new(shard.device)?;
         check_device(&ctx)?;
         // SAFETY: single stream; no cross-stream synchronisation needed.
         unsafe { ctx.disable_event_tracking() };
@@ -1161,13 +1172,14 @@ impl FastModel {
         let mut layers = Vec::new();
         let (embed, lm_head, final_norm, inv_freq, act_len);
         let mut ropes = Vec::new();
+        let mut boundary_norm = None;
         let mut gemma = None;
         let mut mtp = None;
         match arch {
             Arch::Qwen4(_) => unreachable!(),
             Arch::Qwen35 { cfg, tied } => {
                 let p = "model.language_model";
-                for i in 0..cfg.num_hidden_layers {
+                for i in (0..cfg.num_hidden_layers).filter(|i| shard.layers.contains(i)) {
                     let l = format!("{p}.layers.{i}");
                     let mixer = if cfg.layer_types[i] == "linear_attention" {
                         let a = format!("{l}.linear_attn");
@@ -1234,8 +1246,8 @@ impl FastModel {
                 let f: Vec<f32> = (0..rd / 2).map(|i| (1.0 / cfg.rope_parameters.rope_theta.powf(2.0 * i as f64 / rd as f64)) as f32).collect();
                 inv_freq = up32(&f)?;
                 act_len = (nh * hd).max(cfg.linear_num_value_heads * 128);
-                embed = load_mat(&[format!("{p}.embed_tokens.weight")], cfg.hidden_size, true, None)?.0;
-                lm_head = if *tied { None } else { Some(load_mat(&["lm_head.weight".into()], cfg.hidden_size, false, None)?.0) };
+                embed = if shard.first() { Some(load_mat(&[format!("{p}.embed_tokens.weight")], cfg.hidden_size, true, None)?.0) } else { None };
+                lm_head = if !shard.head || *tied { None } else { Some(load_mat(&["lm_head.weight".into()], cfg.hidden_size, false, None)?.0) };
                 final_norm = norm1(&format!("{p}.norm.weight"))?;
                 if w.contains_key("mtp.fc.weight") && !kvz {
                     let h = cfg.hidden_size;
@@ -1338,7 +1350,7 @@ impl FastModel {
                     ropes.push(up32(r)?);
                 }
                 act_len = d.qp.max(d.hidden);
-                embed = load_mat_k(&[format!("{p}.embed_tokens.weight")], d.hidden, hp, true, None)?.0;
+                embed = if shard.first() { Some(load_mat_k(&[format!("{p}.embed_tokens.weight")], d.hidden, hp, true, None)?.0) } else { None };
                 ensure!(c.tie_word_embeddings, "Gemma 4 with an untied lm_head is not supported");
                 lm_head = None;
                 final_norm = norm_w(&format!("{p}.norm.weight"), hp)?;
@@ -1404,7 +1416,12 @@ impl FastModel {
                     v.resize(hp, 0.0);
                     Ok(up32(&v)?)
                 };
-                for (i, kind) in c.layers.iter().enumerate() {
+                let (p1, p2) = if muse { ("post_attention_layernorm", "post_feedforward_layernorm") } else { ("post_operator_norm", "post_ffn_norm") };
+                if d.sandwich && (!shard.first() || shard.return_head) {
+                    let previous = if shard.return_head { c.num_hidden_layers - 1 } else { shard.layers.start - 1 };
+                    boundary_norm = Some(hnorm(&format!("{pre}.layers.{previous}.{p2}.weight"))?);
+                }
+                for (i, kind) in c.layers.iter().enumerate().filter(|(i, _)| shard.layers.contains(i)) {
                     let l = format!("{pre}.layers.{i}");
                     let a = format!("{l}.self_attn");
                     let mixer = match *kind {
@@ -1485,7 +1502,6 @@ impl FastModel {
                     let (w_gate_up, _) = load_mat_k(&gu_names, d.hidden, hp, false, gu_rows)?;
                     let (w_down, _) = load_mat_k(&[format!("{l}.{down}.weight")], d.inter, d.ip, false, None)?;
                     let post = |n: &str| -> Result<Option<CudaSlice<f32>>> { if d.sandwich { Ok(Some(hnorm(&format!("{l}.{n}.weight"))?)) } else { Ok(None) } };
-                    let (p1, p2) = if muse { ("post_attention_layernorm", "post_feedforward_layernorm") } else { ("post_operator_norm", "post_ffn_norm") };
                     layers.push(Layer {
                         mixer,
                         ln1: hnorm(&format!("{l}.{ln1}.weight"))?,
@@ -1503,8 +1519,8 @@ impl FastModel {
                     ropes.push(up32(&c.kernel_rope(i, hd))?);
                 }
                 act_len = d.qp.max(d.hidden);
-                embed = load_mat_k(&[format!("{pre}.embed_tokens.weight")], d.hidden, hp, true, None)?.0;
-                lm_head = if c.tie_word_embeddings { None } else { Some(load_mat_k(&["lm_head.weight".into()], d.hidden, hp, false, None)?.0) };
+                embed = if shard.first() { Some(load_mat_k(&[format!("{pre}.embed_tokens.weight")], d.hidden, hp, true, None)?.0) } else { None };
+                lm_head = if !shard.head || c.tie_word_embeddings { None } else { Some(load_mat_k(&["lm_head.weight".into()], d.hidden, hp, false, None)?.0) };
                 // (Muse Glimmer: the final norm is a plain w * x * inv.)
                 final_norm = norm_w(&if lfm { "model.embedding_norm.weight".to_string() } else { format!("{pre}.norm.weight") }, hp)?;
             }
@@ -1512,6 +1528,8 @@ impl FastModel {
 
         let max_in = layers.iter().map(|l| l.mixer.mats().2 as usize).chain([2 * d.ip]).max().unwrap();
         Ok(Self {
+            shard,
+            boundary_norm,
             embed,
             lm_head,
             hz,
@@ -1626,7 +1644,7 @@ impl FastModel {
                 Ok(())
             };
 
-            match &self.embed {
+            match self.embed.as_ref().unwrap() {
                 Mat::Bf(w) => {
                     s.launch_builder(&self.k.embed).arg(w).arg(&self.tok).arg(&mut self.h).arg(&hidden).launch(LaunchConfig {
                         grid_dim: (4, 1, 1),
@@ -1822,7 +1840,7 @@ impl FastModel {
             }
 
             let vocab = c.vocab as i32;
-            let head = self.lm_head.as_ref().unwrap_or(&self.embed);
+            let head = self.lm_head.as_ref().or(self.embed.as_ref()).unwrap();
             if head.is_u8() {
                 s.launch_builder(&self.k.rms_norm_bf16).arg(&self.h).arg(&self.final_norm).arg(&eps).arg(&mut self.tmp).arg(&hidden).launch(LaunchConfig {
                     grid_dim: (1, 1, 1),
@@ -1886,8 +1904,10 @@ impl FastModel {
         // Sandwich norms: block outputs go to tmp; the next GEMV's input stage adds their
         // norm to the residual (cur -> other, then swapped) and norms the sum.
         let sw = c.sandwich;
-        let (mut cur, mut other) = (ab.h, ab.h2);
-        let mut post2 = 0u64;
+        // The embedding skips the first swap. Every complete layer after it
+        // swaps twice, so the live sandwich residual at a cut is always h2.
+        let (mut cur, mut other) = if !sw || self.shard.first() { (ab.h, ab.h2) } else { (ab.h2, ab.h) };
+        let mut post2 = opt(&self.boundary_norm);
         // (in_mode, x, s) of a GEMV that norms the residual stream with post-norm `post`.
         let mut norm_in = |post: u64| {
             if sw {
@@ -1918,7 +1938,7 @@ impl FastModel {
                 f0: eps,
                 f1: gs.embed_scale,
                 w: gs.proj.ptr(s),
-                x: self.embed.ptr(s),
+                x: self.embed.as_ref().unwrap().ptr(s),
                 y: ab.raw,
                 p: [ab.tok, ab.h, 0, 0, 0, 0, 0],
                 ..Default::default()
@@ -2072,7 +2092,7 @@ impl FastModel {
                 f0: eps,
                 f1: sc,
                 i4: gs.softcap as i32,
-                w: self.embed.ptr(s),
+                w: self.embed.as_ref().unwrap().ptr(s),
                 x: ab.tmp,
                 y: ab.logits,
                 p: [ab.tok, ab.pos, a!(self.final_norm), pv, pi, done, 0],
@@ -2105,7 +2125,7 @@ impl FastModel {
                 let (w_in, _, n_in) = l.mixer.mats();
                 let bias = if let Mixer::Std(at) = &l.mixer { opt(&at.bias) } else { 0 };
                 // in_proj: the first layer reads the embedding row (and seeds h).
-                ops.push(if gi == 0 {
+                ops.push(if gi == 0 && self.shard.first() {
                     Op {
                         ty: OP_GEMV,
                         in_mode: IN_EMBED,
@@ -2116,7 +2136,7 @@ impl FastModel {
                         i1: rw | embed_bits,
                         f0: eps,
                         w: w_in.ptr(s),
-                        x: self.embed.ptr(s),
+                        x: self.embed.as_ref().unwrap().ptr(s),
                         y: ab.proj,
                         p: [ab.tok, ab.h, a!(l.ln1), 0, 0, 0, bias],
                         ..Default::default()
@@ -2301,32 +2321,37 @@ impl FastModel {
                     labels.push("capture");
                 }
             }
-            let head = self.lm_head.as_ref().unwrap_or(&self.embed).ptr(s);
-            let (im, x, sv) = norm_in(post2);
-            ops.push(Op {
-                ty: OP_GEMV,
-                in_mode: im,
-                out_mode: OUT_LOGITS,
-                n: c.vocab as i32,
-                k: hp,
-                i0: rk,
-                i1: rw,
-                f0: eps,
-                w: head,
-                x,
-                y: ab.logits,
-                p: [ab.tok, ab.pos, a!(self.final_norm), pv, pi, done, 0],
-                s: sv,
-                i4: c.muse.map_or(0, |m| m.2),
-                f3: c.muse.map_or(0.0, |m| m.1),
-                ..Default::default()
-            });
-            labels.push("lm_head");
-            if self.mtp.is_some() {
-                // After the lm_head: tok = the chosen token, pos = this token's + 1 (the entry's slot).
-                let (o, l) = self.mtp_ops(ab, ab.h, a!(self.final_norm), ab.tok, ab.pos, true, pv, pi, done);
-                ops.extend(o);
-                labels.extend(l);
+            if self.shard.head {
+                if self.shard.return_head {
+                    post2 = opt(&self.boundary_norm);
+                }
+                let head = self.lm_head.as_ref().or(self.embed.as_ref()).unwrap().ptr(s);
+                let (im, x, sv) = norm_in(post2);
+                ops.push(Op {
+                    ty: OP_GEMV,
+                    in_mode: im,
+                    out_mode: OUT_LOGITS,
+                    n: c.vocab as i32,
+                    k: hp,
+                    i0: rk,
+                    i1: rw,
+                    f0: eps,
+                    w: head,
+                    x,
+                    y: ab.logits,
+                    p: [ab.tok, ab.pos, a!(self.final_norm), pv, pi, done, 0],
+                    s: sv,
+                    i4: c.muse.map_or(0, |m| m.2),
+                    f3: c.muse.map_or(0.0, |m| m.1),
+                    ..Default::default()
+                });
+                labels.push("lm_head");
+                if self.mtp.is_some() {
+                    // After the lm_head: tok = the chosen token, pos = this token's + 1 (the entry's slot).
+                    let (o, l) = self.mtp_ops(ab, ab.h, a!(self.final_norm), ab.tok, ab.pos, true, pv, pi, done);
+                    ops.extend(o);
+                    labels.extend(l);
+                }
             }
         }
 
@@ -2428,7 +2453,7 @@ impl FastModel {
                     _ => {}
                 }
             }
-            let mut kz = KvzPool::new(s, step, step * 16)?;
+            let mut kz = KvzPool::new(s, step, (step * 16).max(1))?;
             kz.add_module(s, m.clone())?;
             self.kvz = Some(kz);
         }
@@ -2450,16 +2475,29 @@ impl FastModel {
             eprintln!("{name}: shared bytes dynamic={smem} static={fixed} limit={limit} blocks/SM={per_sm} split_ops={splits}");
         }
         let grid = self.sms * per_sm;
-        let bytes = unsafe { std::slice::from_raw_parts(ops.as_ptr() as *const u8, std::mem::size_of_val(ops.as_slice())) };
         let feed = s.alloc_zeros::<u32>(self.d.ctx + 1)?;
         // The first logits op is the model's lm_head (an MTP draft head may follow).
-        let head = ops.iter().position(|o| o.ty == OP_GEMV && o.out_mode == OUT_LOGITS).context("no lm_head op")?;
+        let head = ops.iter().position(|o| o.ty == OP_GEMV && o.out_mode == OUT_LOGITS).unwrap_or(ops.len());
+        ensure!(!self.shard.head || head < ops.len(), "no lm_head op");
         let mut pre = ops[..head].to_vec();
         pre.push(Op { ty: OP_FEED, i0: (self.d.ctx + 1) as i32, p: [a!(self.tok), a!(self.pos), feed.device_ptr(s).0, 0, 0, 0, 0], ..Default::default() });
         if self.mtp.is_some() {
             // After OP_FEED: tok = the next prompt token, pos = the entry's slot.
             pre.extend(self.mtp_ops(&ab, ab.h, a!(self.final_norm), ab.tok, ab.pos, false, 0, 0, 0).0);
         }
+        // A tied head on the first GPU runs separately after the residual returns.
+        // End both tables with a NOP so the grid clears the previous GEMV counter
+        // before switching tables. Only the head advances this shard's position.
+        let nop = Op { ty: 5, ..Default::default() };
+        let separate;
+        let ops = if self.shard.return_head {
+            *pre.last_mut().unwrap() = nop;
+            separate = [ops[head], nop];
+            &separate[..]
+        } else {
+            &ops[..]
+        };
+        let bytes = unsafe { std::slice::from_raw_parts(ops.as_ptr() as *const u8, std::mem::size_of_val(ops)) };
         let pre_bytes = unsafe { std::slice::from_raw_parts(pre.as_ptr() as *const u8, std::mem::size_of_val(pre.as_slice())) };
         let mega = Mega {
             build: name.clone(),
@@ -2475,7 +2513,7 @@ impl FastModel {
             _done: done,
             // + HZ_TRACE builds: 4 timestamps per op and block from index 4096.
             times: s.alloc_zeros(4096 + ops.len() * grid as usize * 4)?,
-            cnts: s.alloc_zeros(ops.len())?,
+            cnts: s.alloc_zeros(ops.len().max(pre.len()))?,
             timing: false,
             labels,
             pre_ops: s.clone_htod(pre_bytes)?,
@@ -2534,7 +2572,7 @@ impl FastModel {
             .sum();
         let t =
             self.mtp.as_ref().map_or(0, |t| [&t.fc_e, &t.fc_h, &t.attn.w_in, &t.attn.w_out, &t.w_gate_up, &t.w_down, &t.head].iter().map(|m| m.bytes()).sum());
-        l + t + self.embed.bytes() + self.lm_head.as_ref().map_or(0, Mat::bytes)
+        l + t + self.embed.as_ref().map_or(0, Mat::bytes) + self.lm_head.as_ref().map_or(0, Mat::bytes)
     }
 
     /// One MTP step (`MtpHead`) on the activation buffers of `ab`: hidden `h_in` normed with
@@ -2559,7 +2597,7 @@ impl FastModel {
                 k: hidden,
                 f0: eps,
                 w: t.fc_e.ptr(s),
-                x: self.embed.ptr(s),
+                x: self.embed.as_ref().unwrap().ptr(s),
                 y: ab.tmp,
                 p: [tok, ab.proj, a(&t.norm_e), 0, 0, 0, 0],
                 ..Default::default()
@@ -3256,8 +3294,12 @@ impl FastModel {
     /// Load a state saved by `save` on this model.
     pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
         ensure!(self.can_snapshot(), "snapshots need the megakernel without --kvz");
+        self.restore_parts(s, &mut 0, &mut 0)
+    }
+
+    fn restore_parts(&mut self, s: &Snapshot, kv: &mut usize, state: &mut usize) -> Result<()> {
         let stream = self.stream.clone();
-        let mut i = 0;
+        let mut i = *kv;
         for (k, vv, rows, hd) in self.kv_views() {
             let nkv = k.len() / (rows * hd);
             for c in [k, vv] {
@@ -3268,7 +3310,10 @@ impl FastModel {
                 }
             }
         }
-        for (d, h) in self.state_views().into_iter().zip(&s.state) {
+        *kv = i;
+        for d in self.state_views() {
+            let h = &s.state[*state];
+            *state += 1;
             stream.memcpy_htod(&*h.unpack(), d)?;
         }
         stream.memcpy_htod(&[s.pos as i32], &mut self.pos)?;
@@ -3398,7 +3443,9 @@ impl FastModel {
                     add(m);
                 }
             }
-            add(&self.embed);
+            if let Some(e) = &self.embed {
+                add(e);
+            }
         }
         if !ok {
             return Ok(());
@@ -3463,7 +3510,7 @@ impl FastModel {
                 ..Default::default()
             };
             let mut tb = self.mega_ops(&ab, 0, 0, 0).0;
-            let head = tb.iter().position(|o| o.ty == OP_GEMV && o.out_mode == OUT_LOGITS).context("no lm_head op")?;
+            let head = tb.iter().position(|o| o.ty == OP_GEMV && o.out_mode == OUT_LOGITS).unwrap_or(tb.len());
             tb.truncate(head);
             if self.mtp.is_some() {
                 // The MTP entry of token i: the next prompt token, at the next position.
@@ -3906,7 +3953,7 @@ impl FastModel {
     }
 
     pub fn is_u8(&self) -> bool {
-        self.embed.is_u8()
+        self.embed.as_ref().is_some_and(Mat::is_u8)
     }
 
     pub fn synchronize(&self) -> Result<()> {

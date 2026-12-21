@@ -14,6 +14,12 @@ pub struct Options {
     /// Override automatic context length.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     ctx: Option<u32>,
+    /// Ordered CUDA devices for layer parallelism, e.g. 0,1.
+    #[arg(long)]
+    gpus: Option<String>,
+    /// Layer counts in device order, e.g. 10,18.
+    #[arg(long, requires = "gpus")]
+    gpu_layers: Option<String>,
 }
 
 pub enum Mode {
@@ -35,11 +41,14 @@ struct Device {
     free_mib: Option<u64>,
 }
 
-fn probe(backend: Option<&str>) -> Result<Device> {
+fn probe(backend: Option<&str>, gpus: Option<&str>) -> Result<Device> {
     let mut cmd = Command::new(binary("run")?);
     cmd.args(["--model", ".", "--probe"]);
     if let Some(b) = backend {
         cmd.args(["--backend", b]);
+    }
+    if let Some(ids) = gpus {
+        cmd.args(["--gpus", ids]);
     }
     let out = cmd.output().context("Cannot start amafloat-run. Check your GPU driver and runtime libraries.")?;
     ensure!(out.status.success(), "GPU check failed. Check your graphics driver and installed backend.\n{}", String::from_utf8_lossy(&out.stderr));
@@ -54,7 +63,7 @@ pub fn doctor() -> Result<()> {
         println!("{}", binary(program)?.display());
     }
     ensure!(Command::new("curl").args(["-q", "--version"]).output().is_ok_and(|o| o.status.success()), "Install curl for model downloads");
-    probe(None)?;
+    probe(None, None)?;
     Ok(())
 }
 
@@ -77,7 +86,13 @@ pub fn start(options: Options, mode: Mode) -> Result<()> {
         );
     }
     let model = if path.exists() { None } else { Some(crate::hub::lookup(&options.model)?) };
-    let device = probe(options.backend.as_deref())?;
+    let device = probe(options.backend.as_deref(), options.gpus.as_deref())?;
+    if let Some(ids) = options.gpus {
+        cmd.args(["--gpus", &ids]);
+    }
+    if let Some(counts) = options.gpu_layers {
+        cmd.args(["--gpu-layers", &counts]);
+    };
     let estimate = model.as_ref().map_or(0, |m| m.weights_mib);
     let ctx = options.ctx.unwrap_or_else(|| context(device.free_mib, estimate));
     let dir = if let Some(m) = model {

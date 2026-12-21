@@ -274,6 +274,8 @@ fn engine_args(model: &Path, hz: bool, ctx: usize, dflash: bool) -> runtime::Eng
         engine: runtime::Engine::Fast,
         backend: Some(runtime::Backend::Cuda),
         device: None,
+        gpus: vec![],
+        gpu_layers: vec![],
         no_mega: false,
         hz,
         kvz: false,

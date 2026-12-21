@@ -50,6 +50,22 @@ The default cache is `~/.amafloat/models` under your home directory. Set `AMAFLO
 
 **Local inputs stay unchanged.** Running a local BF16 checkpoint keeps compressed weights in GPU memory without writing a new `.amaf` file beside the original. To save a compressed copy, use [the codec commands](#codec-commands).
 
+## Split a model across CUDA GPUs
+
+Build the CUDA binaries from this checkout. The Vulkan wheels described above do not include this feature.
+
+```bash
+cargo build --release -p amafloat-cli -p amafloat-engine --bin amafloat --bin amafloat-run --bin amafloat-serve
+target/release/amafloat run Qwen/Qwen3-0.6B --gpus 0,1
+target/release/amafloat benchmark Qwen/Qwen3-0.6B --gpus 0,1 --gpu-layers 10,18
+```
+
+The same flags work with `serve`, `amafloat-run` and `amafloat-serve`. List at least two distinct CUDA ordinals in execution order, relative to `CUDA_VISIBLE_DEVICES`. By default the engine divides consecutive layers evenly. For unequal cards, give one positive layer count per GPU, totaling the model's layer count. The first GPU holds the embedding and any tied output weights. An untied output head lives on the last GPU. Each card also needs room for its own cache and scratch space.
+
+Stages execute in order for each token. This increases model capacity and can add transfer latency. Use `AMAF_GPU_HOST_COPY=1` to route transfers through host RAM. For a bitwise comparison with a single GPU, set `AMAF_PREFILL=0` on both runs and use matching GPUs. See the [Kaggle notebook](../notebooks/amafloat_kaggle.ipynb) for a trace comparison.
+
+Supported paths include single-pass Llama-like models, Qwen3.5, LFM3 and Muse with BF16 or `--hz`, optionally with `--kvz`. Gemma 4, looped stacks, Qwen4 MoE, 8-bit weights, speculative decoding, per-op profiling and `--no-mega` are outside this path.
+
 ## Start a local API server
 
 Exit the terminal chat first to free GPU memory. Start the server and leave the terminal open.

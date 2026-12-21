@@ -62,7 +62,24 @@ struct Args {
     spec_ngram: usize,
 }
 
-fn vram_mib() -> String {
+fn vram_mib(multi: bool) -> String {
+    #[cfg(feature = "cuda")]
+    if multi {
+        if let Ok(out) = std::process::Command::new("nvidia-smi").args(["--query-gpu=index,memory.used,memory.total", "--format=csv,noheader,nounits"]).output()
+            && out.status.success()
+        {
+            return String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|line| {
+                    let mut fields = line.split(',').map(str::trim);
+                    Some(format!("GPU {} used {} / {} MiB", fields.next()?, fields.next()?, fields.next()?))
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+        }
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = multi;
     let me = std::process::id().to_string();
     let used = std::process::Command::new("nvidia-smi")
         .args(["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"])
@@ -92,7 +109,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if a.probe {
-        return probe(a.engine.backend);
+        return probe(a.engine.backend, &a.engine.gpus);
     }
     let t0 = Instant::now();
     let runtime::Loaded { runner: mut r, tok, model_type, weights, .. } = runtime::load(&a.engine)?;
@@ -101,7 +118,7 @@ fn main() -> Result<()> {
         return conversation(&a, &mut r, &tok, &model_type);
     }
     println!("weights: {}", weights.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
-    println!("load: {:.2}s, VRAM: {}", t0.elapsed().as_secs_f64(), vram_mib());
+    println!("load: {:.2}s, VRAM: {}", t0.elapsed().as_secs_f64(), vram_mib(!a.engine.gpus.is_empty()));
 
     if let Some(path) = &a.ppl {
         return perplexity(&mut r, &tok, &std::fs::read_to_string(path)?, a.ppl_tokens, a.ppl_prefill, &model_type);
@@ -220,7 +237,7 @@ fn main() -> Result<()> {
         };
         println!("spec   : {} verify steps of {st} tokens, {:.2} tokens each{src}", sd.verifies, sd.verified as f64 / sd.verifies as f64);
     }
-    println!("VRAM   : {}", vram_mib());
+    println!("VRAM   : {}", vram_mib(!a.engine.gpus.is_empty()));
     stats(&r)?;
     Ok(())
 }
@@ -368,9 +385,25 @@ fn perplexity(r: &mut Runner, tok: &Tokenizer, text: &str, max: usize, prefill: 
 }
 
 // Machine-readable handshake with the launcher. Probe the same device as runtime::load.
-fn probe(requested: Option<runtime::Backend>) -> Result<()> {
+fn probe(requested: Option<runtime::Backend>, gpus: &[usize]) -> Result<()> {
     use runtime::Backend;
     let backend = requested.unwrap_or_else(Backend::default_for_build);
+    if !gpus.is_empty() {
+        ensure!(backend == Backend::Cuda && cfg!(feature = "cuda"), "--gpus requires CUDA");
+        runtime::validate_gpus(gpus)?;
+        #[cfg(feature = "cuda")]
+        {
+            let mut names = Vec::new();
+            let mut free = 0;
+            for &id in gpus {
+                let ctx = cudarc::driver::CudaContext::new(id)?;
+                names.push(format!("{id}: {}", ctx.name()?));
+                free += ctx.mem_get_info()?.0 >> 20;
+            }
+            println!("{}", serde_json::json!({"backend":"cuda","name":names.join(" + "),"free_mib":free}));
+            return Ok(());
+        }
+    }
     #[cfg(feature = "cuda")]
     if backend == Backend::Cuda {
         match cudarc::driver::CudaContext::new(0) {
@@ -379,7 +412,7 @@ fn probe(requested: Option<runtime::Backend>) -> Result<()> {
                 return Ok(());
             }
             #[cfg(feature = "vulkan")]
-            Err(_) if requested.is_none() => return probe(Some(Backend::Vulkan)),
+            Err(_) if requested.is_none() => return probe(Some(Backend::Vulkan), &[]),
             Err(e) => return Err(e.into()),
         }
     }

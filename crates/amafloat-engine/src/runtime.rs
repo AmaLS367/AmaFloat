@@ -74,6 +74,12 @@ pub struct EngineArgs {
     /// discrete GPU, or AMAF_VK_DEVICE).
     #[arg(long)]
     pub device: Option<usize>,
+    /// Ordered CUDA devices for layer parallelism, e.g. 0,1.
+    #[arg(long, value_delimiter = ',', conflicts_with = "device")]
+    pub gpus: Vec<usize>,
+    /// Number of consecutive layers per CUDA device (default: even).
+    #[arg(long, value_delimiter = ',', requires = "gpus")]
+    pub gpu_layers: Vec<usize>,
     /// Fast engine: use the per-op CUDA graph instead of the persistent megakernel.
     #[arg(long)]
     pub no_mega: bool,
@@ -120,6 +126,8 @@ pub enum Runner {
     #[cfg(feature = "cuda")]
     Fast(Box<FastModel>),
     #[cfg(feature = "cuda")]
+    Pipeline(crate::fast::Pipeline),
+    #[cfg(feature = "cuda")]
     Q4(Box<Q4Fast>),
     Candle {
         model: CandleModel,
@@ -150,6 +158,18 @@ pub struct Loaded {
     pub weights: Vec<PathBuf>,
 }
 
+pub fn validate_gpus(ids: &[usize]) -> Result<()> {
+    anyhow::ensure!(ids.len() >= 2 && ids.iter().enumerate().all(|(i, id)| !ids[..i].contains(id)), "--gpus needs at least two distinct CUDA device IDs");
+    #[cfg(feature = "cuda")]
+    {
+        let count = cudarc::driver::CudaContext::device_count()? as usize;
+        for id in ids {
+            anyhow::ensure!(*id < count, "CUDA device {id} unavailable ({count} visible)");
+        }
+    }
+    Ok(())
+}
+
 /// Load the model described by `a`, printing what went where.
 pub fn load(a: &EngineArgs) -> Result<Loaded> {
     let backend = a.backend.unwrap_or_else(Backend::default_for_build);
@@ -168,6 +188,11 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         Backend::Metal => amafloat_gpu::device::Api::Metal,
         _ => amafloat_gpu::device::Api::Vulkan,
     };
+    if !a.gpus.is_empty() {
+        anyhow::ensure!(fast && backend == Backend::Cuda && !a.no_mega && !a.cpu, "--gpus requires the fast CUDA megakernel");
+        anyhow::ensure!(!a.mtp && a.dflash.is_none(), "--gpus does not support --mtp or --dflash");
+        validate_gpus(&a.gpus)?;
+    }
     let mut arch = Arch::from_dir(&a.model)?;
     if let Arch::Llama(c) = &mut arch {
         // Phi-3 longrope: short or long factors for this KV cache length.
@@ -237,6 +262,11 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                 if a.kvz { " (KVZ)" } else { "" }
             );
             Runner::Vk(Box::new(m))
+        }
+        #[cfg(feature = "cuda")]
+        Engine::Fast if !a.gpus.is_empty() => {
+            anyhow::ensure!(!matches!(arch, Arch::Qwen4(_)), "--gpus does not support Qwen4 MoE");
+            Runner::Pipeline(crate::fast::Pipeline::new(&arch, a.hz, a.kvz, a.ctx, &loader::load_raw(&weights, prefix)?, &a.gpus, &a.gpu_layers)?)
         }
         #[cfg(feature = "cuda")]
         Engine::Fast if matches!(arch, Arch::Qwen4(_)) => {
@@ -349,6 +379,8 @@ impl Runner {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.reset(),
             #[cfg(feature = "cuda")]
+            Runner::Pipeline(m) => m.reset(),
+            #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.reset(),
             Runner::Candle { model, .. } => {
                 match model {
@@ -374,6 +406,8 @@ impl Runner {
         match self {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.feed(ids),
+            #[cfg(feature = "cuda")]
+            Runner::Pipeline(m) => m.feed(ids),
             #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.feed(ids),
             Runner::Mock(m) => m.feed(ids),
@@ -490,6 +524,8 @@ impl Runner {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.logits(),
             #[cfg(feature = "cuda")]
+            Runner::Pipeline(m) => m.logits(),
+            #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.logits(),
             Runner::Candle { last, .. } => Ok(last.as_ref().context("no step yet")?.flatten_all()?.to_vec1::<f32>()?),
             Runner::Mock(m) => Ok(m.logits()),
@@ -505,6 +541,8 @@ impl Runner {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.synchronize(),
             #[cfg(feature = "cuda")]
+            Runner::Pipeline(m) => m.synchronize(),
+            #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.synchronize(),
             Runner::Candle { dev, .. } => Ok(dev.synchronize()?),
             Runner::Mock(_) => Ok(()),
@@ -517,6 +555,10 @@ impl Runner {
     pub fn can_snapshot(&self) -> bool {
         #[cfg(feature = "cuda")]
         if let Runner::Fast(m) = self {
+            return m.can_snapshot();
+        }
+        #[cfg(feature = "cuda")]
+        if let Runner::Pipeline(m) = self {
             return m.can_snapshot();
         }
         #[cfg(feature = "gpu")]
@@ -532,6 +574,10 @@ impl Runner {
         if let Runner::Fast(m) = self {
             return m.can_rewind();
         }
+        #[cfg(feature = "cuda")]
+        if let Runner::Pipeline(m) = self {
+            return m.can_rewind();
+        }
         #[cfg(feature = "gpu")]
         if let Runner::Vk(m) = self {
             return m.can_rewind();
@@ -543,6 +589,8 @@ impl Runner {
         match self {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.rewind(p),
+            #[cfg(feature = "cuda")]
+            Runner::Pipeline(m) => m.rewind(p),
             Runner::Mock(m) => m.rewind(p),
             #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.rewind(p),
@@ -554,6 +602,8 @@ impl Runner {
         match self {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.save(),
+            #[cfg(feature = "cuda")]
+            Runner::Pipeline(m) => m.save(),
             Runner::Mock(m) => Ok(Snapshot::of_tokens(m.tokens().to_vec())),
             #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.save(),
@@ -565,6 +615,8 @@ impl Runner {
         match self {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.restore(s),
+            #[cfg(feature = "cuda")]
+            Runner::Pipeline(m) => m.restore(s),
             Runner::Mock(m) => m.restore(s.tokens()),
             #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.restore(s),
@@ -577,6 +629,8 @@ impl Runner {
         match self {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.context(),
+            #[cfg(feature = "cuda")]
+            Runner::Pipeline(m) => m.context(),
             #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.context(),
             Runner::Candle { .. } => usize::MAX,
@@ -670,6 +724,8 @@ mod tests {
             engine,
             backend: None,
             device: None,
+            gpus: vec![],
+            gpu_layers: vec![],
             no_mega: false,
             hz: false,
             kvz: false,
