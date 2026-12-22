@@ -19,7 +19,11 @@ fn print_potential(r: &amafloat_scan::ScanReport) {
     for f in potential.filter(|f| f.scope == "model_wide").take(10) {
         println!("    {}  {}  {:.4}% of model", f.title, kb(f.savings.net_bytes), f.savings.pct_of_model);
     }
-    for (detector, what) in [("row_formula", "rows predicted from other rows"), ("head_pair", "rows predicted from the paired attention head")] {
+    for (detector, what) in [
+        ("row_formula", "rows predicted from other rows"),
+        ("head_pair", "rows predicted from the paired attention head"),
+        ("prev_layer", "tensors predicted from the previous layer"),
+    ] {
         let found: Vec<u64> = r.findings.iter().filter(|f| f.detector == detector).map(|f| f.savings.net_bytes).collect();
         if !found.is_empty() {
             println!("    {what} (×{} tensors)  {}", found.len(), kb(found.iter().sum()));

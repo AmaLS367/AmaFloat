@@ -1,12 +1,14 @@
 //! AmaBits' pattern detectors: structure found and priced, with no codec yet (`potential`).
 
 use rayon::prelude::*;
+use std::collections::BTreeMap;
 
 use amafloat_core::container::Payload;
 use anyhow::{Context, Result};
 
 use crate::model::Model;
 use crate::report::Finding;
+use crate::shared_values::group_key;
 
 mod aggregate;
 mod amaf;
@@ -23,6 +25,7 @@ mod local_bits;
 mod low_rank;
 mod mantissa;
 mod patches;
+mod prev_layer;
 mod q3;
 pub(crate) mod quant;
 mod quant_grid;
@@ -87,13 +90,9 @@ fn detect_tensor<'a>(m: &'a Model, i: usize, total: u64) -> Result<Scanned<'a>> 
     })
 }
 
-/// The values of a BF16, FP16 or F32 matrix, raw or coded.
-fn matrix(m: &Model, i: usize) -> Result<Option<(Vec<f32>, usize, usize)>> {
+/// The values of a BF16, FP16 or F32 tensor, raw or coded, and its stored type.
+fn values(m: &Model, i: usize) -> Result<Option<(Vec<f32>, &str)>> {
     let t = &m.tensors[i];
-    let &[rows, cols] = t.shape.as_slice() else { return Ok(None) };
-    if !formula::searchable(rows as usize, cols as usize) {
-        return Ok(None);
-    }
     let owned;
     let (dtype, data) = match m.amaf() {
         Some(file) => {
@@ -112,7 +111,50 @@ fn matrix(m: &Model, i: usize) -> Result<Option<(Vec<f32>, usize, usize)>> {
         "F32" => data.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect(),
         _ => return Ok(None),
     };
-    Ok(Some((values, rows as usize, cols as usize)))
+    Ok(Some((values, dtype)))
+}
+
+fn matrix(m: &Model, i: usize) -> Result<Option<(Vec<f32>, usize, usize)>> {
+    let &[rows, cols] = m.tensors[i].shape.as_slice() else { return Ok(None) };
+    let (rows, cols) = (rows as usize, cols as usize);
+    if !formula::searchable(rows, cols) {
+        return Ok(None);
+    }
+    Ok(values(m, i)?.map(|(v, _)| (v, rows, cols)))
+}
+
+/// The first layer index in a tensor name.
+fn layer_of(name: &str) -> Option<u64> {
+    name.split('.').find_map(|s| s.parse().ok())
+}
+
+/// Every tensor against the same tensor one layer down.
+fn previous_layers(m: &Model, loaded: &[usize], total: u64) -> Result<Vec<Finding>> {
+    let mut groups: BTreeMap<(String, &[u64]), Vec<(u64, usize)>> = BTreeMap::new();
+    for &i in loaded {
+        let t = &m.tensors[i];
+        if let Some(layer) = layer_of(&t.name) {
+            groups.entry((group_key(&t.name), t.shape.as_slice())).or_default().push((layer, i));
+        }
+    }
+    let read = |i: usize| -> Result<Option<prev_layer::Values>> {
+        Ok(values(m, i)?.and_then(|(v, dtype)| matches!(dtype, "BF16" | "F32").then(|| prev_layer::Values { v, bf16: dtype == "BF16" })))
+    };
+    let mut out = Vec::new();
+    for mut members in groups.into_values() {
+        members.sort_unstable();
+        let mut previous: Option<(usize, prev_layer::Values)> = None;
+        for (_, i) in members {
+            let Some(current) = read(i)? else { break };
+            if let Some((p, before)) = &previous {
+                let t = &m.tensors[i];
+                let info = finding::Tensor { name: &t.name, encoding: encoding_of(&t.dtype), bytes: t.stored_bytes, model_bytes: total };
+                out.extend(prev_layer::analyze(&info, &m.tensors[*p].name, before, &current));
+            }
+            previous = Some((i, current));
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn detect(m: &Model) -> Result<Aggregate> {
@@ -134,5 +176,8 @@ pub(crate) fn detect(m: &Model) -> Result<Aggregate> {
     }
     let meta: Vec<Meta> =
         loaded.iter().map(|&i| &m.tensors[i]).map(|t| Meta { name: t.name.clone(), encoding: encoding_of(&t.dtype), bytes: t.stored_bytes }).collect();
-    Ok(aggregate(found.into_iter().flatten().collect(), inter, &meta, total))
+    let mut all = aggregate(found.into_iter().flatten().collect(), inter, &meta, total);
+    // Listed beside AmaBits' totals, not added: its correlated-pair detector covers the same bytes.
+    all.findings.extend(previous_layers(m, &loaded, total)?);
+    Ok(all)
 }
