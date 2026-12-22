@@ -244,7 +244,7 @@ fn lengths(mut f: Vec<u64>, max: u32) -> Vec<u32> {
 
 /// Canonical code, bit-reversed for LSB-first reading, and its decode table
 /// (`1 << bits` entries `symbol << 8 | length`; length 0 is invalid).
-fn codebook(freq: &[u64], max: u32) -> (Vec<(u32, u8)>, Vec<u32>, u32) {
+pub(crate) fn codebook(freq: &[u64], max: u32) -> (Vec<(u32, u8)>, Vec<u32>, u32) {
     let used: Vec<usize> = (0..freq.len()).filter(|&i| freq[i] > 0).collect();
     let lens = lengths(used.iter().map(|&i| freq[i]).collect(), max);
     let bits = lens.iter().copied().max().unwrap_or(0);
@@ -266,14 +266,14 @@ fn codebook(freq: &[u64], max: u32) -> (Vec<(u32, u8)>, Vec<u32>, u32) {
     (codes, lut, bits)
 }
 
-struct Writer {
-    words: Vec<u32>,
-    acc: u128,
-    n: u32,
+pub(crate) struct Writer {
+    pub(crate) words: Vec<u32>,
+    pub(crate) acc: u128,
+    pub(crate) n: u32,
 }
 
 impl Writer {
-    fn put(&mut self, v: u64, bits: u32) {
+    pub(crate) fn put(&mut self, v: u64, bits: u32) {
         self.acc |= u128::from(v) << self.n;
         self.n += bits;
         while self.n >= 32 {
@@ -284,7 +284,7 @@ impl Writer {
     }
 
     /// Start the next stream on a word boundary.
-    fn flush(&mut self) {
+    pub(crate) fn flush(&mut self) {
         if self.n > 0 {
             self.words.push(self.acc as u32);
         }
@@ -292,21 +292,21 @@ impl Writer {
     }
 }
 
-struct Reader<'a> {
-    words: &'a [u32],
-    pos: usize,
+pub(crate) struct Reader<'a> {
+    pub(crate) words: &'a [u32],
+    pub(crate) pos: usize,
 }
 
 impl Reader<'_> {
     /// The next `bits <= 32` bits, zeros past the end.
-    fn peek(&self, bits: u32) -> u32 {
+    pub(crate) fn peek(&self, bits: u32) -> u32 {
         let w = |i: usize| u64::from(self.words.get(i).copied().unwrap_or(0));
         let i = self.pos / 32;
         let x = (w(i) | w(i + 1) << 32) >> (self.pos % 32);
         (x & ((1u64 << bits) - 1)) as u32
     }
 
-    fn get(&mut self, bits: u32) -> u64 {
+    pub(crate) fn get(&mut self, bits: u32) -> u64 {
         let low = bits.min(32);
         let mut v = u64::from(self.peek(low));
         self.pos += low as usize;

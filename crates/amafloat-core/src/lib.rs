@@ -15,6 +15,7 @@ pub mod hgemv;
 pub mod hgemv2;
 pub mod hgemv_cb;
 pub mod huffman;
+pub mod lohi;
 pub mod rowint;
 pub mod safetensors;
 pub mod shared_dict;
