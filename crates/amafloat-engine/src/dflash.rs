@@ -54,6 +54,13 @@ pub struct DflashConfig {
     pub conv_group: usize,
     pub rope_theta: f64,
     pub eps: f32,
+    /// Block tokens see only earlier positions (`is_causal`; default: sliding_attention layers).
+    pub causal: bool,
+    /// Sliding attention window in positions (0: the whole context).
+    pub window: usize,
+    pub output_multiplier: f32,
+    /// `final_logit_softcapping` (0: none).
+    pub softcap: f32,
 }
 
 impl DflashConfig {
@@ -73,14 +80,24 @@ impl DflashConfig {
         if let Some(t) = v["rope_parameters"]["rope_type"].as_str() {
             ensure!(t == "default", "rope_type {t}: only default RoPE");
         }
+        let mut sliding = false;
         if let Some(lt) = v["layer_types"].as_array() {
-            ensure!(lt.iter().all(|t| t == "full_attention"), "only full_attention drafter layers (no sliding windows)");
+            sliding = lt.iter().all(|t| t == "sliding_attention");
+            ensure!(sliding || lt.iter().all(|t| t == "full_attention"), "drafter layers must be all full_attention or all sliding_attention");
         }
-        for (k, d) in [("input_embedding_scale", 1.0), ("output_multiplier", 1.0), ("final_logit_softcapping", 0.0)] {
-            if let Some(x) = get(k).as_f64() {
-                ensure!(x == d, "{k} = {x}: not supported");
-            }
+        let window = if sliding { us("sliding_window")? } else { 0 };
+        let causal = v["is_causal"].as_bool().unwrap_or(sliding);
+        if let Some(x) = get("input_embedding_scale").as_f64() {
+            ensure!(x == 1.0, "input_embedding_scale = {x}: not supported");
         }
+        let target_layer_ids: Vec<usize> = get("target_layer_ids")
+            .as_array()
+            .context("no target_layer_ids")?
+            .iter()
+            .map(|x| x.as_u64().map(|x| x as usize).context("target_layer_ids: integers"))
+            .collect::<Result<_>>()?;
+        // null in some conversions: then only the captured layers bound the target.
+        let num_target_layers = us("num_target_layers").unwrap_or_else(|_| target_layer_ids.iter().max().map_or(0, |m| m + 1));
         let c = DflashConfig {
             hidden,
             layers: us("num_hidden_layers")?,
@@ -91,19 +108,18 @@ impl DflashConfig {
             vocab: get("draft_vocab_size").as_u64().map_or_else(|| us("vocab_size"), |x| Ok(x as usize))?,
             block: us("block_size")?,
             mask_token: us("mask_token_id")? as u32,
-            target_layer_ids: get("target_layer_ids")
-                .as_array()
-                .context("no target_layer_ids")?
-                .iter()
-                .map(|x| x.as_u64().map(|x| x as usize).context("target_layer_ids: integers"))
-                .collect::<Result<_>>()?,
-            num_target_layers: us("num_target_layers")?,
+            target_layer_ids,
+            num_target_layers,
             rank: us("selector_rank")?,
             top_k: us("selector_top_k")?,
             conv_k: us("conv_kernel_size")?,
             conv_group: us("conv_group_size")?,
             rope_theta,
             eps: get("rms_norm_eps").as_f64().unwrap_or(1e-6) as f32,
+            causal,
+            window,
+            output_multiplier: get("output_multiplier").as_f64().unwrap_or(1.0) as f32,
+            softcap: get("final_logit_softcapping").as_f64().unwrap_or(0.0) as f32,
         };
         ensure!(c.conv_k == 2, "conv_kernel_size {}: only 2", c.conv_k);
         ensure!(c.top_k >= 1 && c.top_k <= MAX_TOPK, "selector_top_k {}: 1..={MAX_TOPK}", c.top_k);
@@ -523,7 +539,9 @@ impl Dflash {
         unsafe { s.launch_builder(&self.f.gather).arg(&emb).arg(&idp).arg(&hs).arg(&n).launch(cfg)? };
         self.tick(|| "gather".into(), false)?;
         let nkeys = pos + bk;
-        let splits = nkeys.div_ceil(ATTN_CH);
+        // Keys behind every block token's window are skipped, whole splits at a time.
+        let kbase = if c.window > 0 { (pos + 1).saturating_sub(c.window) / ATTN_CH * ATTN_CH } else { 0 };
+        let splits = (nkeys - kbase).div_ceil(ATTN_CH);
         let scale = 1.0 / (hd as f32).sqrt();
         for l in &self.layers {
             self.rmsnorm(hs, x, p(&l.ln1), bk)?;
@@ -539,6 +557,7 @@ impl Dflash {
             self.norm_rope(vb, 0, nkv, bk, pos, p(&l.vc), false)?;
             let (kc, vc) = (p(&l.kc), p(&l.vc));
             let (nq, nhi, nkvi, hdi, cap, nk) = (bk as i32, nh as i32, nkv as i32, hd as i32, self.max_ctx as i32, nkeys as i32);
+            let (qpos, causal, window, kb0) = (pos as i32, c.causal as i32, c.window as i32, kbase as i32);
             let cfg = LaunchConfig { grid_dim: (nh as u32, splits as u32, 1), block_dim: (ATTN_CH as u32, 1, 1), shared_mem_bytes: 0 };
             unsafe {
                 s.launch_builder(&self.f.attn)
@@ -555,6 +574,10 @@ impl Dflash {
                     .arg(&pm)
                     .arg(&pl)
                     .arg(&pacc)
+                    .arg(&qpos)
+                    .arg(&causal)
+                    .arg(&window)
+                    .arg(&kb0)
                     .launch(cfg)?
             };
             self.tick(|| "attn".into(), false)?;
@@ -583,7 +606,7 @@ impl Dflash {
         self.gemm(out1, p(&self.head), lg, rows, c.vocab, h, true)?;
         let (v, k) = (c.vocab as i32, c.top_k as i32);
         let cfg = LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (TOPK_THREADS, 1, 1), shared_mem_bytes: 0 };
-        unsafe { s.launch_builder(&self.f.topk).arg(&lg).arg(&v).arg(&k).arg(&tv).arg(&ti).launch(cfg)? };
+        unsafe { s.launch_builder(&self.f.topk).arg(&lg).arg(&v).arg(&k).arg(&tv).arg(&ti).arg(&c.output_multiplier).arg(&c.softcap).launch(cfg)? };
         self.tick(|| "topk".into(), false)?;
         self.gemm(out1, p(&self.hproj), gp, rows, c.rank, h, false)?;
         let (pc, sc, ri, rk) = (p(&self.pred_cb), p(&self.succ_cb), rows as i32, c.rank as i32);

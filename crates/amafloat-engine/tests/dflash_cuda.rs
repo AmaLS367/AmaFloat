@@ -41,8 +41,7 @@ fn rows(v: &serde_json::Value) -> Vec<u16> {
 }
 
 /// The fixture's drafter on the GPU, with the target's embedding and lm_head.
-fn drafter(ctx: &Arc<CudaContext>, s: &Arc<CudaStream>) -> (Dflash, DflashConfig) {
-    let f = fixture();
+fn drafter(ctx: &Arc<CudaContext>, s: &Arc<CudaStream>, f: &Path) -> (Dflash, DflashConfig) {
     let cfg = DflashConfig::from_file(&f.join("draft/config.json")).unwrap();
     let w = loader::load_raw(&[f.join("draft/model.safetensors")], "").unwrap();
     let t = loader::load_raw(&[f.join("target.safetensors")], "").unwrap();
@@ -52,9 +51,20 @@ fn drafter(ctx: &Arc<CudaContext>, s: &Arc<CudaStream>) -> (Dflash, DflashConfig
 
 #[test]
 fn drafter_matches_reference() {
+    check_reference(&fixture(), 1.25);
+}
+
+/// Causal sliding-window layers, softcapped and scaled logits.
+#[test]
+fn sliding_drafter_matches_reference() {
+    // Hidden bound 1.5 (measured 1.45; a window off by one is 13x the BF16 error).
+    check_reference(&fixture().with_file_name("dflash2_sliding"), 1.5);
+}
+
+fn check_reference(f: &Path, bound: f32) {
     let Some((ctx, s)) = device() else { return };
-    let (mut d, cfg) = drafter(&ctx, &s);
-    let fx: serde_json::Value = serde_json::from_slice(&std::fs::read(fixture().join("cycles.json")).unwrap()).unwrap();
+    let (mut d, cfg) = drafter(&ctx, &s, f);
+    let fx: serde_json::Value = serde_json::from_slice(&std::fs::read(f.join("cycles.json")).unwrap()).unwrap();
     let append = |d: &mut Dflash, v: &serde_json::Value| {
         let r = rows(v);
         let n = r.len() / (cfg.target_layer_ids.len() * cfg.hidden);
@@ -88,9 +98,11 @@ fn drafter_matches_reference() {
         // agrees on bf16_same drafts: a correct BF16 implementation is as close.
         let bf16_err = c["bf16_err"].as_f64().unwrap() as f32;
         println!("cycle {ci}: hidden max |diff| {err:.4} (BF16 reference {bf16_err:.4}, max {mx:.3}), drafts {drafts:?} ref {want:?}");
-        assert!(err <= 1.25 * bf16_err, "cycle {ci}: draft hidden off by {err}, the BF16 reference by {bf16_err}");
+        assert!(err <= bound * bf16_err, "cycle {ci}: draft hidden off by {err}, the BF16 reference by {bf16_err}");
         total += c["bf16_same"].as_u64().unwrap() as usize;
-        same += drafts.iter().zip(&want).filter(|(a, b)| a == b).count();
+        // Near-ties: a position may also agree with the reference's own BF16 run.
+        let alt = c["bf16_drafts"].as_array();
+        same += drafts.iter().zip(&want).enumerate().filter(|&(j, (a, b))| a == b || alt.is_some_and(|x| x[j].as_u64() == Some(u64::from(*a)))).count();
     }
     assert!(same + 1 >= total, "drafts: {same} positions agree with the fp32 reference, its BF16 run {total}");
 }
@@ -98,7 +110,7 @@ fn drafter_matches_reference() {
 #[test]
 fn config_mismatch_rejected() {
     let Some((ctx, s)) = device() else { return };
-    let (d, cfg) = drafter(&ctx, &s);
+    let (d, cfg) = drafter(&ctx, &s, &fixture());
     assert!(d.check_target(cfg.hidden, cfg.vocab, cfg.num_target_layers).is_ok());
     let e = d.check_target(cfg.hidden + 1, cfg.vocab, cfg.num_target_layers).unwrap_err().to_string();
     assert!(e.contains("hidden"), "{e}");

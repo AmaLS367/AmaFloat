@@ -87,15 +87,17 @@ extern "C" __global__ void df_silu_mul(const bf16* g, const bf16* u, bf16* out, 
 #define DF_HD 256    // largest head_dim
 
 // Attention of nq query rows (q: [nq][nh][hd], normed + RoPE) over keys 0 .. nkeys of the
-// caches ([nkv][cap][hd]), no mask, GQA. Grid (nh, splits of DF_CH keys), block DF_CH.
+// caches ([nkv][cap][hd]), GQA. Query b sits at position qpos + b and sees key j unless
+// causal and j is past it, or window > 0 and |qpos + b - j| >= window. Grid (nh, splits of
+// DF_CH keys from key kbase), block DF_CH.
 // Partials: m, l [nh][splits][nq], acc [nh][splits][nq][hd].
 extern "C" __global__ void df_attn(const bf16* q, const bf16* kc, const bf16* vc, int nq, int nh, int nkv, int hd, int cap,
-                                   int nkeys, float scale, float* pm, float* pl, float* pacc) {
+                                   int nkeys, float scale, float* pm, float* pl, float* pacc, int qpos, int causal, int window, int kbase) {
     __shared__ float qs[DF_B * DF_HD];
     __shared__ float p[DF_B * DF_CH];
     __shared__ float red[32];
     const int h = blockIdx.x, sp = blockIdx.y, ns = gridDim.y, t = threadIdx.x;
-    const int kh = h / (nh / nkv), k0 = sp * DF_CH, nk = min(DF_CH, nkeys - k0);
+    const int kh = h / (nh / nkv), k0 = kbase + sp * DF_CH, nk = min(DF_CH, nkeys - k0);
     for (int i = t; i < nq * hd; i += blockDim.x) qs[i] = bf2f(q[((size_t)(i / hd) * nh + h) * hd + i % hd]);
     __syncthreads();
     const bf16* kb = kc + ((size_t)kh * cap + k0) * hd;
@@ -104,6 +106,8 @@ extern "C" __global__ void df_attn(const bf16* q, const bf16* kc, const bf16* vc
     if (t < nk) {
         const bf16* kr = kb + (size_t)t * hd;
         for (int b = 0; b < nq; b++) {
+            const int q = qpos + b, j = k0 + t;
+            if ((causal && j > q) || (window > 0 && (q - j >= window || j - q >= window))) continue;  // stays -inf
             float s = 0.0f;
             for (int d = 0; d < hd; d++) s += qs[b * hd + d] * bf2f(kr[d]);
             p[b * DF_CH + t] = s * scale;
@@ -112,7 +116,7 @@ extern "C" __global__ void df_attn(const bf16* q, const bf16* kc, const bf16* vc
     __syncthreads();
     for (int b = 0; b < nq; b++) {
         const float m = block_max(p[b * DF_CH + t], red);
-        const float e = t < nk ? expf(p[b * DF_CH + t] - m) : 0.0f;
+        const float e = p[b * DF_CH + t] > -INFINITY ? expf(p[b * DF_CH + t] - m) : 0.0f;  // no NaN in a split with no visible key
         const float l = block_sum(e, red);
         p[b * DF_CH + t] = e;
         if (t == 0) {
@@ -137,7 +141,9 @@ extern "C" __global__ void df_attn_merge(const float* pm, const float* pl, const
     for (int s = 0; s < ns; s++) m = fmaxf(m, pm[((size_t)h * ns + s) * nq + b]);
     float l = 0.0f, a = 0.0f;
     for (int s = 0; s < ns; s++) {
-        const float w = expf(pm[((size_t)h * ns + s) * nq + b] - m);
+        const float ms = pm[((size_t)h * ns + s) * nq + b];
+        if (ms == -INFINITY) continue;
+        const float w = expf(ms - m);
         l += w * pl[((size_t)h * ns + s) * nq + b];
         a += w * pacc[(((size_t)h * ns + s) * nq + b) * hd + d];
     }
@@ -149,7 +155,7 @@ extern "C" __global__ void df_attn_merge(const float* pm, const float* pl, const
 
 // Top k (<= DF_TOPK) of each row of logits (f32 [rows][v], rounded to bf16 as the BF16
 // reference's): largest first, ties by lower id. Block per row, DF_TKT threads.
-extern "C" __global__ void df_topk(const float* logits, int v, int k, float* vals, unsigned* ids) {
+extern "C" __global__ void df_topk(const float* logits, int v, int k, float* vals, unsigned* ids, float mult, float cap) {
     __shared__ float cv[DF_TKT * DF_TOPK];
     __shared__ unsigned ci[DF_TKT * DF_TOPK];
     __shared__ float rv[DF_TKT];
@@ -160,7 +166,9 @@ extern "C" __global__ void df_topk(const float* logits, int v, int k, float* val
     unsigned li[DF_TOPK];
     int n = 0;
     for (int i = t; i < v; i += blockDim.x) {
-        const float x = bfr(lr[i]);
+        float x = bfr(lr[i]);
+        if (mult != 1.0f) x = bfr(x * mult);
+        if (cap > 0.0f) x = bfr(bfr(tanhf(bfr(x / cap))) * cap);
         if (n < k) {
             int j = n++;
             while (j > 0 && lv[j - 1] < x) lv[j] = lv[j - 1], li[j] = li[j - 1], j--;

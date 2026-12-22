@@ -23,10 +23,13 @@ from transformers import Qwen3Config  # noqa: E402
 H, LAYERS, NH, NKV, HD, INTER, VOCAB = 256, 2, 4, 2, 64, 256, 512
 BLOCK, MASK, IDS, NTL, RANK, TOPK = 8, 511, [0, 2, 3], 4, 32, 16
 N0, APPENDS = 37, [3, 1, 4, 2]
+# `sliding`: causal sliding-window layers (Qwen4) with softcapped, scaled logits (Muse).
+SLIDING = "--sliding" in sys.argv
+WINDOW, SOFTCAP, MULT = 16, 20.0, 0.2
 
 
 def config() -> dict:
-    return {
+    cfg = {
         "architectures": ["DFlash2DraftModel"],
         "model_type": "qwen3",
         "hidden_size": H,
@@ -58,6 +61,10 @@ def config() -> dict:
             "target_layer_ids": IDS,
         },
     }
+    if SLIDING:
+        cfg.update(layer_types=["sliding_attention"] * LAYERS, sliding_window=WINDOW, use_sliding_window=True, max_window_layers=LAYERS, is_causal=True)
+        cfg["dflash_config"].update(output_multiplier=MULT, final_logit_softcapping=SOFTCAP)
+    return cfg
 
 
 def bf(t: torch.Tensor) -> torch.Tensor:
@@ -128,13 +135,14 @@ def main(out: str) -> None:
                 "drafts": d32,
                 "bf16_err": (h16 - h32).abs().max().item(),
                 "bf16_same": sum(a == b for a, b in zip(d16, d32)),
+                **({"bf16_drafts": d16} if SLIDING else {}),
             }
         )
         print(f"cycle {c}: pos {start} anchor {anchors[c]} drafts {d32} (BF16 run: {d16})")
 
     os.makedirs(os.path.join(out, "draft"), exist_ok=True)
     with open(os.path.join(out, "draft", "config.json"), "w") as f:
-        json.dump(cfg_d, f, indent=1)
+        json.dump(cfg_d | ({"num_target_layers": None} if SLIDING else {}), f, indent=1)  # null in some conversions
     sd = {}
     for k, v in model.state_dict().items():
         if k.endswith("_codebook.weight"):
