@@ -407,7 +407,8 @@ impl Tiles {
             Layout::Row => (1, cols),
             Layout::Col => (rows, 1),
             Layout::Group => (1, unit_len),
-            Layout::Tile => (tile_h, unit_len),
+            // A taller tile than the tensor covers the same rows, and `th * cols` cannot overflow.
+            Layout::Tile => (tile_h.min(rows), unit_len),
         };
         // A tile ends at the matrix: a larger one (a damaged file) must not overflow the sizes.
         Tiles { rows, cols, th: th.min(rows.max(1)), tw: tw.min(cols.max(1)) }
@@ -708,6 +709,16 @@ pub fn decode(
 mod tests {
     use super::*;
     use crate::codec::DEFAULT_BLOCK_SIZE;
+
+    /// A manifest may claim a tile far taller than the tensor.
+    #[test]
+    fn oversized_tile_height_does_not_overflow() {
+        let shape = Shape { layout: Layout::Tile, codebook: Codebook::Int, rows: 4, cols: 4, unit_len: 2, tile_h: usize::MAX };
+        let units = shape.units().unwrap();
+        let mut out = [0u8; 32];
+        decode(shape, &[1; 16], 0, None, None, &vec![1.0; units], &[], &[], &mut out).unwrap();
+        assert_eq!(out, *[0x80u8, 0x3f].repeat(16));
+    }
 
     fn rng(seed: u64) -> impl FnMut() -> u64 {
         let mut x = seed;
