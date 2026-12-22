@@ -283,12 +283,14 @@ struct Dims {
     eps: f32,
     norm_topk: bool,
     proj_n: usize,
+    /// Bytes of a token's capture rows (0 without a draft model).
+    cap: usize,
 }
 
 impl Dims {
     /// Bytes of the activation buffers, in `Bufs::of` order: hs, xn, hcd, hcu, mixed, proj,
-    /// act, yb, gu, ybuf, route.
-    fn buf_bytes(&self) -> [usize; 11] {
+    /// act, yb, gu, ybuf, route, cap (a draft model's captures).
+    fn buf_bytes(&self) -> [usize; 12] {
         let nsh = self.ns * self.h;
         [
             nsh * 2,
@@ -302,6 +304,8 @@ impl Dims {
             self.topk * 2 * self.im * 2,
             (self.topk + 1) * self.h * 2,
             32 * 4,
+            // (Never empty: a zero-sized allocation fails.)
+            self.cap.max(256),
         ]
     }
 }
@@ -324,12 +328,14 @@ struct Bufs {
     tok: u64,
     pos: u64,
     emb: Vec<u64>,
+    /// Capture rows `[cap id][hidden]` BF16 (used when `Net::cap_ids` is not empty).
+    cap: u64,
 }
 
 impl Bufs {
     fn of(a: [u64; 11], tok: u64, pos: u64, emb: Vec<u64>) -> Self {
         let [hs, xn, hcd, hcu, mixed, proj, act, yb, gu, ybuf, route] = a;
-        Bufs { hs, xn, hcd, hcu, mixed, proj, act, yb, gu, ybuf, route, tok, pos, emb }
+        Bufs { hs, xn, hcd, hcu, mixed, proj, act, yb, gu, ybuf, route, tok, pos, emb, cap: 0 }
     }
 }
 
@@ -347,6 +353,8 @@ struct Net {
     part: u64,
     /// Routing counters `[layer][E]` (0 = none).
     counts: u64,
+    /// Layers whose attention-side input (the hyper-connection mix) a draft model reads.
+    cap_ids: Vec<usize>,
 }
 
 impl Net {
@@ -469,6 +477,7 @@ impl Net {
             }
             hc_ops(&mut ops, &l.attn_hc);
             labels.extend(["hc.down", "hc.up"]);
+            let mix_at = ops.len();
             match &l.mixer {
                 Mixer::Delta(dl) => {
                     ops.push(hcmix(dl.n_in, dl.w_in, b.proj, 0));
@@ -530,6 +539,10 @@ impl Net {
                     });
                     labels.extend(["attn.in_proj", "qsa.index", "qsa.select", "qsa.attn", "attn.o_proj"]);
                 }
+            }
+            if let Some(j) = self.cap_ids.iter().position(|&c| c == i) {
+                // The mixer's input GEMV stages the hyper-connection mix and stores it.
+                ops[mix_at].s[1] = b.cap + (j * d.h * 2) as u64;
             }
             ops.push(Op {
                 ty: OP_HCNORM,
@@ -903,6 +916,8 @@ struct Q4Pf {
     tok: CudaSlice<u32>,
     pos: CudaSlice<i32>,
     _acts: Vec<CudaSlice<u8>>,
+    /// Capture rows of the chunk's tokens (contiguous).
+    cap: u64,
     /// n-gram rows per PLE layer, `emb_st` u16 per token.
     emb: Vec<CudaSlice<u16>>,
     emb_st: usize,
@@ -1032,6 +1047,12 @@ pub struct Q4Fast {
     /// The decode table's lm_head op (verify tables copy it per token).
     lm: Op,
     sms: u32,
+    /// The decode table's activation buffers.
+    acts: [u64; 11],
+    /// DFlash draft model fed the captures (`attach_dflash`) and the capture rows of the
+    /// last decode step (row 0) or verify (a row per accepted token).
+    dflash: Option<Box<crate::dflash::Dflash>>,
+    cap_step: Option<CudaSlice<u16>>,
     /// Speculative verify (set up on first use).
     spec: Option<Q4Spec>,
     spec_tried: bool,
@@ -1061,6 +1082,8 @@ struct Q4Spec {
     _part: Option<CudaSlice<f32>>,
     /// DeltaNet layers: state and ring (address, bytes), their per-token snapshots.
     snaps: Vec<(u64, usize, u64, usize, CudaSlice<u8>, CudaSlice<u8>)>,
+    /// Token 0's capture rows.
+    cap: u64,
 }
 
 /// Placement of the routed experts.
@@ -1168,8 +1191,32 @@ impl Q4Fast {
         let ple_rows = nsh + h;
         let proj_n = n_delta.max(n_attn).max(n1).max(ple_rows).next_multiple_of(HZ_ROWS);
         let rd = 2 * c.inv_freq().len();
-        let dims =
-            Dims { h, ns, lr, nh, nkv, hd, nk, nv, dk, dv, ne, topk, im, si, ni, di, ratio, budget_g, rd, maxt, eps, norm_topk: c.norm_topk_prob, proj_n };
+        let dims = Dims {
+            h,
+            ns,
+            lr,
+            nh,
+            nkv,
+            hd,
+            nk,
+            nv,
+            dk,
+            dv,
+            ne,
+            topk,
+            im,
+            si,
+            ni,
+            di,
+            ratio,
+            budget_g,
+            rd,
+            maxt,
+            eps,
+            norm_topk: c.norm_topk_prob,
+            proj_n,
+            cap: 0,
+        };
         let mut acts = [0u64; 11];
         for (a, n) in acts.iter_mut().zip(dims.buf_bytes()) {
             *a = mem.zeros(n, false)?.0;
@@ -1382,7 +1429,7 @@ impl Q4Fast {
         let logits_p = logits.device_ptr(&stream).0;
         let (hi, nsi, inv_n) = (h as i32, ns as i32, 1.0 / ns as f32);
         let part = mem.zeros(4096 * (1 + 64 * HZ_ROWS) * 4, false)?.0;
-        let net = Net { d: dims, layers, mix, embed, inv_freq, iscore, isel, part, counts: counts_p };
+        let net = Net { d: dims, layers, mix, embed, inv_freq, iscore, isel, part, counts: counts_p, cap_ids: Vec::new() };
         let bufs = Bufs::of(acts, tok_p, pos_p, ples.iter().map(|(_, e): &(qwen4::Ple, CudaSlice<u16>)| e.device_ptr(&stream).0).collect());
         let (mut ops, mut labels, body) = net.ops(&bufs);
         let (xn, hcu) = (bufs.xn, bufs.hcu);
@@ -1497,6 +1544,9 @@ impl Q4Fast {
             since: 0,
             lm,
             sms,
+            acts,
+            dflash: None,
+            cap_step: None,
             spec: None,
             spec_tried: false,
             mem,
@@ -1614,7 +1664,8 @@ impl Q4Fast {
         let tables: Vec<Vec<Op>> = (0..t)
             .map(|i| {
                 let a: [u64; 11] = std::array::from_fn(|k| base[k] + (i * strides[k]) as u64);
-                let b = Bufs::of(a, tok_p + 4 * i as u64, pos_p + 4 * i as u64, emb_p.iter().map(|&e| e + (i * emb_st * 2) as u64).collect());
+                let mut b = Bufs::of(a, tok_p + 4 * i as u64, pos_p + 4 * i as u64, emb_p.iter().map(|&e| e + (i * emb_st * 2) as u64).collect());
+                b.cap = base[11] + (i * strides[11]) as u64;
                 let mut o = self.net.ops(&b).0;
                 o.truncate(self.body);
                 o
@@ -1710,6 +1761,7 @@ impl Q4Fast {
             tok,
             pos,
             _acts: acts,
+            cap: base[11],
             emb,
             emb_st,
             x: s.alloc_zeros(t * xw)?,
@@ -2056,6 +2108,8 @@ impl Q4Fast {
             k.used = cnt;
         }
         self.ple_ctx = ctx;
+        let cap = self.pf.as_ref().unwrap().cap;
+        self.df_append(cap, n, p0)?;
         self.host_pos += n;
         self.since += n;
         Ok(())
@@ -2085,6 +2139,7 @@ impl Q4Fast {
             b.launch_cooperative(cfg)?;
         }
         self.bar_base += (nops as u64 - 1) * self.grid as u64;
+        self.df_append_step(1, self.host_pos)?;
         self.ple_ctx = [self.ple_ctx[1], t];
         self.host_pos += 1;
         self.since += 1;
@@ -2121,6 +2176,7 @@ impl Q4Fast {
             b.launch_cooperative(cfg)?;
         }
         self.bar_base += (self.nops as u64 - 1) * self.grid as u64;
+        self.df_append_step(1, self.host_pos)?;
         self.ple_ctx = [self.ple_ctx[1], t];
         self.host_pos += 1;
         self.since += 1;
@@ -2135,6 +2191,86 @@ impl Q4Fast {
         self.last = Some(next);
         self.after_step()?;
         Ok(next)
+    }
+
+    /// The CUDA context and stream (a draft model runs on the same stream).
+    pub fn cuda(&self) -> (Arc<CudaContext>, Arc<CudaStream>) {
+        (self._ctx.clone(), self.stream.clone())
+    }
+
+    /// Feed the draft model `d`, from position 0 on, the attention-side inputs of its target
+    /// layers.
+    pub fn attach_dflash(&mut self, d: crate::dflash::Dflash) -> Result<()> {
+        ensure!(self.host_pos == 0 && self.spec.is_none() && self.pf.is_none(), "attach_dflash before the first token");
+        let h = self.net.d.h;
+        d.check_target(h, self.logits.len(), self.net.layers.len())?;
+        ensure!(h.is_multiple_of(128), "--dflash: hidden size {h} is not a multiple of 128");
+        let ids = d.cfg.target_layer_ids.clone();
+        let row = ids.len() * h * 2;
+        let cap = self.stream.alloc_zeros::<u16>(fast::CAP_TOKENS * row / 2)?;
+        self.net.d.cap = row;
+        self.net.cap_ids = ids;
+        // The same ops, the captured layers' with a store: patch the tables before lm_head.
+        let emb = self.ples.iter().map(|(_, e)| e.device_ptr(&self.stream).0).collect();
+        let mut b = Bufs::of(self.acts, self.tok.device_ptr(&self.stream).0, self.pos.device_ptr(&self.stream).0, emb);
+        b.cap = cap.device_ptr(&self.stream).0;
+        let ops = self.net.ops(&b).0;
+        // SAFETY: Op is repr(C) plain data.
+        let bytes = unsafe { std::slice::from_raw_parts(ops.as_ptr() as *const u8, std::mem::size_of_val(ops.as_slice())) };
+        self.stream.memcpy_htod(bytes, &mut self.ops.slice_mut(0..bytes.len()))?;
+        self.stream.memcpy_htod(bytes, &mut self.pre_ops.slice_mut(0..bytes.len()))?;
+        self.cap_step = Some(cap);
+        self.dflash = Some(Box::new(d));
+        Ok(())
+    }
+
+    pub fn dflash(&self) -> Option<&crate::dflash::Dflash> {
+        self.dflash.as_deref()
+    }
+
+    /// Append `rows` capture rows at `ptr` (positions `pos0 ..`) to the drafter's context.
+    fn df_append(&mut self, ptr: u64, rows: usize, pos0: usize) -> Result<()> {
+        let Some(d) = self.dflash.as_mut() else { return Ok(()) };
+        if d.len() > pos0 {
+            d.truncate(pos0);
+        }
+        if d.len() == pos0 && rows > 0 {
+            d.append(ptr, rows, pos0)?;
+        }
+        Ok(())
+    }
+
+    fn df_append_step(&mut self, rows: usize, pos0: usize) -> Result<()> {
+        let Some(ptr) = self.cap_step.as_ref().map(|c| c.device_ptr(&self.stream).0) else { return Ok(()) };
+        self.df_append(ptr, rows, pos0)
+    }
+
+    /// The capture rows of the last decode step / verify (`Step`) or prefill chunk
+    /// (`Prefill`): `rows` x `[capture id][hidden]` BF16.
+    pub fn captures(&self, which: fast::CapBuf, rows: usize) -> Result<Vec<u16>> {
+        let ptr = match which {
+            fast::CapBuf::Step => self.cap_step.as_ref().map(|c| c.device_ptr(&self.stream).0),
+            fast::CapBuf::Prefill => self.cap_step.as_ref().and(self.pf.as_ref()).map(|p| p.cap),
+        }
+        .context("no capture rows (attach_dflash, batched prefill)")?;
+        let max = if which == fast::CapBuf::Step { fast::CAP_TOKENS } else { self.pf.as_ref().map_or(0, |p| p.t) };
+        ensure!(rows <= max, "{rows} capture rows: the buffer holds {max}");
+        let mut out = vec![0u16; rows * self.net.d.cap / 2];
+        self._ctx.bind_to_thread()?;
+        // SAFETY: `ptr` holds `max` rows of `cap` bytes, `out` `rows` of them.
+        unsafe { cu::cuMemcpyDtoH_v2(out.as_mut_ptr().cast(), ptr, out.len() * 2).result()? };
+        Ok(out)
+    }
+
+    /// Draft tokens after `prev` (the token the last step / verify returned): `block_size - 1`
+    /// of them, or none without a drafter in step with the position.
+    pub fn dflash_drafts(&mut self, prev: u32) -> Result<Vec<u32>> {
+        let (pos, maxt) = (self.host_pos, self.maxt);
+        let Some(d) = self.dflash.as_mut() else { return Ok(Vec::new()) };
+        if d.len() != pos || pos + d.cfg.block > maxt {
+            return Ok(Vec::new());
+        }
+        d.propose(prev, pos)
     }
 
     /// Tokens one `verify` checks (0: not available; AMAF_SPEC_DBG prints why).
@@ -2178,7 +2314,7 @@ impl Q4Fast {
         // Token region: activations, n-gram rows, logits, argmax partials and counter.
         let al = |b: usize| b.next_multiple_of(256);
         let mut r = 0usize;
-        let mut offs = [0usize; 11];
+        let mut offs = [0usize; 12];
         for (o, b) in offs.iter_mut().zip(self.net.d.buf_bytes()) {
             *o = r;
             r += al(b);
@@ -2199,7 +2335,9 @@ impl Q4Fast {
         let tables: Vec<Vec<Op>> = (0..t)
             .map(|i| {
                 let base = rb + (i * ts) as u64;
-                let b = Bufs::of(offs.map(|o| base + o as u64), tb + 4 * i as u64, pb + 4 * i as u64, emb_off.iter().map(|&o| base + o as u64).collect());
+                let a: [u64; 11] = std::array::from_fn(|k| base + offs[k] as u64);
+                let mut b = Bufs::of(a, tb + 4 * i as u64, pb + 4 * i as u64, emb_off.iter().map(|&o| base + o as u64).collect());
+                b.cap = base + offs[11] as u64;
                 let mut ops = self.net.ops(&b).0;
                 let at = |o: usize| base + o as u64;
                 if self.net.mix.down != 0 {
@@ -2267,6 +2405,7 @@ impl Q4Fast {
             pos,
             _part: part,
             snaps,
+            cap: rb + offs[11] as u64,
         });
         Ok(())
     }
@@ -2357,6 +2496,15 @@ impl Q4Fast {
         for &id in &ids[..a] {
             self.ple_ctx = [self.ple_ctx[1], id];
         }
+        if let Some(cap) = &self.cap_step {
+            // The accepted tokens' capture rows, packed for the drafter.
+            let (dst, from, ts, row) = (cap.device_ptr(&s).0, sp.cap, sp.ts, self.net.d.cap);
+            for i in 0..a {
+                // SAFETY: `cap_step` holds CAP_TOKENS >= t rows; the region holds t tokens.
+                unsafe { cu::cuMemcpyDtoDAsync_v2(dst + (i * row) as u64, from + (i * ts) as u64, row, s.cu_stream()).result()? };
+            }
+        }
+        self.df_append_step(a, p0)?;
         self.host_pos = p0 + a;
         self.since += a;
         s.memcpy_htod(&[(p0 + a) as i32], &mut self.pos)?;
@@ -2437,6 +2585,9 @@ impl Q4Fast {
         self.stream.memset_zeros(&mut self.pos)?;
         if let Some(k) = self.kvz.as_mut() {
             k.reset(&self.stream)?;
+        }
+        if let Some(d) = self.dflash.as_mut() {
+            d.truncate(0);
         }
         self.ple_ctx = [self.eos; 2];
         self.host_pos = 0;

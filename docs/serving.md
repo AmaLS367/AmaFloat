@@ -148,7 +148,7 @@ prefill and decode speed.
 | `--kvz` | off | Lossless compressed KV cache (`~0.77–0.81×` KV VRAM) on Llama-like, LFM3, Qwen3.5, Gemma 4, and Qwen4 |
 | `--spec` | off | Speculative decoding of greedy requests with prompt-lookup drafts (CUDA megakernel, byte-identical output) |
 | `--mtp` | off | Qwen3.5 only (CUDA megakernel, implies `--spec`, not with `--kvz`): draft with the `mtp.*` head |
-| `--dflash <dir>` | off | DFlash 2 draft model (`config.json` + `.amaf` or `.safetensors`) for Llama-like targets such as Nanbeige 4.3 (CUDA megakernel, implies `--spec`, not with `--kvz` / `--mtp`) |
+| `--dflash <dir>` | off | DFlash 2 draft model (`config.json` + `.amaf` or `.safetensors`) for Llama-like targets such as Nanbeige 4.3, and Qwen4 on one GPU (CUDA megakernel, implies `--spec`, not with `--kvz` / `--mtp`) |
 | `--backend <api>` | `cuda` (if built), else `metal` / `vulkan` | GPU backend: `cuda`, `vulkan`, or `metal` |
 | `--device <n>` | first discrete GPU | Vulkan device index (in `gpu-bench list` order, or `AMAF_VK_DEVICE`) |
 | `--engine <name>` | `fast` | `fast`, `candle` (CPU reference with `--cpu`), or `mock` ([GPU-free client testing](#mock-engine)) |

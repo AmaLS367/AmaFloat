@@ -76,7 +76,7 @@ Use `--spec` with the engine binaries for speculative decoding with prompt looku
 target/release/amafloat-run --model /path/to/model --gpus 0,1 --hz --spec
 ```
 
-Qwen3.5 models with MTP weights can use `--mtp`. Compatible pre-norm Llama-like models can use `--dflash /path/to/draft`. Both draft methods use the first GPU and require `--kvz` to be off. Looped models and MTP process prompts token by token on multiple GPUs.
+Qwen3.5 models with MTP weights can use `--mtp`. Compatible pre-norm Llama-like models and Qwen4 (one GPU) can use `--dflash /path/to/draft`. Both draft methods use the first GPU and require `--kvz` to be off. Looped models and MTP process prompts token by token on multiple GPUs.
 
 Multi-GPU execution excludes 8-bit weights, per-op profiling and `--no-mega`.
 

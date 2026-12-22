@@ -870,7 +870,7 @@ struct Spec {
 /// Tokens per verify of the `_spec` builds (mega.cu SPEC_T).
 pub const SPEC_T: usize = 4;
 /// Most tokens per verify the capture rows hold (`cap_step`).
-const CAP_TOKENS: usize = 16;
+pub(crate) const CAP_TOKENS: usize = 16;
 
 /// Which capture rows `FastModel::captures` reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
