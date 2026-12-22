@@ -194,7 +194,7 @@ pub(crate) fn build(m: &Model, hits: Vec<Hit>, started: Instant) -> ScanReport {
         total_model_bytes: total,
         bytes_read: total - skipped_bytes,
         duration_ms: started.elapsed().as_millis() as u64,
-        peak_tracked_ram_bytes: findings.iter().map(|f| f.vram_bytes).max().unwrap_or(0),
+        peak_tracked_ram_bytes: m.tensors.iter().map(|t| t.stored_bytes).max().unwrap_or(0),
         total_findings_unfiltered: findings.len(),
         detector_config: json!({ "depth": "deep", "maxChunkBytes": 0, "maxSampleBytesPerTensor": "all", "maxFindings": "unlimited", "minZThreshold": 0,
             "ransInefficiencyBitsPerSym": 0, "framingBytesPer64KB": 0, "minNetBytes": 1, "nativeCodeMaxBlocksPerTensor": 0, "hashTableMaxEntries": 0,

@@ -1,0 +1,259 @@
+//! Decode GGUF blocks and shared dictionaries on the GPU: check the bytes, time the
+//! kernels, and measure what the coded weights take in VRAM against the stored ones.
+
+use std::ffi::{CString, c_void};
+use std::time::Instant;
+
+use amafloat_core::blockcodec::{Coded, Kind, STREAM_BLOCKS, Tables, WINDOW_BYTES};
+use amafloat_core::shared_dict;
+use anyhow::{Context, Result, ensure};
+use cudarc::driver::sys;
+
+use crate::check;
+
+const PTX: &str = concat!(include_str!(concat!(env!("OUT_DIR"), "/gguf.ptx")), "\0");
+const THREADS: u32 = 256;
+
+/// VRAM of the first tensors of a group, stored as they are and coded (with tables), as
+/// the driver's free-memory counter saw it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Sample {
+    pub native_bytes: u64,
+    pub coded_bytes: u64,
+    pub native_vram: u64,
+    pub coded_vram: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Measured {
+    /// Tensors whose GPU output matched the original byte for byte: all of them, or an error.
+    pub tensors: usize,
+    pub decoded_bytes: u64,
+    /// Kernel launches and the waits for them, without any copying.
+    pub seconds: f64,
+    pub sample: Sample,
+    pub window_bytes: u64,
+}
+
+impl Measured {
+    pub fn gb_per_s(&self) -> f64 {
+        self.decoded_bytes as f64 / 1e9 / self.seconds.max(1e-9)
+    }
+}
+
+pub struct Gpu {
+    module: sys::CUmodule,
+}
+
+/// Device memory, freed on drop.
+struct Buf(u64);
+
+impl Buf {
+    fn alloc(bytes: usize) -> Result<Buf> {
+        let mut p = 0;
+        unsafe { check(sys::cuMemAlloc_v2(&mut p, bytes.max(4)), "cuMemAlloc")? };
+        Ok(Buf(p))
+    }
+
+    fn upload(&self, at: usize, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        unsafe { check(sys::cuMemcpyHtoD_v2(self.0 + at as u64, data.as_ptr().cast(), data.len()), "cuMemcpyHtoD") }
+    }
+
+    fn holding(data: &[u8]) -> Result<Buf> {
+        let b = Buf::alloc(data.len())?;
+        b.upload(0, data)?;
+        Ok(b)
+    }
+
+    fn download(&self, out: &mut [u8]) -> Result<()> {
+        unsafe { check(sys::cuMemcpyDtoH_v2(out.as_mut_ptr().cast(), self.0, out.len()), "cuMemcpyDtoH") }
+    }
+}
+
+impl Drop for Buf {
+    fn drop(&mut self) {
+        unsafe {
+            sys::cuMemFree_v2(self.0);
+        }
+    }
+}
+
+fn free_vram() -> Result<u64> {
+    let (mut free, mut total) = (0, 0);
+    unsafe { check(sys::cuMemGetInfo_v2(&mut free, &mut total), "cuMemGetInfo")? };
+    Ok(free as u64)
+}
+
+/// VRAM taken by one buffer holding `parts`, one after another.
+fn vram_of(parts: &[&[u8]]) -> Result<u64> {
+    let size = parts.iter().map(|p| p.len().next_multiple_of(16)).sum();
+    let before = free_vram()?;
+    let buf = Buf::alloc(size)?;
+    let mut at = 0;
+    for p in parts {
+        buf.upload(at, p)?;
+        at += p.len().next_multiple_of(16);
+    }
+    Ok(before.saturating_sub(free_vram()?))
+}
+
+/// How many leading tensors fit `limit` native bytes (at least one).
+fn leading(tensors: &[&[u8]], limit: u64) -> usize {
+    let mut sum = 0;
+    tensors
+        .iter()
+        .take_while(|t| {
+            sum += t.len() as u64;
+            sum <= limit
+        })
+        .count()
+        .max(1)
+        .min(tensors.len())
+}
+
+fn words(w: &[u32]) -> &[u8] {
+    bytemuck::cast_slice(w)
+}
+
+impl Gpu {
+    /// Device 0, on this thread.
+    pub fn new() -> Result<Gpu> {
+        unsafe {
+            check(sys::cuInit(0), "cuInit")?;
+            let mut device = 0;
+            check(sys::cuDeviceGet(&mut device, 0), "cuDeviceGet")?;
+            let mut ctx = std::ptr::null_mut();
+            check(sys::cuDevicePrimaryCtxRetain(&mut ctx, device), "cuDevicePrimaryCtxRetain")?;
+            check(sys::cuCtxSetCurrent(ctx), "cuCtxSetCurrent")?;
+            let mut module = std::ptr::null_mut();
+            check(sys::cuModuleLoadData(&mut module, PTX.as_ptr().cast()), "cuModuleLoadData")?;
+            Ok(Gpu { module })
+        }
+    }
+
+    /// Launch and wait; returns the seconds it took.
+    fn run(&self, name: &str, items: usize, params: &mut [*mut c_void]) -> Result<f64> {
+        let cname = CString::new(name)?;
+        unsafe {
+            let mut f = std::ptr::null_mut();
+            check(sys::cuModuleGetFunction(&mut f, self.module, cname.as_ptr()), "cuModuleGetFunction")?;
+            let blocks = u32::try_from(items.div_ceil(THREADS as usize))?;
+            let started = Instant::now();
+            check(sys::cuLaunchKernel(f, blocks, 1, 1, THREADS, 1, 1, 0, std::ptr::null_mut(), params.as_mut_ptr(), std::ptr::null_mut()), name)?;
+            check(sys::cuCtxSynchronize(), "cuCtxSynchronize")?;
+            Ok(started.elapsed().as_secs_f64())
+        }
+    }
+
+    /// Code `tensors` (native bytes of one kind) with shared tables, decode every one of
+    /// them on the GPU and compare; `sample` caps the native bytes of the VRAM sample.
+    pub fn measure_blocks(&self, kind: Kind, tensors: &[&[u8]], sample: u64) -> Result<Measured> {
+        let tables = Tables::build(kind, tensors)?.context("these tensors cannot be coded exactly")?;
+        let name = match kind {
+            Kind::Tq1 => "tq1_decode",
+            Kind::Q2K => "q2k_decode",
+            Kind::Q3K => "q3k_decode",
+        };
+        let stream_bytes = STREAM_BLOCKS * kind.block_bytes();
+        let largest = tensors.iter().map(|t| t.len()).max().unwrap_or(0);
+        let window_streams = (largest.min(WINDOW_BYTES as usize) / stream_bytes).max(1);
+        let window_bytes = window_streams * stream_bytes;
+        let table_buf = Buf::holding(words(&tables.words))?;
+        let window = Buf::alloc(window_bytes)?;
+        let mut back = vec![0u8; window_bytes];
+        let mut m = Measured { window_bytes: window_bytes as u64, ..Measured::default() };
+        let keep = leading(tensors, sample);
+        let mut kept: Vec<Coded> = Vec::with_capacity(keep);
+
+        for (i, original) in tensors.iter().enumerate() {
+            let c = tables.encode(original)?;
+            let (data, offsets) = (Buf::holding(words(&c.words))?, Buf::holding(words(&c.offsets))?);
+            let mut first = 0;
+            while first < c.streams() {
+                let count = window_streams.min(c.streams() - first);
+                let (from, to) = (first * stream_bytes, original.len().min((first + count) * stream_bytes));
+                let (mut t, mut w, mut o, mut out) = (table_buf.0, data.0, offsets.0, window.0);
+                let (mut blocks, mut zeros, mut f, mut n) =
+                    (i32::try_from(c.n_blocks)?, i32::try_from(tables.zeros)?, i32::try_from(first)?, i32::try_from(count)?);
+                let mut params = [
+                    (&raw mut t).cast(),
+                    (&raw mut w).cast(),
+                    (&raw mut o).cast(),
+                    (&raw mut out).cast(),
+                    (&raw mut blocks).cast(),
+                    (&raw mut zeros).cast(),
+                    (&raw mut f).cast(),
+                    (&raw mut n).cast(),
+                ];
+                if m.decoded_bytes == 0 {
+                    self.run(name, count, &mut params)?; // warm-up: not timed
+                }
+                m.seconds += self.run(name, count, &mut params)?;
+                window.download(&mut back[..to - from])?;
+                ensure!(back[..to - from] == original[from..to], "{kind:?}: tensor {i} differs in streams {first}..{}", first + count);
+                m.decoded_bytes += (to - from) as u64;
+                first += count;
+            }
+            m.tensors += 1;
+            if i < keep {
+                kept.push(c);
+            }
+        }
+        drop((table_buf, window));
+
+        let native = &tensors[..keep];
+        let mut parts: Vec<&[u8]> = vec![words(&tables.words)];
+        for c in &kept {
+            parts.extend([words(&c.words), words(&c.offsets)]);
+        }
+        m.sample = Sample {
+            native_bytes: native.iter().map(|t| t.len() as u64).sum(),
+            coded_bytes: parts.iter().map(|p| p.len() as u64).sum(),
+            native_vram: vram_of(native)?,
+            coded_vram: vram_of(&parts)?,
+        };
+        Ok(m)
+    }
+
+    /// The same for one shared-dictionary group of F32 tensors.
+    pub fn measure_dict(&self, tensors: &[&[u8]]) -> Result<Measured> {
+        let d = shared_dict::encode(tensors)?.context("a dictionary does not pay off here")?;
+        let largest = tensors.iter().map(|t| t.len()).max().unwrap_or(0);
+        let dict = Buf::holding(words(&d.dict))?;
+        let out = Buf::alloc(largest)?;
+        let mut back = vec![0u8; largest];
+        let mut m = Measured { window_bytes: largest as u64, ..Measured::default() };
+        for (i, (packed, original)) in d.tensors.iter().zip(tensors).enumerate() {
+            if packed.n == 0 {
+                m.tensors += 1;
+                continue;
+            }
+            let data = Buf::holding(words(&packed.words))?;
+            let (mut table, mut w, mut o) = (dict.0, data.0, out.0);
+            let (mut n, mut width) = (i64::try_from(packed.n)?, i32::from(d.bit_width));
+            let mut params = [(&raw mut table).cast(), (&raw mut w).cast(), (&raw mut o).cast(), (&raw mut n).cast(), (&raw mut width).cast()];
+            if m.decoded_bytes == 0 {
+                self.run("dict_decode", packed.n, &mut params)?;
+            }
+            m.seconds += self.run("dict_decode", packed.n, &mut params)?;
+            out.download(&mut back[..original.len()])?;
+            ensure!(back[..original.len()] == **original, "shared_dict: tensor {i} differs");
+            m.decoded_bytes += original.len() as u64;
+            m.tensors += 1;
+        }
+        drop((dict, out));
+
+        let mut parts: Vec<&[u8]> = vec![words(&d.dict)];
+        parts.extend(d.tensors.iter().map(|t| words(&t.words)));
+        m.sample = Sample {
+            native_bytes: tensors.iter().map(|t| t.len() as u64).sum(),
+            coded_bytes: parts.iter().map(|p| p.len() as u64).sum(),
+            native_vram: vram_of(tensors)?,
+            coded_vram: vram_of(&parts)?,
+        };
+        Ok(m)
+    }
+}

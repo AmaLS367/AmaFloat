@@ -14,6 +14,9 @@ use rayon::prelude::*;
 
 /// Native blocks per stream.
 pub const STREAM_BLOCKS: usize = 16;
+/// Most weight bytes a decoder has to hold at once: streams decode on their own, so large
+/// tensors are decoded and used one window at a time.
+pub const WINDOW_BYTES: u64 = 8 << 20;
 /// Tables per group (Q2_K: 16 code tables, packed scales, super-block scale).
 pub const N_TABLES: usize = 18;
 /// Directory: `(offset, bits)` per table, then the offset of the binomials.

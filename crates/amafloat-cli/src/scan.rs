@@ -8,12 +8,13 @@ fn kb(bytes: u64) -> String {
     format!("{:.1} KB", bytes as f64 / 1e3)
 }
 
-pub fn run(paths: &[PathBuf], json: Option<&Path>) -> Result<()> {
+pub fn run(paths: &[PathBuf], json: Option<&Path>, gpu: bool) -> Result<()> {
+    ensure!(!gpu || cfg!(feature = "cuda"), "--gpu needs a build with `--features cuda`");
     let mut reports = Vec::new();
     let mut failed = 0;
     for path in paths {
         match amafloat_scan::scan(path) {
-            Ok(r) => {
+            Ok(mut r) => {
                 println!("{} ({}, {} scanned, {} other tensors skipped)", r.model_name, r.format_label, kb(r.bytes_read), r.tensors_skipped);
                 for f in &r.findings {
                     println!(
@@ -28,6 +29,13 @@ pub fn run(paths: &[PathBuf], json: Option<&Path>) -> Result<()> {
                 }
                 let net: u64 = r.findings.iter().map(|f| f.savings.net_bytes).sum();
                 println!("  total: {} findings, {} saved ({:.4}% of model)", r.findings.len(), kb(net), net as f64 * 100.0 / r.total_model_bytes.max(1) as f64);
+                if gpu {
+                    #[cfg(feature = "cuda")]
+                    if let Err(e) = measure::run(path, &mut r) {
+                        failed += 1;
+                        println!("FAIL {} on the GPU: {e:#}", path.display());
+                    }
+                }
                 reports.push(r);
             }
             Err(e) => {
@@ -48,4 +56,67 @@ pub fn run(paths: &[PathBuf], json: Option<&Path>) -> Result<()> {
     }
     ensure!(failed == 0, "{failed} of {} models failed", paths.len());
     Ok(())
+}
+
+#[cfg(feature = "cuda")]
+mod measure {
+    use std::path::Path;
+
+    use _amafloat::gguf::Gpu;
+    use amafloat_scan::ScanReport;
+    use amafloat_scan::model::Model;
+    use anyhow::{Context, Result};
+    use serde_json::json;
+
+    /// Native bytes of a finding used for the VRAM sample (the whole model may not fit).
+    const SAMPLE: u64 = 1 << 30;
+    /// The driver counts free memory in coarse steps: smaller savings cannot be seen in it.
+    const VISIBLE: u64 = 16 << 20;
+
+    /// Decode every finding on the GPU and mark `measured` those whose VRAM saving the
+    /// driver confirms to 90%.
+    pub fn run(path: &Path, r: &mut ScanReport) -> Result<()> {
+        let model = Model::open(path)?;
+        let gpu = Gpu::new()?;
+        let mut pass = 0.0;
+        println!("  GPU (every tensor decoded and compared byte for byte):");
+        for f in &mut r.findings {
+            let data = f
+                .members
+                .iter()
+                .map(|name| model.tensors.iter().position(|t| &t.name == name).map(|i| model.data(i)).context("tensor vanished"))
+                .collect::<Result<Vec<_>>>()?;
+            let m = match f.detector.as_str() {
+                "shared_dict" => gpu.measure_dict(&data)?,
+                _ => {
+                    let kind =
+                        amafloat_scan::kind_of(&model.tensors[model.tensors.iter().position(|t| t.name == f.tensor_name).context("tensor vanished")?].dtype)
+                            .context("no codec for this type")?;
+                    gpu.measure_blocks(kind, &data, SAMPLE)?
+                }
+            };
+            pass += m.seconds;
+            let computed = m.sample.native_bytes.saturating_sub(m.sample.coded_bytes);
+            let measured = m.sample.native_vram.saturating_sub(m.sample.coded_vram);
+            let visible = computed >= VISIBLE;
+            if visible && measured * 10 >= computed * 9 {
+                f.status = "measured".into();
+            }
+            let vram = if visible {
+                format!(
+                    "VRAM saved on a {:.0} MB sample: {:.1} MB computed, {:.1} MB measured",
+                    m.sample.native_bytes as f64 / 1e6,
+                    computed as f64 / 1e6,
+                    measured as f64 / 1e6
+                )
+            } else {
+                "saving too small for the driver's VRAM counter".to_string()
+            };
+            println!("    {}  {:.2} GB/s, {:.1} ms per pass  [{}] {vram}", f.location, m.gb_per_s(), m.seconds * 1e3, f.status);
+            f.metrics["gpu"] = json!({ "decodedBytes": m.decoded_bytes, "seconds": m.seconds, "sampleNativeBytes": m.sample.native_bytes,
+                "sampleComputedSaving": computed, "sampleMeasuredSaving": measured, "windowBytes": m.window_bytes });
+        }
+        println!("  decoding everything once takes {pass:.3} s on this GPU");
+        Ok(())
+    }
 }

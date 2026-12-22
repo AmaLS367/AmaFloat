@@ -5,6 +5,8 @@
 //! [`amafloat_core::hgemv`] layout with 4 rows per group, code length limit 8 and
 //! `ceil(G / gps)` slices (`G = N / 4` row groups). See `kernels/flat.cu`.
 
+pub mod gguf;
+
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Mutex;

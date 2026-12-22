@@ -37,6 +37,7 @@ version = "0.2.0"
 dependencies = [
  "amafloat-core",
  "amafloat-scan",
+ "amafloat-torch",
  "anyhow",
  "clap",
  "fs2",

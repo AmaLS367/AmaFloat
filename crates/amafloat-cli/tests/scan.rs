@@ -20,3 +20,11 @@ fn scans_good_paths_and_fails_on_bad_one() {
     let json: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("out.json")).unwrap()).unwrap();
     assert_eq!(json.as_array().unwrap().len(), 1);
 }
+
+#[test]
+#[cfg(not(feature = "cuda"))]
+fn gpu_needs_the_cuda_build() {
+    let out = Command::new(env!("CARGO_BIN_EXE_amafloat")).args(["scan", "x.gguf", "--gpu"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--features cuda"));
+}

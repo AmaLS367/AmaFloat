@@ -12,7 +12,7 @@ pub mod model;
 pub mod report;
 mod shared_values;
 
-pub use block_huffman::{WINDOW_BYTES, kind_of};
+pub use block_huffman::kind_of;
 pub use report::ScanReport;
 pub use shared_values::group_key;
 

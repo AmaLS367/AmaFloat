@@ -2,16 +2,12 @@
 
 use std::cmp::Reverse;
 
-use amafloat_core::blockcodec::{Kind, Tables};
+use amafloat_core::blockcodec::{Kind, Tables, WINDOW_BYTES};
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
 
 use crate::Hit;
 use crate::model::Model;
-
-/// Most weight bytes a decoder has to hold at once: streams decode on their own, so large
-/// tensors are decoded and used one window at a time.
-pub const WINDOW_BYTES: u64 = 8 << 20;
 
 const KINDS: [(&str, Kind, &str); 3] = [("ggml:34", Kind::Tq1, "TQ1_0"), ("ggml:10", Kind::Q2K, "Q2_K"), ("ggml:11", Kind::Q3K, "Q3_K")];
 

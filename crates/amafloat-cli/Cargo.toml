@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 amafloat-core.workspace = true
 amafloat-scan.workspace = true
+amafloat-torch = { path = "../amafloat-torch", default-features = false, optional = true }
 anyhow.workspace = true
 clap.workspace = true
 rayon.workspace = true
@@ -23,6 +24,10 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
 fs2 = "0.4"
+
+[features]
+# `scan --gpu`: CUDA decoders (needs nvcc at build time and an NVIDIA GPU).
+cuda = ["dep:amafloat-torch"]
 
 [dev-dependencies]
 tempfile = "3"

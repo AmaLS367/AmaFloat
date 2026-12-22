@@ -1,9 +1,9 @@
-//! Compile kernels/flat.cu to PTX (sm_75, or sm_60 with CUDA 12; `AMAF_PTX_ARCH` overrides),
+//! Compile kernels/*.cu to PTX (sm_75, or sm_60 with CUDA 12; `AMAF_PTX_ARCH` overrides),
 //! JIT-compiled by the driver for the GPU at hand.
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    println!("cargo:rerun-if-changed=kernels/flat.cu");
+    println!("cargo:rerun-if-changed=kernels");
     println!("cargo:rerun-if-env-changed=AMAF_PTX_ARCH");
     println!("cargo:rerun-if-env-changed=CUDA_ROOT");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
@@ -31,18 +31,21 @@ fn main() {
             [60, 70, 75, 80].into_iter().find(|c| list.contains(&format!("compute_{c}"))).unwrap_or(80)
         }
     };
-    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("flat.ptx");
-    let mut cmd = Command::new(&nvcc);
-    cmd.args(["-ptx", "-O3", "-std=c++17", "-lineinfo", &format!("-arch=sm_{cap}")]);
-    if is_msvc {
-        cmd.args(["-Xcompiler", "/Zc:preprocessor"]);
+    for kernel in ["flat", "gguf"] {
+        let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join(format!("{kernel}.ptx"));
+        let mut cmd = Command::new(&nvcc);
+        cmd.args(["-ptx", "-O3", "-std=c++17", "-lineinfo", &format!("-arch=sm_{cap}")]);
+        if is_msvc {
+            cmd.args(["-Xcompiler", "/Zc:preprocessor"]);
+        }
+        let source = format!("kernels/{kernel}.cu");
+        let status = cmd
+            .args([source.as_str(), "-o"])
+            .arg(&out)
+            .status()
+            .unwrap_or_else(|e| panic!("failed to run {}: {e} (is the CUDA toolkit installed and CUDA_PATH / CUDA_ROOT set?)", nvcc.display()));
+        assert!(status.success(), "nvcc failed on {source}");
     }
-    let status = cmd
-        .args(["kernels/flat.cu", "-o"])
-        .arg(&out)
-        .status()
-        .unwrap_or_else(|e| panic!("failed to run {}: {e} (is the CUDA toolkit installed and CUDA_PATH / CUDA_ROOT set?)", nvcc.display()));
-    assert!(status.success(), "nvcc failed on kernels/flat.cu");
 }
 
 /// Locate `nvcc` and the CUDA toolkit root from env vars, `PATH`, or standard install paths.

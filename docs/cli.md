@@ -173,10 +173,22 @@ amafloat scan model.gguf                  # or .safetensors, or a directory of s
 amafloat scan a.gguf b/ --json scan.json  # several models, JSON report
 ```
 
-Looks for F32 tensors of the same role across layers that share a small set of values, and
-counts the VRAM bytes a dictionary would take, scratch buffer included. `encoded` means every
-tensor was coded and decoded bit for bit; it is not yet measured on a GPU. Other dtypes are
-skipped.
+```bash
+cargo run --release -p amafloat-cli --features cuda -- scan model.gguf --gpu
+```
+
+Two codecs, both lossless and counted in VRAM bytes:
+
+- `shared_dict`: F32 tensors of the same role across layers that share a small set of values.
+- `block_huffman`: GGUF TQ1_0, Q2_K and Q3_K blocks, Huffman-coded in independent streams of
+  16 blocks, with tables shared by the type. The count includes one 8 MiB decode window per
+  model: it assumes the runtime decodes large tensors a window at a time.
+
+`encoded` means every tensor was coded and decoded bit for bit on the CPU. With `--gpu`
+(build with `--features cuda`) every tensor is also decoded on the GPU and compared, the
+kernels are timed, and a finding becomes `measured` when the driver's free-memory counter
+shows at least 90% of the computed saving on a sample of up to 1 GiB. No runtime uses these
+codecs for inference yet. Other dtypes are skipped.
 
 ## Source builds
 
