@@ -16,6 +16,7 @@ pub mod hgemv_cb;
 pub mod huffman;
 pub mod rowint;
 pub mod safetensors;
+pub mod shared_dict;
 pub mod stats;
 pub mod tilebook;
 pub mod varbit;
