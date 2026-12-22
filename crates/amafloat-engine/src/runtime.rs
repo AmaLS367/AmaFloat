@@ -200,7 +200,6 @@ impl Draft {
     }
 
     /// VRAM to keep free for it: its weights, the two target matrices, caches and scratch.
-    #[cfg(feature = "cuda")]
     fn bytes(&self) -> usize {
         let w: usize = self.weights.values().map(|t| 2 * t.shape.iter().product::<usize>()).sum();
         w + 2 * (self.embed.len() + self.head.len()) + (768 << 20)
@@ -238,6 +237,7 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         Backend::Metal => amafloat_gpu::device::Api::Metal,
         _ => amafloat_gpu::device::Api::Vulkan,
     };
+    anyhow::ensure!(a.dflash.is_none() || backend != Backend::Metal, "--dflash: CUDA and Vulkan only");
     if !a.gpus.is_empty() {
         anyhow::ensure!(fast && backend == Backend::Cuda && !a.no_mega && !a.cpu, "--gpus requires the fast CUDA megakernel");
         anyhow::ensure!(!(a.mtp || a.dflash.is_some()) || !a.kvz, "draft models do not support --kvz");
@@ -266,7 +266,15 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         #[cfg(feature = "gpu")]
         Engine::Fast if backend != Backend::Cuda && matches!(arch, Arch::Qwen4(_)) => {
             let Arch::Qwen4(cfg) = &arch else { unreachable!() };
-            let m = VkQ4::new(
+            let mut w = loader::load_raw(&weights, prefix)?;
+            let draft = match &a.dflash {
+                Some(dir) => {
+                    anyhow::ensure!(!a.kvz && !a.mtp, "--dflash: without --kvz / --mtp");
+                    Some(Draft::load(dir, &w, "model.language_model.embed_tokens.weight")?)
+                }
+                None => None,
+            };
+            let mut m = VkQ4::new(
                 cfg,
                 a.hz,
                 a.kvz,
@@ -275,10 +283,17 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                 a.ctx.unwrap_or(4096),
                 api,
                 a.device,
-                loader::load_raw(&weights, prefix)?,
+                std::mem::take(&mut w),
                 a.expert_vram.map(|m| m << 20),
-                a.reserve << 20,
+                // Device memory the drafter will take.
+                (a.reserve << 20) + draft.as_ref().map_or(0, Draft::bytes),
             )?;
+            if let Some(d) = draft {
+                m.enable_capture(&d.cfg.target_layer_ids)?;
+                let (layers, block) = (d.cfg.layers, d.cfg.block);
+                m.attach_dflash(d.cfg, &d.weights, &d.embed, &d.head)?;
+                println!("dflash: {} ({layers} layers, block {block})", d.dir.display());
+            }
             let (d, h) = m.mem_bytes();
             let (nops, nsteps) = m.graph_info();
             let mib = |b: usize| b as f64 / (1 << 20) as f64;
@@ -570,6 +585,8 @@ impl Runner {
             Runner::Q4Pipeline(m) => m.spec_tokens(),
             #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.spec_tokens(),
+            #[cfg(feature = "gpu")]
+            Runner::VkQ4(m) => m.spec_tokens(),
             _ => 0,
         }
     }
@@ -596,6 +613,8 @@ impl Runner {
             Runner::Q4(m) => m.dflash().is_some(),
             #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.has_dflash(),
+            #[cfg(feature = "gpu")]
+            Runner::VkQ4(m) => m.has_dflash(),
             _ => false,
         }
     }
@@ -611,6 +630,8 @@ impl Runner {
             Runner::Q4(m) => m.dflash_drafts(prev),
             #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.dflash_drafts(prev),
+            #[cfg(feature = "gpu")]
+            Runner::VkQ4(m) => m.dflash_drafts(prev),
             _ => {
                 let _ = prev;
                 Ok(Vec::new())
@@ -646,6 +667,8 @@ impl Runner {
             Runner::Q4Pipeline(m) => m.verify(prev, drafts),
             #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.verify(prev, drafts),
+            #[cfg(feature = "gpu")]
+            Runner::VkQ4(m) => m.verify(prev, drafts),
             _ => {
                 let _ = drafts;
                 Ok(vec![self.next(prev)?])

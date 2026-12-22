@@ -10,7 +10,6 @@ use std::path::Path;
 
 use amafloat_engine::fast::CapBuf;
 use amafloat_engine::runtime::{self, Backend, Engine, EngineArgs, Runner};
-use serde_json::json;
 
 fn args(model: &Path, hz: bool) -> EngineArgs {
     EngineArgs {

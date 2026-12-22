@@ -18,9 +18,12 @@ use rayon::prelude::*;
 
 use crate::loader::RawTensor;
 use crate::qwen4::{self, Config};
+use crate::vkdflash::{DflashConfig, VkDflash};
+use crate::vkfast::Rows;
 use crate::vkfast::{
     HZ_LB, HZ_ROWS, IN_GATED, IN_PLAIN, OP_ARGMAX, OP_DELTA, OP_FEED, OP_GEMV, OUT_BF16, OUT_LOGITS, VkKvz, VkOp, WG_PER_CORE, kv_bytes, rope_table,
 };
+use crate::vkspec::{SPEC_T, VkSpec};
 
 use crate::vkprefill::{Act, BodyOp, OP_HCNORM, OP_MOE_DOWN, OP_MOE_UP, OP_PLE4, OP_QSA, OP_QSA_ATTN, OP_QSA_SEL, Prefill, row_stride};
 
@@ -255,11 +258,24 @@ struct Bufs {
     acts: Vec<Act>,
 }
 
+/// Where a token's n-gram PLE rows go: the decode buffers, or row j of their prefill or
+/// verify copies.
+#[derive(Clone, Copy)]
+enum PleRow {
+    Step,
+    Prefill(usize),
+    Verify(usize),
+}
+
 pub struct VkQ4 {
     // Graphs first: dropped before the buffers they use.
     decode: Option<Graph>,
     prefill: Option<Graph>,
     pf: Option<Prefill>,
+    /// Speculative verify (set up on first use; before `vk`, as `dflash`).
+    spec: Option<VkSpec>,
+    /// DFlash draft model fed the captures.
+    dflash: Option<Box<VkDflash>>,
     vk: Gpu,
     mem: Mem,
     hz: bool,
@@ -288,6 +304,14 @@ pub struct VkQ4 {
     pub experts_host: usize,
     kvz: Option<VkKvz>,
     cache: Option<ExpertCache>,
+    /// What `build` made the op table from (rebuilt by `enable_capture`).
+    src: Option<(Net, Bufs)>,
+    /// The decode body through lm_head and argmax with its dispatches (verify tables).
+    verify_body: Vec<BodyOp>,
+    spec_tried: bool,
+    /// Layers whose mixer input a draft model reads, and the decode step's capture row.
+    cap_ids: Vec<usize>,
+    cap: Option<Buffer>,
 }
 
 impl VkQ4 {
@@ -446,7 +470,7 @@ impl VkQ4 {
                     norm_conv: mem.f32s(&vk, &w1p(&host.norm_conv, nsh))?,
                     conv_w: mem.f32s(&vk, &host.conv_w)?,
                     ring: {
-                        let (a, i) = mem.zeros(&vk, nsh * 9 * 4)?;
+                        let (a, i) = mem.zeros(&vk, nsh * 16 * 4)?;
                         zero_on_reset.push(i);
                         a
                     },
@@ -472,7 +496,7 @@ impl VkQ4 {
                     Ok(a)
                 };
                 let (kc, vc) = (st(kvb, kv_host)?, st(kvb, kv_host)?);
-                let (icomp, itail) = (st(maxt / ratio * di * 2, kv_host)?, st(ratio * di * 2, false)?);
+                let (icomp, itail) = (st(maxt / ratio * di * 2, kv_host)?, st((ratio + 8) * di * 2, false)?);
                 Mixer::Attn(Attn {
                     w_in: enc.mat(&mut mem, &vk, v, h, None)?,
                     n_in: n_attn.next_multiple_of(HZ_ROWS) as i32,
@@ -646,19 +670,26 @@ impl VkQ4 {
             cache,
             ples,
             mem,
+            src: None,
+            verify_body: Vec::new(),
+            spec: None,
+            spec_tried: false,
+            cap_ids: Vec::new(),
+            cap: None,
+            dflash: None,
             vk,
         };
-        let net = Net { d, layers, mix, embed, lm_head, iscore, isel, counts };
-        m.build(&net, &b)?;
+        let net = Net { d, layers, mix, embed, lm_head, iscore, isel, counts, cap: Vec::new() };
+        m.build(net, b)?;
         Ok(m)
     }
 
-    fn build(&mut self, net: &Net, b: &Bufs) -> Result<()> {
+    fn build(&mut self, net: Net, b: Bufs) -> Result<()> {
         let d = &self.d;
         let (tok, pos, end) = (self.state.addr, self.state.addr + 4, self.state.addr + 8);
         let embed = if self.hz { self.ebuf.addr } else { net.embed };
         let emb: Vec<u64> = self.ples.iter().map(|(_, e)| e.addr).collect();
-        let (mut ops, mut labels) = net.ops(b, if self.hz { 0 } else { tok }, embed, pos, &emb, self.table.addr);
+        let (mut ops, mut labels) = net.ops(&b, if self.hz { 0 } else { tok }, embed, pos, &emb, self.table.addr);
         if let Some(k) = &self.kvz {
             ops.iter_mut().filter(|o| matches!(o.ty, OP_QSA | OP_QSA_ATTN)).for_each(|o| o.p[7] = k.ctl.addr);
         }
@@ -732,6 +763,8 @@ impl VkQ4 {
         let pre = mk(&mut (0..lm).chain([feed]));
         let decode = self.vk.record(table.addr, &dec)?;
         let prefill = self.vk.record(table.addr, &pre)?;
+        self.verify_body =
+            (0..lm).chain([lm, argmax]).map(|i| BodyOp { op: ops[i], kernel: steps[i].0, spec: steps[i].1, groups: steps[i].2, hz: false }).collect();
         self.pf = None;
         if std::env::var("AMAF_VK_PREFILL").map_or(true, |v| v != "0") {
             let body: Vec<BodyOp> = (0..lm)
@@ -740,6 +773,7 @@ impl VkQ4 {
             let mut acts: Vec<Act> = b.acts.iter().map(|a| Act { addr: a.addr, size: a.size, host: false }).collect();
             acts.push(Act { addr: self.ebuf.addr, size: self.ebuf.size as usize, host: false });
             acts.extend(self.ples.iter().map(|(_, e)| Act { addr: e.addr, size: e.size as usize, host: true }));
+            acts.extend(self.cap.iter().map(|c| Act { addr: c.addr, size: c.size as usize, host: false }));
             let ebuf = self.embed_hz.as_ref().map(|_| self.ebuf.addr);
             self.pf = Some(Prefill::new(body, acts, self.state.addr, ebuf, wgs as u32)?);
         }
@@ -748,7 +782,115 @@ impl VkQ4 {
         self.prefill = Some(prefill);
         self.ops = ops;
         self.labels = labels;
+        self.src = Some((net, b));
         Ok(())
+    }
+
+    /// Capture the mixer inputs of the layers `ids` for a draft model, in every graph. Call
+    /// before the first token.
+    pub fn enable_capture(&mut self, ids: &[usize]) -> Result<()> {
+        ensure!(self.host_pos == 0, "enable_capture at position {}", self.host_pos);
+        let (mut net, b) = self.src.take().context("enable_capture: no op table")?;
+        if let Some(&m) = ids.iter().find(|&&i| i >= net.layers.len()) {
+            bail!("capture layer {m}: the model has {} layers", net.layers.len());
+        }
+        let h = self.d.h;
+        self.cap_ids = ids.to_vec();
+        self.cap = (!ids.is_empty()).then(|| self.vk.alloc(ids.len() * h * 2)).transpose()?;
+        let at = self.cap.as_ref().map_or(0, |c| c.addr);
+        net.cap = ids.iter().enumerate().map(|(j, &i)| (i, at + (j * h * 2) as u64)).collect();
+        self.spec = None;
+        self.spec_tried = false;
+        self.build(net, b)
+    }
+
+    /// Load the DFlash drafter (`w`: its tensors; `embed`, `head`: this model's BF16 input
+    /// embedding and lm_head), fed from the next token on (`enable_capture` first).
+    pub fn attach_dflash(&mut self, cfg: DflashConfig, w: &HashMap<String, RawTensor>, embed: &[u16], head: &[u16]) -> Result<()> {
+        ensure!(self.cap_ids == cfg.target_layer_ids, "the captured layers are not the draft model's");
+        ensure!(self.host_pos == 0, "attach_dflash at position {}", self.host_pos);
+        let max_ctx = self.d.maxt + cfg.block;
+        let layers = self.src.as_ref().map_or(0, |s| s.0.layers.len());
+        let d = VkDflash::new(&self.vk, cfg, w, embed, head, max_ctx)?;
+        d.check_target(self.d.h, self.d.vocab, layers)?;
+        self.dflash = Some(Box::new(d));
+        Ok(())
+    }
+
+    pub fn has_dflash(&self) -> bool {
+        self.dflash.is_some()
+    }
+
+    fn df_append(&mut self, which: Rows, rows: usize, pos0: usize) -> Result<()> {
+        let Some(d) = self.dflash.as_mut() else { return Ok(()) };
+        let cap = self.cap.as_ref().context("no capture rows")?;
+        let buf = match which {
+            Rows::Step => Some(cap),
+            Rows::Prefill => self.pf.as_mut().and_then(|p| p.rows(cap.addr)).map(|b| &*b),
+            Rows::Verify => self.spec.as_ref().and_then(|s| s.rows(cap.addr)),
+        }
+        .context("no capture rows")?;
+        d.catch_up(&self.vk, buf, row_stride(cap.size as usize), rows, pos0)
+    }
+
+    /// Draft tokens after `prev` from the DFlash drafter (empty without one in step).
+    pub fn dflash_drafts(&mut self, prev: u32) -> Result<Vec<u32>> {
+        let pos = self.host_pos;
+        self.dflash.as_mut().map_or(Ok(Vec::new()), |d| d.drafts(&self.vk, prev, pos))
+    }
+
+    /// Tokens one `verify` checks (0: not available; AMAF_SPEC_DBG prints why).
+    pub fn spec_tokens(&mut self) -> usize {
+        if !self.spec_tried {
+            self.spec_tried = true;
+            match self.spec_setup() {
+                Ok(s) => self.spec = Some(s),
+                Err(e) if std::env::var_os("AMAF_SPEC_DBG").is_some() => eprintln!("speculative verify off: {e:#}"),
+                Err(_) => {}
+            }
+        }
+        self.spec.as_ref().map_or(0, |_| SPEC_T)
+    }
+
+    fn spec_setup(&self) -> Result<VkSpec> {
+        ensure!(self.kvz.is_none(), "not with --kvz");
+        let (_, b) = self.src.as_ref().context("no op table")?;
+        let mut acts: Vec<Act> = b.acts.iter().map(|a| Act { addr: a.addr, size: a.size, host: false }).collect();
+        let dev = |x: &Buffer| Act { addr: x.addr, size: x.size as usize, host: false };
+        acts.extend([dev(&self.ebuf), dev(&self.logits)]);
+        acts.extend(self.ples.iter().map(|(_, e)| Act { addr: e.addr, size: e.size as usize, host: true }));
+        acts.extend(self.cap.iter().map(dev));
+        let embed = self.embed_hz.as_ref().map(|g| (g, self.ebuf.addr));
+        VkSpec::new(&self.vk, &self.verify_body, &acts, self.state.addr, embed, &self.mem.keep)
+    }
+
+    /// Speculative step: feed `prev` and the guesses `drafts` (at most `spec_tokens() - 1`),
+    /// return the greedy tokens that follow, identical to as many `step` calls.
+    pub fn verify(&mut self, prev: u32, drafts: &[u32]) -> Result<Vec<u32>> {
+        ensure!(self.spec_tokens() > 0, "speculative verify not available");
+        let p0 = self.host_pos;
+        ensure!(p0 + SPEC_T <= self.d.maxt, "context full ({} positions)", self.d.maxt);
+        let mut ids = vec![prev];
+        ids.extend(drafts.iter().take(SPEC_T - 1));
+        ids.resize(SPEC_T, *ids.last().unwrap());
+        // n-gram rows of every token, each after the ones before it.
+        let ctx = self.ple_ctx;
+        for (i, &t) in ids.iter().enumerate() {
+            self.write_ple_at(t, PleRow::Verify(i))?;
+        }
+        let y = self.spec.as_ref().unwrap().run(&self.vk, &ids, p0)?;
+        let mut a = 1;
+        while a < SPEC_T && a <= drafts.len() && ids[a] == y[a - 1] {
+            a += 1;
+        }
+        self.spec.as_ref().unwrap().restore(&self.vk, a, &self.mem.keep)?;
+        self.ple_ctx = ids[..a].iter().fold(ctx, |c, &t| [c[1], t]);
+        self.host_pos = p0 + a;
+        self.df_append(Rows::Verify, a, p0)?;
+        self.vk.write_at(&self.state, 0, &[y[a - 1], self.host_pos as u32])?;
+        self.last = Some(y[a - 1]);
+        self.after_token()?;
+        Ok(y[..a].to_vec())
     }
 
     /// Huffman slices of a GEMV's matrix (from its descriptor's `sn`).
@@ -763,13 +905,15 @@ impl VkQ4 {
 
     /// The n-gram PLE rows of token `t` (after `ple_ctx`) into the mapped row buffers (or,
     /// `slot` = Some(j), into row j of their prefill copies).
-    fn write_ple_at(&mut self, t: u32, slot: Option<usize>) -> Result<()> {
+    fn write_ple_at(&mut self, t: u32, to: PleRow) -> Result<()> {
         for (p, emb) in &mut self.ples {
             let ids = p.ids(self.ple_ctx, t, self.eos, self.hpn);
             let rows: Vec<u16> = ids.par_iter().map(|&r| p.row(r).map(|v| v.into_owned())).collect::<Result<Vec<_>>>()?.concat();
-            let (dst, off) = match slot {
-                Some(j) => (self.pf.as_mut().and_then(|pf| pf.rows(emb.addr)).context("prefill PLE rows")?, j * row_stride(emb.size as usize)),
-                None => (emb, 0),
+            let at = |j: usize| j * row_stride(emb.size as usize);
+            let (dst, off) = match to {
+                PleRow::Prefill(j) => (self.pf.as_mut().and_then(|pf| pf.rows(emb.addr)).context("prefill PLE rows")?, at(j)),
+                PleRow::Verify(j) => (self.spec.as_mut().and_then(|s| s.rows_mut(emb.addr)).context("verify PLE rows")?, at(j)),
+                PleRow::Step => (emb, 0),
             };
             dst.host_mut().context("PLE rows not mapped")?[off..off + rows.len() * 2].copy_from_slice(bytemuck::cast_slice(&rows));
         }
@@ -778,7 +922,7 @@ impl VkQ4 {
     }
 
     fn write_ple(&mut self, t: u32) -> Result<()> {
-        self.write_ple_at(t, None)
+        self.write_ple_at(t, PleRow::Step)
     }
 
     /// Feed prompt tokens; returns the greedy next token.
@@ -796,13 +940,14 @@ impl VkQ4 {
                     break;
                 };
                 for (j, &t) in ids[i..i + c].iter().enumerate() {
-                    self.write_ple_at(t, Some(j))?;
+                    self.write_ple_at(t, PleRow::Prefill(j))?;
                 }
                 if let Some(k) = self.kvz.as_mut() {
                     k.reserve(&self.vk, c)?;
                 }
                 self.pf.as_mut().unwrap().run(&self.vk, &ids[i..i + c], p0 + i, self.embed_hz.as_ref())?;
                 self.after_token()?;
+                self.df_append(Rows::Prefill, c, p0 + i)?;
                 i += c;
             }
             if self.pf.is_some() {
@@ -811,6 +956,7 @@ impl VkQ4 {
                 self.before_token()?;
                 self.vk.submit(&[(self.decode.as_ref().unwrap(), 1)])?;
                 self.after_token()?;
+                self.df_append(Rows::Step, 1, p0 + n - 1)?;
             } else {
                 self.feed_tokens(&ids[i..], p0 + i)?;
             }
@@ -834,6 +980,7 @@ impl VkQ4 {
             let g = if i + 1 < ids.len() { self.prefill.as_ref() } else { self.decode.as_ref() };
             self.vk.submit(&[(g.unwrap(), 1)])?;
             self.after_token()?;
+            self.df_append(Rows::Step, 1, p0 + i)?;
         }
         Ok(())
     }
@@ -849,6 +996,7 @@ impl VkQ4 {
         let (tok, pos) = self.read_state();
         self.host_pos = pos;
         self.last = Some(tok);
+        self.df_append(Rows::Step, 1, pos - 1)?;
         Ok(tok)
     }
 
@@ -894,6 +1042,9 @@ impl VkQ4 {
         self.ple_ctx = [self.eos; 2];
         self.host_pos = 0;
         self.last = None;
+        if let Some(d) = self.dflash.as_mut() {
+            d.truncate(0);
+        }
         Ok(())
     }
 
@@ -942,6 +1093,8 @@ struct Net {
     isel: u64,
     /// Routing counters u32 [layers][E] (expert cache; 0: none).
     counts: u64,
+    /// (layer, address): where that layer's mixer input is also stored, for a draft model.
+    cap: Vec<(usize, u64)>,
 }
 
 impl Net {
@@ -994,6 +1147,7 @@ impl Net {
             ..Default::default()
         };
         let inj = b.hcd + 2 * d.lr as u64;
+        let capture = |i: usize| self.cap.iter().find(|c| c.0 == i).map_or(0, |c| c.1);
         ops.push(VkOp {
             ty: OP_HCNORM,
             i0: hi,
@@ -1059,7 +1213,7 @@ impl Net {
             labels.extend(["hc.down", "hc.up"]);
             match &l.mixer {
                 Mixer::Delta(dl) => {
-                    ops.push(hcmix(dl.n_in, dl.w_in, b.proj, 0));
+                    ops.push(hcmix(dl.n_in, dl.w_in, b.proj, capture(i)));
                     ops.push(VkOp {
                         ty: OP_DELTA,
                         i0: d.nv as i32,
@@ -1088,7 +1242,7 @@ impl Net {
                     labels.extend(["delta.in_proj", "delta", "delta.out_proj"]);
                 }
                 Mixer::Attn(at) => {
-                    ops.push(hcmix(at.n_in, at.w_in, b.proj, 0));
+                    ops.push(hcmix(at.n_in, at.w_in, b.proj, capture(i)));
                     ops.push(qsa(OP_QSA, 0, [at.k_norm, rope, pos, at.kc, at.vc, at.icomp, at.itail, 0], [at.iq_norm, at.ik_norm, self.iscore], 0.0));
                     ops.push(qsa(OP_QSA_SEL, 0, [0, 0, pos, 0, 0, self.isel, 0, 0], [0, 0, self.iscore], 0.0));
                     ops.push(qsa(OP_QSA_ATTN, b.act, [at.q_norm, rope, pos, at.kc, at.vc, self.isel, 0, 0], [0; 3], 1.0 / (d.hd as f32).sqrt()));

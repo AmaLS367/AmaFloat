@@ -147,7 +147,7 @@ fn metal_emu(out: &Path) {
     let tools = Path::new("tools/metal-emu");
     println!("cargo:rerun-if-changed=tools/metal-emu");
     let py = env::var("PYTHON").unwrap_or_else(|_| "python3".into());
-    let names: Vec<&str> = VARIANTS.iter().filter(|v| v.1 == "ops.comp").map(|v| v.0).collect();
+    let names: Vec<&str> = VARIANTS.iter().filter(|v| v.1 == "ops.comp" && !v.3.contains(&"SPEC=4")).map(|v| v.0).collect();
     let mut b = cc::Build::new();
     b.cpp(true).std("c++20").opt_level(2).flag_if_supported("-ffp-contract=off").flag("-pthread").warnings(false);
     // Threadgroup arrays sized by the x staging length (uvec4) get this many elements x 4.

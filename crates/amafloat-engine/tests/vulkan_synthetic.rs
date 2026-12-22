@@ -611,7 +611,8 @@ fn drafter_matches(name: &str, bound: f32) {
     use amafloat_engine::loader::load_raw;
     use amafloat_engine::vkdflash::{DflashConfig, VkDflash};
     use amafloat_gpu::device::{Api, Gpu};
-    if !have_vulkan() {
+    // The drafter's kernels are Vulkan only.
+    if !have_vulkan() || backend() == Backend::Metal {
         return;
     }
     let f = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
@@ -668,7 +669,8 @@ fn sliding_drafter_matches_reference() {
 /// With a drafter attached (captures, context appends): the tokens of the plain run, from
 /// plain steps and from its drafts + verify, and the same drafts at the same positions.
 fn dflash_same(dir: &Path, ids: &[usize]) {
-    if !have_vulkan() {
+    // The drafter's kernels are Vulkan only.
+    if !have_vulkan() || backend() == Backend::Metal {
         return;
     }
     let drafter = common::drafter(ids);
@@ -711,4 +713,14 @@ fn dflash_qwen3() {
 #[test]
 fn dflash_muse() {
     dflash_same(muse_like().path(), &[0, 2]);
+}
+
+#[test]
+fn verify_qwen4() {
+    verify_same(common::qwen4_like(false).path());
+}
+
+#[test]
+fn dflash_qwen4() {
+    dflash_same(common::qwen4_like(false).path(), &[0, 1]);
 }

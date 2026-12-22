@@ -9,7 +9,6 @@
 //! selector (pairwise predecessor / successor codebooks). GEMMs run on cuBLAS (BF16 in,
 //! FP32 accumulate, BF16 out); the rest in kernels/dflash.cu. Weights are BF16 in VRAM.
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};

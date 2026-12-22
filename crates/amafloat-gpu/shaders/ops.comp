@@ -1626,8 +1626,10 @@ void hcnorm() {
 
 // PLE (a workgroup per stream): x = [key (ns x H) | value (H)] projections of the token's
 // n-gram embedding; p0 = query-normed streams; p1 = hs (in/out); p2 / p3 = norm_key /
-// norm_conv weights 1 + w; p4 = conv weight f32 [ns H][4]; p5 = conv ring f32 [ns H][9]
-// (slot = pos % 9); p6 = pos; s0 = the next hyper-connection's norm weight, y = its normed
+// norm_conv weights 1 + w; p4 = conv weight f32 [ns H][4]; p5 = conv ring f32 [ns H][16]
+// (16 slots, more than the taps reach back: a speculative verify's rejected tokens never
+// overwrite a value still needed)
+// (slot = pos % 16); p6 = pos; s0 = the next hyper-connection's norm weight, y = its normed
 // streams; i0 = H, i1 = ns; f0 = eps.
 void ple4() {
     const int H = op.i0, ns = op.i1;
@@ -1656,13 +1658,13 @@ void ple4() {
         for (int i = int(t); i < H; i += NT) {
             const uint ch = o + uint(i);
             const float n = bfr(sm[i] * inv * nc.v[ch]);
-            const uint rg = ch * 9u;
-            // taps t-9, t-6, t-3, t (slot pos % 9 holds t-9 until overwritten)
-            float acc = cw.v[ch * 4u] * ring.v[rg + uint(pos % 9)];
-            acc = fma(cw.v[ch * 4u + 1u], ring.v[rg + uint((pos + 3) % 9)], acc);
-            acc = fma(cw.v[ch * 4u + 2u], ring.v[rg + uint((pos + 6) % 9)], acc);
+            const uint rg = ch * 16u;
+            // taps t-9, t-6, t-3, t (slots of positions < 0 are still zero)
+            float acc = cw.v[ch * 4u] * ring.v[rg + uint((pos - 9) & 15)];
+            acc = fma(cw.v[ch * 4u + 1u], ring.v[rg + uint((pos - 6) & 15)], acc);
+            acc = fma(cw.v[ch * 4u + 2u], ring.v[rg + uint((pos - 3) & 15)], acc);
             acc = fma(cw.v[ch * 4u + 3u], n, acc);
-            ring.v[rg + uint(pos % 9)] = n;
+            ring.v[rg + uint(pos & 15)] = n;
             const float outv = bfr(sm[i] + bfr(silu(bfr(acc))));
             const float h = bfr(ldbf(op.p[1], ch) + outv);
             stbf(op.p[1], ch, h);
@@ -1678,7 +1680,8 @@ void ple4() {
 // ---------------------------------------------------------------------------
 // QSA. proj = [q | gate per head (nh x 2 hd) | k (nkv x hd) | v (nkv x hd) | iq (ni x di) |
 // ik (di)]. Caches: kc / vc bf16 [nkv][maxt][hd]; icomp bf16 [maxt / R][di] compressed
-// indexer keys; itail bf16 [R][di] raw indexer keys of the open group; iscore f32 [maxt / R];
+// indexer keys; itail bf16 [R + 8][di] raw indexer keys of the last positions (slot = pos % (R + 8):
+// more than the open group, as above); iscore f32 [maxt / R];
 // isel int [B] selected groups (ascending). i0 = nh, i1 = nkv, i2 = hd, i3 = ni, i4 = di,
 // N = maxt, K = R; s3 low / high 32 bits = B / rd. Only complete groups are candidates;
 // with at most B of them all are taken.
@@ -1735,13 +1738,13 @@ void qsa() {
         // Indexer: push the raw key; on a complete group compress it (mean, norm, rope at
         // the group's first position) and score it.
         const uint ik = kp + uint(2 * nkv * hd + ni * di);
-        if (t < uint(di)) RBFc(op.p[6]).v[uint((pos % R_) * di) + t] = RBF(op.x).v[ik + t];
+        if (t < uint(di)) RBFc(op.p[6]).v[uint((pos % (R_ + 8)) * di) + t] = RBF(op.x).v[ik + t];
         memoryBarrier();
         barrier();
         if (!done_group) continue;
         float m = 0.0;
         if (t < uint(di))
-            for (int j = 0; j < R_; j++) m += bf2f(uint(RBFc(op.p[6]).v[uint(j * di) + t]));
+            for (int j = 0; j < R_; j++) m += bf2f(uint(RBFc(op.p[6]).v[uint((((nc - 1) * R_ + j) % (R_ + 8)) * di) + t]));
         m = t < uint(di) ? bfr(m / float(R_)) : 0.0;
         const int g = nc - 1;
         const float kv = q4_norm_rope(m, op.s[1], di, rd, op.p[1], g * R_, 0u);

@@ -412,6 +412,26 @@ impl VkDflash {
         Ok(())
     }
 
+    /// Append `rows` capture rows of positions `pos0 ..` (`stride` bytes apart in `src`) to the
+    /// context. A context ahead of `pos0` (after a rewind) is cut back first; one behind it
+    /// (after a restore) is left out of step: no drafts until the next reset.
+    pub(crate) fn catch_up(&mut self, vk: &Gpu, src: &Buffer, stride: usize, rows: usize, pos0: usize) -> Result<()> {
+        self.truncate(pos0);
+        if self.len != pos0 || rows == 0 || pos0 + rows + self.cfg.block > self.max_ctx {
+            return Ok(());
+        }
+        self.append(vk, src, stride, rows, pos0)
+    }
+
+    /// `propose` after `prev` at `pos`, or no drafts where the context is out of step or the
+    /// block does not fit.
+    pub(crate) fn drafts(&mut self, vk: &Gpu, prev: u32, pos: usize) -> Result<Vec<u32>> {
+        if self.len != pos || pos + self.cfg.block > self.max_ctx - self.cfg.block {
+            return Ok(Vec::new());
+        }
+        self.propose(vk, prev, pos)
+    }
+
     /// Draft `block_size - 1` tokens after `anchor`, the token at position `pos` (= the
     /// context length: the anchor itself is not in the context yet).
     pub fn propose(&mut self, vk: &Gpu, anchor: u32, pos: usize) -> Result<Vec<u32>> {

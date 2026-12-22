@@ -332,7 +332,7 @@ pub struct VkModel {
 /// Which capture rows a draft model reads: the last decode step's, prefill chunk's or
 /// verify's.
 #[derive(Clone, Copy)]
-enum Rows {
+pub(crate) enum Rows {
     Step,
     Prefill,
     Verify,
@@ -1369,7 +1369,7 @@ impl VkModel {
             VMat::Hz { g, .. } => Some((g, self.ebuf.addr)),
             _ => None,
         };
-        VkSpec::new(&self.vk, &self.verify_body, &acts, self.state.addr, embed)
+        VkSpec::new(&self.vk, &self.verify_body, &acts, self.state.addr, embed, &[])
     }
 
     /// Speculative step: feed `prev` and the guesses `drafts` (at most `spec_tokens() - 1`),
@@ -1434,29 +1434,21 @@ impl VkModel {
     /// left out of step: it drafts nothing until `reset`.
     fn df_append(&mut self, which: Rows, rows: usize, pos0: usize) -> Result<()> {
         let Some(d) = self.dflash.as_mut() else { return Ok(()) };
-        d.truncate(pos0);
-        if d.len() != pos0 || rows == 0 || pos0 + rows + d.cfg.block > self.d.ctx + d.cfg.block {
-            return Ok(());
-        }
         let cap = self.cap.as_ref().context("no capture rows")?;
         let buf = match which {
             Rows::Step => Some(cap),
-            Rows::Prefill => self.pf.as_ref().and_then(|p| p.act_rows(cap.addr)),
+            Rows::Prefill => self.pf.as_mut().and_then(|p| p.rows(cap.addr)).map(|b| &*b),
             Rows::Verify => self.spec.as_ref().and_then(|s| s.rows(cap.addr)),
         }
         .context("no capture rows")?;
-        d.append(&self.vk, buf, row_stride(cap.size as usize), rows, pos0)
+        d.catch_up(&self.vk, buf, row_stride(cap.size as usize), rows, pos0)
     }
 
     /// Draft tokens after `prev` (the token the last step / verify returned) from the DFlash
     /// drafter: `block_size - 1` of them, or none without a drafter in step with the position.
     pub fn dflash_drafts(&mut self, prev: u32) -> Result<Vec<u32>> {
         let pos = self.host_pos;
-        let Some(d) = self.dflash.as_mut() else { return Ok(Vec::new()) };
-        if d.len() != pos || pos + d.cfg.block > self.d.ctx {
-            return Ok(Vec::new());
-        }
-        d.propose(&self.vk, prev, pos)
+        self.dflash.as_mut().map_or(Ok(Vec::new()), |d| d.drafts(&self.vk, prev, pos))
     }
 
     pub fn logits(&self) -> Result<Vec<f32>> {
