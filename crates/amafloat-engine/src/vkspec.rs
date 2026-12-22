@@ -1,7 +1,9 @@
 //! Speculative verify of the Vulkan engine (vkfast.rs): one submission runs `SPEC_T` tokens.
 //! The table holds a copy of every decode op per token (op-major, as the batched prefill,
 //! vkprefill.rs), with the activation buffers, `state` and logits moved to per-token rows.
-//! GEMVs run the decode shader with workgroup y = token, so their sums are the decode's;
+//! GEMVs run the decode shader reading the weights once for all tokens (`op_gemv_t4`; where
+//! the inputs do not fit in shared memory, with workgroup y = token), so their sums are the
+//! decode's;
 //! attention runs token by token (each token reads the K / V rows of those before it). The
 //! results are bit-identical to as many decode steps.
 
@@ -64,6 +66,13 @@ impl VkSpec {
         for (j, b) in body.iter().enumerate() {
             let base = (j * t) as i32;
             match b.op.ty {
+                // One pass over the weights for all tokens, where their inputs (and the LUT and
+                // reduction arrays) fit in shared memory.
+                OP_GEMV if 2 * t * b.op.k as usize + 2048 <= vk.spec_shared() => {
+                    let kernel = if b.kernel == "op_gemv_hz" { "op_gemv_hz_t4" } else { "op_gemv_t4" };
+                    let spec = [b.spec[0] * t as u32, b.spec[1], b.spec[2]];
+                    v.push(Step::Op { kernel, spec, idx: base, groups: b.groups });
+                }
                 OP_GEMV | OP_NORM => v.push(Step::OpGrid { kernel: b.kernel, spec: b.spec, idx: base, groups: [b.groups, t as u32] }),
                 OP_ATTN_STD | OP_ARGMAX => v.extend((0..t as i32).map(|i| Step::Op { kernel: b.kernel, spec: b.spec, idx: base + i, groups: b.groups })),
                 op => anyhow::bail!("verify: op type {op}"),

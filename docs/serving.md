@@ -678,7 +678,7 @@ uv run scripts/test_serve.py            # -k <name> for one test, --model <dir> 
   model has one).
 - Text only: no images or audio.
 - One request at a time, with no batching.
-- Speculative decoding is supported for greedy requests: `--spec` / `--mtp` / `--dflash` on the CUDA megakernel, `--spec` also on Vulkan (attention-only Llama-like models, without `--kvz`; a 4-token verify costs 2.4–3 steps on an RTX 3050, so it pays off only on highly predictable text). With `--dflash`, a conversation restored from the RAM cache (engines that cannot rewind) decodes without drafts until the next new conversation.
+- Speculative decoding is supported for greedy requests: `--spec` / `--mtp` / `--dflash` on the CUDA megakernel, `--spec` also on Vulkan (attention-only Llama-like models, without `--kvz`; a 4-token verify costs about 1.4–1.5 steps on an RTX 3050). With `--dflash`, a conversation restored from the RAM cache (engines that cannot rewind) decodes without drafts until the next new conversation.
 - Metal (`--backend metal`) is verified in CPU emulation and `aarch64-apple-darwin` builds, not yet tuned on Apple Silicon hardware. `--engine candle --cpu` runs on the CPU, but it is a slow reference implementation.
 
 <a id="11-troubleshooting"></a>

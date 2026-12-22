@@ -214,6 +214,22 @@ uint xoff = 0u;
 uint64_t ybase;
 void load_x8(uint c, out float xv[8]) { unpack8(xs[xoff + c], xv); }
 
+// Tokens whose inputs one pass over the weights takes: 1, or SPEC (speculative verify: the
+// op table holds the token copies of an op one after the other).
+#ifdef SPEC
+#define ST SPEC
+uint64_t ybt[ST];
+uint kc_tok;
+#define EACH_TOKEN(t) [[unroll]] for (int t = 0; t < ST; t++)
+#define LOAD_XT(t, c, xv) unpack8(xs[uint(t) * kc_tok + (c)], xv)
+#define STORE_T(t, row, a) ybase = ybt[t]; store_row(row, a)
+#else
+#define ST 1
+#define EACH_TOKEN(t) [[unroll]] for (int t = 0; t < 1; t++)
+#define LOAD_XT(t, c, xv) load_x8(c, xv)
+#define STORE_T(t, row, a) store_row(row, a)
+#endif
+
 uint pack2(float a, float b) { return f2bf(a) | (f2bf(b) << 16); }
 
 // Stage the GEMV input (mega.cu stage_x) as packed bf16.
@@ -232,8 +248,8 @@ void stage_x() {
                 for (int j = 0; j < op.i0; j++) a += bfr(bfr(sigm(ldbf(op.x, uint(j * K) + i))) * ldbf(op.s[0], uint(j * K) + i));
                 m[e] = bfr(a * op.f1);
             }
-            xs[c] = uvec4(pack2(m[0], m[1]), pack2(m[2], m[3]), pack2(m[4], m[5]), pack2(m[6], m[7]));
-            if (op.s[1] != 0 && gl_WorkGroupID.x == 0u) RU4c(op.s[1]).v[c] = xs[c];
+            xs[xoff + c] = uvec4(pack2(m[0], m[1]), pack2(m[2], m[3]), pack2(m[4], m[5]), pack2(m[6], m[7]));
+            if (op.s[1] != 0 && gl_WorkGroupID.x == 0u) RU4c(op.s[1]).v[c] = xs[xoff + c];
         }
         barrier();
         return;
@@ -243,7 +259,7 @@ void stage_x() {
             float f[8];
             unpack8(RU4(op.x).v[c], f);
             [[unroll]] for (int e = 0; e < 8; e++) f[e] = bfr(silu(bfr(f[e] * op.f1)));
-            xs[c] = uvec4(pack2(f[0], f[1]), pack2(f[2], f[3]), pack2(f[4], f[5]), pack2(f[6], f[7]));
+            xs[xoff + c] = uvec4(pack2(f[0], f[1]), pack2(f[2], f[3]), pack2(f[4], f[5]), pack2(f[6], f[7]));
         }
         barrier();
         return;
@@ -253,7 +269,7 @@ void stage_x() {
         for (uint c = t; c < uint(kc); c += NT) {
             uvec4 a = x.v[c];
             if (IN == IN_PLAIN) {
-                xs[c] = a;
+                xs[xoff + c] = a;
             } else {
                 uvec4 b = x.v[uint(kc) + c];
                 float f[8], u[8];
@@ -265,7 +281,7 @@ void stage_x() {
                     float g1 = IN == IN_GEGLU ? gelu_t(f[e + 1]) : silu(f[e + 1]);
                     pk[e / 2] = pack2(bfr(g0) * u[e], bfr(g1) * u[e + 1]);
                 }
-                xs[c] = uvec4(pk[0], pk[1], pk[2], pk[3]);
+                xs[xoff + c] = uvec4(pk[0], pk[1], pk[2], pk[3]);
             }
         }
         barrier();
@@ -295,7 +311,7 @@ void stage_x() {
                     // i3 = 1 (Qwen4, transformers): bf16(bf16(w * bf16(norm)) * sigmoid(z)).
                     o[e] = op.i3 != 0 ? bfr(bfr(f[e] * inv) * w.v[i & 127u]) * sigm(zz[e]) : bfr(f[e] * inv) * w.v[i & 127u] * silu(zz[e]);
                 }
-                xs[c] = uvec4(pack2(o[0], o[1]), pack2(o[2], o[3]), pack2(o[4], o[5]), pack2(o[6], o[7]));
+                xs[xoff + c] = uvec4(pack2(o[0], o[1]), pack2(o[2], o[3]), pack2(o[4], o[5]), pack2(o[6], o[7]));
             }
         }
         barrier();
@@ -333,8 +349,8 @@ void stage_x() {
                 if (op.f1 != 0.0) { v0 = bfr(v0 * op.f1); v1 = bfr(v1 * op.f1); }  // Gemma 4 layer_scalar
                 u[e / 2] = f2bf(v0) | (f2bf(v1) << 16);
             }
-            xs[c] = uvec4(u[0], u[1], u[2], u[3]);
-            if (gl_WorkGroupID.x == 0u) RU4c(op.s[1]).v[c] = xs[c];
+            xs[xoff + c] = uvec4(u[0], u[1], u[2], u[3]);
+            if (gl_WorkGroupID.x == 0u) RU4c(op.s[1]).v[c] = xs[xoff + c];
         }
         barrier();
     } else {
@@ -364,7 +380,7 @@ void stage_x() {
                 a = uvec4(pack2(f[0] * op.f1, f[1] * op.f1), pack2(f[2] * op.f1, f[3] * op.f1), pack2(f[4] * op.f1, f[5] * op.f1),
                           pack2(f[6] * op.f1, f[7] * op.f1));
             }
-            xs[c] = a;
+            xs[xoff + c] = a;
             // The embedding row also seeds the residual stream.
             if (IN == IN_EMBED && gl_WorkGroupID.x == 0u) RU4c(op.p[1]).v[c] = a;
         }
@@ -375,7 +391,7 @@ void stage_x() {
     float ss = 0.0;
     for (uint c = t; c < uint(kc); c += NT) {
         float f[8];
-        unpack8(xs[c], f);
+        unpack8(xs[xoff + c], f);
         [[unroll]] for (int e = 0; e < 8; e++) ss = fma(f[e], f[e], ss);
     }
     const int kt = op.i0 != 0 ? op.i0 : K;
@@ -390,7 +406,7 @@ void stage_x() {
             for (uint c = t; c < uint(kc); c += NT) {
                 if (int(c) / gc == g) {
                     float f[8];
-                    unpack8(xs[c], f);
+                    unpack8(xs[xoff + c], f);
                     [[unroll]] for (int e = 0; e < 8; e++) gs = fma(f[e], f[e], gs);
                 }
             }
@@ -402,14 +418,14 @@ void stage_x() {
     RF32 w1 = RF32(op.p[2]);
     for (uint c = t; c < uint(kc); c += NT) {
         float f[8];
-        unpack8(xs[c], f);
+        unpack8(xs[xoff + c], f);
         const float iv = ng > 1 ? ginv[min(int(c) / (kt / 8 / ng), ng - 1)] : inv;
         float o[8];
         [[unroll]] for (int e = 0; e < 8; e++) {
             float wv = w1.v[c * 8u + uint(e)];
             o[e] = rw ? bfr(bfr(f[e] * iv) * wv) : f[e] * iv * wv;
         }
-        xs[c] = uvec4(pack2(o[0], o[1]), pack2(o[2], o[3]), pack2(o[4], o[5]), pack2(o[6], o[7]));
+        xs[xoff + c] = uvec4(pack2(o[0], o[1]), pack2(o[2], o[3]), pack2(o[4], o[5]), pack2(o[6], o[7]));
     }
     barrier();
 }
@@ -447,8 +463,8 @@ void hz_slice(int s, int N, int K) {
         [[unroll]] for (int r = 0; r < R; r++)
             if (total > 0) lb[r] = lo2.v[(prow + uint(r) * uint(K) + lane * 8u) >> 3];
         if (++pu == uint(nu)) { pu = 0u; prow += R * uint(K); }
-        float acc[R];
-        [[unroll]] for (int r = 0; r < R; r++) acc[r] = 0.0;
+        float acc[R][ST];
+        [[unroll]] for (int r = 0; r < R; r++) EACH_TOKEN(t) acc[r][t] = 0.0;
         int u = 0, row0 = g0 * R;
         for (int it = 0; it < total; it++) {
             uvec2 cl[R];
@@ -457,9 +473,9 @@ void hz_slice(int s, int N, int K) {
                 if (it + 1 < total) lb[r] = lo2.v[(prow + uint(r) * uint(K) + pu * 256u + lane * 8u) >> 3];
             }
             if (++pu == uint(nu)) { pu = 0u; prow += R * uint(K); }
-            float xv[8];
-            load_x8(lane + 32u * uint(u), xv);
-            float f[R];
+            float xv[ST][8];
+            EACH_TOKEN(t) LOAD_XT(t, lane + 32u * uint(u), xv[t]);
+            float f[R][ST];
             float w0[R];
             // Elements 0..3: f = x1 w1, then w0 x0, w2 x2, w3 x3 (dot8's order).
             refill();
@@ -471,8 +487,8 @@ void hz_slice(int s, int N, int K) {
                     used[r] += en;
                     float wv = uintBitsToFloat((en & 0xff000000u) | (bitfieldExtract(cl[r].x, h * 8, 8) << 16));
                     if (h == 0) w0[r] = wv;
-                    else if (h == 1) f[r] = fma(w0[r], xv[0], wv * xv[1]);
-                    else f[r] = fma(wv, xv[h], f[r]);
+                    else if (h == 1) { EACH_TOKEN(t) f[r][t] = fma(w0[r], xv[t][0], wv * xv[t][1]); }
+                    else { EACH_TOKEN(t) f[r][t] = fma(wv, xv[t][h], f[r][t]); }
                 }
             }
             [[unroll]] for (int r = 0; r < R; r++) { cnt[r] -= int(used[r] & 0xffu); used[r] = 0u; }
@@ -482,18 +498,20 @@ void hz_slice(int s, int N, int K) {
                     uint en = next_code(r);
                     used[r] += en;
                     float wv = uintBitsToFloat((en & 0xff000000u) | (bitfieldExtract(cl[r].y, h * 8, 8) << 16));
-                    f[r] = fma(wv, xv[4 + h], f[r]);
+                    EACH_TOKEN(t) f[r][t] = fma(wv, xv[t][4 + h], f[r][t]);
                 }
             }
             [[unroll]] for (int r = 0; r < R; r++) {
                 cnt[r] -= int(used[r] & 0xffu);
-                acc[r] += f[r];
+                EACH_TOKEN(t) acc[r][t] += f[r][t];
             }
             if (++u == nu) {
                 u = 0;
                 [[unroll]] for (int r = 0; r < R; r++) {
-                    store_row(row0 + r, warp_sum(acc[r]));
-                    acc[r] = 0.0;
+                    EACH_TOKEN(t) {
+                        STORE_T(t, row0 + r, warp_sum(acc[r][t]));
+                        acc[r][t] = 0.0;
+                    }
                 }
                 row0 += R;
             }
@@ -555,21 +573,27 @@ void bf_group(uint64_t Wp, int N, int K, int g, bool pad) {
     const uint lane = lane_id();
     const int kc = K >> 3;
     RU4 W = RU4(Wp);
-    float acc[R];
+    float acc[R][ST];
     uint rb[R];
     [[unroll]] for (int r = 0; r < R; r++) {
-        acc[r] = 0.0;
+        EACH_TOKEN(t) acc[r][t] = 0.0;
         rb[r] = uint(min(g * R + r, N - 1)) * uint(kc);
     }
     const uint c0 = (lane - (pad ? 0u : (uint(g * kc) & 31u))) & 31u;
     for (uint c = c0; c < uint(kc); c += 32u) {
-        float xv[8];
-        load_x8(c, xv);
-        [[unroll]] for (int r = 0; r < R; r++) acc[r] += dot8(W.v[rb[r] + c], xv);
+        uvec4 w[R];
+        [[unroll]] for (int r = 0; r < R; r++) w[r] = W.v[rb[r] + c];
+        EACH_TOKEN(t) {
+            float xv[8];
+            LOAD_XT(t, c, xv);
+            [[unroll]] for (int r = 0; r < R; r++) acc[r][t] += dot8(w[r], xv);
+        }
     }
     [[unroll]] for (int r = 0; r < R; r++) {
-        float a = warp_sum(acc[r]);
-        if (g * R + r < N) store_row(g * R + r, a);
+        EACH_TOKEN(t) {
+            float a = warp_sum(acc[r][t]);
+            if (g * R + r < N) { STORE_T(t, g * R + r, a); }
+        }
     }
 }
 
@@ -624,7 +648,18 @@ void main() {
         lut[2u * i + 1u] = ((p >> 16) & 0xffu) | (p & 0xff000000u);
     }
 #endif
+#ifdef SPEC
+    kc_tok = uint(op.K) >> 3;
+    EACH_TOKEN(t) {
+        op = ROps(pc.ops).o[pc.idx + t];
+        ybt[t] = op.y;
+        xoff = uint(t) * kc_tok;
+        stage_x();
+    }
+    xoff = 0u;
+#else
     stage_x();
+#endif
     const int N = op.N, K = op.K;
 #ifdef HZ
     const int S = int(hm.sn & 0xffffffffu);

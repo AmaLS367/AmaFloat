@@ -17,6 +17,8 @@ const VARIANTS: &[(&str, &str, &str, &[&str])] = &[
     // Decode ops of the per-op Vulkan engine (amafloat-engine vkfast.rs).
     ("op_gemv", "ops.comp", "K_GEMV", &[]),
     ("op_gemv_hz", "ops.comp", "K_GEMV", &["HZ"]),
+    ("op_gemv_t4", "ops.comp", "K_GEMV", &["SPEC=4"]),
+    ("op_gemv_hz_t4", "ops.comp", "K_GEMV", &["HZ", "SPEC=4"]),
     ("op_attn_std", "ops.comp", "K_ATTN_STD", &[]),
     ("op_attn_std_kvz", "ops.comp", "K_ATTN_STD", &["KVZ"]),
     ("op_misc", "ops.comp", "K_MISC", &[]),
@@ -85,7 +87,7 @@ fn main() {
 /// macro SPIRV_CROSS_CONSTANT_ID_0, constants 1 and 2 function constants.
 fn msl(glslc: &str, out: &Path) {
     let cross = env::var("SPIRV_CROSS").unwrap_or_else(|_| "spirv-cross".into());
-    let ops: Vec<_> = VARIANTS.iter().filter(|v| v.1 == "ops.comp").flat_map(|v| [(v, false), (v, true)]).collect();
+    let ops: Vec<_> = VARIANTS.iter().filter(|v| v.1 == "ops.comp" && !v.3.contains(&"SPEC=4")).flat_map(|v| [(v, false), (v, true)]).collect();
     std::thread::scope(|sc| {
         for &(&(name, src, kernel, defs), u64) in &ops {
             let cross = &cross;
