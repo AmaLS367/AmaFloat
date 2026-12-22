@@ -27,6 +27,8 @@ pub mod vkfast;
 mod vkprefill;
 #[cfg(feature = "gpu")]
 pub mod vkq4;
+#[cfg(feature = "gpu")]
+mod vkspec;
 
 use anyhow::Result;
 

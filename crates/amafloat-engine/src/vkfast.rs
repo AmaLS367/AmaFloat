@@ -22,6 +22,7 @@ use crate::llama::{Family, LayerKind};
 use crate::loader::RawTensor;
 use crate::snapshot::{Snapshot, StateBuf};
 use crate::vkprefill::{Act, BodyOp, Prefill};
+use crate::vkspec::{SPEC_T, VkSpec};
 
 /// Op table entry (layout of `Op` in ops.comp).
 #[repr(C)]
@@ -285,6 +286,8 @@ pub struct VkModel {
     decode: Option<Graph>,
     prefill: Option<Graph>,
     pf: Option<Prefill>,
+    /// Speculative verify (set up on first use; before `vk`: its graph and buffers go first).
+    spec: Option<VkSpec>,
     vk: Gpu,
     hz: bool,
     d: Dims,
@@ -313,6 +316,9 @@ pub struct VkModel {
     host_pos: usize,
     weight_bytes: usize,
     kvz: Option<VkKvz>,
+    /// The decode body through lm_head and argmax with its dispatches (verify tables).
+    verify_body: Vec<BodyOp>,
+    spec_tried: bool,
 }
 
 fn bf16_bits(x: f32) -> u16 {
@@ -769,6 +775,9 @@ impl VkModel {
             host_pos: 0,
             weight_bytes,
             kvz: None,
+            verify_body: Vec::new(),
+            spec: None,
+            spec_tried: false,
             d,
             vk,
         };
@@ -830,6 +839,13 @@ impl VkModel {
         let pre: Vec<usize> = body.iter().copied().chain([feed]).collect();
         let decode = self.vk.record(table.addr, &mk(&dec))?;
         let prefill = self.vk.record(table.addr, &mk(&pre))?;
+        self.verify_body = dec
+            .iter()
+            .map(|&i| {
+                let s = &steps[i];
+                BodyOp { op: ops[s.idx], kernel: s.kernel, spec: s.spec, groups: s.groups, hz: false }
+            })
+            .collect();
         self.table = table;
         self.ops = ops;
         self.labels = labels;
@@ -1273,6 +1289,51 @@ impl VkModel {
         let (tok, pos) = self.read_state();
         self.host_pos = pos;
         Ok(tok)
+    }
+
+    /// Tokens one `verify` checks (0: not available; AMAF_SPEC_DBG prints why).
+    pub fn spec_tokens(&mut self) -> usize {
+        if !self.spec_tried {
+            self.spec_tried = true;
+            match self.spec_setup() {
+                Ok(s) => self.spec = Some(s),
+                Err(e) if std::env::var_os("AMAF_SPEC_DBG").is_some() => eprintln!("speculative verify off: {e:#}"),
+                Err(_) => {}
+            }
+        }
+        self.spec.as_ref().map_or(0, |_| SPEC_T)
+    }
+
+    fn spec_setup(&self) -> Result<VkSpec> {
+        ensure!(self.gemma.is_none() && self.layers.iter().all(|l| matches!(l.mixer, Mixer::Std(_))), "needs attention-only layers");
+        ensure!(self.kvz.is_none(), "not with --kvz");
+        let mut acts = vec![&self.h, &self.h2, &self.tmp, &self.proj, &self.act, &self.ebuf, &self.logits];
+        acts.dedup_by_key(|b| b.addr);
+        let acts: Vec<Act> = acts.iter().map(|b| Act { addr: b.addr, size: b.size as usize, host: false }).collect();
+        let embed = match &self.embed {
+            VMat::Hz { g, .. } => Some((g, self.ebuf.addr)),
+            _ => None,
+        };
+        VkSpec::new(&self.vk, &self.verify_body, &acts, self.state.addr, embed)
+    }
+
+    /// Speculative step: feed `prev` and the guesses `drafts` (at most `spec_tokens() - 1`),
+    /// return the greedy tokens that follow, identical to as many `step` calls.
+    pub fn verify(&mut self, prev: u32, drafts: &[u32]) -> Result<Vec<u32>> {
+        ensure!(self.spec_tokens() > 0, "speculative verify not available");
+        let p0 = self.host_pos;
+        ensure!(p0 + SPEC_T <= self.d.ctx, "context full ({} positions)", self.d.ctx);
+        let mut ids = vec![prev];
+        ids.extend(drafts.iter().take(SPEC_T - 1));
+        ids.resize(SPEC_T, *ids.last().unwrap());
+        let y = self.spec.as_ref().unwrap().run(&self.vk, &ids, p0)?;
+        let mut a = 1;
+        while a < SPEC_T && a <= drafts.len() && ids[a] == y[a - 1] {
+            a += 1;
+        }
+        self.host_pos = p0 + a;
+        self.vk.write_at(&self.state, 0, &[y[a - 1], self.host_pos as u32])?;
+        Ok(y[..a].to_vec())
     }
 
     pub fn logits(&self) -> Result<Vec<f32>> {

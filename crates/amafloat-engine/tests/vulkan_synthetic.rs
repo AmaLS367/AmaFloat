@@ -558,3 +558,49 @@ fn prefill_dynamic_cache_and_fallback() {
     assert!(qworst <= 0.1, "qwen4 fallback max |logit diff| {qworst}");
     assert!(qtok == qtok_seq || (qlog_seq[qtok_seq as usize] - qlog_seq[qtok as usize]) <= qworst);
 }
+
+/// Speculative verify: the tokens of plain decoding, with wrong, partly right and right drafts.
+fn verify_same(dir: &Path) {
+    if !have_vulkan() {
+        return;
+    }
+    for hz in [false, true] {
+        let mut r = runtime::load(&args(dir, Engine::Fast, hz)).unwrap().runner;
+        let (want, _) = greedy(&mut r, 40);
+        let prompt: Vec<u32> = PROMPT.iter().map(|&b| b as u32).collect();
+        r.reset().unwrap();
+        let first = r.feed(&prompt).unwrap();
+        let t = r.spec_tokens();
+        assert_eq!(t, 4);
+        let (mut got, mut round) = (vec![first], 0);
+        while got.len() < 36 {
+            let n = got.len();
+            // 0..=3 right guesses, then wrong ones.
+            let drafts: Vec<u32> = (0..t - 1).map(|i| if i < round % t { want[n + i] } else { (want[n + i] + 1) % 500 }).collect();
+            let out = r.verify(*got.last().unwrap(), &drafts).unwrap();
+            assert_eq!(out.len(), (round % t + 1).min(t), "hz {hz} round {round}");
+            got.extend(out);
+            round += 1;
+        }
+        assert_eq!(got[..36], want[..36], "hz {hz}");
+        // Plain steps go on after a verify.
+        let n = got.len();
+        let next = r.feed(&[got[n - 1]]).unwrap();
+        assert_eq!(next, want[n], "hz {hz}: step after verify");
+    }
+}
+
+#[test]
+fn verify_qwen3() {
+    verify_same(qwen3().path());
+}
+
+#[test]
+fn verify_nanbeige() {
+    verify_same(nanbeige().path());
+}
+
+#[test]
+fn verify_muse() {
+    verify_same(muse_like().path());
+}

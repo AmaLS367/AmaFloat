@@ -549,6 +549,8 @@ impl Runner {
             Runner::Q4(m) => m.spec_tokens(),
             #[cfg(feature = "cuda")]
             Runner::Q4Pipeline(m) => m.spec_tokens(),
+            #[cfg(feature = "gpu")]
+            Runner::Vk(m) => m.spec_tokens(),
             _ => 0,
         }
     }
@@ -619,6 +621,8 @@ impl Runner {
             Runner::Q4(m) => m.verify(prev, drafts),
             #[cfg(feature = "cuda")]
             Runner::Q4Pipeline(m) => m.verify(prev, drafts),
+            #[cfg(feature = "gpu")]
+            Runner::Vk(m) => m.verify(prev, drafts),
             _ => {
                 let _ = drafts;
                 Ok(vec![self.next(prev)?])
