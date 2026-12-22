@@ -19,6 +19,10 @@ fn print_potential(r: &amafloat_scan::ScanReport) {
     for f in potential.filter(|f| f.scope == "model_wide").take(10) {
         println!("    {}  {}  {:.4}% of model", f.title, kb(f.savings.net_bytes), f.savings.pct_of_model);
     }
+    let formulas: Vec<u64> = r.findings.iter().filter(|f| f.detector == "row_formula").map(|f| f.savings.net_bytes).collect();
+    if !formulas.is_empty() {
+        println!("    rows predicted from other rows (×{} tensors)  {}", formulas.len(), kb(formulas.iter().sum()));
+    }
     let best = r.summary["topIndependentEstimateBytes"].as_u64().unwrap_or(0);
     println!("  non-overlapping potential: {} ({:.4}% of model)", kb(best), r.summary["topIndependentEstimatePct"].as_f64().unwrap_or(0.0));
 }

@@ -8,7 +8,12 @@ fn check(name: &str) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let expected: Vec<(String, String, u64)> = serde_json::from_str(&std::fs::read_to_string(dir.join(format!("{name}.expected.json"))).unwrap()).unwrap();
     let report = scan(&dir.join(format!("{name}.amaf"))).unwrap();
-    let mut got: Vec<_> = report.findings.iter().filter(|f| f.status == "potential").map(|f| (f.id.clone(), f.detector.clone(), f.savings.net_bytes)).collect();
+    let mut got: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.status == "potential" && f.detector != "row_formula")
+        .map(|f| (f.id.clone(), f.detector.clone(), f.savings.net_bytes))
+        .collect();
     got.sort();
     let missing: Vec<_> = expected.iter().filter(|e| !got.contains(e)).collect();
     let extra: Vec<_> = got.iter().filter(|g| !expected.contains(g)).collect();

@@ -168,6 +168,11 @@ amafloat decompress derived.amaf restored.safetensors --base base.safetensors
 
 ## Pattern scan
 
+`row_formula` (not from AmaBits) looks for rows or columns of a matrix that are a short weighted
+sum of others, such as the same dimension in the two query heads of a GQA group. The saving is
+measured on positions the formula was not fitted on, minus its coefficients; no codec exists yet,
+so it is `potential`. It makes a scan of a 0.6B model take about three minutes.
+
 Identical tensors are stored once by `compress`. An `lm_head` equal to the token embedding is
 reported by `scan` as `disk`: the runtime already loads one copy, so it saves no VRAM and is left
 out of every VRAM figure.

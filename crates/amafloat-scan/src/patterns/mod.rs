@@ -15,6 +15,7 @@ mod dtype;
 mod exp_context;
 mod finding;
 mod float;
+mod formula;
 mod gguf;
 mod hilo;
 mod inter;
@@ -86,6 +87,31 @@ fn detect_tensor<'a>(m: &'a Model, i: usize, total: u64) -> Result<Scanned<'a>> 
     })
 }
 
+/// The values of a BF16, FP16 or F32 matrix, raw or coded.
+fn matrix(m: &Model, i: usize) -> Result<Option<(Vec<f32>, usize, usize)>> {
+    let t = &m.tensors[i];
+    let &[rows, cols] = t.shape.as_slice() else { return Ok(None) };
+    let owned;
+    let (dtype, data) = match m.amaf() {
+        Some(file) => {
+            let entry = &file.manifest.tensors[i];
+            let mut out = vec![0u8; entry.src_len() as usize];
+            file.decode_tensor(entry, &mut out)?;
+            owned = out;
+            (entry.dtype.as_str(), owned.as_slice())
+        }
+        None => (t.dtype.as_str(), m.data(i)),
+    };
+    let half = |f: fn(u16) -> f32| data.as_chunks::<2>().0.iter().map(|b| f(u16::from_le_bytes(*b))).collect::<Vec<_>>();
+    let values = match dtype {
+        "BF16" => half(|x| f32::from_bits(u32::from(x) << 16)),
+        "F16" => half(|x| stats::f16_to_f32(x) as f32),
+        "F32" => data.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect(),
+        _ => return Ok(None),
+    };
+    Ok(Some((values, rows as usize, cols as usize)))
+}
+
 pub(crate) fn detect(m: &Model) -> Result<Aggregate> {
     let total = m.vram_model_bytes();
     let loaded: Vec<usize> = (0..m.tensors.len()).filter(|&i| !m.is_tied_copy(i)).collect();
@@ -93,6 +119,15 @@ pub(crate) fn detect(m: &Model) -> Result<Aggregate> {
     let (found, prints): (Vec<_>, Vec<_>) = scanned.into_iter().unzip();
     let prints: Vec<Print> = prints.into_iter().flatten().collect();
     let inter = inter::analyze(&prints, total);
+    let mut found: Vec<Vec<Finding>> = found;
+    // One matrix at a time: the search itself runs on every core.
+    for (&i, out) in loaded.iter().zip(&mut found) {
+        let t = &m.tensors[i];
+        let info = finding::Tensor { name: &t.name, encoding: encoding_of(&t.dtype), bytes: t.stored_bytes, model_bytes: total };
+        if let Some((values, rows, cols)) = matrix(m, i)? {
+            out.extend(formula::analyze(&info, &values, rows, cols));
+        }
+    }
     let meta: Vec<Meta> =
         loaded.iter().map(|&i| &m.tensors[i]).map(|t| Meta { name: t.name.clone(), encoding: encoding_of(&t.dtype), bytes: t.stored_bytes }).collect();
     Ok(aggregate(found.into_iter().flatten().collect(), inter, &meta, total))
