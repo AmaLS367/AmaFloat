@@ -1,8 +1,0 @@
-Running as unit: run-p18270-i5301.service
-   Compiling amafloat-engine v0.1.0 (/home/ama/Coding_projects/wip/AmaFloat/research/codex-exact/work/src/crates/amafloat-engine)
-    Finished `release` profile [optimized] target(s) in 7.50s
-          Finished with result: success
-Main processes terminated with: code=exited, status=0/SUCCESS
-               Service runtime: 7.630s
-             CPU time consumed: 20.981s
-                   Memory peak: 729.2M (swap: 0B)
