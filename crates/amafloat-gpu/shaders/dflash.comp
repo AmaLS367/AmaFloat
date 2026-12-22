@@ -22,9 +22,10 @@
 
 #define NT 256u
 layout(local_size_x = 256) in;
-// Unused (the engine specializes every ops kernel with three constants).
+// Sizes of the shared arrays, to the model's (32 KiB devices): K_ATTN S0 = rows x head_dim,
+// S1 = rows; K_TOPK S0 = k. Unused elsewhere.
 layout(constant_id = 0) const uint S0 = 1;
-layout(constant_id = 1) const uint S1 = 0;
+layout(constant_id = 1) const uint S1 = 1;
 layout(constant_id = 2) const uint S2 = 0;
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer RF32 { float v[]; };
@@ -168,10 +169,8 @@ void main() {
 // sits at position pos + b and sees the keys of positions < pos + nq (those of the block
 // rows included), less the causal / window ones. Workgroups (nh, splits of 256 keys from
 // key kbase). Partials: m, l (p2, p3) [nh][ns = N][nq], acc (p4) [nh][ns][nq][hd].
-#define MAXQH 4096
-#define MAXQ 16
-shared float qs[MAXQH];
-shared float pr[MAXQ * 256];
+shared float qs[S0];
+shared float pr[S1 * 256u];
 void main() {
     op = ROps(pc.ops).o[pc.idx];
     const uint h = gl_WorkGroupID.x, sp = gl_WorkGroupID.y, t = gl_LocalInvocationIndex;
@@ -259,8 +258,8 @@ void main() {
 // Workgroup per row; 128 threads keep lists.
 #define KMAX 32
 #define TKT 128
-shared float cv[TKT * KMAX];
-shared uint ci[TKT * KMAX];
+shared float cv[TKT * S0];
+shared uint ci[TKT * S0];
 shared float rv[TKT];
 shared uint ri[TKT];
 void main() {

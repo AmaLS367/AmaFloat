@@ -49,13 +49,22 @@ struct Layer {
 #[derive(Default)]
 struct Rec {
     ops: Vec<VkOp>,
-    steps: Vec<(&'static str, [u32; 2])>,
+    steps: Vec<(&'static str, [u32; 3], [u32; 2])>,
 }
 
 impl Rec {
     fn op(&mut self, kernel: &'static str, groups: [usize; 2], op: VkOp) {
+        self.spec_op(kernel, [1, 1, 0], groups, op);
+    }
+
+    /// `op` with the kernel's specialization constants.
+    fn spec_op(&mut self, kernel: &'static str, spec: [u32; 3], groups: [usize; 2], op: VkOp) {
         self.ops.push(op);
-        self.steps.push((kernel, groups.map(|g| g as u32)));
+        self.steps.push((kernel, spec, groups.map(|g| g as u32)));
+    }
+
+    fn steps<'a>(&self) -> Vec<Step<'a>> {
+        self.steps.iter().enumerate().map(|(i, &(kernel, spec, groups))| Step::OpGrid { kernel, spec, idx: i as i32, groups }).collect()
     }
 
     /// y f32 [m][n] = x [m][k] w[n][k]^T, m the word at `m_addr` (`rows` at most).
@@ -76,8 +85,7 @@ impl Rec {
 
     fn record(self, vk: &Gpu) -> Result<(Buffer, Graph)> {
         let table = vk.upload(&self.ops)?;
-        let steps: Vec<Step> =
-            self.steps.iter().enumerate().map(|(i, &(kernel, groups))| Step::OpGrid { kernel, spec: [1, 0, 0], idx: i as i32, groups }).collect();
+        let steps = self.steps();
         let graph = vk.record(table.addr, &steps)?;
         Ok((table, graph))
     }
@@ -126,6 +134,9 @@ impl VkDflash {
         ensure!(h.is_multiple_of(8) && im.is_multiple_of(8) && (nh * hd).is_multiple_of(8), "--dflash: dims must be multiples of 8");
         ensure!(bk * hd <= 4096, "--dflash: block x head_dim {} > 4096 on Vulkan", bk * hd);
         let groups = h / c.conv_group;
+        // Shared memory of the attention and top-k kernels (their arrays and a 1 KiB reduction).
+        let shared = (bk * hd * 4 + bk * 256 * 4).max(128 * c.top_k * 8) + 2048;
+        ensure!(shared <= vk.spec_shared(), "--dflash: needs {shared} B of shared memory, the device has {}", vk.spec_shared());
         let nf = c.target_layer_ids.len();
         let up = |name: &str, n: usize| -> Result<Buffer> {
             let t = w.get(name).with_context(|| format!("draft model: no {name}"))?;
@@ -252,7 +263,7 @@ impl VkDflash {
                 p: [l.kc.addr, l.vc.addr, pm.addr, pl.addr, pacc.addr, 0, 0, st],
                 ..Default::default()
             };
-            r.op("op_df_attn", [nh, splits], attn);
+            r.spec_op("op_df_attn", [(bk * hd) as u32, bk as u32, 0], [nh, splits], attn);
             r.op("op_df_merge", [nh, bk], attn);
             r.gemm(att.addr, l.o.addr, o.addr, (bk, h, nh * hd), mb, tmp.addr);
             conv(&mut r, o.addr, l.base_attn.addr, true, hs.addr);
@@ -279,7 +290,7 @@ impl VkDflash {
             p: [tv.addr, ti.addr, 0, 0, 0, 0, 0, 0],
             ..Default::default()
         };
-        r.op("op_df_topk", [rows, 1], topk);
+        r.spec_op("op_df_topk", [c.top_k as u32, 1, 0], [rows, 1], topk);
         r.gemm_f32(out1, hproj.addr, gp.addr, (rows, c.rank, h), md);
         let select = VkOp {
             i0: c.top_k as i32,
@@ -293,8 +304,7 @@ impl VkDflash {
         };
         r.op("op_df_select", [1, 1], select);
         let table = vk.upload(&r.ops)?;
-        let mut steps: Vec<Step> =
-            r.steps.iter().enumerate().map(|(i, &(kernel, groups))| Step::OpGrid { kernel, spec: [1, 0, 0], idx: i as i32, groups }).collect();
+        let mut steps = r.steps();
         steps.push(Step::Copy { src: &toks, src_off: 0, dst: &readback, dst_off: 0, size: (rows * 4) as u64 });
         let graph = vk.record(table.addr, &steps)?;
         drop(steps);
