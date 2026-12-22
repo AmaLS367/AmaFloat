@@ -23,8 +23,7 @@ fn model() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("m.safetensors");
     let words = |f: fn(u32) -> u32| (0..1024).flat_map(|i| f(i).to_le_bytes()).collect::<Vec<u8>>();
-    let mut t: Vec<(String, &str, Vec<u8>)> =
-        (0..3).map(|l| (format!("model.layers.{l}.norm.weight"), "F32", words(|i| 0x3f80_0000 + i % 16))).collect();
+    let mut t: Vec<(String, &str, Vec<u8>)> = (0..3).map(|l| (format!("model.layers.{l}.norm.weight"), "F32", words(|i| 0x3f80_0000 + i % 16))).collect();
     t.push(("unique.weight".into(), "F32", words(|i| i)));
     t.push(("half.weight".into(), "BF16", vec![0; 2048]));
     safetensors(&path, &t);

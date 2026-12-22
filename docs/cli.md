@@ -166,6 +166,18 @@ amafloat verify derived.safetensors derived.amaf --base base.safetensors
 amafloat decompress derived.amaf restored.safetensors --base base.safetensors
 ```
 
+## Pattern scan
+
+```bash
+amafloat scan model.gguf                  # or .safetensors, or a directory of shards
+amafloat scan a.gguf b/ --json scan.json  # several models, JSON report
+```
+
+Looks for F32 tensors of the same role across layers that share a small set of values, and
+counts the VRAM bytes a dictionary would take, scratch buffer included. `encoded` means every
+tensor was coded and decoded bit for bit; it is not yet measured on a GPU. Other dtypes are
+skipped.
+
 ## Source builds
 
 For a Vulkan build, install Rust and `glslc`, then run these commands from the repository root.

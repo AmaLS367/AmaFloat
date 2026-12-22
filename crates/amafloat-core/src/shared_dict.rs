@@ -5,6 +5,9 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result, ensure};
 
+/// Largest dictionary tried: 16 MiB in VRAM, and it bounds the RAM spent building it.
+const MAX_DICT: usize = 1 << 22;
+
 pub struct PackedTensor {
     pub n: usize,
     /// Indices packed LSB-first; every tensor starts on a new word.
@@ -43,7 +46,7 @@ pub fn encode(tensors: &[&[u8]]) -> Result<Option<SharedDict>> {
     ensure!(tensors.iter().all(|t| t.len().is_multiple_of(4)), "shared_dict: F32 data length is not a multiple of 4");
     let total_n: usize = tensors.iter().map(|t| t.len() / 4).sum();
     // A dictionary over half the values cannot pay off: stop before it costs that much RAM.
-    let max_uniques = (total_n / 2).min(u32::MAX as usize);
+    let max_uniques = (total_n / 2).min(MAX_DICT + 1);
     let mut index: HashMap<u32, u32> = HashMap::new();
     for t in tensors {
         for v in values(t) {
@@ -158,5 +161,12 @@ mod tests {
         assert!(encode(&[&a]).unwrap().is_none());
         assert!(encode(&[]).unwrap().is_none());
         assert!(encode(&[&[0u8; 3][..]]).is_err());
+    }
+
+    #[test]
+    fn oversized_dictionary_is_refused() {
+        // Would pay off on paper, but the dictionary (and the RAM to build it) is too big.
+        let a = bytes(0..(1 << 22) + 1);
+        assert!(encode(&[&a[..]; 8]).unwrap().is_none());
     }
 }

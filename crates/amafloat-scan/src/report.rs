@@ -69,7 +69,8 @@ pub struct ScanReport {
     pub summary: Value,
 }
 
-const CATEGORIES: [&str; 10] = ["repetition", "symmetry", "periodicity", "inversion", "spatial", "inter_tensor", "bit_plane", "quant_code", "scale", "structure"];
+const CATEGORIES: [&str; 10] =
+    ["repetition", "symmetry", "periodicity", "inversion", "spatial", "inter_tensor", "bit_plane", "quant_code", "scale", "structure"];
 
 fn pct(part: u64, whole: u64) -> f64 {
     part as f64 * 100.0 / whole.max(1) as f64
@@ -143,7 +144,9 @@ pub(crate) fn build(m: &Model, hits: Vec<Hit>, started: Instant) -> ScanReport {
 
     let net: u64 = findings.iter().map(|f| f.savings.net_bytes).sum();
     let top = findings.first().map_or(0, |f| f.savings.net_bytes);
-    let by = |value: u64| -> Value { CATEGORIES.iter().map(|&c| (c.to_string(), json!(if c == "repetition" { value } else { 0 }))).collect::<serde_json::Map<_, _>>().into() };
+    let by = |value: u64| -> Value {
+        CATEGORIES.iter().map(|&c| (c.to_string(), json!(if c == "repetition" { value } else { 0 }))).collect::<serde_json::Map<_, _>>().into()
+    };
     let baseline: u64 = findings.iter().map(|f| f.savings.baseline_bytes).sum();
     let by_tensor: Vec<Value> = findings
         .iter()

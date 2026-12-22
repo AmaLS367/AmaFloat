@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 amafloat-core.workspace = true
+amafloat-scan.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 rayon.workspace = true
