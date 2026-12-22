@@ -19,7 +19,8 @@ pub fn kind_of(dtype: &str) -> Option<Kind> {
 pub(crate) fn detect(m: &Model) -> Result<Vec<Hit>> {
     let mut hits = Vec::new();
     for (dtype, kind, label) in KINDS {
-        let members: Vec<usize> = (0..m.tensors.len()).filter(|&i| m.tensors[i].dtype == dtype && m.data(i).len().is_multiple_of(kind.block_bytes())).collect();
+        let members: Vec<usize> =
+            (0..m.tensors.len()).filter(|&i| !m.is_tied_copy(i) && m.tensors[i].dtype == dtype && m.data(i).len().is_multiple_of(kind.block_bytes())).collect();
         let data: Vec<&[u8]> = members.iter().map(|&i| m.data(i)).collect();
         let Some(tables) = Tables::build(kind, &data)? else { continue };
         let (mut baseline, mut coded, mut largest) = (0u64, 0u64, 0u64);

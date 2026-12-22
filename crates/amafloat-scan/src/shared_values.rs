@@ -48,7 +48,7 @@ fn holds_16_bits(data: &[u8]) -> bool {
 pub(crate) fn detect(m: &Model) -> Result<Vec<Hit>> {
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, t) in m.tensors.iter().enumerate() {
-        if t.dtype == "F32" && !holds_16_bits(m.data(i)) {
+        if t.dtype == "F32" && !m.is_tied_copy(i) && !holds_16_bits(m.data(i)) {
             groups.entry(group_key(&t.name)).or_default().push(i);
         }
     }

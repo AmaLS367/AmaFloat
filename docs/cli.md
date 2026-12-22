@@ -168,6 +168,10 @@ amafloat decompress derived.amaf restored.safetensors --base base.safetensors
 
 ## Pattern scan
 
+Identical tensors are stored once by `compress`. An `lm_head` equal to the token embedding is
+reported by `scan` as `disk`: the runtime already loads one copy, so it saves no VRAM and is left
+out of every VRAM figure.
+
 ```bash
 amafloat scan model.gguf                  # or .amaf, .safetensors, or a directory of shards
 amafloat scan a.gguf b/ --json scan.json  # several models, JSON report

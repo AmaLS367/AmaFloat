@@ -32,7 +32,7 @@ pub fn run(paths: &[PathBuf], json: Option<&Path>, gpu: bool) -> Result<()> {
             #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
             Ok(mut r) => {
                 println!("{} ({}, {} scanned, {} other tensors skipped)", r.model_name, r.format_label, kb(r.bytes_read), r.tensors_skipped);
-                for f in r.findings.iter().filter(|f| f.status != "potential") {
+                for f in r.findings.iter().filter(|f| f.status != "potential" && f.status != "disk") {
                     println!(
                         "  {}  {} tensors  {} -> {} in VRAM  -{:.4}% of model  [{}]",
                         f.location,
@@ -43,9 +43,12 @@ pub fn run(paths: &[PathBuf], json: Option<&Path>, gpu: bool) -> Result<()> {
                         f.status
                     );
                 }
-                let coded: Vec<u64> = r.findings.iter().filter(|f| f.status != "potential").map(|f| f.savings.net_bytes).collect();
+                let coded: Vec<u64> = r.findings.iter().filter(|f| f.status != "potential" && f.status != "disk").map(|f| f.savings.net_bytes).collect();
                 let net: u64 = coded.iter().sum();
                 println!("  total: {} findings, {} saved ({:.4}% of model)", coded.len(), kb(net), net as f64 * 100.0 / r.total_model_bytes.max(1) as f64);
+                for f in r.findings.iter().filter(|f| f.status == "disk") {
+                    println!("  disk only, not VRAM: {}  {}", f.title, kb(f.savings.net_bytes));
+                }
                 print_potential(&r);
                 if gpu {
                     #[cfg(feature = "cuda")]
@@ -99,7 +102,7 @@ mod measure {
         let gpu = Gpu::new()?;
         let mut pass = 0.0;
         println!("  GPU (every tensor decoded and compared byte for byte):");
-        for f in r.findings.iter_mut().filter(|f| f.status != "potential") {
+        for f in r.findings.iter_mut().filter(|f| f.status != "potential" && f.status != "disk") {
             if f.detector == "lo_given_hi" {
                 pass += low_bytes(&gpu, &model, f)?;
                 continue;

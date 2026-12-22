@@ -87,11 +87,13 @@ fn detect_tensor<'a>(m: &'a Model, i: usize, total: u64) -> Result<Scanned<'a>> 
 }
 
 pub(crate) fn detect(m: &Model) -> Result<Aggregate> {
-    let total: u64 = m.tensors.iter().map(|t| t.stored_bytes).sum();
-    let scanned: Vec<Scanned> = (0..m.tensors.len()).into_par_iter().map(|i| detect_tensor(m, i, total)).collect::<Result<_>>()?;
+    let total = m.vram_model_bytes();
+    let loaded: Vec<usize> = (0..m.tensors.len()).filter(|&i| !m.is_tied_copy(i)).collect();
+    let scanned: Vec<Scanned> = loaded.par_iter().map(|&i| i).map(|i| detect_tensor(m, i, total)).collect::<Result<_>>()?;
     let (found, prints): (Vec<_>, Vec<_>) = scanned.into_iter().unzip();
     let prints: Vec<Print> = prints.into_iter().flatten().collect();
     let inter = inter::analyze(&prints, total);
-    let meta: Vec<Meta> = m.tensors.iter().map(|t| Meta { name: t.name.clone(), encoding: encoding_of(&t.dtype), bytes: t.stored_bytes }).collect();
+    let meta: Vec<Meta> =
+        loaded.iter().map(|&i| &m.tensors[i]).map(|t| Meta { name: t.name.clone(), encoding: encoding_of(&t.dtype), bytes: t.stored_bytes }).collect();
     Ok(aggregate(found.into_iter().flatten().collect(), inter, &meta, total))
 }

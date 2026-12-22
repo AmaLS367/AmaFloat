@@ -63,7 +63,7 @@ pub struct Section {
     pub len: u64,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum PlanePayload {
     Constant { bit_offset: u8, bit_width: u8, value: u8 },
@@ -71,7 +71,7 @@ pub enum PlanePayload {
     Huffman { bit_offset: u8, bit_width: u8, lengths: Vec<u8>, offsets: Section, stream: Section },
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "encoding", rename_all = "snake_case")]
 pub enum Payload {
     Raw {
@@ -200,6 +200,12 @@ impl TensorEntry {
     /// Name of the encoding, e.g. `bf16_hi_huff`, `group_int`, `tile_e4m3`, `f32_wide+row_int`.
     pub fn encoding(&self) -> String {
         payload_encoding(&self.payload)
+    }
+
+    /// Whether two tensors are stored once: their entries name the same sections.
+    pub fn shares_storage(&self, other: &TensorEntry) -> bool {
+        let at = |t: &TensorEntry| t.sections().iter().map(|s| (s.offset, s.len)).collect::<Vec<_>>();
+        at(self) == at(other)
     }
 
     fn sections(&self) -> Vec<Section> {
@@ -615,16 +621,28 @@ fn write_container(src: &SafeTensorsFile, base: Option<&dyn BaseTensors>, dst: &
     let (mut bf16_src, mut bf16_out) = (0u64, 0u64);
     let (mut comp_src, mut comp_out) = (0u64, 0u64);
     let mut by_dtype: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-    let mut tensors = Vec::with_capacity(src.tensors.len());
+    let mut tensors: Vec<TensorEntry> = Vec::with_capacity(src.tensors.len());
+    // Index of the first tensor with each checksum, to store tied weights once.
+    let mut seen: BTreeMap<u32, usize> = BTreeMap::new();
     for t in &src.tensors {
         let data = src.data(t);
         let start = out.pos;
         let mut was_compressed = false;
+        let crc = crc32fast::hash(data);
+        // Sections may be named by several entries, so readers need nothing new for this.
+        let same = seen.get(&crc).copied().filter(|&i| {
+            let first = &src.tensors[i];
+            !data.is_empty() && first.dtype == t.dtype && first.shape == t.shape && src.data(first) == data
+        });
+        seen.entry(crc).or_insert(tensors.len());
         let referred = match base {
-            Some(base) => against_base(&mut out, t, data, base, block_size).with_context(|| format!("tensor {}", t.name))?,
-            None => None,
+            Some(base) if same.is_none() => against_base(&mut out, t, data, base, block_size).with_context(|| format!("tensor {}", t.name))?,
+            _ => None,
         };
-        let payload = if let Some(p) = referred {
+        let payload = if let Some(i) = same {
+            was_compressed = true;
+            tensors[i].payload.clone()
+        } else if let Some(p) = referred {
             version = version.max(DELTA_VERSION);
             was_compressed = true;
             p
@@ -681,7 +699,7 @@ fn write_container(src: &SafeTensorsFile, base: Option<&dyn BaseTensors>, dst: &
             shape: t.shape.clone(),
             src_start: t.start,
             src_end: t.end,
-            crc32: Some(crc32fast::hash(data)),
+            crc32: Some(crc),
             payload,
         });
     }
@@ -1144,6 +1162,26 @@ mod tests {
         for &(_, _, _, bytes) in tensors {
             f.write_all(bytes).unwrap();
         }
+    }
+
+    #[test]
+    fn identical_tensors_are_stored_once() {
+        let dir = std::env::temp_dir().join(format!("amaf_dedup_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, dst, back) = (dir.join("m.safetensors"), dir.join("m.amaf"), dir.join("back.safetensors"));
+        let data: Vec<u8> = (0..65_536u32).flat_map(|i| (i.wrapping_mul(2_654_435_761) as u16).to_le_bytes()).collect();
+        let shape = [65_536u64];
+        write_test_safetensors(&src, &[("embed", "BF16", &shape, &data), ("head", "BF16", &shape, &data)]);
+        compress(&SafeTensorsFile::open(&src).unwrap(), &dst, DEFAULT_BLOCK_SIZE).unwrap();
+
+        let file = AmafFile::open(&dst).unwrap();
+        let t = &file.manifest.tensors;
+        assert!(t[0].shares_storage(&t[1]));
+        assert!(file.file_len() < data.len() as u64 * 3 / 2, "both copies were written: {}", file.file_len());
+        file.check().unwrap();
+        file.decompress_to(&back).unwrap();
+        assert_eq!(std::fs::read(&back).unwrap(), std::fs::read(&src).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

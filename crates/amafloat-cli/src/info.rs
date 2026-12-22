@@ -73,11 +73,14 @@ fn amaf(path: &Path, per_tensor: bool) -> Result<(u64, u64)> {
     );
 
     let mut rows: BTreeMap<&str, Row> = BTreeMap::new();
-    for t in &m.tensors {
+    for (i, t) in m.tensors.iter().enumerate() {
         let r = rows.entry(&t.dtype).or_default();
         r.tensors += 1;
         r.src += t.src_len();
-        r.stored += t.stored_bytes();
+        // Identical tensors are stored once: count their sections for the first only.
+        if !m.tensors[..i].iter().any(|first| first.crc32 == t.crc32 && first.shares_storage(t)) {
+            r.stored += t.stored_bytes();
+        }
         *r.encodings.entry(t.encoding()).or_default() += 1;
     }
     println!("\n  {:<9} {:>8} {:>12} {:>12} {:>8} {:>10}  encodings", "dtype", "tensors", "original", "stored", "ratio", "bits/w");

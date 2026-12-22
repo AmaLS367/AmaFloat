@@ -14,7 +14,7 @@ pub(crate) fn detect(m: &Model) -> Result<Vec<Hit>> {
     let Some(file) = m.amaf() else { return Ok(Vec::new()) };
     let (mut members, mut baseline, mut data_bytes, mut table_bytes) = (Vec::new(), 0u64, 0u64, 0u64);
     for (i, t) in file.manifest.tensors.iter().enumerate() {
-        if m.tensors[i].dtype != LOW_BYTE_ENCODING {
+        if m.tensors[i].dtype != LOW_BYTE_ENCODING || m.is_tied_copy(i) {
             continue;
         }
         let Some(view) = file.bf16_view(t)? else { continue };

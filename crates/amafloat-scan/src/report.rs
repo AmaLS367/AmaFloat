@@ -50,6 +50,7 @@ pub struct Finding {
     pub metrics: Value,
     pub target: Value,
     /// `encoded`: coded and decoded bit for bit, bytes counted (not yet measured on a GPU).
+    /// `disk`: saves file size only.
     pub status: String,
     #[serde(skip)]
     pub encoding: &'static str,
@@ -158,9 +159,60 @@ fn finding(m: &Model, h: Hit, total: u64) -> Finding {
     }
 }
 
+/// The second copy of tied weights: bytes on disk, nothing in VRAM. `None` once the file
+/// stores them once.
+fn tied_copy(m: &Model) -> Option<Finding> {
+    let (copy, source) = m.tied?;
+    if m.amaf().is_some_and(|f| f.manifest.tensors[copy].shares_storage(&f.manifest.tensors[source])) {
+        return None;
+    }
+    let (from, to) = (&m.tensors[source], &m.tensors[copy]);
+    let bytes = to.stored_bytes;
+    let key = format!("{}:disk", to.name);
+    Some(Finding {
+        id: format!("tied_copy:{}", to.name),
+        family_key: String::new(),
+        additive_to_field: false,
+        partition_key: key.clone(),
+        overlap_group: key,
+        detector: "tied_copy".into(),
+        detector_params: json!({}),
+        selected_in_non_overlapping: false,
+        category: "inter_tensor".into(),
+        scope: "inter_tensor".into(),
+        title: format!("Tied weights stored twice: {} == {}", to.name, from.name),
+        description: "The runtime loads one copy, so storing it once saves disk and download, not VRAM.".into(),
+        location: format!("{} ↔ {}", from.name, to.name),
+        tensor_name: from.name.clone(),
+        secondary_tensor_name: Some(to.name.clone()),
+        member_count: 2,
+        savings: Savings {
+            gross_bytes: bytes,
+            overhead_bytes: 0,
+            net_bytes: bytes,
+            pct_of_tensor: 100.0,
+            pct_of_model: pct(bytes, m.vram_model_bytes()),
+            baseline_bytes: bytes,
+            overhead_note: "a manifest entry pointing at the same sections".into(),
+            codec_hint: "store once".into(),
+        },
+        significance: json!({ "zScore": 0.0, "log10P": 0.0, "pDisplay": "exact", "sampleCount": to.shape.iter().product::<u64>(), "coverageRatio": 1.0, "exact": true, "tier": "extreme", "method": "byte comparison" }),
+        metrics: json!({}),
+        target: json!({ "tensorName": to.name, "viewMode": { "kind": "raw_byte_value" }, "row": 0, "col": 0 }),
+        status: "disk".into(),
+        encoding: "tied",
+        vram_bytes: 0,
+        members: vec![from.name.clone(), to.name.clone()],
+    })
+}
+
 pub(crate) fn build(m: &Model, hits: Vec<Hit>, patterns: Option<Aggregate>, started: Instant) -> ScanReport {
-    let total: u64 = m.tensors.iter().map(|t| t.stored_bytes).sum();
-    let skipped: Vec<_> = m.tensors.iter().filter(|t| !crate::patterns::scans(&t.dtype) && t.dtype != crate::LOW_BYTE_ENCODING).collect();
+    let total = m.vram_model_bytes();
+    let skipped: Vec<_> = (0..m.tensors.len())
+        .filter(|&i| !m.is_tied_copy(i))
+        .map(|i| &m.tensors[i])
+        .filter(|t| !crate::patterns::scans(&t.dtype) && t.dtype != crate::LOW_BYTE_ENCODING)
+        .collect();
     let skipped_bytes: u64 = skipped.iter().map(|t| t.stored_bytes).sum();
     let mut findings: Vec<Finding> = hits.into_iter().map(|h| finding(m, h, total)).collect();
     findings.sort_by(|a, b| b.savings.net_bytes.cmp(&a.savings.net_bytes).then_with(|| a.id.cmp(&b.id)));
@@ -217,6 +269,8 @@ pub(crate) fn build(m: &Model, hits: Vec<Hit>, patterns: Option<Aggregate>, star
             CATEGORIES.iter().map(|&c| (c.to_string(), json!(findings.iter().filter(|f| f.category == c).count()))).collect::<serde_json::Map<_, _>>().into();
     }
 
+    findings.extend(tied_copy(m));
+
     ScanReport {
         schema_version: "1.0.0",
         generated_at: now(),
@@ -227,7 +281,7 @@ pub(crate) fn build(m: &Model, hits: Vec<Hit>, patterns: Option<Aggregate>, star
             Format::Amaf => "AMAF",
         },
         depth: "deep",
-        tensors_scanned: m.tensors.len() - skipped.len(),
+        tensors_scanned: m.tensors.len() - skipped.len() - usize::from(m.tied.is_some()),
         tensors_skipped: skipped.len(),
         skipped_stored_bytes: skipped_bytes,
         total_model_bytes: total,

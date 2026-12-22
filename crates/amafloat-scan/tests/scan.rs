@@ -167,3 +167,23 @@ fn reads_amaf_and_codes_its_low_bytes() {
     assert_eq!(report.tensors_skipped, 0);
     assert!(report.total_model_bytes > 200_000 && report.total_model_bytes < 400_000);
 }
+
+#[test]
+fn tied_lm_head_is_a_disk_saving_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.safetensors");
+    let data: Vec<u8> = (0..4096u32).flat_map(|i| (i.wrapping_mul(2_654_435_761) as u16).to_le_bytes()).collect();
+    let t = vec![("model.embed_tokens.weight".to_string(), "BF16", data.clone()), ("lm_head.weight".to_string(), "BF16", data.clone())];
+    safetensors(&path, &t);
+    let r = scan(&path).unwrap();
+
+    // The runtime holds one copy of tied weights: VRAM counts it once.
+    assert_eq!(r.total_model_bytes, data.len() as u64);
+    let disk: Vec<_> = r.findings.iter().filter(|f| f.status == "disk").collect();
+    assert_eq!(disk.len(), 1);
+    assert_eq!(disk[0].members, ["model.embed_tokens.weight", "lm_head.weight"]);
+    assert_eq!(disk[0].savings.net_bytes, data.len() as u64);
+    assert_eq!(disk[0].vram_bytes, 0);
+    assert!(r.findings.iter().all(|f| f.status == "disk" || (f.tensor_name != "lm_head.weight" && f.detector != "inter_tensor_duplicate")));
+    assert_eq!(r.summary["vramNetBytes"], 0);
+}

@@ -33,6 +33,9 @@ pub struct Model {
     /// `(source, start, end)` per tensor.
     ranges: Vec<(usize, usize, usize)>,
     amaf: Option<AmafFile>,
+    /// `(copy, source)`: an `lm_head` holding the same weights as the token embedding.
+    /// The runtime keeps one of them in VRAM, so detectors never read the copy.
+    pub tied: Option<(usize, usize)>,
 }
 
 enum Source {
@@ -42,6 +45,39 @@ enum Source {
 
 impl Model {
     pub fn open(path: &Path) -> Result<Model> {
+        let mut m = Model::load(path)?;
+        m.tied = m.find_tied();
+        Ok(m)
+    }
+
+    fn find_tied(&self) -> Option<(usize, usize)> {
+        let named = |suffix: &str| self.tensors.iter().position(|t| t.name.ends_with(suffix));
+        let (copy, source) = (named("lm_head.weight")?, named("embed_tokens.weight")?);
+        let (a, b) = (&self.tensors[copy], &self.tensors[source]);
+        if a.shape != b.shape {
+            return None;
+        }
+        let same = match &self.amaf {
+            Some(f) => {
+                let (a, b) = (&f.manifest.tensors[copy], &f.manifest.tensors[source]);
+                a.dtype == b.dtype && a.crc32.is_some() && a.crc32 == b.crc32
+            }
+            None => a.dtype == b.dtype && self.data(copy) == self.data(source),
+        };
+        same.then_some((copy, source))
+    }
+
+    /// Whether tensor `i` takes no VRAM of its own.
+    pub fn is_tied_copy(&self, i: usize) -> bool {
+        self.tied.is_some_and(|(copy, _)| copy == i)
+    }
+
+    /// Bytes of every tensor the runtime loads.
+    pub fn vram_model_bytes(&self) -> u64 {
+        self.tensors.iter().enumerate().filter(|&(i, _)| !self.is_tied_copy(i)).map(|(_, t)| t.stored_bytes).sum()
+    }
+
+    fn load(path: &Path) -> Result<Model> {
         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
         if path.is_file() && path.extension().is_some_and(|e| e == "gguf") {
             let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
@@ -49,7 +85,7 @@ impl Model {
             let map = unsafe { Mmap::map(&file)? };
             let (tensors, ranges) = gguf::parse(&map).with_context(|| path.display().to_string())?;
             let ranges = ranges.into_iter().map(|(s, e)| (0, s, e)).collect();
-            return Ok(Model { name, format: Format::Gguf, tensors, maps: vec![Source::Gguf(map)], ranges, amaf: None });
+            return Ok(Model { name, format: Format::Gguf, tensors, maps: vec![Source::Gguf(map)], ranges, amaf: None, tied: None });
         }
 
         if path.is_file() && path.extension().is_some_and(|e| e == "amaf") {
@@ -60,10 +96,10 @@ impl Model {
                 .iter()
                 .map(|t| TensorRef { name: t.name.clone(), dtype: format!("amaf:{}", t.encoding()), shape: t.shape.clone(), stored_bytes: t.stored_bytes() })
                 .collect();
-            return Ok(Model { name, format: Format::Amaf, tensors, maps: Vec::new(), ranges: Vec::new(), amaf: Some(file) });
+            return Ok(Model { name, format: Format::Amaf, tensors, maps: Vec::new(), ranges: Vec::new(), amaf: Some(file), tied: None });
         }
 
-        let mut m = Model { name, format: Format::Safetensors, tensors: Vec::new(), maps: Vec::new(), ranges: Vec::new(), amaf: None };
+        let mut m = Model { name, format: Format::Safetensors, tensors: Vec::new(), maps: Vec::new(), ranges: Vec::new(), amaf: None, tied: None };
         for file in find_files(path)? {
             let st = SafeTensorsFile::open(&file).with_context(|| file.display().to_string())?;
             for t in &st.tensors {
