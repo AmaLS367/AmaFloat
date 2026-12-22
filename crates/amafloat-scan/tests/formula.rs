@@ -77,3 +77,20 @@ fn noise_has_no_head_pairs() {
     let m: Vec<f32> = (0..256 * 1024).map(|_| r()).collect();
     assert_eq!(findings(&m, "head_pair"), []);
 }
+
+#[test]
+fn finds_groups_of_more_than_two_heads() {
+    // Eight heads of 64 rows in two groups of four: each follows the first of its group.
+    let mut r = noise(5);
+    let mut m: Vec<f32> = (0..512 * 1024).map(|_| r()).collect();
+    for group in [0, 4] {
+        for k in 1..4 {
+            for j in 0..64 * 1024 {
+                m[(group + k) * 64 * 1024 + j] = 0.8 * m[group * 64 * 1024 + j] + 0.2 * r();
+            }
+        }
+    }
+    let f = findings(&m, "head_pair");
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0].1, 384);
+}

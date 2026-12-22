@@ -91,6 +91,9 @@ fn detect_tensor<'a>(m: &'a Model, i: usize, total: u64) -> Result<Scanned<'a>> 
 fn matrix(m: &Model, i: usize) -> Result<Option<(Vec<f32>, usize, usize)>> {
     let t = &m.tensors[i];
     let &[rows, cols] = t.shape.as_slice() else { return Ok(None) };
+    if !formula::searchable(rows as usize, cols as usize) {
+        return Ok(None);
+    }
     let owned;
     let (dtype, data) = match m.amaf() {
         Some(file) => {
