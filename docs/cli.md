@@ -177,7 +177,8 @@ amafloat scan a.gguf b/ --json scan.json  # several models, JSON report
 cargo run --release -p amafloat-cli --features cuda -- scan model.gguf --gpu
 ```
 
-On float tensors (safetensors and GGUF) and quantized GGUF tensors the scan also runs AmaBits'
+On float tensors (safetensors and GGUF), quantized GGUF tensors and the stored sections of `.amaf`
+tensors the scan also runs AmaBits'
 detectors (same ids and byte counts). Their
 findings have status `potential`: structure with an estimated saving and no codec yet, listed apart
 and never added to the VRAM total.

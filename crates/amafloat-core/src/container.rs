@@ -861,7 +861,8 @@ impl AmafFile {
         Ok(CheckReport { tensors: self.manifest.tensors.len(), checksummed, need_base, bytes: self.manifest.source_data_len })
     }
 
-    fn bytes(&self, s: Section) -> Result<&[u8]> {
+    /// The bytes of one section, bounds-checked.
+    pub fn bytes(&self, s: Section) -> Result<&[u8]> {
         let end = s.offset.checked_add(s.len).context("section overflow")?;
         ensure!(end <= self.mmap.len() as u64, "section out of range");
         Ok(&self.mmap[s.offset as usize..end as usize])

@@ -158,8 +158,9 @@ fn reads_amaf_and_codes_its_low_bytes() {
 
     let report = scan(&amaf).unwrap();
     assert_eq!(report.format_label, "AMAF");
-    assert_eq!(report.findings.len(), 1);
-    let f = &report.findings[0];
+    let coded: Vec<_> = report.findings.iter().filter(|f| f.status != "potential").collect();
+    assert_eq!(coded.len(), 1);
+    let f = coded[0];
     assert_eq!((f.detector.as_str(), f.members.len()), ("lo_given_hi", 1));
     assert_eq!(f.savings.baseline_bytes, 200_000);
     assert!(f.savings.net_bytes > 5_000, "{}", f.savings.net_bytes);

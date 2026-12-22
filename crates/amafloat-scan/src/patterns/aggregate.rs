@@ -190,18 +190,20 @@ fn account(findings: &mut [Finding], wide: &[Finding], meta: &[Meta], model_byte
         }
         let mut selected: Vec<Option<Partition>> = group(parts.into_iter()).into_iter().map(|(k, m)| Some(choose(k, &m, findings))).collect();
         // Native codes can span two fields: compare the joint stream with the best separate ones.
-        let prefix = format!("{name}:field:");
-        for at in 0..selected.len() {
-            let Some((fields, joint)) = selected[at].as_ref().and_then(|p| p.key.strip_prefix(&prefix).map(|f| (f.to_string(), p.net))) else { continue };
-            let fields: HashSet<String> = fields.split('+').map(|f| format!("{prefix}{f}")).collect();
-            if fields.len() == 1 {
-                continue;
-            }
-            let split: u64 = selected.iter().flatten().filter(|p| fields.contains(&p.key)).map(|p| p.net).sum();
-            if joint > split {
-                selected.iter_mut().filter(|p| p.as_ref().is_some_and(|p| fields.contains(&p.key))).for_each(|p| *p = None);
-            } else {
-                selected[at] = None;
+        for kind in ["field", "amaf"] {
+            let prefix = format!("{name}:{kind}:");
+            for at in 0..selected.len() {
+                let Some((fields, joint)) = selected[at].as_ref().and_then(|p| p.key.strip_prefix(&prefix).map(|f| (f.to_string(), p.net))) else { continue };
+                let fields: HashSet<String> = fields.split('+').map(|f| format!("{prefix}{f}")).collect();
+                if fields.len() == 1 {
+                    continue;
+                }
+                let split: u64 = selected.iter().flatten().filter(|p| fields.contains(&p.key)).map(|p| p.net).sum();
+                if joint > split {
+                    selected.iter_mut().filter(|p| p.as_ref().is_some_and(|p| fields.contains(&p.key))).for_each(|p| *p = None);
+                } else {
+                    selected[at] = None;
+                }
             }
         }
         let selected: Vec<Partition> = selected.into_iter().flatten().collect();

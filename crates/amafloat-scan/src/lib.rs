@@ -26,8 +26,8 @@ pub fn scan(path: &Path) -> Result<ScanReport> {
     let mut hits = shared_values::detect(&model)?;
     hits.extend(block_huffman::detect(&model)?);
     hits.extend(low_bytes::detect(&model)?);
-    let patterns = patterns::detect(&model);
-    Ok(report::build(&model, hits, patterns, started))
+    let patterns = patterns::detect(&model)?;
+    Ok(report::build(&model, hits, Some(patterns), started))
 }
 
 /// One group of tensors that a codec stores in less VRAM, checked to decode bit for bit.
