@@ -469,6 +469,30 @@ def queue_limit(model):
 
 
 @test("options")
+def parallel_requests(model):
+    replies = [" ".join(f"{c}{i}" for i in range(n)) for c, n in (("a", 60), ("b", 40), ("c", 50), ("d", 20), ("e", 10))]
+
+    def ask(url, reply, out, k):
+        # Sampling reads the lane's own logits (request 1).
+        body = {"messages": [{"role": "user", "content": say(reply)}], "temperature": 0.5 if k == 1 else 0}
+        r = httpx.post(f"{url}/v1/chat/completions", json=body, timeout=60).json()
+        out[k] = r["choices"][0]["message"]["content"]
+
+    for n in (1, 4):
+        with server(model, "--parallel", str(n), env={"AMAF_MOCK_TOKEN_MS": "10"}) as s:
+            out, most = {}, 0
+            th = [threading.Thread(target=ask, args=(s.url, x, out, k)) for k, x in enumerate(replies)]
+            for t in th:
+                t.start()
+            while any(t.is_alive() for t in th):
+                most = max(most, httpx.get(f"{s.url}/health").json()["requests_processing"])
+                time.sleep(0.01)
+            assert [out[k] for k in range(len(replies))] == replies, out
+            assert most == n, f"{most} requests at a time with --parallel {n}"
+            assert httpx.get(f"{s.url}/health").json()["requests_processing"] == 0
+
+
+@test("options")
 def graceful_shutdown(model):
     s = Server(model, env={"AMAF_MOCK_TOKEN_MS": "30"})
     try:
@@ -521,6 +545,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", type=Path, default=ROOT / "models" / "qwen3-0.6b")
     ap.add_argument("-k", default="", help="only tests whose name contains this")
+    ap.add_argument("--parallel", default="1", help="run the main tests against a server with this --parallel")
     a = ap.parse_args()
     if not BIN.exists():
         sys.exit(f"{BIN} not found: cargo build --release -p amafloat-engine --bin amafloat-serve")
@@ -541,7 +566,7 @@ def main():
 
     main_tests = [f for g, f in picked if g == "main"]
     if main_tests:
-        with server(a.model, "--api-key", KEY, "--ctx", "4096") as s:
+        with server(a.model, "--api-key", KEY, "--ctx", "4096", "--parallel", a.parallel) as s:
             oa = openai.OpenAI(base_url=f"{s.url}/v1", api_key=KEY, max_retries=0)
             an = anthropic.Anthropic(base_url=s.url, api_key=KEY, max_retries=0)
             ol = ollama.Client(host=s.url, headers=auth())

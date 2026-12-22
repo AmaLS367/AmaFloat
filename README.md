@@ -516,8 +516,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 
 ### Next Up
 
-- [ ] `amafloat-serve`: concurrent request batching
-- [ ] Multi-GPU layer splitting
+- [ ] `amafloat-serve --parallel`: batching for Qwen3.5 / Qwen4 and on Vulkan / Metal
 - [ ] CPU/RAM layer offloading for dense models
 - [ ] Metal: run and tune on Apple Silicon hardware
 - [ ] Vulkan: cooperative-matrix GEMM & prefill attention kernel; run and tune on AMD (Strix Halo)
@@ -530,7 +529,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - [ ] Fewer instructions per decoded weight & cross-weight correlation modeling beyond per-weight entropy
 
 <details>
-<summary><strong>Shipped milestones (25 completed)</strong></summary>
+<summary><strong>Shipped milestones (27 completed)</strong></summary>
 
 - [x] Codec & container: `.safetensors` ↔ `.amaf` v3/v4 (per-tensor CRC-32, `1..=64` arbitrary bit widths, 8-bit `FP8`/`INT8` GEMV, hidden quantization `rowint` / `f32_wide`), CPU reference (`amafloat-core`)
 - [x] `amafloat` CLI on PyPI (`pip install amafloat`) + standalone GitHub Release ZIPs with `run`, `serve`, `benchmark`, `pull`, `doctor`, and codec tools
@@ -538,6 +537,8 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - [x] Native `K % 256 ≠ 0` in `HgemvLayout` (no zero padding)
 - [x] Architectures: Llama / Mistral / Qwen2 / Qwen2.5 / Qwen3 / SmolLM2 / K2 Horizon, Qwen3.5 (DeltaNet + Gated Attn), LFM3, Gemma 4 (dense), Phi-3 / Phi-3.5 / Phi-4-mini, Nanbeige 4.3 (looped layers), Qwen4-35B-A3B MoE (`--expert-cache`, `--kv-host`), Muse Glimmer 1.5 30B
 - [x] Speculative decoding (`--spec` prompt lookup across all megakernel models), Qwen3.5 MTP head (`--mtp`) & DFlash 2 draft models (`--dflash`, ×1.24–×1.90 on Nanbeige4.3-3B), byte-identical output
+- [x] Concurrent request batching in `amafloat-serve` (`--parallel`, up to 4 requests per step, bit-identical logits; CUDA, attention-only models and LFM3)
+- [x] Multi-GPU layer splitting (`--gpus 0,1`, uneven splits with `--gpu-layers`) in the CUDA megakernel, `serve` and `benchmark`
 - [x] Batched prefill (cuBLAS GEMM + `sm_80+` FlashAttention-2-style tensor-core kernel)
 - [x] Lossless compressed KV cache (`--kvz`) across CUDA, Vulkan, and Metal
 - [x] OpenAI / Ollama / Anthropic server (`amafloat-serve`): streaming, tool calls, structured output (`llguidance`), logprobs, `n`, conversation cache

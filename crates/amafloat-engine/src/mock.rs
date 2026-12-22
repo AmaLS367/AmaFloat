@@ -22,6 +22,9 @@ pub struct MockModel {
     ctx: usize,
     fed: Vec<u32>,
     next: u32,
+    /// Parked lanes: (fed, next); the live lane's entry is stale.
+    lanes: Vec<(Vec<u32>, u32)>,
+    live: usize,
     delay: std::time::Duration,
 }
 
@@ -29,11 +32,44 @@ impl MockModel {
     pub fn new(tok: Tokenizer, eos: u32, ctx: usize) -> Self {
         let vocab = tok.get_vocab_size(true).max(eos as usize + 1);
         let ms = std::env::var("AMAF_MOCK_TOKEN_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        MockModel { tok, vocab, eos, ctx, fed: Vec::new(), next: eos, delay: std::time::Duration::from_millis(ms) }
+        MockModel { tok, vocab, eos, ctx, fed: Vec::new(), next: eos, lanes: vec![(Vec::new(), eos)], live: 0, delay: std::time::Duration::from_millis(ms) }
     }
 
     pub fn reset(&mut self) {
         self.fed.clear();
+    }
+
+    pub fn enable_lanes(&mut self, n: usize) {
+        self.lanes.resize(n.max(1), (Vec::new(), self.eos));
+    }
+
+    pub fn select(&mut self, lane: usize) -> Result<()> {
+        ensure!(lane < self.lanes.len(), "mock: no lane {lane}");
+        self.lanes[self.live] = (std::mem::take(&mut self.fed), self.next);
+        (self.fed, self.next) = std::mem::take(&mut self.lanes[lane]);
+        self.live = lane;
+        Ok(())
+    }
+
+    /// One token on each of several lanes, for the time of one step.
+    pub fn batch_step(&mut self, feeds: &[(usize, u32)]) -> Result<Vec<u32>> {
+        let (live, delay) = (self.live, std::mem::take(&mut self.delay));
+        std::thread::sleep(delay);
+        let out = feeds
+            .iter()
+            .map(|&(lane, t)| {
+                self.select(lane)?;
+                self.feed(&[t])
+            })
+            .collect();
+        self.delay = delay;
+        self.select(live)?;
+        out
+    }
+
+    pub fn batch_logits(&self, lane: usize) -> Result<Vec<f32>> {
+        ensure!(lane < self.lanes.len(), "mock: no lane {lane}");
+        Ok(self.peak(if lane == self.live { self.next } else { self.lanes[lane].1 }))
     }
 
     /// Feed tokens; returns the next (greedy) token.
@@ -47,8 +83,12 @@ impl MockModel {
     }
 
     pub fn logits(&self) -> Vec<f32> {
+        self.peak(self.next)
+    }
+
+    fn peak(&self, t: u32) -> Vec<f32> {
         let mut l = vec![0.0; self.vocab];
-        l[self.next as usize] = PEAK;
+        l[t as usize] = PEAK;
         l
     }
 

@@ -7,6 +7,7 @@
 //! reads the token and position from device memory, so consecutive steps chain on
 //! the GPU without host work in between.
 
+mod lanes;
 pub(crate) mod pipeline;
 pub use crate::snapshot::Snapshot;
 use crate::snapshot::StateBuf;
@@ -492,6 +493,8 @@ pub struct FastModel {
     /// Speculative verify (`verify`), set up on first use (`spec_tried`).
     spec: Option<Spec>,
     spec_tried: bool,
+    /// Several sequences (`enable_lanes`).
+    lanes: Option<lanes::Lanes>,
     gemma: Option<GemmaState>,
     mtp: Option<MtpHead>,
     /// KVZ caches requested (`new`); the pool exists once the megakernel is loaded.
@@ -566,6 +569,9 @@ struct Prefill {
     q: CudaSlice<f32>,
     /// The tables, grouped (see `steps`).
     ops: CudaSlice<u8>,
+    /// With lanes: the tables on the host, and the lane whose caches they use.
+    host: Vec<Op>,
+    lane: usize,
     steps: Vec<PfStep>,
     cnts: CudaSlice<u32>,
     /// Per token: input id and position.
@@ -828,6 +834,8 @@ struct Mega {
     /// Prefill table: the same ops, but lm_head replaced by OP_FEED (`feed` = prompt ids by position).
     pre_ops: CudaSlice<u8>,
     pre_nops: i32,
+    /// `ops` and `pre_ops` on the host (lanes repoint their caches).
+    host: (Vec<Op>, Vec<Op>),
     feed: CudaSlice<u32>,
     /// Batched prefill kernels of the same build: pf_stage, pf_finish, pf_dequant, and
     /// (not in the sandwich builds) pf_delta, pf_delta_ring.
@@ -845,6 +853,11 @@ struct Spec {
     t: usize,
     func: CudaFunction,
     ops: CudaSlice<u8>,
+    /// `ops` on the host, and the token each belongs to (None: a GEMV, for all of them).
+    host: Vec<Op>,
+    who: Vec<Option<usize>>,
+    /// Offset of the logits in a token's region.
+    logits: usize,
     nops: i32,
     grid: u32,
     smem: u32,
@@ -1598,6 +1611,7 @@ impl FastModel {
             spec_xcap: None,
             spec: None,
             spec_tried: false,
+            lanes: None,
             gemma,
             mtp,
             kvz_on: kvz,
@@ -2606,6 +2620,7 @@ impl FastModel {
             labels,
             pre_ops: s.clone_htod(pre_bytes)?,
             pre_nops: pre.len() as i32,
+            host: (ops.to_vec(), pre),
             feed,
             pf: (
                 m.load_function("pf_stage")?,
@@ -3072,6 +3087,7 @@ impl FastModel {
         }
         // GEMVs once (token 0's op, regions ts apart); runs of other ops token by token.
         let mut flat: Vec<Op> = Vec::new();
+        let mut who: Vec<Option<usize>> = Vec::new();
         let mut labels: Vec<&'static str> = Vec::new();
         let mut ends = Vec::new();
         let n0 = tables[0].len();
@@ -3080,12 +3096,14 @@ impl FastModel {
             if tables[0][i].ty == OP_GEMV {
                 let o = tables[0][i];
                 flat.push(Op { ts: ts as i64, part: if o.sp > 0 { part } else { 0 }, ..o });
+                who.push(None);
                 labels.push(labels0[i]);
                 i += 1;
             } else if tables[0][i].ty == OP_DELTA {
                 let o = tables[0][i];
                 let &(st, rg) = delta_ops.get(&o.w).context("DeltaNet op without its layer")?;
                 flat.push(Op { ts: ts as i64, s: [st, rg, 0], ..o });
+                who.push(None);
                 labels.push(labels0[i]);
                 i += 1;
             } else {
@@ -3093,8 +3111,9 @@ impl FastModel {
                 // next pass's normalization when flattening across tokens.
                 let limit = if self.shard.split() { ends0[ends.len()] } else { n0 };
                 let j = (i..limit).find(|&j| tables[0][j].ty == OP_GEMV || tables[0][j].ty == OP_DELTA).unwrap_or(limit);
-                for tb in &tables {
+                for (k, tb) in tables.iter().enumerate() {
                     flat.extend_from_slice(&tb[i..j]);
+                    who.extend(std::iter::repeat_n(Some(k), j - i));
                     labels.extend_from_slice(&labels0[i..j]);
                 }
                 i = j;
@@ -3125,6 +3144,8 @@ impl FastModel {
             t,
             func,
             ops: s.clone_htod(bytes)?,
+            who,
+            logits: o_logits,
             nops: flat.len() as i32,
             grid,
             smem,
@@ -3142,6 +3163,7 @@ impl FastModel {
             } else {
                 None
             },
+            host: flat,
         });
         Ok(())
     }
@@ -3773,6 +3795,8 @@ impl FastModel {
             fa,
             q: s.alloc_zeros(t * qmax.max(1))?,
             ops: s.clone_htod(bytes)?,
+            host: if self.lanes.is_some() { flat } else { Vec::new() },
+            lane: self.lanes.as_ref().map_or(0, |l| l.live()),
             steps,
             cnts: s.alloc_zeros(seqmax.max(1))?,
             tok,
@@ -3843,6 +3867,7 @@ impl FastModel {
         use cudarc::cublas::sys::{cublasComputeType_t, cublasGemmAlgo_t, cublasOperation_t, cudaDataType};
         let n = ids.len();
         let p0 = self.host_pos;
+        self.prefill_lane()?;
         let pf = self.prefill.as_mut().unwrap();
         ensure!(n <= pf.t);
         let s = self.stream.clone();

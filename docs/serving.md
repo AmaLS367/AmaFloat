@@ -158,6 +158,7 @@ prefill and decode speed.
 | `--alias <name>` | directory name | Model id reported by `/v1/models` |
 | `--api-key <key>` | none | Require `Authorization: Bearer <key>` (or `x-api-key: <key>`). Repeat it, or separate keys with commas, to accept several; `AMAFLOAT_API_KEY` works too |
 | `--cors-origin <url>` | any origin | Browser origins allowed by CORS, e.g. `http://localhost:3000`; repeat for several |
+| `--parallel <n>` | 1 | Requests generated at the same time (1–4), see [How requests are processed](#conversation-cache). Each has its own KV cache of `--ctx` tokens in VRAM |
 | `--max-queue <n>` | 64 | Requests waiting for the model beyond this get `503` with `Retry-After` (0: no limit) |
 | `--rate-limit <n>` | off | Requests per minute per client IP; more get `429` with `Retry-After`. `/health` and `/metrics` are exempt |
 | `--no-access-log` | off | Stop printing one line per HTTP request (client, method, path, status, time) |
@@ -611,8 +612,30 @@ msg = client.messages.create(model="x", max_tokens=512,
 
 ### How requests are processed
 
-- **One at a time.** One model instance serves the requests in order. While one request
-  is generating, the others wait in a queue.
+- **One at a time, or up to four (`--parallel <n>`).** By default one model instance serves
+  the requests in order and the others wait in a queue. With `--parallel 4`, up to four are
+  generated together: a step reads (and with `--hz` decodes) the weights once and gives every
+  request its next token. A step's logits are bit-identical to those the request gets alone, so
+  greedy answers do not depend on the neighbours. (The prompt's
+  own results can differ in the last bits, see *Prompt speed* below.) Prompts are processed in chunks between the
+  steps: a long prompt slows the other requests down but does not stop them. A request that
+  is alone runs at full speed, with `--spec` too. The price is VRAM: `n` KV caches of `--ctx`
+  tokens each. CUDA megakernel on one GPU: attention-only models (Llama-like, Qwen2/3, Gemma 4,
+  Muse Glimmer) and LFM3; not Qwen3.5 / Qwen4, `--kvz`, `--mtp`, `--dflash` or `--gpus`.
+  RTX 3050, one step for one request against a step for four (600-token prompts), and the total
+  speed-up:
+
+  | Model | 1 request | 4 requests | Total tok/s |
+  | :--- | ---: | ---: | ---: |
+  | Qwen3-0.6B BF16 | 8.28 ms | 11.48 ms | ×2.9 |
+  | Qwen3-0.6B `--hz` | 6.97 ms | 12.99 ms | ×2.1 |
+  | LFM3-1.7B BF16 | 21.32 ms | 24.80 ms | ×3.4 |
+  | LFM3-1.7B `--hz` | 17.03 ms | 26.80 ms | ×2.5 |
+  | SmolLM2-360M `--hz` | 5.06 ms | 9.41 ms | ×2.2 |
+  | Gemma 4 E2B `--hz` | 24.85 ms | 46.73 ms | ×2.1 |
+
+  Two requests at a time gain less, down to ×1.1 (Gemma 4 E2B `--hz`): the step always has
+  room for four.
 - **Prefix reuse.** The server keeps the tokens it has already processed. A new prompt
   only processes what it does not share with them. With attention-only models (Llama-like,
   Qwen2/3, Gemma 4) any shared prefix counts, so a regenerated answer or another choice of
@@ -624,10 +647,13 @@ msg = client.messages.create(model="x", max_tokens=512,
   again. For Qwen3.5 and LFM3, whose state cannot go back, the server also saves the state
   at the end of each conversation before the assistant's turn: the next turn, a
   regenerated answer and `n` all start from there, although Qwen3.5's template rewrites
-  earlier assistant turns. The answers are the same with and without the cache. Not with
-  Qwen4 or `--kvz`.
+  earlier assistant turns. Not with Qwen4 or `--kvz`.
 - **Prompt speed.** The prompt is processed in batches of up to 512 tokens (1024 with `--hz`)
   as GEMMs, many times faster than decode.
+  The last bits of a prompt's results depend on how it is cut into batches: on the free VRAM
+  (which sizes them) and on how much of the prompt was already in the cache. A long greedy
+  answer can therefore take another turn after a different history of requests, with or without
+  `--parallel`.
 - **Cancellation.** If the client disconnects, generation stops.
 
 <a id="mock-engine"></a>
@@ -677,7 +703,8 @@ uv run scripts/test_serve.py            # -k <name> for one test, --model <dir> 
 - Structured output needs a byte-level or byte-fallback BPE tokenizer (every supported
   model has one).
 - Text only: no images or audio.
-- One request at a time, with no batching.
+- At most four requests are generated at a time (`--parallel`), on the CUDA backend and the models listed [above](#conversation-cache) only; elsewhere requests run one by one. The `n` choices of a request run one after the other.
+- Prompt scoring (`echo` with `logprobs`) makes the other requests wait until the prompt is scored.
 - Speculative decoding is supported for greedy requests: `--spec` / `--mtp` / `--dflash` on the CUDA megakernel; `--spec` / `--dflash` also on Vulkan (attention-only Llama-like models, Muse Glimmer for `--dflash`, and Qwen4; without `--kvz`; a 4-token verify costs about 1.4–1.5 steps on an RTX 3050). With `--dflash`, a conversation restored from the RAM cache (engines that cannot rewind) decodes without drafts until the next new conversation.
 - Metal (`--backend metal`) is verified in CPU emulation and `aarch64-apple-darwin` builds, not yet tuned on Apple Silicon hardware. `--engine candle --cpu` runs on the CPU, but it is a slow reference implementation.
 
@@ -694,7 +721,7 @@ uv run scripts/test_serve.py            # -k <name> for one test, --model <dir> 
 | A client in Docker cannot connect, or its connection check times out | Inside a container `127.0.0.1` is the container. On Linux, run it with `--network host`; on Docker Desktop, use `host.docker.internal`. See [Open WebUI](#open-webui) |
 | `401 invalid API key` | The server was started with `--api-key`. Put the same key in the client |
 | `429 rate limit ... exceeded` | More requests per minute than `--rate-limit` allows from this IP. Wait `Retry-After` seconds, or raise the limit |
-| `503 server busy` | `--max-queue` requests are already waiting (requests run one at a time). Retry later, or raise `--max-queue` |
+| `503 server busy` | `--max-queue` requests are already waiting (requests run one at a time by default). Retry later, or raise `--parallel` or `--max-queue` |
 | The answer is all thinking, with an empty `content` | The model ran out of `max_tokens` while thinking. Raise `max_tokens`, or turn thinking off with `chat_template_kwargs` |
 | `no chat template ... /v1/chat/completions disabled` | The model has no chat template and no known special tokens (a base model). Use `/v1/completions` |
 | The first build fails in candle's kernels | Check that `nvcc --version` works, `CUDA_PATH` / `CUDA_ROOT` is set if needed, and on Windows/CUDA 13+ that `vcvars64.bat` and `NVCC_APPEND_FLAGS="-Xcompiler /Zc:preprocessor"` are active |

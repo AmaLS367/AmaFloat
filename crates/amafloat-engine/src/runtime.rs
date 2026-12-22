@@ -572,6 +572,57 @@ impl Runner {
         }
     }
 
+    /// Set up `n` lanes: sequences with their own KV cache on one model. Before the first token.
+    pub fn enable_lanes(&mut self, n: usize) -> Result<()> {
+        match self {
+            _ if n <= 1 => Ok(()),
+            #[cfg(feature = "cuda")]
+            Runner::Fast(m) => m.enable_lanes(n),
+            Runner::Mock(m) => {
+                m.enable_lanes(n);
+                Ok(())
+            }
+            _ => anyhow::bail!("needs the CUDA megakernel on one GPU (not Qwen4)"),
+        }
+    }
+
+    /// Make `lane` the one every other call works on.
+    pub fn select(&mut self, lane: usize) -> Result<()> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Runner::Fast(m) => m.select(lane),
+            Runner::Mock(m) => m.select(lane),
+            _ => {
+                anyhow::ensure!(lane == 0, "no lane {lane}");
+                Ok(())
+            }
+        }
+    }
+
+    /// Feed one token to each of several lanes at once: each one's greedy next token, exactly
+    /// as `select` and `feed` on the lanes one by one.
+    pub fn batch_step(&mut self, feeds: &[(usize, u32)]) -> Result<Vec<u32>> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Runner::Fast(m) => m.batch_step(feeds),
+            Runner::Mock(m) => m.batch_step(feeds),
+            _ => {
+                let _ = feeds;
+                anyhow::bail!("batched decode not supported")
+            }
+        }
+    }
+
+    /// A lane's logits after a `batch_step` with it.
+    pub fn batch_logits(&self, lane: usize) -> Result<Vec<f32>> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Runner::Fast(m) => m.batch_logits(lane),
+            Runner::Mock(m) => m.batch_logits(lane),
+            _ => anyhow::bail!("batched decode not supported (lane {lane})"),
+        }
+    }
+
     /// Tokens one speculative `verify` checks (0: not supported by this engine / model).
     pub fn spec_tokens(&mut self) -> usize {
         match self {

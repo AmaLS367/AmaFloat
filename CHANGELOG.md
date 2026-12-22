@@ -7,6 +7,19 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+### 🚦 2026-12-22 — Concurrent requests in `amafloat-serve` (`--parallel`)
+- `amafloat-serve --parallel <1-4>`: requests are generated together, one token each per step, instead of
+  one after the other. Every request has its own KV cache ("lane"); one launch of the existing `_spec` verify
+  build runs a token of each lane, so the weights are read and Huffman-decoded once for all of them and each
+  request's logits stay bit-identical to a run alone. No new kernels. RTX 3050, four requests: ×2.9 total
+  tok/s on Qwen3-0.6B and ×3.4 on LFM3-1.7B (BF16), ×2.1 to ×2.5 with `--hz`.
+- Prompts are prefilled in 512-token chunks between decode steps; a lone request keeps full speed and `--spec`;
+  a new request goes to the lane that already holds its conversation.
+- CUDA megakernel on one GPU, attention-only models and LFM3. Not with Qwen3.5 / Qwen4, `--kvz`, `--mtp`,
+  `--dflash`, `--gpus`, Vulkan or Metal yet.
+- Tests: `lanes_cuda.rs` (lanes against single runs, logits compared bit for bit), scheduler tests on the mock
+  engine, `parallel_requests` in `scripts/test_serve.py`.
+
 ### 🕵️ 2026-12-19 — Hidden quantization detection (`.amaf` v4 & `amafloat-torch`)
 - `amafloat-core::rowint`: automatic bit-exact detection of dequantized BF16 weights stored as
   `bf16(value(code) × scale[unit])` with no metadata — integer codes (symmetric or GPTQ zero points,

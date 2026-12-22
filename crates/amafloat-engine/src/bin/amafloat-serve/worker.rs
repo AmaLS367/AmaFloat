@@ -1,6 +1,8 @@
-//! The worker: owns the model, runs one job at a time (n choices each), keeps the fed
-//! tokens and, when the engine can snapshot its state, a few saved conversations.
+//! The worker: owns the model, serves a job per lane (`--parallel`; n choices each, one after
+//! the other), keeps the fed tokens and, when the engine can snapshot its state, a few saved
+//! conversations.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -114,6 +116,56 @@ struct Slot {
     used: Instant,
 }
 
+/// A request being served, on a lane of its own.
+struct Active {
+    job: Job,
+    lane: usize,
+    /// The choice being generated.
+    i: usize,
+    stage: Stage,
+    /// Tokens, prefill and decode seconds of the finished choices.
+    total: usize,
+    pf: f64,
+    dec: f64,
+}
+
+enum Stage {
+    Start,
+    Prefill { t0: Instant, reuse: usize, save_at: Option<usize> },
+    Decode(Box<Decode>),
+}
+
+/// What a request wants after its part of a round.
+enum Flow {
+    More,
+    Finished,
+    /// The client left.
+    Gone,
+}
+
+struct Decode {
+    t0: Instant,
+    t1: Instant,
+    reuse: usize,
+    sampler: Sampler,
+    cons: Option<Constraint>,
+    /// Constraint state: 0 off, 1 waiting for </think>, 2 on.
+    cstate: u8,
+    need_logits: bool,
+    channels: Option<amafloat_engine::chat::Channels>,
+    decoder: Detok,
+    filter: Filter,
+    ids: Vec<u32>,
+    lps: Vec<TokLp>,
+    /// Speculation: `ahead` = tokens after the current one that the model produced in the same
+    /// verify; all but the last of them are already fed.
+    sd: Option<SpecDecoder>,
+    ahead: VecDeque<u32>,
+    /// The model's greedy next token, and the last one sent (to be fed).
+    next: u32,
+    cur: u32,
+}
+
 pub struct Worker {
     pub r: Runner,
     pub tok: Tokenizer,
@@ -126,8 +178,13 @@ pub struct Worker {
     pub metrics: Arc<Metrics>,
     /// Speculative decoding of greedy requests (prompt-lookup drafts, `--spec`).
     pub spec: bool,
-    /// Tokens fed since the last reset (the live state).
+    /// Tokens fed since the last reset (the live lane's state).
     fed: Vec<u32>,
+    /// The same of the other lanes (the live lane's entry: empty), and when each was last given
+    /// to a request.
+    parked: Vec<Vec<u32>>,
+    given: Vec<Instant>,
+    live: usize,
     slots: Vec<Slot>,
 }
 
@@ -140,40 +197,175 @@ impl Worker {
     #[allow(clippy::too_many_arguments)]
     pub fn new(r: Runner, tok: Tokenizer, eos: Vec<u32>, grammars: Option<Arc<Grammars>>, max_slots: usize, slot_ram: usize, metrics: Arc<Metrics>) -> Self {
         let think = tok.token_to_id("<think>").zip(tok.token_to_id("</think>"));
-        Worker { r, tok, eos, grammars, think, max_slots, slot_ram, metrics, spec: false, fed: Vec::new(), slots: Vec::new() }
+        Worker {
+            r,
+            tok,
+            eos,
+            grammars,
+            think,
+            max_slots,
+            slot_ram,
+            metrics,
+            spec: false,
+            fed: Vec::new(),
+            parked: vec![Vec::new()],
+            given: vec![Instant::now()],
+            live: 0,
+            slots: Vec::new(),
+        }
     }
 
+    /// Serve up to `n` requests at a time (`Runner::enable_lanes`).
+    pub fn set_lanes(&mut self, n: usize) {
+        self.parked.resize(n, Vec::new());
+        self.given.resize(n, Instant::now());
+    }
+
+    /// Serve jobs until every sender is gone.
     pub fn run(mut self, jobs: std_mpsc::Receiver<Job>) {
-        while let Ok(job) = jobs.recv() {
-            self.metrics.queued.fetch_sub(1, Ordering::Relaxed);
-            self.metrics.processing.fetch_add(1, Ordering::Relaxed);
-            self.metrics.requests.fetch_add(1, Ordering::Relaxed);
-            if let Err(e) = self.job(&job) {
-                eprintln!("generation failed: {e:#}");
-                // The state is unknown now: start over next time.
-                self.fed.clear();
-                let _ = self.r.reset();
-                let _ = job.tx.send(Event::Error(format!("{e:#}")));
+        let mut act: Vec<Active> = Vec::new();
+        loop {
+            while act.len() < self.parked.len() {
+                let job = if act.is_empty() { jobs.recv().ok() } else { jobs.try_recv().ok() };
+                match job {
+                    Some(j) => {
+                        self.metrics.queued.fetch_sub(1, Ordering::Relaxed);
+                        self.admit(j, &mut act);
+                    }
+                    None if act.is_empty() => return,
+                    None => break,
+                }
             }
-            self.metrics.processing.fetch_sub(1, Ordering::Relaxed);
+            self.turn(&mut act);
         }
     }
 
-    fn job(&mut self, job: &Job) -> Result<()> {
-        let (mut total, mut pf, mut dec) = (0, 0.0, 0.0);
-        for i in 0..job.n {
-            let Some(g) = self.generate(job, i)? else { return Ok(()) };
-            total += g.0;
-            pf += g.1;
-            dec += g.2;
+    /// Give a job a free lane.
+    fn admit(&mut self, job: Job, act: &mut Vec<Active>) {
+        self.metrics.processing.fetch_add(1, Ordering::Relaxed);
+        self.metrics.requests.fetch_add(1, Ordering::Relaxed);
+        let lane = self.pick_lane(&job.prompt, act);
+        self.given[lane] = Instant::now();
+        act.push(Active { job, lane, i: 0, stage: Stage::Start, total: 0, pf: 0.0, dec: 0.0 });
+    }
+
+    /// The free lane that already holds the most of `prompt`; else an empty one, else the one
+    /// unused for longest.
+    fn pick_lane(&self, prompt: &[u32], act: &[Active]) -> usize {
+        let rw = self.r.can_rewind();
+        (0..self.parked.len())
+            .filter(|&l| act.iter().all(|a| a.lane != l))
+            .max_by_key(|&l| {
+                let fed = if l == self.live { &self.fed } else { &self.parked[l] };
+                let n = Self::usable(fed, prompt, rw);
+                // (A shared template header is not worth evicting a conversation.)
+                (if n > MIN_SAVE / 2 { n } else { 0 }, fed.is_empty(), std::cmp::Reverse(self.given[l]))
+            })
+            .expect("a free lane")
+    }
+
+    /// Make `lane` the model's (and `fed`'s) live one.
+    fn use_lane(&mut self, lane: usize) -> Result<()> {
+        if lane != self.live {
+            self.r.select(lane)?;
+            self.parked[self.live] = std::mem::take(&mut self.fed);
+            self.fed = std::mem::take(&mut self.parked[lane]);
+            self.live = lane;
         }
-        let m = &self.metrics;
-        m.prompt_tokens.fetch_add(job.prompt.len() as u64, Ordering::Relaxed);
-        m.gen_tokens.fetch_add(total as u64, Ordering::Relaxed);
-        m.prompt_us.fetch_add((pf * 1e6) as u64, Ordering::Relaxed);
-        m.gen_us.fetch_add((dec * 1e6) as u64, Ordering::Relaxed);
-        let _ = job.tx.send(Event::Done { prompt_tokens: job.prompt.len(), completion_tokens: total, prompt_secs: pf, gen_secs: dec });
         Ok(())
+    }
+
+    fn fed_mut(&mut self, lane: usize) -> &mut Vec<u32> {
+        if lane == self.live { &mut self.fed } else { &mut self.parked[lane] }
+    }
+
+    /// One round: a prompt chunk of the oldest request still in prefill, then a token (or a
+    /// verified run) for every request that generates.
+    fn turn(&mut self, act: &mut Vec<Active>) {
+        if let Some(a) = act.iter_mut().find(|a| !matches!(a.stage, Stage::Decode(_))) {
+            let lane = a.lane;
+            let f = self.prefill_turn(a);
+            self.settle(act, lane, f);
+        }
+        let feeds: Vec<(usize, u32)> = act.iter().filter_map(|a| if let Stage::Decode(d) = &a.stage { Some((a.lane, d.cur)) } else { None }).collect();
+        match feeds[..] {
+            [] => {}
+            [(lane, t)] => {
+                let a = act.iter_mut().find(|a| a.lane == lane).unwrap();
+                let f = self.step_one(a, t).and_then(|()| self.emit(a, false));
+                self.settle(act, lane, f);
+            }
+            _ => match self.r.batch_step(&feeds) {
+                Ok(next) => {
+                    for (&(lane, t), n) in feeds.iter().zip(next) {
+                        self.fed_mut(lane).push(t);
+                        let a = act.iter_mut().find(|a| a.lane == lane).unwrap();
+                        let Stage::Decode(d) = &mut a.stage else { unreachable!() };
+                        d.next = n;
+                        if let Some(sd) = d.sd.as_mut() {
+                            sd.push(n);
+                        }
+                        let f = self.emit(a, true);
+                        self.settle(act, lane, f);
+                    }
+                }
+                Err(e) => {
+                    for &(lane, _) in &feeds {
+                        self.settle(act, lane, Err(anyhow::anyhow!("{e:#}")));
+                    }
+                }
+            },
+        }
+    }
+
+    /// The token after `t` (just sent) for the only request that generates.
+    fn step_one(&mut self, a: &mut Active, t: u32) -> Result<()> {
+        self.use_lane(a.lane)?;
+        let Stage::Decode(d) = &mut a.stage else { unreachable!() };
+        let ctx = self.r.context();
+        if let Some(sd) = d.sd.as_mut().filter(|sd| self.fed.len() + sd.t < ctx) {
+            let got = sd.next(&mut self.r, t)?;
+            d.next = got[0];
+            d.ahead.extend(&got[1..]);
+        } else {
+            d.next = self.r.feed(&[t])?;
+        }
+        self.fed.push(t);
+        Ok(())
+    }
+
+    /// After a request's part of a round: go on, start its next choice, or take it out.
+    fn settle(&mut self, act: &mut Vec<Active>, lane: usize, f: Result<Flow>) {
+        let k = act.iter().position(|a| a.lane == lane).unwrap();
+        let a = &mut act[k];
+        match f {
+            Ok(Flow::More) => return,
+            Ok(Flow::Finished) => {
+                a.i += 1;
+                a.stage = Stage::Start;
+                if a.i < a.job.n {
+                    return;
+                }
+                let m = &self.metrics;
+                m.prompt_tokens.fetch_add(a.job.prompt.len() as u64, Ordering::Relaxed);
+                m.gen_tokens.fetch_add(a.total as u64, Ordering::Relaxed);
+                m.prompt_us.fetch_add((a.pf * 1e6) as u64, Ordering::Relaxed);
+                m.gen_us.fetch_add((a.dec * 1e6) as u64, Ordering::Relaxed);
+                let _ = a.job.tx.send(Event::Done { prompt_tokens: a.job.prompt.len(), completion_tokens: a.total, prompt_secs: a.pf, gen_secs: a.dec });
+            }
+            Ok(Flow::Gone) => {}
+            Err(e) => {
+                eprintln!("generation failed: {e:#}");
+                // The lane's state is unknown now: start over next time.
+                if self.use_lane(lane).is_ok() {
+                    let _ = self.r.reset();
+                }
+                self.fed_mut(lane).clear();
+                let _ = a.job.tx.send(Event::Error(format!("{e:#}")));
+            }
+        }
+        act.remove(k);
+        self.metrics.processing.fetch_sub(1, Ordering::Relaxed);
     }
 
     /// How many leading tokens of `prompt` a state holding `have` can keep (at least one
@@ -251,91 +443,105 @@ impl Worker {
         Ok(self.fed.len())
     }
 
-    /// One choice. Returns (tokens, prefill secs, decode secs), or None if the client left.
-    fn generate(&mut self, job: &Job, i: usize) -> Result<Option<(usize, f64, f64)>> {
-        let ctx = self.r.context();
-        let t0 = Instant::now();
-        // Prompt log probabilities need the logits after every prompt token: start over.
-        let score = job.echo && job.logprobs.is_some() && i == 0;
-        let reuse = self.prepare(if score { &[] } else { &job.prompt })?;
-        if i == 0 {
-            self.metrics.cached_tokens.fetch_add(reuse as u64, Ordering::Relaxed);
+    /// One prompt chunk of a choice (its first: also find what can be reused). After the last
+    /// one, the choice's first token.
+    fn prefill_turn(&mut self, a: &mut Active) -> Result<Flow> {
+        self.use_lane(a.lane)?;
+        let job = &a.job;
+        if job.tx.is_closed() {
+            return Ok(Flow::Gone);
         }
-        // An engine that cannot rewind: save the state where the next turn (or another
-        // choice, or a regenerated answer) will start from.
-        let at = job.save_at.unwrap_or(job.prompt.len() - 1);
-        let save = !self.r.can_rewind() && self.r.can_snapshot() && at > reuse && at >= MIN_SAVE;
-        let rest = &job.prompt[reuse..];
-        let split = if save { at - reuse } else { rest.len() };
-        let mut next = 0;
-        if score {
-            // One token at a time, like `amafloat-run --ppl`: the same logits it scores.
-            let k = job.logprobs.unwrap_or(0);
-            let mut lps = Vec::with_capacity(rest.len());
-            for (j, &t) in rest.iter().enumerate() {
-                if job.tx.is_closed() {
-                    return Ok(None);
-                }
-                if save && j == split {
-                    self.stash(true)?;
-                }
-                if j == 0 {
-                    lps.push(TokLp { text: self.tok.decode(&[t], false).unwrap_or_default(), logprob: f32::NAN, top: Vec::new() });
-                } else {
-                    let l = self.r.logits()?;
-                    lps.push(self.token_lp(&l, log_softmax_norm(&l), t, k));
-                }
-                next = self.r.feed(&[t])?;
-                self.fed.push(t);
+        if let Stage::Start = a.stage {
+            let t0 = Instant::now();
+            // Prompt log probabilities need the logits after every prompt token: start over.
+            let score = job.echo && job.logprobs.is_some() && a.i == 0;
+            let reuse = self.prepare(if score { &[] } else { &job.prompt })?;
+            if a.i == 0 {
+                self.metrics.cached_tokens.fetch_add(reuse as u64, Ordering::Relaxed);
             }
-            let _ = job.tx.send(Event::Prompt { logprobs: lps });
-        } else {
-            if job.echo && i == 0 {
+            // An engine that cannot rewind: save the state where the next turn (or another
+            // choice, or a regenerated answer) will start from.
+            let at = job.save_at.unwrap_or(job.prompt.len() - 1);
+            let save = !self.r.can_rewind() && self.r.can_snapshot() && at > reuse && at >= MIN_SAVE;
+            if score {
+                let next = self.score(job, save.then_some(at))?;
+                let Some(next) = next else { return Ok(Flow::Gone) };
+                return self.start_decode(a, t0, reuse, next);
+            }
+            if job.echo && a.i == 0 {
                 let _ = job.tx.send(Event::Prompt { logprobs: Vec::new() });
             }
-            for (k, chunk) in rest[..split].chunks(512).chain(rest[split..].chunks(512)).enumerate() {
-                if job.tx.is_closed() {
-                    return Ok(None);
-                }
-                if save && k == split.div_ceil(512) {
-                    self.stash(true)?;
-                }
-                next = self.r.feed(chunk)?;
-                self.fed.extend_from_slice(chunk);
-            }
+            a.stage = Stage::Prefill { t0, reuse, save_at: save.then_some(at) };
         }
+        let Stage::Prefill { t0, reuse, save_at } = a.stage else { unreachable!() };
+        let (done, len) = (self.fed.len(), job.prompt.len());
+        if save_at == Some(done) {
+            self.stash(true)?;
+        }
+        // Chunks end at the state to save.
+        let end = save_at.filter(|&s| s > done).unwrap_or(len).min(done + 512);
+        let chunk = &job.prompt[done..end];
+        let next = self.r.feed(chunk)?;
+        self.fed.extend_from_slice(chunk);
+        if end < len { Ok(Flow::More) } else { self.start_decode(a, t0, reuse, next) }
+    }
+
+    /// Feed the prompt one token at a time, like `amafloat-run --ppl` (the same logits it
+    /// scores), and send its log probabilities. The other requests wait. None: client gone.
+    fn score(&mut self, job: &Job, save_at: Option<usize>) -> Result<Option<u32>> {
+        let k = job.logprobs.unwrap_or(0);
+        let mut next = 0;
+        let mut lps = Vec::with_capacity(job.prompt.len());
+        for (j, &t) in job.prompt.iter().enumerate() {
+            if job.tx.is_closed() {
+                return Ok(None);
+            }
+            if save_at == Some(j) {
+                self.stash(true)?;
+            }
+            if j == 0 {
+                lps.push(TokLp { text: self.tok.decode(&[t], false).unwrap_or_default(), logprob: f32::NAN, top: Vec::new() });
+            } else {
+                let l = self.r.logits()?;
+                lps.push(self.token_lp(&l, log_softmax_norm(&l), t, k));
+            }
+            next = self.r.feed(&[t])?;
+            self.fed.push(t);
+        }
+        let _ = job.tx.send(Event::Prompt { logprobs: lps });
+        Ok(Some(next))
+    }
+
+    /// The prompt is in (on the live lane): set up generation and send the first token.
+    fn start_decode(&mut self, a: &mut Active, t0: Instant, reuse: usize, next: u32) -> Result<Flow> {
+        let (job, i) = (&a.job, a.i);
         let t1 = Instant::now();
         if job.max_tokens == 0 {
             // Prompt only (scoring with echo): nothing to generate.
             let _ = job.tx.send(Event::End { i, finish: "length", tokens: 0 });
-            return Ok(Some((0, (t1 - t0).as_secs_f64(), 0.0)));
+            a.pf += (t1 - t0).as_secs_f64();
+            return Ok(Flow::Finished);
         }
-
         let mut sp = job.sampling.clone();
         sp.seed = sp.seed.wrapping_add(i as u64);
-        let mut sampler = Sampler::new(sp, &job.prompt);
-        let mut cons: Option<Constraint> = match (&job.grammar, &self.grammars) {
+        let sampler = Sampler::new(sp, &job.prompt);
+        let cons: Option<Constraint> = match (&job.grammar, &self.grammars) {
             (Some(g), Some(gs)) => Some(gs.lark(g)?),
             _ => None,
         };
-        // Constraint state: 0 off, 1 waiting for </think>, 2 on.
-        let mut cstate = match (&cons, self.think) {
+        let cstate = match (&cons, self.think) {
             (None, _) => 0,
             (Some(_), Some(_)) if job.think_open => 1,
             _ => 2,
         };
         let need_logits = !sampler.is_greedy() || cons.is_some() || job.logprobs.is_some() || !job.logit_bias.is_empty();
         // Muse Glimmer: addressed messages, read with their markup and turned into <think> + answer.
-        let mut channels = amafloat_engine::chat::Channels::for_tokenizer(&self.tok).filter(|_| job.chat);
+        let channels = amafloat_engine::chat::Channels::for_tokenizer(&self.tok).filter(|_| job.chat);
         let keep_special = channels.is_some() || job.tools.as_ref().is_some_and(|(f, _)| f.keeps_special());
-        let mut decoder = Detok { keep_special, ..Detok::default() };
+        let decoder = Detok { keep_special, ..Detok::default() };
         let mut filter = Filter::new(job.stop.clone(), job.split_think, job.think_open);
         filter.tool_open = job.tools.as_ref().map(|(f, _)| f.open());
-        let mut ids: Vec<u32> = Vec::new();
-        let mut lps: Vec<TokLp> = Vec::new();
-        let mut finish;
-        // Speculation (greedy, unconstrained): `ahead` = tokens after the current one that the
-        // model produced in the same verify; all but the last of them are already fed.
+        // Speculation: greedy, unconstrained.
         let st = if self.spec && !need_logits { self.r.spec_tokens() } else { 0 };
         let mut sd = (st > 1).then(|| SpecDecoder::new(st, &self.fed));
         if let Some(sd) = sd.as_mut() {
@@ -343,89 +549,111 @@ impl Worker {
             sd.mtp = self.r.has_mtp();
             sd.dflash = self.r.has_dflash();
         }
-        let mut ahead: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
-        let mut cur;
+        a.stage = Stage::Decode(Box::new(Decode {
+            t0,
+            t1,
+            reuse,
+            sampler,
+            cons,
+            cstate,
+            need_logits,
+            channels,
+            decoder,
+            filter,
+            ids: Vec::new(),
+            lps: Vec::new(),
+            sd,
+            ahead: VecDeque::new(),
+            next,
+            cur: next,
+        }));
+        self.emit(a, false)
+    }
+
+    /// Sample (or take) the next token and send its text, for as long as no model step is
+    /// needed: `More` leaves the token to feed in `cur`. `batched`: the logits are the lane's
+    /// of the last batch step, else the live lane's.
+    fn emit(&mut self, a: &mut Active, batched: bool) -> Result<Flow> {
+        let ctx = self.r.context();
+        let (job, i, lane) = (&a.job, a.i, a.lane);
+        let Stage::Decode(d) = &mut a.stage else { unreachable!() };
+        let mut finish;
         loop {
-            let t = if need_logits {
-                let mut l = self.r.logits()?;
+            let t = if d.need_logits {
+                let mut l = if batched { self.r.batch_logits(lane)? } else { self.r.logits()? };
                 let lp = job.logprobs.map(|k| (log_softmax_norm(&l), k, l.clone()));
                 for &(id, b) in &job.logit_bias {
                     if let Some(x) = l.get_mut(id as usize) {
                         *x += b;
                     }
                 }
-                if cstate == 2 {
+                if d.cstate == 2 {
                     // At the very start the model may still open a thinking block.
-                    let escape = ids.is_empty() && !job.think_open && self.think.is_some();
+                    let escape = d.ids.is_empty() && !job.think_open && self.think.is_some();
                     let keep = self.think.filter(|_| escape).map(|(o, _)| (o, l[o as usize]));
-                    cons.as_mut().unwrap().mask(&mut l, &self.eos)?;
+                    d.cons.as_mut().unwrap().mask(&mut l, &self.eos)?;
                     if let Some((o, v)) = keep {
                         l[o as usize] = v;
                     }
                 }
-                let t = sampler.sample(&mut l);
+                let t = d.sampler.sample(&mut l);
                 if let Some((lse, k, raw)) = lp
                     && !self.eos.contains(&t)
                 {
-                    lps.push(self.token_lp(&raw, lse, t, k));
+                    d.lps.push(self.token_lp(&raw, lse, t, k));
                 }
                 t
             } else {
-                next
+                d.next
             };
-            cur = t;
-            match cstate {
-                2 if ids.is_empty() && !job.think_open && self.think.is_some_and(|(o, _)| o == t) => cstate = 1,
-                2 if !self.eos.contains(&t) => cons.as_mut().unwrap().accept(t)?,
-                1 if self.think.is_some_and(|(_, c)| c == t) => cstate = 2,
+            d.cur = t;
+            match d.cstate {
+                2 if d.ids.is_empty() && !job.think_open && self.think.is_some_and(|(o, _)| o == t) => d.cstate = 1,
+                2 if !self.eos.contains(&t) => d.cons.as_mut().unwrap().accept(t)?,
+                1 if self.think.is_some_and(|(_, c)| c == t) => d.cstate = 2,
                 _ => {}
             }
             if self.eos.contains(&t) {
                 finish = "stop";
                 break;
             }
-            ids.push(t);
-            sampler.accept(t);
-            let mut piece = decoder.push(&self.tok, &ids)?;
-            if let Some(c) = channels.as_mut() {
+            d.ids.push(t);
+            d.sampler.accept(t);
+            let mut piece = d.decoder.push(&self.tok, &d.ids)?;
+            if let Some(c) = d.channels.as_mut() {
                 piece = c.push_think(&piece, false);
             }
-            let (content, reasoning) = filter.push(&piece, false);
+            let (content, reasoning) = d.filter.push(&piece, false);
             if (!content.is_empty() || !reasoning.is_empty())
-                && job.tx.send(Event::Delta { i, content, reasoning, logprobs: std::mem::take(&mut lps) }).is_err()
+                && job.tx.send(Event::Delta { i, content, reasoning, logprobs: std::mem::take(&mut d.lps) }).is_err()
             {
-                return Ok(None); // client gone
+                return Ok(Flow::Gone);
             }
-            if filter.stopped || (cstate == 2 && cons.as_ref().is_some_and(|c| c.done())) {
+            if d.filter.stopped || (d.cstate == 2 && d.cons.as_ref().is_some_and(|c| c.done())) {
                 finish = "stop";
                 break;
             }
-            if ids.len() >= job.max_tokens || self.fed.len() >= ctx {
+            let fed = if lane == self.live { &mut self.fed } else { &mut self.parked[lane] };
+            if d.ids.len() >= job.max_tokens || fed.len() >= ctx {
                 finish = "length";
                 break;
             }
-            if let Some(n) = ahead.pop_front() {
-                next = n; // t was fed by the verify that produced it
-            } else if let Some(sd) = sd.as_mut().filter(|_| self.fed.len() + st < ctx) {
-                let got = sd.next(&mut self.r, t)?;
-                next = got[0];
-                ahead.extend(&got[1..]);
-            } else {
-                next = self.r.feed(&[t])?;
-            }
-            self.fed.push(t);
+            let Some(n) = d.ahead.pop_front() else { return Ok(Flow::More) };
+            d.next = n; // t was fed by the verify that produced it
+            fed.push(t);
         }
-        if !ahead.is_empty() {
+        if !d.ahead.is_empty() {
             // Stopped inside a verified run: the model has seen the current token and all but
             // the last of the ones after it.
-            self.fed.push(cur);
-            let n = ahead.len() - 1;
-            self.fed.extend(ahead.iter().take(n));
+            let n = d.ahead.len() - 1;
+            let fed = if lane == self.live { &mut self.fed } else { &mut self.parked[lane] };
+            fed.push(d.cur);
+            fed.extend(d.ahead.iter().take(n));
         }
-        let rest = channels.as_mut().map_or_else(String::new, |c| c.push_think("", true));
-        let (mut content, reasoning) = filter.push(&rest, true);
+        let rest = d.channels.as_mut().map_or_else(String::new, |c| c.push_think("", true));
+        let (mut content, reasoning) = d.filter.push(&rest, true);
         let mut calls = Vec::new();
-        if let (Some(text), Some((fmt, tools))) = (filter.tool.take(), &job.tools) {
+        if let (Some(text), Some((fmt, tools))) = (d.filter.tool.take(), &job.tools) {
             match fmt.parse(&text, tools) {
                 Some((parsed, rest)) => {
                     let id = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -438,26 +666,30 @@ impl Worker {
                 None => content.push_str(&text),
             }
         }
-        if !content.is_empty() || !reasoning.is_empty() || !lps.is_empty() {
-            let _ = job.tx.send(Event::Delta { i, content, reasoning, logprobs: lps });
+        if !content.is_empty() || !reasoning.is_empty() || !d.lps.is_empty() {
+            let _ = job.tx.send(Event::Delta { i, content, reasoning, logprobs: std::mem::take(&mut d.lps) });
         }
         let n_calls = calls.len();
         if !calls.is_empty() {
             let _ = job.tx.send(Event::ToolCalls { i, calls });
         }
-        let _ = job.tx.send(Event::End { i, finish, tokens: ids.len() });
-        let (pf, dec) = ((t1 - t0).as_secs_f64(), t1.elapsed().as_secs_f64());
-        let spec = sd.filter(|d| d.verifies > 0).map_or(String::new(), |d| format!(", spec {:.2} tok/verify", d.verified as f64 / d.verifies as f64));
+        let _ = job.tx.send(Event::End { i, finish, tokens: d.ids.len() });
+        let (pf, dec) = ((d.t1 - d.t0).as_secs_f64(), d.t1.elapsed().as_secs_f64());
+        let spec =
+            d.sd.as_ref().filter(|d| d.verifies > 0).map_or(String::new(), |d| format!(", spec {:.2} tok/verify", d.verified as f64 / d.verifies as f64));
         println!(
             "request: prompt {} tok ({} cached), prefill {:.1} tok/s; {} tok out, {:.1} tok/s{spec}; {finish}{}",
             job.prompt.len(),
-            reuse,
-            (job.prompt.len() - reuse) as f64 / pf.max(1e-9),
-            ids.len(),
-            ids.len() as f64 / dec.max(1e-9),
+            d.reuse,
+            (job.prompt.len() - d.reuse) as f64 / pf.max(1e-9),
+            d.ids.len(),
+            d.ids.len() as f64 / dec.max(1e-9),
             if n_calls > 0 { format!(" ({n_calls} calls)") } else { String::new() }
         );
-        Ok(Some((ids.len(), pf, dec)))
+        a.total += d.ids.len();
+        a.pf += pf;
+        a.dec += dec;
+        Ok(Flow::Finished)
     }
 
     fn token_lp(&self, raw: &[f32], lse: f32, t: u32, k: usize) -> TokLp {
@@ -813,6 +1045,17 @@ mod cache_tests {
         assert!(w.metrics.slots.load(Ordering::Relaxed) == 1 && w.metrics.slot_bytes.load(Ordering::Relaxed) > 0);
     }
 
+    /// Serve jobs together until all are done.
+    fn serve(w: &mut Worker, jobs: Vec<Job>) {
+        let mut act = Vec::new();
+        for j in jobs {
+            w.admit(j, &mut act);
+        }
+        while !act.is_empty() {
+            w.turn(&mut act);
+        }
+    }
+
     fn job(prompt: Vec<u32>, max_tokens: usize, logprobs: Option<usize>, echo: bool) -> (Job, mpsc::UnboundedReceiver<Event>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let job = Job {
@@ -842,7 +1085,7 @@ mod cache_tests {
         // A cached state must not hide prompt tokens from the scorer.
         prefill(&mut w, &p);
         let (j, mut rx) = job(p.clone(), 0, Some(2), true);
-        w.job(&j).unwrap();
+        serve(&mut w, vec![j]);
         let Ok(Event::Prompt { logprobs }) = rx.try_recv() else { panic!("Prompt first") };
         assert_eq!(logprobs.len(), p.len());
         assert!(logprobs[0].logprob.is_nan() && logprobs[0].top.is_empty());
@@ -868,7 +1111,7 @@ mod cache_tests {
         let p = prompt(1, 100);
         prefill(&mut w, &p);
         let (j, mut rx) = job(p.clone(), 3, None, true);
-        w.job(&j).unwrap();
+        serve(&mut w, vec![j]);
         assert!(matches!(rx.try_recv(), Ok(Event::Prompt { logprobs }) if logprobs.is_empty()));
         assert_eq!(w.metrics.cached_tokens.load(Ordering::Relaxed), 99);
         let mut out = 0;
@@ -878,6 +1121,83 @@ mod cache_tests {
             }
         }
         assert!(out > 0, "generates as usual");
+    }
+
+    fn scripted(reply: &str) -> Vec<u32> {
+        byte_tokenizer(&["<|im_end|>"]).encode(format!("<<reply>>{reply}<</reply>>"), false).unwrap().get_ids().to_vec()
+    }
+
+    fn text(rx: &mut mpsc::UnboundedReceiver<Event>) -> (String, bool) {
+        let (mut s, mut done) = (String::new(), false);
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                Event::Delta { content, .. } => s.push_str(&content),
+                Event::Done { .. } => done = true,
+                _ => {}
+            }
+        }
+        (s, done)
+    }
+
+    fn parallel(n: usize) -> Worker {
+        let mut w = worker(8);
+        w.r.enable_lanes(n).unwrap();
+        w.set_lanes(n);
+        w
+    }
+
+    #[test]
+    fn parallel_requests_keep_their_own_state() {
+        let mut w = parallel(3);
+        let replies = ["short", "a much longer reply", "the third one"];
+        let (mut jobs, mut rxs) = (Vec::new(), Vec::new());
+        for (k, r) in replies.iter().enumerate() {
+            // Sampled requests read their lane's logits; the prompts take 1 to 3 chunks.
+            let mut p = prompt(k as u8, 600 * k + 10);
+            p.extend(scripted(r));
+            let (mut j, rx) = job(p, 100, None, false);
+            j.logit_bias = if k == 1 { vec![(0, -1.0)] } else { Vec::new() };
+            j.n = k + 1;
+            jobs.push(j);
+            rxs.push(rx);
+        }
+        serve(&mut w, jobs);
+        for (k, rx) in rxs.iter_mut().enumerate() {
+            assert_eq!(text(rx), (replies[k].repeat(k + 1), true), "request {k}");
+        }
+        assert_eq!(w.metrics.processing.load(Ordering::Relaxed), 0);
+        // Every lane's record is what the model holds.
+        for l in 0..3 {
+            w.use_lane(l).unwrap();
+            let Runner::Mock(m) = &w.r else { unreachable!() };
+            assert_eq!(m.tokens(), w.fed, "lane {l}");
+        }
+    }
+
+    #[test]
+    fn a_request_goes_to_the_lane_with_its_conversation() {
+        let mut w = parallel(2);
+        let (a, b) = (prompt(0, 300), prompt(5, 300));
+        let (ja, _ra) = job(a.clone(), 1, None, false);
+        let (jb, _rb) = job(b.clone(), 1, None, false);
+        serve(&mut w, vec![ja, jb]);
+        assert_eq!((w.pick_lane(&a, &[]), w.pick_lane(&b, &[])), (0, 1));
+        let (jb, _rb) = job(b, 1, None, false);
+        serve(&mut w, vec![jb]);
+        assert_eq!(w.metrics.cached_tokens.load(Ordering::Relaxed), 299);
+        assert_eq!(w.pick_lane(&prompt(9, 300), &[]), 0, "a new conversation takes the lane unused for longest");
+        assert!(w.slots.is_empty(), "no lane was evicted");
+    }
+
+    #[test]
+    fn a_client_that_leaves_frees_its_lane() {
+        let mut w = parallel(2);
+        let (ja, ra) = job(scripted("gone before it is read"), 100, None, false);
+        let (jb, mut rb) = job(scripted("still here"), 100, None, false);
+        drop(ra);
+        serve(&mut w, vec![ja, jb]);
+        assert_eq!(text(&mut rb), ("still here".into(), true));
+        assert_eq!(w.metrics.processing.load(Ordering::Relaxed), 0);
     }
 
     #[test]

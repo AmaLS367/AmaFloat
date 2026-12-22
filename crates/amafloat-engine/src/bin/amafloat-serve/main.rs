@@ -100,6 +100,11 @@ struct Args {
     /// (CUDA megakernel; output identical).
     #[arg(long)]
     spec: bool,
+    /// Requests generated at the same time, one token each per step (1-4); more wait in the
+    /// queue. Each has its own KV cache of --ctx tokens in VRAM. CUDA megakernel, attention-only
+    /// models and LFM3; not with --kvz, --mtp, --dflash or --gpus.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=4))]
+    parallel: u8,
 }
 
 pub struct AppState {
@@ -192,6 +197,7 @@ fn main() -> Result<()> {
     let worker_dir = model_dir.clone();
     let wm = metrics.clone();
     let (slots, slot_ram, spec) = (a.cache_slots, a.cache_ram << 20, a.spec || engine.mtp || engine.dflash.is_some());
+    let parallel = a.parallel as usize;
     let worker = std::thread::spawn(move || {
         let t0 = Instant::now();
         let loaded = match runtime::load(&engine) {
@@ -204,6 +210,13 @@ fn main() -> Result<()> {
         let runtime::Loaded { runner: mut r, tok, model_type, weights, .. } = loaded;
         println!("weights: {}", weights.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
         let size = weights.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
+        if let Err(e) = r.enable_lanes(parallel) {
+            let _ = ready_tx.send(Err(e.context(format!("--parallel {parallel}"))));
+            return;
+        }
+        if parallel > 1 {
+            println!("parallel requests: {parallel}, {} tokens of context each", r.context());
+        }
         // Warm-up: CUDA graph capture, megakernel load.
         // 16 tokens: also sets up batched prefill (buffers, cuBLAS).
         let warm = r.feed(&[0; 16]).and_then(|_| r.reset()).and_then(|_| r.sync());
@@ -227,6 +240,7 @@ fn main() -> Result<()> {
         let _ = ready_tx.send(Ok((tok.clone(), model_type, r.context(), grammars.clone(), size)));
         let mut w = worker::Worker::new(r, tok, eos, grammars, slots, slot_ram, wm);
         w.spec = spec;
+        w.set_lanes(parallel);
         w.run(job_rx);
     });
     let (tok, model_type, context, grammars, size) = ready_rx.recv().context("worker died")??;
