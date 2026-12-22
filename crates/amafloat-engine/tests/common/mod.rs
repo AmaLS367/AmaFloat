@@ -216,3 +216,41 @@ pub fn qwen4_like(zero_kv: bool) -> tempfile::TempDir {
     });
     model_dir(cfg, &st)
 }
+
+/// Muse Glimmer: sandwich norms, gated attention, 3 sliding layers and a full one.
+pub fn muse_like() -> tempfile::TempDir {
+    let (h, f, nh, nkv, hd) = (256, 768, 4, 2, 64);
+    let mut r = Rng(6);
+    let mut st = St::default();
+    let m = "model.language_model";
+    st.bf(&mut r, &format!("{m}.embed_tokens.weight"), &[VOCAB, h], 1.0, 0.0);
+    st.bf(&mut r, &format!("{m}.norm.weight"), &[h], 0.1, 1.0);
+    st.bf(&mut r, "lm_head.weight", &[VOCAB, h], 4.0, 0.0);
+    let types = ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"];
+    for l in 0..types.len() {
+        let p = format!("{m}.layers.{l}");
+        for n in ["input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"] {
+            st.bf(&mut r, &format!("{p}.{n}.weight"), &[h], 0.3, 0.0);
+        }
+        let a = format!("{p}.self_attn");
+        st.bf(&mut r, &format!("{a}.q_proj.weight"), &[nh * hd, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{a}.k_proj.weight"), &[nkv * hd, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{a}.v_proj.weight"), &[nkv * hd, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{a}.gate_proj.weight"), &[nh * hd, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{a}.o_proj.weight"), &[h, nh * hd], 1.0, 0.0);
+        st.bf(&mut r, &format!("{p}.mlp.gate_proj.weight"), &[f, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{p}.mlp.up_proj.weight"), &[f, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{p}.mlp.down_proj.weight"), &[h, f], 1.0, 0.0);
+    }
+    let cfg = json!({
+        "model_type": "muse_glimmer",
+        "text_config": {
+            "model_type": "muse_glimmer_text", "hidden_size": h, "intermediate_size": f, "num_hidden_layers": types.len(),
+            "num_attention_heads": nh, "num_key_value_heads": nkv, "head_dim": hd, "rms_norm_eps": 1e-5,
+            "post_norm_eps": 1e-8, "qk_scale_factor": 3.87, "output_multiplier": 0.196, "final_logit_softcapping": 20.0,
+            "vocab_size": VOCAB, "tie_word_embeddings": false, "sliding_window": 8, "layer_types": types,
+            "layer_rope_theta": [5e5, 5e5, 5e5, 0], "rope_parameters": {"rope_type": "default", "rope_theta": 5e5},
+        },
+    });
+    model_dir(cfg, &st)
+}

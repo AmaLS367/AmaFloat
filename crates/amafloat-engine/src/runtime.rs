@@ -376,8 +376,10 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
             let dflash = match &a.dflash {
                 Some(dir) => {
                     anyhow::ensure!(!a.no_mega && !a.kvz && !a.mtp, "--dflash needs the megakernel, without --kvz / --mtp");
-                    anyhow::ensure!(matches!(arch, Arch::Llama(_)), "--dflash: Llama-like and Qwen4 target models only");
-                    Some(Draft::load(dir, &w, "model.embed_tokens.weight")?)
+                    let Arch::Llama(c) = &arch else { anyhow::bail!("--dflash: Llama-like, Muse Glimmer and Qwen4 target models only") };
+                    let muse = c.family == llama::Family::Muse;
+                    anyhow::ensure!(!muse || a.gpus.is_empty(), "--dflash: Muse Glimmer on one GPU only");
+                    Some(Draft::load(dir, &w, if muse { "model.language_model.embed_tokens.weight" } else { "model.embed_tokens.weight" })?)
                 }
                 None => None,
             };

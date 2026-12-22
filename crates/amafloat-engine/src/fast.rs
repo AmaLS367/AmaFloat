@@ -2210,6 +2210,17 @@ impl FastModel {
                     (_, Mixer::Conv(_)) => "conv.in_proj",
                     _ => "attn.in_proj",
                 });
+                // Sandwich models (Muse Glimmer): the in_proj above wrote the previous layer's
+                // output (its post-normed MLP added) to s1; a draft model's captures copy it.
+                if sw
+                    && ab.cap != 0
+                    && gi > 0
+                    && let Some(j) = self.cap_ids.iter().position(|&id| id == gi - 1)
+                {
+                    let h = ops.last().unwrap().s[1];
+                    ops.push(Op { ty: OP_NORM, k: hidden, i2: 1, x: h, y: ab.cap + (j * c.hidden * 2) as u64, ..Default::default() });
+                    labels.push("capture");
+                }
                 match &l.mixer {
                     Mixer::Delta(d) => {
                         ops.push(Op {
@@ -2358,6 +2369,7 @@ impl FastModel {
                 labels.extend(["mlp.gate_up", "mlp.down"]);
                 post2 = opt(&l.post2);
                 if ab.cap != 0
+                    && !sw
                     && let Some(j) =
                         self.cap_ids.iter().position(|&id| id == if self.shard.split() { pass * self.shard.total + self.shard.layers.start + li } else { gi })
                 {
@@ -2768,9 +2780,12 @@ impl FastModel {
     pub fn enable_capture(&mut self, ids: &[usize]) -> Result<()> {
         ensure!(self.mega.is_none(), "enable_capture after enable_mega");
         let c = &self.d;
-        ensure!(c.llama && !c.sandwich && self.gemma.is_none(), "layer captures need a pre-norm Llama-like model");
+        ensure!(c.llama && (!c.sandwich || c.muse.is_some()) && self.gemma.is_none(), "layer captures need a pre-norm Llama-like or Muse Glimmer model");
+        ensure!(!c.sandwich || !self.shard.split(), "Muse Glimmer: layer captures on one GPU only");
         ensure!(self.layers.iter().all(|l| matches!(l.mixer, Mixer::Std(_))), "layer captures need attention-only layers");
         let n = if self.shard.split() { self.shard.total } else { self.layers.len() } * c.loops;
+        // (A sandwich layer's output is formed by the next layer: not the last one's.)
+        let n = n - c.sandwich as usize;
         if let Some(&m) = ids.iter().find(|&&i| i >= n) {
             anyhow::bail!("capture layer {m}: the model has {n} (unrolled) layers");
         }
