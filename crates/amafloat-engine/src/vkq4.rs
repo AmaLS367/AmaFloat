@@ -312,6 +312,8 @@ pub struct VkQ4 {
     /// n-gram PLE: host tables and the mapped row buffers the GEMVs read.
     ples: Vec<(qwen4::Ple, Buffer)>,
     ple_ctx: [u32; 2],
+    /// `AMAF_VK_PROFILE=1`: host time reading PLE rows, printed on drop.
+    ple_time: Option<PleTime>,
     eos: u32,
     hpn: usize,
     host_pos: usize,
@@ -470,17 +472,32 @@ impl VkQ4 {
     /// The n-gram PLE rows of token `t` (after `ple_ctx`) into the mapped row buffers (or,
     /// `slot` = Some(j), into row j of their prefill copies).
     fn write_ple_at(&mut self, t: u32, to: PleRow) -> Result<()> {
-        for (p, emb) in &mut self.ples {
+        let t0 = std::time::Instant::now();
+        // All layers' rows at once: each is a read from the (usually larger than RAM) table.
+        let tables: Vec<&qwen4::Ple> = self.ples.iter().map(|(p, _)| p).collect();
+        let (ctx, eos, hpn) = (self.ple_ctx, self.eos, self.hpn);
+        let layers: Vec<Vec<u16>> = tables
+            .par_iter()
+            .map(|p| {
+                let mut rows = vec![0u16; p.key_proj.shape[1]];
+                p.fill_rows(ctx, t, eos, hpn, &mut rows)?;
+                Ok(rows)
+            })
+            .collect::<Result<_>>()?;
+        for ((_, emb), rows) in self.ples.iter_mut().zip(layers) {
             let at = |j: usize| j * row_stride(emb.size as usize);
             let (dst, off) = match to {
                 PleRow::Prefill(j) => (self.pf.as_mut().and_then(|pf| pf.rows(emb.addr)).context("prefill PLE rows")?, at(j)),
                 PleRow::Verify(j) => (self.spec.as_mut().and_then(|s| s.rows_mut(emb.addr)).context("verify PLE rows")?, at(j)),
                 PleRow::Step => (emb, 0),
             };
-            let bytes = &mut dst.host_mut().context("PLE rows not mapped")?[off..off + p.key_proj.shape[1] * 2];
-            p.fill_rows(self.ple_ctx, t, self.eos, self.hpn, bytemuck::cast_slice_mut(bytes))?;
+            dst.host_mut().context("PLE rows not mapped")?[off..off + rows.len() * 2].copy_from_slice(bytemuck::cast_slice(&rows));
         }
         self.ple_ctx = [self.ple_ctx[1], t];
+        if let Some(h) = &mut self.ple_time {
+            h.secs += t0.elapsed().as_secs_f64();
+            h.tokens += 1;
+        }
         Ok(())
     }
 
@@ -712,5 +729,20 @@ impl VkQ4 {
     /// `(allocated_slab_tokens, cached_graphs)` if batched prefill is enabled.
     pub fn prefill_stats(&self) -> Option<(usize, usize)> {
         self.pf.as_ref().map(Prefill::stats)
+    }
+}
+
+/// Host time spent reading PLE rows (part of the gap between submissions).
+#[derive(Default)]
+struct PleTime {
+    secs: f64,
+    tokens: usize,
+}
+
+impl Drop for PleTime {
+    fn drop(&mut self) {
+        if self.tokens > 0 {
+            eprintln!("vk profile: PLE rows read on the host: {:.3} ms per token over {} tokens", self.secs * 1e3 / self.tokens as f64, self.tokens);
+        }
     }
 }

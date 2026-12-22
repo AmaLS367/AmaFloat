@@ -348,6 +348,7 @@ impl VkQ4 {
             table,
             state_bufs,
             ple_ctx: [c.eos(); 2],
+            ple_time: std::env::var("AMAF_VK_PROFILE").is_ok_and(|v| !v.is_empty() && v != "0").then(PleTime::default),
             eos: c.eos(),
             hpn: c.heads_per_ngram,
             host_pos: 0,
