@@ -110,6 +110,8 @@ Unless otherwise noted, maintainer GPU measurements were taken on an **NVIDIA Ge
 
 > [!TIP]
 > **Measure it on your machine:** run `python3 scripts/benchmark.py` (GPU or CPU-only, one command) and share the result. Full community submissions: [docs/community-benchmarks.md](docs/community-benchmarks.md).
+>
+> **Want another model?** [Request its compression / benchmarks](https://github.com/AmaLS367/AmaFloat/issues/new?template=model_request.yml): just type the model name.
 
 ### RTX 5080 16 GB (4B–9B): Faster in VRAM, ×15–×27 When BF16 Spills
 

@@ -1,0 +1,18 @@
+name: 📦 Request model compression / benchmarks
+description: Name a model you want in AmaFloat, that's all
+title: "[model] "
+labels: ["model request"]
+body:
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: Hugging Face repo id, link, or just the name.
+      placeholder: Qwen/Qwen3.5-0.8B
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else? (optional)
+      description: "For example: your GPU, or which numbers you care about (size, speed, VRAM)."
