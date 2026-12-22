@@ -8,20 +8,23 @@ use serde_json::Value;
 
 mod block_huffman;
 mod gguf;
+mod low_bytes;
 pub mod model;
 pub mod report;
 mod shared_values;
 
 pub use block_huffman::kind_of;
+pub use low_bytes::{LOW_BYTE_ENCODING, planes};
 pub use report::ScanReport;
 pub use shared_values::group_key;
 
-/// Scan one model: a `.gguf`, a `.safetensors` or a directory of shards.
+/// Scan one model: a `.gguf`, an `.amaf`, a `.safetensors` or a directory of shards.
 pub fn scan(path: &Path) -> Result<ScanReport> {
     let started = Instant::now();
     let model = model::Model::open(path)?;
     let mut hits = shared_values::detect(&model)?;
     hits.extend(block_huffman::detect(&model)?);
+    hits.extend(low_bytes::detect(&model)?);
     Ok(report::build(&model, hits, started))
 }
 

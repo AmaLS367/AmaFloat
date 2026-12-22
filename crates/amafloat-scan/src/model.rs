@@ -1,8 +1,9 @@
-//! A model on disk, memory-mapped: `.gguf`, `.safetensors` or a directory of shards.
+//! A model on disk, memory-mapped: `.gguf`, `.amaf`, `.safetensors` or a directory of shards.
 
 use std::fs::File;
 use std::path::Path;
 
+use amafloat_core::container::AmafFile;
 use amafloat_core::safetensors::{SafeTensorsFile, find_files};
 use anyhow::{Context, Result};
 use memmap2::Mmap;
@@ -13,6 +14,8 @@ use crate::gguf;
 pub enum Format {
     Gguf,
     Safetensors,
+    /// Tensors stay coded: their dtype is `amaf:<encoding>` and [`Model::data`] is empty.
+    Amaf,
 }
 
 pub struct TensorRef {
@@ -29,6 +32,7 @@ pub struct Model {
     maps: Vec<Source>,
     /// `(source, start, end)` per tensor.
     ranges: Vec<(usize, usize, usize)>,
+    amaf: Option<AmafFile>,
 }
 
 enum Source {
@@ -45,10 +49,21 @@ impl Model {
             let map = unsafe { Mmap::map(&file)? };
             let (tensors, ranges) = gguf::parse(&map).with_context(|| path.display().to_string())?;
             let ranges = ranges.into_iter().map(|(s, e)| (0, s, e)).collect();
-            return Ok(Model { name, format: Format::Gguf, tensors, maps: vec![Source::Gguf(map)], ranges });
+            return Ok(Model { name, format: Format::Gguf, tensors, maps: vec![Source::Gguf(map)], ranges, amaf: None });
         }
 
-        let mut m = Model { name, format: Format::Safetensors, tensors: Vec::new(), maps: Vec::new(), ranges: Vec::new() };
+        if path.is_file() && path.extension().is_some_and(|e| e == "amaf") {
+            let file = AmafFile::open(path)?;
+            let tensors = file
+                .manifest
+                .tensors
+                .iter()
+                .map(|t| TensorRef { name: t.name.clone(), dtype: format!("amaf:{}", t.encoding()), shape: t.shape.clone(), stored_bytes: t.stored_bytes() })
+                .collect();
+            return Ok(Model { name, format: Format::Amaf, tensors, maps: Vec::new(), ranges: Vec::new(), amaf: Some(file) });
+        }
+
+        let mut m = Model { name, format: Format::Safetensors, tensors: Vec::new(), maps: Vec::new(), ranges: Vec::new(), amaf: None };
         for file in find_files(path)? {
             let st = SafeTensorsFile::open(&file).with_context(|| file.display().to_string())?;
             for t in &st.tensors {
@@ -61,7 +76,15 @@ impl Model {
         Ok(m)
     }
 
+    /// The container, when the model is one.
+    pub fn amaf(&self) -> Option<&AmafFile> {
+        self.amaf.as_ref()
+    }
+
     pub fn data(&self, i: usize) -> &[u8] {
+        if self.amaf.is_some() {
+            return &[];
+        }
         let (source, start, end) = self.ranges[i];
         match &self.maps[source] {
             Source::Gguf(map) => &map[start..end],

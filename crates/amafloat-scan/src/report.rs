@@ -104,7 +104,11 @@ fn finding(m: &Model, h: Hit, total: u64) -> Finding {
     metrics["dataBytes"] = h.data_bytes.into();
     metrics["tableBytes"] = h.table_bytes.into();
     metrics["scratchBytes"] = h.scratch_bytes.into();
-    let view = if h.encoding.starts_with("F32") { "exp_value" } else { "native_code_value" };
+    let view = match h.detector {
+        "shared_dict" => "exp_value",
+        "lo_given_hi" => "raw_byte_value",
+        _ => "native_code_value",
+    };
     let mut target = json!({ "tensorName": first, "viewMode": { "kind": view }, "row": 0, "col": 0 });
     if m.format == Format::Gguf {
         target["ggufMode"] = json!("raw");
@@ -145,7 +149,7 @@ fn finding(m: &Model, h: Hit, total: u64) -> Finding {
 
 pub(crate) fn build(m: &Model, hits: Vec<Hit>, started: Instant) -> ScanReport {
     let total: u64 = m.tensors.iter().map(|t| t.stored_bytes).sum();
-    let skipped: Vec<_> = m.tensors.iter().filter(|t| t.dtype != "F32" && crate::kind_of(&t.dtype).is_none()).collect();
+    let skipped: Vec<_> = m.tensors.iter().filter(|t| t.dtype != "F32" && crate::kind_of(&t.dtype).is_none() && t.dtype != crate::LOW_BYTE_ENCODING).collect();
     let skipped_bytes: u64 = skipped.iter().map(|t| t.stored_bytes).sum();
     let mut findings: Vec<Finding> = hits.into_iter().map(|h| finding(m, h, total)).collect();
     findings.sort_by(|a, b| b.savings.net_bytes.cmp(&a.savings.net_bytes).then_with(|| a.id.cmp(&b.id)));
@@ -186,7 +190,11 @@ pub(crate) fn build(m: &Model, hits: Vec<Hit>, started: Instant) -> ScanReport {
         schema_version: "1.0.0",
         generated_at: now(),
         model_name: m.name.clone(),
-        format_label: if m.format == Format::Gguf { "GGUF" } else { "Safetensors" },
+        format_label: match m.format {
+            Format::Gguf => "GGUF",
+            Format::Safetensors => "Safetensors",
+            Format::Amaf => "AMAF",
+        },
         depth: "deep",
         tensors_scanned: m.tensors.len() - skipped.len(),
         tensors_skipped: skipped.len(),
@@ -198,7 +206,7 @@ pub(crate) fn build(m: &Model, hits: Vec<Hit>, started: Instant) -> ScanReport {
         total_findings_unfiltered: findings.len(),
         detector_config: json!({ "depth": "deep", "maxChunkBytes": 0, "maxSampleBytesPerTensor": "all", "maxFindings": "unlimited", "minZThreshold": 0,
             "ransInefficiencyBitsPerSym": 0, "framingBytesPer64KB": 0, "minNetBytes": 1, "nativeCodeMaxBlocksPerTensor": 0, "hashTableMaxEntries": 0,
-            "scaleLags": [], "codeLags": [], "signLags": [], "interTensorMaxCandidatePairs": 0, "enabledDetectors": ["shared_dict", "block_huffman"] }),
+            "scaleLags": [], "codeLags": [], "signLags": [], "interTensorMaxCandidatePairs": 0, "enabledDetectors": ["shared_dict", "block_huffman", "lo_given_hi"] }),
         overlap_accounting: json!({ "rawSumPerTensorBytes": 0, "rawSumInterTensorBytes": net, "rawSumModelWideBytes": 0, "rawSumAllFindingsBytes": net,
             "nonOverlappingTotalBytes": net, "nonOverlappingTotalPct": pct(net, total), "overlapRemovedBytes": 0,
             "byCategoryNonOverlapping": by_category(|f| f.savings.net_bytes), "byEncoding": by_encoding, "byTensor": by_tensor }),

@@ -123,12 +123,43 @@ fn f32_that_holds_16_bit_values_is_left_to_the_16_bit_codecs() {
     let bf = words(|i| (0x3f80 + i % 16) << 16);
     let fp = words(|i| 0x3f80_0000 + ((i % 16) << 13));
     let real = words(|i| 0x3f80_0001 + i % 16);
-    let tensors: Vec<(String, &str, Vec<u8>)> = [("bf", bf), ("fp", fp), ("real", real)]
-        .iter()
-        .flat_map(|(name, data)| (0..3).map(move |l| (format!("l.{l}.{name}"), "F32", data.clone())))
-        .collect();
+    let tensors: Vec<(String, &str, Vec<u8>)> =
+        [("bf", bf), ("fp", fp), ("real", real)].iter().flat_map(|(name, data)| (0..3).map(move |l| (format!("l.{l}.{name}"), "F32", data.clone()))).collect();
     safetensors(&path, &tensors);
     let r = scan(&path).unwrap();
     let found: Vec<&str> = r.findings.iter().map(|f| f.location.as_str()).collect();
     assert_eq!(found, ["l.*.real"]);
+}
+
+#[test]
+fn reads_amaf_and_codes_its_low_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, amaf) = (dir.path().join("m.safetensors"), dir.path().join("m.amaf"));
+    let mut s = 0x9e37_79b9u32;
+    let mut r = move || {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        s
+    };
+    // Two hi bytes, low bytes skewed to small values.
+    let data: Vec<u8> = (0..200_000)
+        .flat_map(|_| {
+            let hi = 0x3b + (r() % 2) as u8;
+            [(r() % 256).min(r() % 256).min(r() % 256) as u8, hi]
+        })
+        .collect();
+    safetensors(&src, &[("w".into(), "BF16", data)]);
+    let st = amafloat_core::safetensors::SafeTensorsFile::open(&src).unwrap();
+    amafloat_core::container::compress(&st, &amaf, 4096).unwrap();
+
+    let report = scan(&amaf).unwrap();
+    assert_eq!(report.format_label, "AMAF");
+    assert_eq!(report.findings.len(), 1);
+    let f = &report.findings[0];
+    assert_eq!((f.detector.as_str(), f.members.len()), ("lo_given_hi", 1));
+    assert_eq!(f.savings.baseline_bytes, 200_000);
+    assert!(f.savings.net_bytes > 5_000, "{}", f.savings.net_bytes);
+    assert_eq!(report.tensors_skipped, 0);
+    assert!(report.total_model_bytes > 200_000 && report.total_model_bytes < 400_000);
 }
