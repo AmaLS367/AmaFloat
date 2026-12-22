@@ -23,6 +23,7 @@ fn print_potential(r: &amafloat_scan::ScanReport) {
         ("row_formula", "rows predicted from other rows"),
         ("head_pair", "rows predicted from the paired attention head"),
         ("prev_layer", "tensors predicted from the previous layer"),
+        ("neuron_link", "MLP neurons predicted from their own vectors"),
     ] {
         let found: Vec<u64> = r.findings.iter().filter(|f| f.detector == detector).map(|f| f.savings.net_bytes).collect();
         if !found.is_empty() {

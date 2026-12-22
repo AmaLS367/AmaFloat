@@ -179,6 +179,9 @@ like rows of `q_proj` and columns of `o_proj`, so only a scale per row is stored
 `prev_layer` predicts each tensor from the same tensor one layer down (`a · previous + b`) and
 counts only what that saves beyond predicting by the mean: LayerNorm weights follow each other.
 
+`neuron_link` matches the MLP matrices neuron by neuron (row `i` of `gate_proj` and `up_proj`,
+column `i` of `down_proj`) and predicts each vector from the ones decoded before it.
+
 Identical tensors are stored once by `compress`. An `lm_head` equal to the token embedding is
 reported by `scan` as `disk`: the runtime already loads one copy, so it saves no VRAM and is left
 out of every VRAM figure.

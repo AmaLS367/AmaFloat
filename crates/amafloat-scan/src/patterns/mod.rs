@@ -24,6 +24,7 @@ mod inter;
 mod local_bits;
 mod low_rank;
 mod mantissa;
+mod neuron;
 mod patches;
 mod prev_layer;
 mod q3;
@@ -128,6 +129,37 @@ fn layer_of(name: &str) -> Option<u64> {
     name.split('.').find_map(|s| s.parse().ok())
 }
 
+/// MLP matrices by the role they play for a neuron, in decoding order.
+const MLP_ROLES: [(&[&str], bool); 3] = [(&["gate_proj", "w1"], false), (&["up_proj", "w3"], false), (&["down_proj", "w2"], true)];
+
+/// The matrices of each MLP, matched neuron by neuron.
+fn neurons(m: &Model, loaded: &[usize], total: u64) -> Result<Vec<Finding>> {
+    let mut mlps: BTreeMap<String, [Option<usize>; 3]> = BTreeMap::new();
+    for &i in loaded {
+        let Some(base) = m.tensors[i].name.strip_suffix(".weight") else { continue };
+        let Some((prefix, last)) = base.rsplit_once('.') else { continue };
+        if let Some(role) = MLP_ROLES.iter().position(|r| r.0.contains(&last)) {
+            mlps.entry(prefix.to_string()).or_default()[role] = Some(i);
+        }
+    }
+    let mut out = Vec::new();
+    for found in mlps.into_values() {
+        let (mut names, mut sides, mut last) = (Vec::new(), Vec::new(), None);
+        for (role, i) in found.into_iter().enumerate() {
+            let Some(i) = i else { continue };
+            let Some((values, rows, cols)) = matrix(m, i)? else { continue };
+            names.push(m.tensors[i].name.as_str());
+            sides.push(neuron::Side::new(&values, rows, cols, MLP_ROLES[role].1));
+            last = Some(i);
+        }
+        let Some(last) = last else { continue };
+        let t = &m.tensors[last];
+        let info = finding::Tensor { name: &t.name, encoding: encoding_of(&t.dtype), bytes: t.stored_bytes, model_bytes: total };
+        out.extend(neuron::analyze(&info, &names, &sides));
+    }
+    Ok(out)
+}
+
 /// Every tensor against the same tensor one layer down.
 fn previous_layers(m: &Model, loaded: &[usize], total: u64) -> Result<Vec<Finding>> {
     let mut groups: BTreeMap<(String, &[u64]), Vec<(u64, usize)>> = BTreeMap::new();
@@ -179,5 +211,6 @@ pub(crate) fn detect(m: &Model) -> Result<Aggregate> {
     let mut all = aggregate(found.into_iter().flatten().collect(), inter, &meta, total);
     // Listed beside AmaBits' totals, not added: its correlated-pair detector covers the same bytes.
     all.findings.extend(previous_layers(m, &loaded, total)?);
+    all.findings.extend(neurons(m, &loaded, total)?);
     Ok(all)
 }
