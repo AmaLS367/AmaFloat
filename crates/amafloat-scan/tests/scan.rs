@@ -58,3 +58,58 @@ fn report_json_uses_amabits_names() {
     assert_eq!(v["findings"][0]["status"], "encoded");
     assert!(v["findings"][0]["significance"]["log10P"].is_number());
 }
+
+/// GGUF of all-zero quantized tensors: `(name, ggml type, block bytes, blocks)`.
+fn zero_gguf(path: &Path, tensors: &[(&str, u32, u64, u64)]) {
+    let mut b = b"GGUF".to_vec();
+    b.extend(3u32.to_le_bytes());
+    b.extend((tensors.len() as u64).to_le_bytes());
+    b.extend(0u64.to_le_bytes()); // metadata
+    let mut at = 0u64;
+    for (name, ty, bytes, blocks) in tensors {
+        b.extend((name.len() as u64).to_le_bytes());
+        b.extend(name.bytes());
+        b.extend(2u32.to_le_bytes());
+        b.extend(256u64.to_le_bytes());
+        b.extend(blocks.to_le_bytes());
+        b.extend(ty.to_le_bytes());
+        b.extend(at.to_le_bytes());
+        at += (bytes * blocks).next_multiple_of(32);
+    }
+    b.resize(b.len().next_multiple_of(32) + at as usize, 0);
+    std::fs::write(path, b).unwrap();
+}
+
+#[test]
+fn codes_gguf_blocks_and_counts_one_scratch_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    zero_gguf(&path, &[("blk.0.a.weight", 10, 84, 400), ("blk.1.a.weight", 10, 84, 400)]);
+
+    let r = scan(&path).unwrap();
+    assert_eq!(r.findings.len(), 1);
+    let f = &r.findings[0];
+    assert_eq!((f.detector.as_str(), f.location.as_str(), f.member_count), ("block_huffman", "Q2_K blocks", 2));
+    assert_eq!(f.status, "encoded");
+    assert_eq!(f.savings.baseline_bytes, 2 * 400 * 84);
+    assert_eq!(f.vram_bytes + f.savings.net_bytes, f.savings.baseline_bytes);
+    // Scratch is one tensor (smaller than the window), not the sum of both.
+    let scratch = f.metrics["scratchBytes"].as_u64().unwrap();
+    assert_eq!(scratch, 400 * 84);
+    let data = f.metrics["dataBytes"].as_u64().unwrap();
+    let tables = f.metrics["tableBytes"].as_u64().unwrap();
+    assert_eq!(f.vram_bytes, data + tables + scratch);
+    assert_eq!(r.tensors_skipped, 0);
+    assert_eq!(r.bytes_read, r.total_model_bytes);
+}
+
+#[test]
+fn the_decode_window_is_counted_once_per_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    zero_gguf(&path, &[("a", 10, 84, 800), ("b", 11, 110, 400)]);
+    let r = scan(&path).unwrap();
+    assert_eq!(r.findings.len(), 2);
+    let scratch: u64 = r.findings.iter().map(|f| f.metrics["scratchBytes"].as_u64().unwrap()).sum();
+    assert_eq!(scratch, 800 * 84);
+}

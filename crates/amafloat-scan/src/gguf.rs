@@ -54,6 +54,16 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Bytes per 256-weight block of the quantized types that are coded.
+fn quant_block(ty: u64) -> Option<u64> {
+    match ty {
+        10 => Some(84),  // Q2_K
+        11 => Some(110), // Q3_K
+        34 => Some(54),  // TQ1_0
+        _ => None,
+    }
+}
+
 /// Tensors and, for each, its byte range in the file.
 pub(crate) fn parse(b: &[u8]) -> Result<(Vec<TensorRef>, Vec<(usize, usize)>)> {
     let mut r = Reader { b, pos: 0 };
@@ -106,6 +116,12 @@ pub(crate) fn parse(b: &[u8]) -> Result<(Vec<TensorRef>, Vec<(usize, usize)>)> {
             Some((dtype, size)) => {
                 let bytes = shape.iter().try_fold(size, |a: u64, &d| a.checked_mul(d)).with_context(|| format!("tensor {name}: size overflows"))?;
                 (dtype.to_string(), bytes)
+            }
+            // Quantized rows are whole 256-weight blocks.
+            None if quant_block(ty).is_some() && shape.last().is_some_and(|&d| d % 256 == 0) => {
+                let blocks = shape.iter().try_fold(1u64, |a, &d| a.checked_mul(d)).with_context(|| format!("tensor {name}: size overflows"))? / 256;
+                let bytes = blocks.checked_mul(quant_block(ty).unwrap_or(0)).with_context(|| format!("tensor {name}: size overflows"))?;
+                (format!("ggml:{ty}"), bytes)
             }
             None => {
                 let next = starts.get(starts.partition_point(|&s| s <= offset)).map_or(len, |&s| base.saturating_add(s).min(len));

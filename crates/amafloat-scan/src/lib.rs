@@ -4,12 +4,15 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::Result;
+use serde_json::Value;
 
+mod block_huffman;
 mod gguf;
 pub mod model;
 pub mod report;
 mod shared_values;
 
+pub use block_huffman::{WINDOW_BYTES, kind_of};
 pub use report::ScanReport;
 pub use shared_values::group_key;
 
@@ -17,6 +20,35 @@ pub use shared_values::group_key;
 pub fn scan(path: &Path) -> Result<ScanReport> {
     let started = Instant::now();
     let model = model::Model::open(path)?;
-    let hits = shared_values::detect(&model)?;
+    let mut hits = shared_values::detect(&model)?;
+    hits.extend(block_huffman::detect(&model)?);
     Ok(report::build(&model, hits, started))
+}
+
+/// One group of tensors that a codec stores in less VRAM, checked to decode bit for bit.
+pub(crate) struct Hit {
+    pub detector: &'static str,
+    pub category: &'static str,
+    pub encoding: &'static str,
+    pub group: String,
+    pub title: String,
+    pub description: String,
+    /// Tensor indices in the model.
+    pub members: Vec<usize>,
+    /// Bytes of the group as stored.
+    pub baseline: u64,
+    /// Coded data and stream offsets.
+    pub data_bytes: u64,
+    /// Dictionaries or decode tables.
+    pub table_bytes: u64,
+    /// Buffer the decoder writes into right before the weights are used.
+    pub scratch_bytes: u64,
+    pub params: Value,
+    pub metrics: Value,
+}
+
+impl Hit {
+    pub fn vram(&self) -> u64 {
+        self.data_bytes + self.table_bytes + self.scratch_bytes
+    }
 }

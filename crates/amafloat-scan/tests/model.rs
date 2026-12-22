@@ -88,3 +88,10 @@ fn reads_safetensors_directory() {
     assert_eq!(m.tensors.len(), 2);
     assert_eq!(m.data(1), f32s());
 }
+
+#[test]
+fn quantized_blocks_have_their_exact_size() {
+    // Two Q2_K blocks; the file pads them to the next 32 bytes.
+    let m = open(&gguf(None, &[("q", 10, &[256, 2], vec![0; 168]), ("w", 0, &[3, 2], f32s())])).unwrap();
+    assert_eq!(m.tensors[0].stored_bytes, 168);
+}

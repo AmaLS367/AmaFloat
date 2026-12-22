@@ -14,7 +14,7 @@ pub fn run(paths: &[PathBuf], json: Option<&Path>) -> Result<()> {
     for path in paths {
         match amafloat_scan::scan(path) {
             Ok(r) => {
-                println!("{} ({}, {} of F32 scanned, {} other tensors skipped)", r.model_name, r.format_label, kb(r.bytes_read), r.tensors_skipped);
+                println!("{} ({}, {} scanned, {} other tensors skipped)", r.model_name, r.format_label, kb(r.bytes_read), r.tensors_skipped);
                 for f in &r.findings {
                     println!(
                         "  {}  {} tensors  {} -> {} in VRAM  -{:.4}% of model  [{}]",

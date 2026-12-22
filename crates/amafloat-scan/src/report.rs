@@ -5,8 +5,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::Hit;
 use crate::model::{Format, Model};
-use crate::shared_values::Hit;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +43,8 @@ pub struct Finding {
     pub target: Value,
     /// `encoded`: coded and decoded bit for bit, bytes counted (not yet measured on a GPU).
     pub status: String,
+    #[serde(skip)]
+    pub encoding: &'static str,
     pub vram_bytes: u64,
     pub members: Vec<String>,
 }
@@ -92,44 +94,50 @@ fn now() -> String {
 }
 
 fn finding(m: &Model, h: Hit, total: u64) -> Finding {
-    let vram = h.cost.total();
+    let vram = h.vram();
     let net = h.baseline - vram;
     let members: Vec<String> = h.members.iter().map(|&i| m.tensors[i].name.clone()).collect();
     let first = members[0].clone();
-    let n = h.baseline / 4;
+    let n: u64 = h.members.iter().map(|&i| m.tensors[i].shape.iter().product::<u64>()).sum();
     let key = format!("{}:all", h.group);
-    let mut target = json!({ "tensorName": first, "viewMode": { "kind": "exp_value" }, "row": 0, "col": 0 });
+    let mut metrics = h.metrics;
+    metrics["dataBytes"] = h.data_bytes.into();
+    metrics["tableBytes"] = h.table_bytes.into();
+    metrics["scratchBytes"] = h.scratch_bytes.into();
+    let view = if h.encoding == "F32" { "exp_value" } else { "native_code_value" };
+    let mut target = json!({ "tensorName": first, "viewMode": { "kind": view }, "row": 0, "col": 0 });
     if m.format == Format::Gguf {
         target["ggufMode"] = json!("raw");
     }
     Finding {
-        id: format!("shared_dict:{}", h.group),
+        id: format!("{}:{}", h.detector, h.group),
         partition_key: key.clone(),
         overlap_group: key,
-        detector: "shared_dict".into(),
-        detector_params: json!({ "bitWidth": h.bit_width }),
+        detector: h.detector.into(),
+        detector_params: h.params,
         selected_in_non_overlapping: true,
-        category: "repetition".into(),
+        category: h.category.into(),
         scope: if members.len() > 1 { "inter_tensor" } else { "tensor" }.into(),
-        title: format!("Shared values: {}", h.group),
-        description: format!("{n} F32 weights in {} tensors use only {} distinct values", members.len(), h.unique),
+        title: h.title,
+        description: h.description,
         location: h.group,
         tensor_name: first,
         member_count: members.len(),
         savings: Savings {
-            gross_bytes: h.baseline - h.cost.dict_bytes - h.cost.index_bytes,
-            overhead_bytes: h.cost.offset_bytes + h.cost.scratch_bytes,
+            gross_bytes: h.baseline - h.data_bytes,
+            overhead_bytes: h.table_bytes + h.scratch_bytes,
             net_bytes: net,
             pct_of_tensor: pct(net, h.baseline),
             pct_of_model: pct(net, total),
             baseline_bytes: h.baseline,
-            overhead_note: "offsets and decode scratch buffer".into(),
-            codec_hint: "shared_dict".into(),
+            overhead_note: "tables and decode scratch buffer (offsets are part of the data)".into(),
+            codec_hint: h.detector.into(),
         },
         significance: json!({ "zScore": 0.0, "log10P": 0.0, "pDisplay": "exact", "sampleCount": n, "coverageRatio": 1.0, "exact": true, "tier": "extreme", "method": "exact encode and decode" }),
-        metrics: json!({ "uniqueValues": h.unique, "bitWidth": h.bit_width }),
+        metrics,
         target,
         status: "encoded".into(),
+        encoding: h.encoding,
         vram_bytes: vram,
         members,
     }
@@ -137,32 +145,42 @@ fn finding(m: &Model, h: Hit, total: u64) -> Finding {
 
 pub(crate) fn build(m: &Model, hits: Vec<Hit>, started: Instant) -> ScanReport {
     let total: u64 = m.tensors.iter().map(|t| t.stored_bytes).sum();
-    let skipped: Vec<_> = m.tensors.iter().filter(|t| t.dtype != "F32").collect();
+    let skipped: Vec<_> = m.tensors.iter().filter(|t| t.dtype != "F32" && crate::kind_of(&t.dtype).is_none()).collect();
     let skipped_bytes: u64 = skipped.iter().map(|t| t.stored_bytes).sum();
     let mut findings: Vec<Finding> = hits.into_iter().map(|h| finding(m, h, total)).collect();
     findings.sort_by(|a, b| b.savings.net_bytes.cmp(&a.savings.net_bytes).then_with(|| a.id.cmp(&b.id)));
 
     let net: u64 = findings.iter().map(|f| f.savings.net_bytes).sum();
     let top = findings.first().map_or(0, |f| f.savings.net_bytes);
-    let by = |value: u64| -> Value {
-        CATEGORIES.iter().map(|&c| (c.to_string(), json!(if c == "repetition" { value } else { 0 }))).collect::<serde_json::Map<_, _>>().into()
+    let by_category = |value: fn(&Finding) -> u64| -> Value {
+        CATEGORIES
+            .iter()
+            .map(|&c| (c.to_string(), json!(findings.iter().filter(|f| f.category == c).map(value).sum::<u64>())))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
     };
-    let baseline: u64 = findings.iter().map(|f| f.savings.baseline_bytes).sum();
     let by_tensor: Vec<Value> = findings
         .iter()
         .map(|f| {
-            json!({ "tensorName": f.location, "encodingLabel": "F32", "baselineBytes": f.savings.baseline_bytes, "findingCount": 1,
+            json!({ "tensorName": f.location, "encodingLabel": f.encoding, "baselineBytes": f.savings.baseline_bytes, "findingCount": 1,
                 "naiveSumNetBytes": f.savings.net_bytes, "nonOverlappingNetBytes": f.savings.net_bytes, "nonOverlappingPct": f.savings.pct_of_tensor,
                 "selectedFindingIds": [f.id], "partitions": [{ "partitionKey": f.partition_key, "baselineBytes": f.savings.baseline_bytes, "baseFindingId": f.id,
                 "baseNetBytes": f.savings.net_bytes, "additiveFindingId": null, "additiveNetBytes": 0, "combinedNetBytes": f.savings.net_bytes, "candidateCount": 1 }] })
         })
         .collect();
-    let by_encoding = if findings.is_empty() {
-        json!([])
-    } else {
-        json!([{ "encodingLabel": "F32", "tensorCount": findings.iter().map(|f| f.member_count).sum::<usize>(), "baselineBytes": baseline,
-            "nonOverlappingNetBytes": net, "pctOfEncoding": pct(net, baseline), "pctOfModel": pct(net, total) }])
-    };
+    let mut encodings: Vec<&str> = findings.iter().map(|f| f.encoding).collect();
+    encodings.sort_unstable();
+    encodings.dedup();
+    let by_encoding: Vec<Value> = encodings
+        .iter()
+        .map(|&e| {
+            let of = || findings.iter().filter(move |f| f.encoding == e);
+            let baseline: u64 = of().map(|f| f.savings.baseline_bytes).sum();
+            let saved: u64 = of().map(|f| f.savings.net_bytes).sum();
+            json!({ "encodingLabel": e, "tensorCount": of().map(|f| f.member_count).sum::<usize>(), "baselineBytes": baseline,
+                "nonOverlappingNetBytes": saved, "pctOfEncoding": pct(saved, baseline), "pctOfModel": pct(saved, total) })
+        })
+        .collect();
 
     ScanReport {
         schema_version: "1.0.0",
@@ -180,12 +198,12 @@ pub(crate) fn build(m: &Model, hits: Vec<Hit>, started: Instant) -> ScanReport {
         total_findings_unfiltered: findings.len(),
         detector_config: json!({ "depth": "deep", "maxChunkBytes": 0, "maxSampleBytesPerTensor": "all", "maxFindings": "unlimited", "minZThreshold": 0,
             "ransInefficiencyBitsPerSym": 0, "framingBytesPer64KB": 0, "minNetBytes": 1, "nativeCodeMaxBlocksPerTensor": 0, "hashTableMaxEntries": 0,
-            "scaleLags": [], "codeLags": [], "signLags": [], "interTensorMaxCandidatePairs": 0, "enabledDetectors": ["shared_dict"] }),
+            "scaleLags": [], "codeLags": [], "signLags": [], "interTensorMaxCandidatePairs": 0, "enabledDetectors": ["shared_dict", "block_huffman"] }),
         overlap_accounting: json!({ "rawSumPerTensorBytes": 0, "rawSumInterTensorBytes": net, "rawSumModelWideBytes": 0, "rawSumAllFindingsBytes": net,
             "nonOverlappingTotalBytes": net, "nonOverlappingTotalPct": pct(net, total), "overlapRemovedBytes": 0,
-            "byCategoryNonOverlapping": by(net), "byEncoding": by_encoding, "byTensor": by_tensor }),
+            "byCategoryNonOverlapping": by_category(|f| f.savings.net_bytes), "byEncoding": by_encoding, "byTensor": by_tensor }),
         summary: json!({ "totalPotentialNetBytes": net, "totalPotentialPct": pct(net, total), "topIndependentEstimateBytes": top,
-            "topIndependentEstimatePct": pct(top, total), "categoryCounts": by(findings.len() as u64) }),
+            "topIndependentEstimatePct": pct(top, total), "categoryCounts": by_category(|_| 1) }),
         findings,
     }
 }
