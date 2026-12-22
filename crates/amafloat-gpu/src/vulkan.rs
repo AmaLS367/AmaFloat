@@ -1167,7 +1167,10 @@ impl Vulkan {
             // results are invalid); AMAF_VK_PROFILE=1 writes a timestamp after every step.
             let barriers = std::env::var("AMAF_VK_BARRIERS").map_or(true, |v| v != "0");
             if !barriers {
-                eprintln!("warning: AMAF_VK_BARRIERS=0: no barriers between the {} steps of a graph, the output is invalid (timing only)", steps.len());
+                eprintln!(
+                    "warning: AMAF_VK_BARRIERS=0: no barriers between the {} steps of a graph (except around the token state), the output is invalid (timing only)",
+                    steps.len()
+                );
             }
             let prof = if env_on("AMAF_VK_PROFILE") && self.timestamp_mask != 0 && !steps.is_empty() {
                 let n = steps.len() as u32 + 1;
@@ -1250,7 +1253,10 @@ impl Vulkan {
                         d.cmd_copy_buffer(cb, src.buf, dst.buf, &region);
                     }
                 }
-                if barriers || si + 1 == steps.len() {
+                // Without barriers the token state (argmax / feed and its readback copy) is still
+                // ordered, so the run goes on: position and token stay consistent.
+                let state = |s: &Step| matches!(s, Step::Copy { .. } | Step::Op { kernel: "op_misc", .. });
+                if barriers || state(st) || steps.get(si + 1).is_none_or(state) {
                     d.cmd_pipeline_barrier(cb, stages, stages, vk::DependencyFlags::empty(), &mb, &[], &[]);
                 }
                 if let Some(q) = qpool {

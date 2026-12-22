@@ -443,7 +443,7 @@ cd crates/amafloat-gpu && tools/metal-emu/run.sh ../../models/qwen3.5-0.8B      
 
 - Verified bit-exact on RTX 3050 (FTZ replica) and Intel UHD (TGL) iGPU (`DenormPreserve`). Intel UHD runs ~10× slower than BF16 due to SIMD32 register spills (333 spills).
 - 8-bit (`LB = 10`, the default for FP8 / INT8): x0.58–0.62 vs plain 8-bit on Vulkan (x0.45 at `LB = 12`); CUDA x0.67–0.79. `AMAF_VK_STATS=1` prints pipeline stats.
-- `AMAF_VK_PROFILE=1` writes a GPU timestamp after every step of the recorded decode and prefill graphs and prints, at exit, the time per kernel, the GPU vs wall time per token and the host gap between submissions. `AMAF_VK_BARRIERS=0` drops the barriers between steps, which gives invalid output and is meant only to time their cost (RTX 3050, Qwen3-0.6B `--hz`: 118.8 → 131.5 tok/s).
+- `AMAF_VK_PROFILE=1` writes a GPU timestamp after every step of the recorded decode and prefill graphs and prints, at exit, the time per kernel, the GPU vs wall time per token and the host gap between submissions (on Qwen4 also the host time spent reading PLE rows). `AMAF_VK_BARRIERS=0` drops the barriers between steps (all but those around the token state), which gives invalid output and is meant only to time their cost (RTX 3050, Qwen3-0.6B `--hz`: 118.8 → 131.5 tok/s).
 
 </details>
 

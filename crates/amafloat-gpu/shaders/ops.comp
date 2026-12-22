@@ -677,6 +677,7 @@ void q4_route(uint64_t lg, int E, int k, bool norm) {
                 const int oi = subgroupShuffleXor(bi, o);
                 if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
             }
+            if (bi >= E) bi = q;  // NaN logits (no barriers): keep the index in range
             tv[q] = bv;
             ti[q] = bi;
             if (uint(bi) % 32u == lane) pr[bi] = -2.0;  // the owning lane drops it
@@ -1448,6 +1449,7 @@ void main() {
         if (t == 0u) {
             for (int k = 1; k < WPB; k++)
                 if (sv[k] > best || (sv[k] == best && si[k] < bi)) { best = sv[k]; bi = si[k]; }
+            if (bi == 0x7fffffff) bi = 0;  // all NaN: stay in range
             RU32(op.p[0]).v[0] = uint(bi);
             RI32(op.p[1]).v[0] += 1;
         }
@@ -1778,7 +1780,7 @@ void qsa_sel() {
         uint n = 0u, eq = 0u;
         for (int g = 0; g < nc; g++) {
             const uint k = qsa_key(sc.v[g]);
-            if (k > prefix || (k == prefix && eq++ < need)) RI32(op.p[5]).v[n++] = g;
+            if ((k > prefix || (k == prefix && eq++ < need)) && n < uint(B)) RI32(op.p[5]).v[n++] = g;
         }
     }
 }
