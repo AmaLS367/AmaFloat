@@ -36,6 +36,8 @@ pub(crate) struct Draft {
     pub target: Value,
     /// Adds to the best whole-field finding instead of replacing it.
     pub additive: bool,
+    /// The vector predictors round the gross figure before the overhead is taken off.
+    pub rounded_gross: bool,
 }
 
 pub(crate) fn significance(z: f64, samples: u64, coverage: f64, method: &str) -> Value {
@@ -56,7 +58,7 @@ pub(crate) fn significance(z: f64, samples: u64, coverage: f64, method: &str) ->
 pub(crate) fn finding(t: &Tensor, d: Draft) -> Option<Finding> {
     let gross = d.gross.max(0.0).min(d.baseline);
     let over = js_round(d.overhead).max(1.0);
-    let net = js_round(gross - over);
+    let net = if d.rounded_gross { js_round(gross) - over } else { js_round(gross - over) };
     if !(net >= 16.0 && d.z.is_finite() && d.z >= MIN_Z) {
         return None;
     }

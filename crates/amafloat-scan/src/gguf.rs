@@ -100,6 +100,7 @@ pub(crate) fn parse(b: &[u8]) -> Result<(Vec<TensorRef>, Vec<(usize, usize)>)> {
         let known = match ty {
             0 => Some(("F32", 4)),
             1 => Some(("F16", 2)),
+            28 => Some(("F64", 8)),
             30 => Some(("BF16", 2)),
             _ => None,
         };

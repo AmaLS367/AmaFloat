@@ -33,9 +33,14 @@ fn group<T>(items: impl Iterator<Item = (String, T)>) -> Vec<(String, Vec<T>)> {
 /// The whole-field finding an additive one was measured against.
 fn compatible_base(detector: &str) -> Option<&'static str> {
     Some(match detector {
+        "amaf_plane_markov" | "amaf_plane_signed_col_pred" => "amaf_plane_entropy",
+        "amaf_stream_markov" => "amaf_stream_entropy",
+        "amaf_stream_sym_context" | "amaf_stream_hi_context" | "amaf_stream_signed_col_pred" => "amaf_stream_huff_gap",
+        "amaf_scale_delta_h" | "amaf_scale_delta_v" => "amaf_scale_entropy",
+        d if d.starts_with("float_exp_") => "float_exp",
         "gguf_markov" => "gguf_field",
         "gguf_scale_min" => "gguf_min_entropy",
-        d if d.starts_with("gguf_scale_") => "gguf_scale",
+        d if d.starts_with("gguf_scale_") || d == "inter_tensor_scale_delta_verified" => "gguf_scale",
         "gguf_block_sym" => "gguf_native_skew",
         d if d.starts_with("gguf_native_") => "gguf_native_skew",
         _ => return None,

@@ -41,12 +41,13 @@ fn group_key_masks_layer_index() {
 fn finds_shared_values_across_layers() {
     let (_dir, path) = model();
     let r = scan(&path).unwrap();
-    assert_eq!(r.findings.len(), 1);
-    let f = &r.findings[0];
+    let coded: Vec<_> = r.findings.iter().filter(|f| f.status != "potential").collect();
+    assert_eq!(coded.len(), 1);
+    let f = coded[0];
     assert_eq!(f.members.len(), 3);
     assert_eq!(f.vram_bytes, 64 + 1536 + 12 + 4096);
     assert_eq!(f.savings.net_bytes, 12288 - 5708);
-    assert_eq!(r.tensors_skipped, 1);
+    assert_eq!(r.tensors_skipped, 0);
 }
 
 #[test]
@@ -129,7 +130,7 @@ fn f32_that_holds_16_bit_values_is_left_to_the_16_bit_codecs() {
         [("bf", bf), ("fp", fp), ("real", real)].iter().flat_map(|(name, data)| (0..3).map(move |l| (format!("l.{l}.{name}"), "F32", data.clone()))).collect();
     safetensors(&path, &tensors);
     let r = scan(&path).unwrap();
-    let found: Vec<&str> = r.findings.iter().map(|f| f.location.as_str()).collect();
+    let found: Vec<&str> = r.findings.iter().filter(|f| f.status != "potential").map(|f| f.location.as_str()).collect();
     assert_eq!(found, ["l.*.real"]);
 }
 

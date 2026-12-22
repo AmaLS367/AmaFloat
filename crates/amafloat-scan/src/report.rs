@@ -156,8 +156,7 @@ fn finding(m: &Model, h: Hit, total: u64) -> Finding {
 
 pub(crate) fn build(m: &Model, hits: Vec<Hit>, patterns: Option<Aggregate>, started: Instant) -> ScanReport {
     let total: u64 = m.tensors.iter().map(|t| t.stored_bytes).sum();
-    let skipped: Vec<_> =
-        m.tensors.iter().filter(|t| t.dtype != "F32" && crate::patterns::spec_of(&t.dtype).is_none() && t.dtype != crate::LOW_BYTE_ENCODING).collect();
+    let skipped: Vec<_> = m.tensors.iter().filter(|t| !crate::patterns::scans(&t.dtype) && t.dtype != crate::LOW_BYTE_ENCODING).collect();
     let skipped_bytes: u64 = skipped.iter().map(|t| t.stored_bytes).sum();
     let mut findings: Vec<Finding> = hits.into_iter().map(|h| finding(m, h, total)).collect();
     findings.sort_by(|a, b| b.savings.net_bytes.cmp(&a.savings.net_bytes).then_with(|| a.id.cmp(&b.id)));

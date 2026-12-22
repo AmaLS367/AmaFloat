@@ -109,7 +109,19 @@ pub(crate) fn overhead(symbols: usize, stream: f64, header: f64, per_entry: f64)
 /// Two 32-bit hashes of `bytes`, independent of where the slice comes from.
 /// A metric rounded as AmaBits shows it.
 pub(crate) fn fx(x: f64, places: usize) -> f64 {
-    format!("{x:.places$}").parse().unwrap_or(x)
+    fixed(x, places).parse().unwrap_or(x)
+}
+
+/// JS `toFixed`: exact ties round away from zero, where Rust's formatting rounds them to even.
+pub(crate) fn fixed(x: f64, places: usize) -> String {
+    // A tie at `places` decimals is exactly an odd multiple of 2^-(places + 1).
+    let y = x * 2f64.powi(places as i32 + 1);
+    let x = match y.fract() == 0.0 && y.rem_euclid(2.0) == 1.0 {
+        true if x > 0.0 => x.next_up(),
+        true => x.next_down(),
+        false => x,
+    };
+    format!("{x:.places$}")
 }
 
 /// `12,345`.
@@ -154,5 +166,16 @@ pub(crate) fn f16_to_f32(h: u16) -> f64 {
         31 if m == 0.0 => sign * f64::INFINITY,
         31 => f64::NAN,
         _ => sign * (1024.0 + m) * 2f64.powi(i32::from(e) - 25),
+    }
+}
+
+#[cfg(test)]
+mod fixed_tests {
+    #[test]
+    fn rounds_ties_like_js() {
+        assert_eq!(super::fixed(65.625, 2), "65.63");
+        assert_eq!(super::fixed(31.25, 1), "31.3");
+        assert_eq!(super::fixed(-2.5, 0), "-3");
+        assert_eq!(super::fixed(1.005, 2), "1.00"); // not a tie in binary
     }
 }

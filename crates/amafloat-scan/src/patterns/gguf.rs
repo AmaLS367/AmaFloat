@@ -8,6 +8,7 @@ use super::finding::{Draft, Tensor, finding};
 use super::patches::{KINDS, Patches};
 use super::q3::Stripes;
 use super::quant::{Kind, Spec};
+use super::stats::fixed;
 use super::stats::*;
 use super::tq1;
 use crate::report::Finding;
@@ -430,12 +431,12 @@ struct Found<'a> {
 }
 
 fn pct(x: f64) -> String {
-    format!("{:.2}%", x * 100.0)
+    format!("{}%", fixed(x * 100.0, 2))
 }
 
 /// `47.8`, or a dash with nothing to compare.
 fn share1((matches, total): (u64, u64)) -> String {
-    if total > 0 { format!("{:.1}", 100.0 * matches as f64 / total as f64) } else { "—".into() }
+    if total > 0 { fixed(100.0 * matches as f64 / total as f64, 1).to_string() } else { "—".into() }
 }
 
 /// Sum of squared shares: how often two independent draws agree.
@@ -487,6 +488,7 @@ impl Found<'_> {
         let log_p = layout.states.ln() - 256.0 * 3f64.ln();
         let pair_bits = layout.pair_bits;
         self.push(out, Draft {
+ rounded_gross: false,
             id: self.key("tq1_fixed_zeros"),
             family: format!("gguf_tq1_fixed_zeros:{k}"),
             partition: self.field_key("qs+qh"),
@@ -527,13 +529,14 @@ impl Found<'_> {
             self.push(
                 out,
                 Draft {
+                    rounded_gross: false,
                     id: self.key(detector),
                     family: format!("{detector}:{}:{field}", spec.name),
                     partition: self.field_key(field),
                     detector,
                     category: if spec.name == "Q2_K" && field == "qs" { "quant_code" } else { "scale" },
-                    title: format!("{} {label} · {h:.3} / {bits} bits", spec.name),
-                    description: format!("{label} uses {h:.3} bits per symbol before coding overhead. All other fields are accounted separately."),
+                    title: format!("{} {label} · {} / {bits} bits", spec.name, fixed(h, 3)),
+                    description: format!("{label} uses {} bits per symbol before coding overhead. All other fields are accounted separately.", fixed(h, 3)),
                     location: format!("{} · {field}", self.t.name),
                     baseline,
                     gross: saved * (self.total_blocks * per_block) as f64 / 8.0,
@@ -573,13 +576,14 @@ impl Found<'_> {
         target["row"] = row.into();
         target["region"] = json!({ "row": row, "col": 0, "width": raw_width.min(512), "height": s.len.max(1).min(raw_height.saturating_sub(row)) });
         self.push(out, Draft {
+ rounded_gross: false,
             id: self.key("q3_stripes"),
             family: format!("gguf_q3_stripes:{mode}"),
             partition: self.field_key("hmask+qs"),
             detector: "gguf_q3_stripes",
             category: "quant_code",
-            title: format!("Q3_K · {mode} contexts · {:.3} / 3 bits", s.entropy),
-            description: format!("Each 110-byte block starts with 32 mask bytes and 64 low-code bytes. Reuniting them and using {mode} contexts reduces code entropy from {:.4} to {:.4} bits.{bands}", s.global, s.entropy),
+            title: format!("Q3_K · {mode} contexts · {} / 3 bits", fixed(s.entropy, 3)),
+            description: format!("Each 110-byte block starts with 32 mask bytes and 64 low-code bytes. Reuniting them and using {mode} contexts reduces code entropy from {} to {} bits.{bands}", fixed(s.global, 4), fixed(s.entropy, 4)),
             location: format!("{} · Raw · row {row} · stride 110 B", self.t.name),
             baseline: (self.total_blocks * 96) as f64,
             gross: s.gross,
@@ -624,6 +628,7 @@ impl Found<'_> {
                 self.push(
                     out,
                     Draft {
+                        rounded_gross: false,
                         id: self.field_key(f.name),
                         family: format!("gguf_field:{}:{}", spec.name, f.name),
                         partition: self.field_key(f.name),
@@ -633,10 +638,12 @@ impl Found<'_> {
                             Kind::HighMask => "bit_plane",
                             _ => "quant_code",
                         },
-                        title: format!("{} {} byte entropy {h:.3} / 8 bits", spec.name, f.name),
+                        title: format!("{} {} byte entropy {} / 8 bits", spec.name, f.name, fixed(h, 3)),
                         description: format!(
-                            "{}. Only {unique}/256 byte values appear in {}, leaving {saved:.3} bits/byte recoverable via lossless entropy coding.",
-                            f.description, f.name
+                            "{}. Only {unique}/256 byte values appear in {}, leaving {} bits/byte recoverable via lossless entropy coding.",
+                            f.description,
+                            f.name,
+                            fixed(saved, 3)
                         ),
                         location: span,
                         baseline: bytes,
@@ -664,13 +671,14 @@ impl Found<'_> {
                     self.push(
                         out,
                         Draft {
+ rounded_gross: false,
                             id: self.key(&format!("markov:{}", f.name)),
                             family: format!("gguf_markov:{}:{}", spec.name, f.name),
                             partition: self.field_key(f.name),
                             detector: "gguf_markov",
                             category: "spatial",
                             title: format!("{} {} local Markov dependency", spec.name, f.name),
-                            description: format!("Adjacent bytes inside {} share I={mi:.3} bits of conditional predictability (high-nibble order-1 Markov), indicating local LZ / context-coding potential.", f.name),
+                            description: format!("Adjacent bytes inside {} share I={} bits of conditional predictability (high-nibble order-1 Markov), indicating local LZ / context-coding potential.", f.name, fixed(mi, 3)),
                             location: location.clone(),
                             baseline: bytes,
                             gross: (mi - RANS_LOSS).max(0.0) / 8.0 * bytes,
@@ -743,15 +751,16 @@ impl Found<'_> {
             self.push(
                 out,
                 Draft {
+                    rounded_gross: false,
                     id: self.key(&format!("bp_bias:{field}")),
                     family: format!("gguf_bp_bias:{spec}:{field}"),
                     partition: self.field_key(field),
                     detector: "gguf_bp_bias",
                     category: "bit_plane",
-                    title: format!("{spec} {field} biased bit planes (B{bit}={:.1}%)", ratio * 100.0),
+                    title: format!("{spec} {field} biased bit planes (B{bit}={}%)", fixed(ratio * 100.0, 1)),
                     description: format!(
-                        "Bit plane B{bit} in {field} deviates strongly from 50/50 ({:.1}% ones), yielding compressible per-plane entropy across the field.",
-                        ratio * 100.0
+                        "Bit plane B{bit} in {field} deviates strongly from 50/50 ({}% ones), yielding compressible per-plane entropy across the field.",
+                        fixed(ratio * 100.0, 1)
                     ),
                     location: format!("{} · Raw · field {field} (+{} B)", self.t.name, f.offset),
                     baseline: bytes,
@@ -773,13 +782,14 @@ impl Found<'_> {
             self.push(
                 out,
                 Draft {
+ rounded_gross: false,
                     id: self.key(&format!("bp_mi:{field}:B{i}_B{j}")),
                     family: format!("gguf_bp_mi:{spec}:{field}:B{i}_B{j}"),
                     partition: self.field_key(field),
                     detector: "gguf_bp_mi",
                     category: "bit_plane",
                     title: format!("{spec} {field} coupled bits B{i} ↔ B{j}"),
-                    description: format!("Bits B{i} and B{j} in {field} share mutual information I={mi:.3} bits/byte, enabling joint 2-bit / XOR residual coding beyond independent planes."),
+                    description: format!("Bits B{i} and B{j} in {field} share mutual information I={} bits/byte, enabling joint 2-bit / XOR residual coding beyond independent planes.", fixed(mi, 3)),
                     location: format!("{} · Raw · {field} (B{i} vs B{j})", self.t.name),
                     baseline: bytes,
                     gross: (mi - RANS_LOSS).max(0.0) / 8.0 * bytes,
@@ -826,13 +836,14 @@ impl Found<'_> {
         self.push(
             out,
             Draft {
+ rounded_gross: false,
                 id: self.key("soa_stride"),
                 family: format!("gguf_soa:{}", spec.name),
                 partition: self.key("all"),
                 detector: "gguf_soa",
                 category: "periodicity",
                 title: format!("{} block-stride {stride} B SoA split gain", spec.name),
-                description: format!("Interleaved {stride}-byte blocks hide field periodicity: conditioning on offset mod {stride} drops entropy from {interleaved:.3} to {split:.3} bits/byte (+{gain:.3} bits/byte)."),
+                description: format!("Interleaved {stride}-byte blocks hide field periodicity: conditioning on offset mod {stride} drops entropy from {} to {} bits/byte (+{} bits/byte).", fixed(interleaved, 3), fixed(split, 3), fixed(gain, 3)),
                 location: format!("{} · Raw · stride {stride} B", self.t.name),
                 baseline: raw,
                 gross: (gain - RANS_LOSS).max(0.0) / 8.0 * raw,
@@ -878,10 +889,11 @@ impl Found<'_> {
             self.push(
                 out,
                 Draft {
-                    title: format!("{} {name} F16 scale entropy {h:.2} / 16 bits", spec.name),
+                    title: format!("{} {name} F16 scale entropy {} / 16 bits", spec.name, fixed(h, 2)),
                     description: format!(
-                        "Only {unique} unique F16 scale values observed across {} blocks ({saved:.2} bits/scale recoverable with a compact dictionary).",
-                        commas(n)
+                        "Only {unique} unique F16 scale values observed across {} blocks ({} bits/scale recoverable with a compact dictionary).",
+                        commas(n),
+                        fixed(saved, 2)
                     ),
                     location: format!("{} · Scales · {name} (per {} weights)", self.t.name, spec.block_size),
                     gross: saved / 16.0 * baseline,
@@ -940,11 +952,11 @@ impl Found<'_> {
             self.push(
                 out,
                 Draft {
-                    title: format!("{} {label} −{gain:.2} bits/scale", spec.name),
+                    title: format!("{} {label} −{} bits/scale", spec.name, fixed(gain, 2)),
                     description: match i {
-                    0 => format!("Adjacent horizontal F16 scales (ordered uint16 diff) drop entropy from {h:.2} to {hd:.2} bits/scale, confirming smooth row-wise scale structure."),
-                    1 => format!("Vertically adjacent F16 scales drop entropy from {h:.2} to {hd:.2} bits/scale."),
-                    _ => format!("2D average predictor (left+up)/2 drops F16 scale entropy from {h:.2} to {hd:.2} bits/scale, beating both 1D H ({:.2}) and V ({:.2}).", gains[0], gains[1]),
+                    0 => format!("Adjacent horizontal F16 scales (ordered uint16 diff) drop entropy from {} to {} bits/scale, confirming smooth row-wise scale structure.", fixed(h, 2), fixed(hd, 2)),
+                    1 => format!("Vertically adjacent F16 scales drop entropy from {} to {} bits/scale.", fixed(h, 2), fixed(hd, 2)),
+                    _ => format!("2D average predictor (left+up)/2 drops F16 scale entropy from {} to {} bits/scale, beating both 1D H ({}) and V ({}).", fixed(h, 2), fixed(hd, 2), fixed(gains[0], 2), fixed(gains[1], 2)),
                 },
                 location: format!("{} · Scales · {place}{name}", self.t.name),
                     gross: gain / 16.0 * baseline,
@@ -973,11 +985,11 @@ impl Found<'_> {
                 self.push(
                     out,
                     Draft {
-                        title: format!("{} scale row mirror symmetry ({:.1}%)", spec.name, rate * 100.0),
+                        title: format!("{} scale row mirror symmetry ({}%)", spec.name, fixed(rate * 100.0, 1)),
                         description: format!(
-                            "Horizontally mirrored F16 scale pairs agree {:.1}% of the time (vs {:.1}% chance).",
-                            rate * 100.0,
-                            expected * 100.0
+                            "Horizontally mirrored F16 scale pairs agree {}% of the time (vs {}% chance).",
+                            fixed(rate * 100.0, 1),
+                            fixed(expected * 100.0, 1)
                         ),
                         location: format!("{} · Scales · horizontal mirror", self.t.name),
                         gross: gain / 16.0 * baseline * 0.5,
@@ -1003,7 +1015,7 @@ impl Found<'_> {
                 self.push(
                     out,
                     Draft {
-                        title: format!("{} {:.1}% duplicate scale rows", spec.name, share * 100.0),
+                        title: format!("{} {}% duplicate scale rows", spec.name, fixed(share * 100.0, 1)),
                         description: format!("{} of {} rows share an identical F16 scale sequence.", c.scale_row_dups, c.scale_row_samples),
                         location: format!("{} · Scales · repeated rows", self.t.name),
                         gross: baseline * share,
@@ -1027,8 +1039,12 @@ impl Found<'_> {
             self.push(
                 out,
                 Draft {
-                    title: format!("{} scale periodicity lag={lag} ({:.1}% match)", spec.name, rate * 100.0),
-                    description: format!("F16 scales repeat at lag {lag} blocks far above chance ({:.1}% vs {:.1}% expected).", rate * 100.0, expected * 100.0),
+                    title: format!("{} scale periodicity lag={lag} ({}% match)", spec.name, fixed(rate * 100.0, 1)),
+                    description: format!(
+                        "F16 scales repeat at lag {lag} blocks far above chance ({}% vs {}% expected).",
+                        fixed(rate * 100.0, 1),
+                        fixed(expected * 100.0, 1)
+                    ),
                     location: format!("{} · Scales · period {lag} blocks", self.t.name),
                     gross: gain / 16.0 * baseline,
                     overhead: flag,
@@ -1059,8 +1075,8 @@ impl Found<'_> {
                 self.push(
                     out,
                     Draft {
-                        title: format!("{} {name} ↔ {} coupling (r={r:.2})", spec.name, min.name),
-                        description: format!("Super-block scale and minimum share I={mi:.2} bits of mutual information (Pearson r={r:.3}), allowing conditional encoding of {} given {name}.", min.name),
+                        title: format!("{} {name} ↔ {} coupling (r={})", spec.name, min.name, fixed(r, 2)),
+                        description: format!("Super-block scale and minimum share I={} bits of mutual information (Pearson r={}), allowing conditional encoding of {} given {name}.", fixed(mi, 2), fixed(r, 3), min.name),
                     location: format!("{} · Scales · {name} ↔ {}", self.t.name, min.name),
                         gross: (mi - RANS_LOSS).max(0.0) / 16.0 * baseline,
                         overhead: overhead(32, baseline, 32.0, 2.0),
@@ -1203,9 +1219,10 @@ impl Found<'_> {
             self.push(
                 out,
                 Draft {
-                    title: format!("{} skewed code distribution ({h:.3} / {max:.3} bits)", spec.name),
+                    title: format!("{} skewed code distribution ({} / {} bits)", spec.name, fixed(h, 3), fixed(max, 3)),
                     description: format!(
-                        "Native quantized codes carry {saved:.3} fewer bits/weight than the uniform {} alphabet.",
+                        "Native quantized codes carry {} fewer bits/weight than the uniform {} alphabet.",
+                        fixed(saved, 3),
                         if spec.ternary { "ternary".into() } else { format!("{}-bit", spec.code_bits) }
                     ),
                     location: format!("{} · Native · {} codes", self.t.name, spec.name),
@@ -1227,8 +1244,8 @@ impl Found<'_> {
             let mi = joint(&c.native_markov, bins, bins, c.native_pairs).mi;
             if mi > 0.04 {
                 self.push(out, Draft {
-                    title: format!("{} native code spatial correlation (I={mi:.3} bits)", spec.name),
-                    description: format!("Adjacent native codes share I={mi:.3} bits (horiz match {}%, vert {}%).", share1(c.horizontal), share1(c.vertical)),
+                    title: format!("{} native code spatial correlation (I={} bits)", spec.name, fixed(mi, 3)),
+                    description: format!("Adjacent native codes share I={} bits (horiz match {}%, vert {}%).", fixed(mi, 3), share1(c.horizontal), share1(c.vertical)),
                     location: format!("{} · Native · adjacent codes", self.t.name),
                     gross: (mi - RANS_LOSS).max(0.0) / 8.0 * weights,
                     overhead: overhead(bins * bins, bytes, 32.0, 2.0),
@@ -1252,10 +1269,10 @@ impl Found<'_> {
                 self.push(
                     out,
                     Draft {
-                        title: format!("{} sign alternation ({:.1}% inversions)", spec.name, rate * 100.0),
+                        title: format!("{} sign alternation ({}% inversions)", spec.name, fixed(rate * 100.0, 1)),
                         description: format!(
-                            "Adjacent non-zero native codes invert sign {:.1}% of the time (vs 50% expected), enabling differential sign prediction.",
-                            rate * 100.0
+                            "Adjacent non-zero native codes invert sign {}% of the time (vs 50% expected), enabling differential sign prediction.",
+                            fixed(rate * 100.0, 1)
                         ),
                         location: format!("{} · Native · adjacent code signs", self.t.name),
                         gross: (1.0 - binary_entropy(rate) - RANS_LOSS).max(0.0) / 8.0 * weights,
@@ -1285,12 +1302,12 @@ impl Found<'_> {
                 self.push(
                     out,
                     Draft {
-                        title: format!("{} intra-block mirror symmetry ({:.1}%)", spec.name, rate * 100.0),
+                        title: format!("{} intra-block mirror symmetry ({}%)", spec.name, fixed(rate * 100.0, 1)),
                         description: format!(
-                            "Paired elements (i, {}-i) inside quantized blocks match or negate {:.1}% of the time (vs {:.1}% chance).",
+                            "Paired elements (i, {}-i) inside quantized blocks match or negate {}% of the time (vs {}% chance).",
                             spec.block_size - 1,
-                            rate * 100.0,
-                            expected * 100.0
+                            fixed(rate * 100.0, 1),
+                            fixed(expected * 100.0, 1)
                         ),
                         location: format!("{} · Native · symmetric pairs", self.t.name),
                         gross: ((rate - expected) * h * 0.6 - RANS_LOSS).max(0.0) / 8.0 * weights,
@@ -1313,8 +1330,12 @@ impl Found<'_> {
             self.push(
                 out,
                 Draft {
-                    title: format!("{} code periodicity lag={lag} ({:.1}%)", spec.name, rate * 100.0),
-                    description: format!("Native quantized codes repeat at stride {lag} weights ({:.1}% vs {:.1}% expected).", rate * 100.0, expected * 100.0),
+                    title: format!("{} code periodicity lag={lag} ({}%)", spec.name, fixed(rate * 100.0, 1)),
+                    description: format!(
+                        "Native quantized codes repeat at stride {lag} weights ({}% vs {}% expected).",
+                        fixed(rate * 100.0, 1),
+                        fixed(expected * 100.0, 1)
+                    ),
                     location: format!("{} · Native · stride {lag}", self.t.name),
                     gross: ((rate - expected) * h * 0.8 - RANS_LOSS).max(0.0) / 8.0 * weights,
                     overhead: flag,
@@ -1353,7 +1374,7 @@ impl Found<'_> {
                 self.push(
                     out,
                     Draft {
-                        title: format!("{}: {:.1}% duplicate rows", self.t.name, share * 100.0),
+                        title: format!("{}: {}% duplicate rows", self.t.name, fixed(share * 100.0, 1)),
                         description: format!(
                             "{} of {} sampled rows are exact duplicates (64-bit hash match), replaceable by row indices.",
                             c.row_dups, c.row_samples
@@ -1379,7 +1400,7 @@ impl Found<'_> {
         let index_bytes = |n: u64| js_round(self.total_blocks as f64 * share(n)) * 4.0 + 32.0;
         let d = if share(c.zero_blocks) >= 0.01 {
             Draft {
-                title: format!("{} {:.1}% all-zero quant blocks", spec.name, share(c.zero_blocks) * 100.0),
+                title: format!("{} {}% all-zero quant blocks", spec.name, fixed(share(c.zero_blocks) * 100.0, 1)),
                 description: format!(
                     "{} of {} sampled blocks contain all-zero payload bytes, compressible via a 1-bit block presence bitmap.",
                     c.zero_blocks, c.block_samples
@@ -1396,7 +1417,7 @@ impl Found<'_> {
             }
         } else if share(c.block_dups) >= 0.02 {
             Draft {
-                title: format!("{} {:.1}% duplicate blocks", spec.name, share(c.block_dups) * 100.0),
+                title: format!("{} {}% duplicate blocks", spec.name, fixed(share(c.block_dups) * 100.0, 1)),
                 description: format!("{} of {} sampled blocks are exact duplicates, deduplicable with a block dictionary.", c.block_dups, c.block_samples),
                 location: format!("{} · Raw · repeated blocks", self.t.name),
                 gross: raw * share(c.block_dups),
@@ -1410,7 +1431,7 @@ impl Found<'_> {
             }
         } else if share(c.block_inverses) >= 0.005 {
             Draft {
-                title: format!("{} {:.2}% bitwise-inverted blocks", spec.name, share(c.block_inverses) * 100.0),
+                title: format!("{} {}% bitwise-inverted blocks", spec.name, fixed(share(c.block_inverses) * 100.0, 2)),
                 description: format!("{} of {} sampled blocks match the bitwise complement (~block) of another block.", c.block_inverses, c.block_samples),
                 location: format!("{} · Raw · inverted block pairs", self.t.name),
                 gross: raw * share(c.block_inverses),
@@ -1419,7 +1440,7 @@ impl Found<'_> {
                 codec_hint: "Bitwise-complement dedup".into(),
                 z: (c.block_inverses as f64 * 16.0).sqrt(),
                 method: "Exact 64-bit ~block hash",
-                metrics: json!({ "invBlocks": c.block_inverses, "invPct": format!("{:.3}%", share(c.block_inverses) * 100.0) }),
+                metrics: json!({ "invBlocks": c.block_inverses, "invPct": format!("{}%", fixed(share(c.block_inverses) * 100.0, 3)) }),
                 ..draft("inverted_blocks", "gguf_inv_blocks", "gguf_inverted_blocks", "inversion")
             }
         } else {
