@@ -227,3 +227,90 @@ pub(crate) fn analyze(t: &Tensor, values: &[f32], rows: usize, cols: usize) -> O
         },
     )
 }
+
+/// Attention head sizes in use.
+const HEAD_DIMS: [usize; 4] = [64, 96, 128, 256];
+/// A scale per predicted row.
+const BYTES_PER_PAIR: f64 = 1.0;
+
+/// Bytes saved by predicting row `to` of every head from the same row of head `from`.
+fn head_gain(unit: &[f32], len: usize, dim: usize, heads: &[(usize, usize)]) -> (f64, Vec<(usize, f64)>) {
+    let row = |r: usize| &unit[r * len..(r + 1) * len];
+    let rows: Vec<(usize, f64, f64)> = heads
+        .iter()
+        .flat_map(|&(from, to)| (0..dim).map(move |d| (from * dim + d, to * dim + d)))
+        .filter_map(|(from, to)| {
+            let r2 = dot(row(from), row(to)).powi(2).min(1.0 - 1e-12);
+            let gain = -0.5 * (1.0 - r2).log2() * len as f64 / 8.0;
+            (gain > BYTES_PER_PAIR).then_some((to, gain, r2))
+        })
+        .collect();
+    (rows.iter().map(|r| r.1).sum(), rows.iter().map(|r| (r.0, r.2)).collect())
+}
+
+/// Heads that share a key/value head (GQA) keep like rows: the architecture names the
+/// predictor, so only a scale per row is stored. Found when heads `2i` and `2i + 1` are
+/// much more alike than `2i + 1` and `2i + 2`, which do not share one.
+pub(crate) fn head_pairs(t: &Tensor, values: &[f32], rows: usize, cols: usize) -> Option<Finding> {
+    if values.len() != rows * cols || values.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let mut best: Option<(f64, &str, usize, usize, Vec<(usize, f64)>)> = None;
+    for (axis, n, len) in [("rows", rows, cols), ("columns", cols, rows)] {
+        if len < MIN_LEN {
+            continue;
+        }
+        let mut unit: Vec<f32> = if axis == "rows" { values.to_vec() } else { (0..cols).flat_map(|c| (0..rows).map(move |r| values[r * cols + c])).collect() };
+        for row in unit.chunks_mut(len) {
+            let norm = dot(row, row).sqrt();
+            if norm > 0.0 {
+                row.iter_mut().for_each(|v| *v = (f64::from(*v) / norm) as f32);
+            }
+        }
+        for dim in HEAD_DIMS {
+            let heads = n / dim;
+            if n % dim != 0 || heads < 4 || heads % 2 != 0 {
+                continue;
+            }
+            let pairs: Vec<(usize, usize)> = (0..heads / 2).map(|i| (2 * i, 2 * i + 1)).collect();
+            let control: Vec<(usize, usize)> = (0..heads / 2).map(|i| (2 * i + 1, (2 * i + 2) % heads)).collect();
+            let (gain, found) = head_gain(&unit, len, dim, &pairs);
+            let (chance, _) = head_gain(&unit, len, dim, &control);
+            if gain > 4.0 * chance + 256.0 && best.as_ref().is_none_or(|b| gain > b.0) {
+                best = Some((gain, axis, dim, len, found));
+            }
+        }
+    }
+    let (gain, axis, dim, len, found) = best?;
+    let &(top, r2) = found.iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let name = t.name;
+    finding(
+        t,
+        Draft {
+            id: format!("{name}:head_pair"),
+            partition: format!("{name}:all"),
+            detector: "head_pair",
+            category: "structure",
+            title: format!("{} {axis} repeat the paired head (size {dim})", found.len()),
+            description: format!(
+                "Heads 2i and 2i+1 keep like {axis}: {axis} {top} is {axis} {} times a scale, explaining {:.0}% of it. The predictor needs no index.",
+                top - dim,
+                100.0 * r2
+            ),
+            location: name.into(),
+            baseline: t.bytes as f64,
+            gross: gain,
+            overhead: BYTES_PER_PAIR * found.len() as f64 + 16.0,
+            overhead_note: "a scale per predicted row".into(),
+            codec_hint: "Predict from the paired head, then code the residual".into(),
+            z: chi_to_z(2.0 * std::f64::consts::LN_2 * 8.0 * gain, found.len() as f64),
+            samples: (found.len() * len) as u64,
+            coverage: found.len() as f64 / if axis == "rows" { rows } else { cols } as f64,
+            method: "residual variance of one scale per row",
+            metrics: json!({ "axis": axis, "headDim": dim, "predicted": found.len() }),
+            target: json!({ "tensorName": name, "ggufMode": "dequantized", "viewMode": { "kind": "exp_value" },
+                "row": if axis == "rows" { top } else { 0 }, "col": if axis == "rows" { 0 } else { top } }),
+            ..Draft::default()
+        },
+    )
+}

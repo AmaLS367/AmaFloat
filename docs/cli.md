@@ -173,6 +173,9 @@ sum of others, such as the same dimension in the two query heads of a GQA group.
 measured on positions the formula was not fitted on, minus its coefficients; no codec exists yet,
 so it is `potential`. It makes a scan of a 0.6B model take about three minutes.
 
+`head_pair` checks the structure directly: in grouped-query attention, heads `2i` and `2i+1` keep
+like rows of `q_proj` and columns of `o_proj`, so only a scale per row is stored and no index.
+
 Identical tensors are stored once by `compress`. An `lm_head` equal to the token embedding is
 reported by `scan` as `disk`: the runtime already loads one copy, so it saves no VRAM and is left
 out of every VRAM figure.

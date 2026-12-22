@@ -126,6 +126,7 @@ pub(crate) fn detect(m: &Model) -> Result<Aggregate> {
         let info = finding::Tensor { name: &t.name, encoding: encoding_of(&t.dtype), bytes: t.stored_bytes, model_bytes: total };
         if let Some((values, rows, cols)) = matrix(m, i)? {
             out.extend(formula::analyze(&info, &values, rows, cols));
+            out.extend(formula::head_pairs(&info, &values, rows, cols));
         }
     }
     let meta: Vec<Meta> =

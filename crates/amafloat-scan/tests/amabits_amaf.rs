@@ -11,7 +11,7 @@ fn check(name: &str) {
     let mut got: Vec<_> = report
         .findings
         .iter()
-        .filter(|f| f.status == "potential" && f.detector != "row_formula")
+        .filter(|f| f.status == "potential" && !["row_formula", "head_pair"].contains(&f.detector.as_str()))
         .map(|f| (f.id.clone(), f.detector.clone(), f.savings.net_bytes))
         .collect();
     got.sort();
