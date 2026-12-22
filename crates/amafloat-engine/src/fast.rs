@@ -853,7 +853,7 @@ struct Spec {
     t: usize,
     func: CudaFunction,
     ops: CudaSlice<u8>,
-    /// `ops` on the host, and the token each belongs to (None: a GEMV, for all of them).
+    /// `ops` on the host, and the token each belongs to (None: a GEMV or DeltaNet op, for all).
     host: Vec<Op>,
     who: Vec<Option<usize>>,
     /// Offset of the logits in a token's region.
@@ -2928,19 +2928,28 @@ impl FastModel {
     }
 
     fn spec_setup(&mut self) -> Result<()> {
+        self.spec = Some(self.spec_build(SPEC_T)?);
+        Ok(())
+    }
+
+    /// The verify build of `want` tokens: `_spec` (`SPEC_T`), or `_spec2` (2, for `batch_step`:
+    /// no KVZ and no global staging).
+    fn spec_build(&mut self, want: usize) -> Result<Spec> {
         ensure!(
             self.layers.iter().all(|l| matches!(l.mixer, Mixer::Std(_) | Mixer::Attn(_) | Mixer::Delta(_) | Mixer::Conv(_))),
             "needs attention, DeltaNet or conv layers"
         );
         let m = self.mega.as_ref().context("needs the megakernel")?;
         // KVZ: mega_hz2_kvz -> mega_hz2_spec_kvz (build.rs appends _kvz to every build).
+        let (main, tag) = (want == SPEC_T, if want == SPEC_T { "_spec".to_string() } else { format!("_spec{want}") });
         let name = match m.build.strip_suffix("_kvz") {
-            Some(b) => format!("{b}_spec_kvz"),
-            None => format!("{}_spec", m.build),
+            Some(b) => format!("{b}{tag}_kvz"),
+            None => format!("{}{tag}", m.build),
         };
         let ptx = mega_ptx(&name).ok_or_else(|| anyhow::anyhow!("no verify build {name}"))?;
         // AMAF_SPEC_T: tokens of an AMAF_SPEC_PTX build compiled with another SPEC.
-        let t = std::env::var("AMAF_SPEC_T").ok().and_then(|v| v.parse().ok()).unwrap_or(SPEC_T);
+        let env = |k: &str| std::env::var(k).ok().filter(|_| main);
+        let t = env("AMAF_SPEC_T").and_then(|v| v.parse().ok()).unwrap_or(want);
         // LFM3 conv rings (16 slots, slot = pos % 16) are not rolled back: a rejected token's
         // slot is rewritten before any later token reads it while width + t - 3 < 16.
         ensure!(
@@ -2951,7 +2960,7 @@ impl FastModel {
         ensure!(self.cap_step.is_none() || t <= CAP_TOKENS, "{t}-token verify: captures hold {CAP_TOKENS}");
         let (s, c) = (self.stream.clone(), self.d.clone());
         // AMAF_SPEC_PTX: an alternative build of the same kernel (A/B tests).
-        let alt = std::env::var("AMAF_SPEC_PTX").ok().map(std::fs::read_to_string).transpose()?;
+        let alt = env("AMAF_SPEC_PTX").map(std::fs::read_to_string).transpose()?;
         let mut module = load_ptx(&self._ctx, alt.as_deref().unwrap_or(ptx))?;
         let mut func = module.load_function("mega_step")?;
         // Shared memory: SPEC_T packed inputs of the widest K, the embedding GEMV's (K = hp) plus
@@ -3137,7 +3146,7 @@ impl FastModel {
             eprintln!("{name}: {t} tokens, {} ops, grid {grid}, shared {smem} + {fixed}, region {ts} B, global staging {xg_len} B per block", flat.len());
         }
         let phases = if self.shard.split() { pipeline::phases(&s, &flat, &ends)? } else { Vec::new() };
-        self.spec = Some(Spec {
+        Ok(Spec {
             phases,
             ts,
             offsets: offs,
@@ -3164,8 +3173,7 @@ impl FastModel {
                 None
             },
             host: flat,
-        });
-        Ok(())
+        })
     }
 
     /// Speculative step: feed `prev` (the token the last step returned) and the guesses

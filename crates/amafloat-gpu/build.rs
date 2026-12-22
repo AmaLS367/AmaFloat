@@ -19,6 +19,8 @@ const VARIANTS: &[(&str, &str, &str, &[&str])] = &[
     ("op_gemv_hz", "ops.comp", "K_GEMV", &["HZ"]),
     ("op_gemv_t4", "ops.comp", "K_GEMV", &["SPEC=4"]),
     ("op_gemv_hz_t4", "ops.comp", "K_GEMV", &["HZ", "SPEC=4"]),
+    ("op_gemv_t2", "ops.comp", "K_GEMV", &["SPEC=2"]),
+    ("op_gemv_hz_t2", "ops.comp", "K_GEMV", &["HZ", "SPEC=2"]),
     ("op_attn_std", "ops.comp", "K_ATTN_STD", &[]),
     ("op_attn_std_kvz", "ops.comp", "K_ATTN_STD", &["KVZ"]),
     ("op_misc", "ops.comp", "K_MISC", &[]),
@@ -98,7 +100,8 @@ fn main() {
 /// macro SPIRV_CROSS_CONSTANT_ID_0, constants 1 and 2 function constants.
 fn msl(glslc: &str, out: &Path) {
     let cross = env::var("SPIRV_CROSS").unwrap_or_else(|_| "spirv-cross".into());
-    let ops: Vec<_> = VARIANTS.iter().filter(|v| v.1 == "ops.comp" && !v.3.contains(&"SPEC=4")).flat_map(|v| [(v, false), (v, true)]).collect();
+    let ops: Vec<_> =
+        VARIANTS.iter().filter(|v| v.1 == "ops.comp" && !v.3.iter().any(|d| d.starts_with("SPEC="))).flat_map(|v| [(v, false), (v, true)]).collect();
     std::thread::scope(|sc| {
         for &(&(name, src, kernel, defs), u64) in &ops {
             let cross = &cross;
@@ -147,7 +150,7 @@ fn metal_emu(out: &Path) {
     let tools = Path::new("tools/metal-emu");
     println!("cargo:rerun-if-changed=tools/metal-emu");
     let py = env::var("PYTHON").unwrap_or_else(|_| "python3".into());
-    let names: Vec<&str> = VARIANTS.iter().filter(|v| v.1 == "ops.comp" && !v.3.contains(&"SPEC=4")).map(|v| v.0).collect();
+    let names: Vec<&str> = VARIANTS.iter().filter(|v| v.1 == "ops.comp" && !v.3.iter().any(|d| d.starts_with("SPEC="))).map(|v| v.0).collect();
     let mut b = cc::Build::new();
     b.cpp(true).std("c++20").opt_level(2).flag_if_supported("-ffp-contract=off").flag("-pthread").warnings(false);
     // Threadgroup arrays sized by the x staging length (uvec4) get this many elements x 4.

@@ -11,6 +11,8 @@
 //! Prompts are prefilled in chunks of up to 256 tokens (vkprefill.rs); `AMAF_VK_PREFILL=0`:
 //! a token at a time (the decode body with `FEED`).
 
+mod lanes;
+
 use std::collections::HashMap;
 
 use amafloat_gpu::device::{Api, Buffer, Gpu, Graph, HgemvGpu, Step};
@@ -290,6 +292,8 @@ pub struct VkModel {
     pf: Option<Prefill>,
     /// Speculative verify (set up on first use; before `vk`: its graph and buffers go first).
     spec: Option<VkSpec>,
+    /// Several sequences (`enable_lanes`; before `vk` too).
+    lanes: Option<lanes::Lanes>,
     /// DFlash draft model fed the captures (before `vk`, as its graphs are).
     dflash: Option<Box<VkDflash>>,
     vk: Gpu,
@@ -795,6 +799,7 @@ impl VkModel {
             verify_body: Vec::new(),
             spec: None,
             spec_tried: false,
+            lanes: None,
             dflash: None,
             cap_ids: Vec::new(),
             cap: None,
@@ -1361,15 +1366,25 @@ impl VkModel {
     fn spec_setup(&self) -> Result<VkSpec> {
         ensure!(self.gemma.is_none() && self.layers.iter().all(|l| matches!(l.mixer, Mixer::Std(_))), "needs attention-only layers");
         ensure!(self.kvz.is_none(), "not with --kvz");
+        VkSpec::new(&self.vk, &self.verify_body, &self.token_acts(), self.state.addr, self.embed_rows(), &[])
+    }
+
+    /// The activation buffers a pass over several tokens holds a copy of per token.
+    fn token_acts(&self) -> Vec<Act> {
         let mut acts = vec![&self.h, &self.h2, &self.tmp, &self.proj, &self.act, &self.ebuf, &self.logits];
         acts.extend(self.cap.as_ref());
-        acts.dedup_by_key(|b| b.addr);
-        let acts: Vec<Act> = acts.iter().map(|b| Act { addr: b.addr, size: b.size as usize, host: false }).collect();
-        let embed = match &self.embed {
+        if let Some(g) = &self.gemma {
+            acts.extend([&g.raw, &g.buf, &g.tmp]);
+        }
+        acts.iter().map(|b| Act { addr: b.addr, size: b.size as usize, host: false }).collect()
+    }
+
+    /// The Huffman embedding and the buffer its row is decoded into.
+    fn embed_rows(&self) -> Option<(&HgemvGpu, u64)> {
+        match &self.embed {
             VMat::Hz { g, .. } => Some((g, self.ebuf.addr)),
             _ => None,
-        };
-        VkSpec::new(&self.vk, &self.verify_body, &acts, self.state.addr, embed, &[])
+        }
     }
 
     /// Speculative step: feed `prev` and the guesses `drafts` (at most `spec_tokens() - 1`),

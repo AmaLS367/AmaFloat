@@ -1,6 +1,8 @@
 //! Synthetic models for the GPU tests: random BF16 weights, byte tokenizer.
 #![allow(dead_code)]
 
+pub mod lanes;
+
 use std::path::Path;
 
 use amafloat_engine::mock::byte_tokenizer;
@@ -270,5 +272,102 @@ pub fn drafter(ids: &[usize]) -> tempfile::TempDir {
         }
         st.0.push((name, "BF16", shape, v.iter().flat_map(|x| x.to_le_bytes()).collect()));
     }
+    model_dir(cfg, &st)
+}
+
+/// Qwen3.5: two Gated DeltaNet layers around a gated attention layer, H 256, tied embedding.
+pub fn qwen35_like() -> tempfile::TempDir {
+    let (h, f, nh, nkv, hd, nk, dk) = (256, 768, 2, 1, 256, 2, 128);
+    let mut r = Rng(9);
+    let mut st = St::default();
+    let p = "model.language_model";
+    st.bf(&mut r, &format!("{p}.embed_tokens.weight"), &[VOCAB, h], 1.0, 0.0);
+    st.bf(&mut r, &format!("{p}.norm.weight"), &[h], 0.1, 1.0);
+    let types = ["linear_attention", "full_attention", "linear_attention"];
+    for (i, ty) in types.iter().enumerate() {
+        let l = format!("{p}.layers.{i}");
+        for n in ["input_layernorm", "post_attention_layernorm"] {
+            st.bf(&mut r, &format!("{l}.{n}.weight"), &[h], 0.1, 1.0);
+        }
+        if *ty == "full_attention" {
+            let x = format!("{l}.self_attn");
+            st.bf(&mut r, &format!("{x}.q_proj.weight"), &[nh * 2 * hd, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{x}.k_proj.weight"), &[nkv * hd, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{x}.v_proj.weight"), &[nkv * hd, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{x}.o_proj.weight"), &[h, nh * hd], 1.0, 0.0);
+            st.bf(&mut r, &format!("{x}.q_norm.weight"), &[hd], 0.1, 0.0);
+            st.bf(&mut r, &format!("{x}.k_norm.weight"), &[hd], 0.1, 0.0);
+        } else {
+            let x = format!("{l}.linear_attn");
+            let cd = 3 * nk * dk;
+            st.bf(&mut r, &format!("{x}.in_proj_qkv.weight"), &[cd, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{x}.in_proj_z.weight"), &[nk * dk, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{x}.in_proj_b.weight"), &[nk, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{x}.in_proj_a.weight"), &[nk, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{x}.out_proj.weight"), &[h, nk * dk], 1.0, 0.0);
+            st.bf(&mut r, &format!("{x}.conv1d.weight"), &[cd, 1, 4], 0.5, 0.0);
+            st.bf(&mut r, &format!("{x}.A_log"), &[nk], 0.5, 0.0);
+            st.bf(&mut r, &format!("{x}.dt_bias"), &[nk], 0.5, 0.0);
+            st.bf(&mut r, &format!("{x}.norm.weight"), &[dk], 0.1, 1.0);
+        }
+        st.bf(&mut r, &format!("{l}.mlp.gate_proj.weight"), &[f, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{l}.mlp.up_proj.weight"), &[f, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{l}.mlp.down_proj.weight"), &[h, f], 1.0, 0.0);
+    }
+    let cfg = json!({
+        "model_type": "qwen3_5", "tie_word_embeddings": true,
+        "text_config": {
+            "hidden_size": h, "intermediate_size": f, "num_hidden_layers": types.len(), "num_attention_heads": nh,
+            "num_key_value_heads": nkv, "head_dim": hd, "rms_norm_eps": 1e-6, "vocab_size": VOCAB, "layer_types": types,
+            "linear_conv_kernel_dim": 4, "linear_key_head_dim": dk, "linear_num_key_heads": nk, "linear_num_value_heads": nk,
+            "linear_value_head_dim": dk,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 1e7, "partial_rotary_factor": 0.25},
+        },
+    });
+    model_dir(cfg, &st)
+}
+
+/// LFM3: a gated short-conv layer, a full and a sliding (window 8, partial rotary) attention
+/// layer with output gates; sandwich norms; H 256 (FFN 768: K % 256 == 0 for --hz).
+pub fn lfm3_like() -> tempfile::TempDir {
+    let (h, f, nh, nkv, hd, wd) = (256, 768, 4, 2, 64, 3);
+    let mut r = Rng(4);
+    let mut st = St::default();
+    st.bf(&mut r, "model.embed_tokens.weight", &[VOCAB, h], 1.0, 0.0);
+    st.bf(&mut r, "model.embedding_norm.weight", &[h], 0.1, 1.0);
+    let types = ["conv", "full_attention", "sliding_attention"];
+    for (l, ty) in types.iter().enumerate() {
+        let p = format!("model.layers.{l}");
+        for n in ["operator_norm", "ffn_norm", "post_operator_norm", "post_ffn_norm"] {
+            st.bf(&mut r, &format!("{p}.{n}.weight"), &[h], 0.1, 1.0);
+        }
+        if *ty == "conv" {
+            st.bf(&mut r, &format!("{p}.conv.in_proj.weight"), &[3 * h, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{p}.conv.out_proj.weight"), &[h, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{p}.conv.conv.weight"), &[h, 1, wd], 0.5, 0.0);
+        } else {
+            let a = format!("{p}.self_attn");
+            st.bf(&mut r, &format!("{a}.q_proj.weight"), &[nh * hd, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{a}.k_proj.weight"), &[nkv * hd, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{a}.v_proj.weight"), &[nkv * hd, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{a}.gate_proj.weight"), &[nh, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{a}.o_proj.weight"), &[h, nh * hd], 1.0, 0.0);
+            st.bf(&mut r, &format!("{a}.q_norm.weight"), &[hd], 0.1, 1.0);
+            st.bf(&mut r, &format!("{a}.k_norm.weight"), &[hd], 0.1, 1.0);
+        }
+        st.bf(&mut r, &format!("{p}.feed_forward.w1.weight"), &[f, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{p}.feed_forward.w3.weight"), &[f, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{p}.feed_forward.w2.weight"), &[h, f], 1.0, 0.0);
+    }
+    let cfg = json!({
+        "model_type": "lfm3", "hidden_size": h, "intermediate_size": f, "num_hidden_layers": 3,
+        "num_attention_heads": nh, "num_key_value_heads": nkv, "head_dim": hd, "norm_eps": 1e-5,
+        "vocab_size": VOCAB, "tie_word_embeddings": true, "use_sandwich_norm": true, "conv_L_cache": wd,
+        "sliding_window": 8, "layer_types": types,
+        "rope_parameters": {
+            "full_attention": {"rope_type": "default", "rope_theta": 1e6},
+            "sliding_attention": {"rope_type": "default", "rope_theta": 1e4, "partial_rotary_factor": 0.5},
+        },
+    });
     model_dir(cfg, &st)
 }

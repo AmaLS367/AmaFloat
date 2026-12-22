@@ -101,8 +101,8 @@ struct Args {
     #[arg(long)]
     spec: bool,
     /// Requests generated at the same time, one token each per step (1-4); more wait in the
-    /// queue. Each has its own KV cache of --ctx tokens in VRAM. CUDA megakernel, attention-only
-    /// models and LFM3; not with --kvz, --mtp, --dflash or --gpus.
+    /// queue. Each has its own KV cache of --ctx tokens in VRAM. CUDA megakernel or
+    /// Vulkan, every model but Qwen4; not with --kvz, --mtp, --dflash or --gpus.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=4))]
     parallel: u8,
 }

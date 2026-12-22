@@ -578,11 +578,13 @@ impl Runner {
             _ if n <= 1 => Ok(()),
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.enable_lanes(n),
+            #[cfg(feature = "gpu")]
+            Runner::Vk(m) => m.enable_lanes(n),
             Runner::Mock(m) => {
                 m.enable_lanes(n);
                 Ok(())
             }
-            _ => anyhow::bail!("needs the CUDA megakernel on one GPU (not Qwen4)"),
+            _ => anyhow::bail!("needs the CUDA, Vulkan or Metal engine on one GPU (not Qwen4)"),
         }
     }
 
@@ -591,6 +593,8 @@ impl Runner {
         match self {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.select(lane),
+            #[cfg(feature = "gpu")]
+            Runner::Vk(m) => m.select(lane),
             Runner::Mock(m) => m.select(lane),
             _ => {
                 anyhow::ensure!(lane == 0, "no lane {lane}");
@@ -605,6 +609,8 @@ impl Runner {
         match self {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.batch_step(feeds),
+            #[cfg(feature = "gpu")]
+            Runner::Vk(m) => m.batch_step(feeds),
             Runner::Mock(m) => m.batch_step(feeds),
             _ => {
                 let _ = feeds;
@@ -618,6 +624,8 @@ impl Runner {
         match self {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.batch_logits(lane),
+            #[cfg(feature = "gpu")]
+            Runner::Vk(m) => m.batch_logits(lane),
             Runner::Mock(m) => m.batch_logits(lane),
             _ => anyhow::bail!("batched decode not supported (lane {lane})"),
         }

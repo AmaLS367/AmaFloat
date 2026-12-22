@@ -48,6 +48,8 @@ const SHADERS: &[(&str, [&[u8]; 4])] = &[
     spv!("op_gemv_hz"),
     spv!("op_gemv_t4"),
     spv!("op_gemv_hz_t4"),
+    spv!("op_gemv_t2"),
+    spv!("op_gemv_hz_t2"),
     spv!("op_df_rmsnorm"),
     spv!("op_df_gather"),
     spv!("op_df_conv"),

@@ -11,6 +11,7 @@
 
 use amafloat_gpu::device::{Buffer, Gpu, Graph, HgemvGpu, Step};
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 
 use crate::vkfast::{OP_ARGMAX, OP_ATTN_STD, OP_DELTA, OP_GEMV, OP_NORM, VkOp};
 use crate::vkprefill::{Act, BodyOp, OP_HCNORM, OP_MOE_DOWN, OP_MOE_UP, OP_PLE4, OP_QSA, OP_QSA_ATTN, OP_QSA_SEL, row_stride};
@@ -18,24 +19,18 @@ use crate::vkprefill::{Act, BodyOp, OP_HCNORM, OP_MOE_DOWN, OP_MOE_UP, OP_PLE4, 
 /// Tokens per verify (as the CUDA `_spec` builds).
 pub(crate) const SPEC_T: usize = 4;
 
-pub(crate) struct VkSpec {
-    // The graph first: dropped before the buffers it uses.
-    graph: Graph,
+/// Per-token copies of the decode's activation buffers and `state`, for `SPEC_T` tokens.
+struct Rows {
     bufs: Vec<Buffer>,
-    srcs: Vec<u64>,
+    /// (decode address, bytes, address of token 0's copy, bytes between copies)
+    map: Vec<(u64, u64, u64, u64)>,
     state: Buffer,
     readback: Buffer,
     ids: Buffer,
-    _table: Buffer,
-    /// DeltaNet layers: (state, ring) addresses and their copies after each token.
-    snaps: Vec<([u64; 2], [Vec<Buffer>; 2])>,
 }
 
-impl VkSpec {
-    /// `body`: the decode ops through lm_head and argmax; `embed`: the Huffman embedding,
-    /// decoded into the activation buffer at `ebuf`; `recurrent`: the buffers holding the
-    /// DeltaNet state and ring the ops name.
-    pub(crate) fn new(vk: &Gpu, body: &[BodyOp], acts: &[Act], state_src: u64, embed: Option<(&HgemvGpu, u64)>, recurrent: &[Buffer]) -> Result<Self> {
+impl Rows {
+    fn new(vk: &Gpu, acts: &[Act], state_src: u64) -> Result<Self> {
         let t = SPEC_T;
         let mut bufs = Vec::with_capacity(acts.len());
         let mut map = Vec::with_capacity(acts.len() + 1);
@@ -51,21 +46,175 @@ impl VkSpec {
         }
         let state = vk.alloc(16 * t)?;
         map.push((state_src, 16, state.addr, 16));
-        let reloc = |a: u64, i: usize| -> u64 { map.iter().find(|e| a >= e.0 && a < e.0 + e.1).map_or(a, |&(b, _, pb, st)| pb + i as u64 * st + (a - b)) };
-        let ids = vk.alloc(4 * t)?;
+        Ok(Self { bufs, map, state, readback: vk.alloc_host(16 * t, false)?, ids: vk.alloc(4 * t)? })
+    }
+
+    /// `op` on token `i`'s copies.
+    fn token(&self, op: &VkOp, i: usize) -> VkOp {
+        let reloc = |a: &mut u64| {
+            if let Some(&(b, _, pb, st)) = self.map.iter().find(|e| *a >= e.0 && *a < e.0 + e.1) {
+                *a = pb + i as u64 * st + (*a - b);
+            }
+        };
+        let mut o = *op;
+        [&mut o.w, &mut o.x, &mut o.y].into_iter().for_each(reloc);
+        o.p.iter_mut().chain(o.s.iter_mut()).for_each(reloc);
+        o
+    }
+
+    /// The copies of the activation buffer at `addr`: (index in `bufs`, bytes between tokens).
+    fn find(&self, addr: u64) -> Option<(usize, usize)> {
+        self.map[..self.bufs.len()].iter().position(|e| e.0 == addr).map(|i| (i, self.map[i].3 as usize))
+    }
+
+    /// The Huffman embedding rows of the first `n` tokens.
+    fn embed<'a>(&'a self, vk: &Gpu, (g, addr): (&'a HgemvGpu, u64), n: usize) -> Result<Step<'a>> {
+        let (e, _) = self.find(addr).context("no embedding buffer")?;
+        Ok(Step::Desc(vk.gather(g, &self.ids, n, &self.bufs[e], None)))
+    }
+
+    fn read_back(&self) -> Step<'_> {
+        Step::Copy { src: &self.state, src_off: 0, dst: &self.readback, dst_off: 0, size: 16 * SPEC_T as u64 }
+    }
+
+    /// Run `graph` on the (token, position) pairs `feeds`; returns the greedy token after each.
+    fn run(&self, vk: &Gpu, graph: &Graph, feeds: &[(u32, usize)]) -> Result<Vec<u32>> {
+        let st: Vec<u32> = feeds.iter().flat_map(|&(id, p)| [id, p as u32, 0, 0]).collect();
+        let ids: Vec<u32> = feeds.iter().map(|f| f.0).collect();
+        vk.write_at(&self.state, 0, &st)?;
+        vk.write_at(&self.ids, 0, &ids)?;
+        vk.submit(&[(graph, 1)])?;
+        let b = self.readback.host().context("verify: readback not mapped")?;
+        Ok((0..feeds.len()).map(|i| u32::from_le_bytes(b[16 * i..16 * i + 4].try_into().unwrap())).collect())
+    }
+}
+
+/// Ops that run for every token at once.
+fn batched(ty: i32) -> bool {
+    matches!(ty, OP_GEMV | OP_NORM)
+}
+
+/// Such an op over `t` tokens (its table copies from `base`; the first `live` ones matter): one
+/// pass over a GEMV's weights where the inputs (and the LUT and reduction arrays) of all `t`
+/// fit in shared memory, else workgroup y = token.
+fn batched_step<'a>(vk: &Gpu, b: &BodyOp, base: usize, t: usize, live: usize) -> Step<'a> {
+    if b.op.ty == OP_GEMV && 2 * t * b.op.k as usize + 2048 <= vk.spec_shared() {
+        let kernel = match (b.kernel == "op_gemv_hz", t) {
+            (true, 2) => "op_gemv_hz_t2",
+            (true, _) => "op_gemv_hz_t4",
+            (false, 2) => "op_gemv_t2",
+            (false, _) => "op_gemv_t4",
+        };
+        Step::Op { kernel, spec: [b.spec[0] * t as u32, b.spec[1], b.spec[2]], idx: base as i32, groups: b.groups }
+    } else {
+        Step::OpGrid { kernel: b.kernel, spec: b.spec, idx: base as i32, groups: [b.groups, live as u32] }
+    }
+}
+
+/// One token each of several sequences (vkfast/lanes.rs): the verify's scheme with token `i`
+/// on the caches of the `i`-th sequence of the batch, a table and graph per set of sequences.
+pub(crate) struct VkBatch {
+    // The graphs first: dropped before the buffers they use.
+    graphs: HashMap<Vec<usize>, (Graph, Buffer)>,
+    rows: Rows,
+}
+
+impl VkBatch {
+    pub(crate) fn new(vk: &Gpu, acts: &[Act], state_src: u64) -> Result<Self> {
+        Ok(Self { graphs: HashMap::new(), rows: Rows::new(vk, acts, state_src)? })
+    }
+
+    /// Run `feeds` (token, position) on the lanes `on` (as many, at most `SPEC_T`), with the
+    /// decode ops `body`; `repoint` moves an op to a lane's caches.
+    pub(crate) fn run(
+        &mut self,
+        vk: &Gpu,
+        body: &[BodyOp],
+        embed: Option<(&HgemvGpu, u64)>,
+        on: &[usize],
+        feeds: &[(u32, usize)],
+        repoint: impl Fn(&mut VkOp, usize),
+    ) -> Result<Vec<u32>> {
+        self.prepare(vk, body, embed, on, repoint)?;
+        self.rows.run(vk, &self.graphs[on].0, feeds)
+    }
+
+    /// Record the graph of the lanes `on` (the first of each size compiles its pipelines).
+    pub(crate) fn prepare(
+        &mut self,
+        vk: &Gpu,
+        body: &[BodyOp],
+        embed: Option<(&HgemvGpu, u64)>,
+        on: &[usize],
+        repoint: impl Fn(&mut VkOp, usize),
+    ) -> Result<()> {
+        if !self.graphs.contains_key(on) {
+            let g = self.record(vk, body, embed, on, repoint)?;
+            self.graphs.insert(on.to_vec(), g);
+        }
+        Ok(())
+    }
+
+    fn record(&self, vk: &Gpu, body: &[BodyOp], embed: Option<(&HgemvGpu, u64)>, on: &[usize], repoint: impl Fn(&mut VkOp, usize)) -> Result<(Graph, Buffer)> {
+        let (n, t) = (on.len(), if on.len() <= 2 { 2 } else { SPEC_T });
         let mut ops: Vec<VkOp> = Vec::with_capacity(body.len() * t);
         for b in body {
             for i in 0..t {
-                let mut o = b.op;
-                o.w = reloc(o.w, i);
-                o.x = reloc(o.x, i);
-                o.y = reloc(o.y, i);
-                o.p.iter_mut().chain(o.s.iter_mut()).for_each(|a| *a = reloc(*a, i));
+                let mut o = self.rows.token(&b.op, i);
+                if let Some(&lane) = on.get(i) {
+                    repoint(&mut o, lane);
+                }
                 ops.push(o);
             }
         }
         let table = vk.upload(&ops)?;
-        let readback = vk.alloc_host(16 * t, false)?;
+        let mut v = Vec::new();
+        if let Some(e) = embed {
+            v.push(self.rows.embed(vk, e, n)?);
+        }
+        let mut j = 0;
+        while j < body.len() {
+            if batched(body[j].op.ty) {
+                v.push(batched_step(vk, &body[j], j * t, t, n));
+                j += 1;
+                continue;
+            }
+            let end = (j..body.len()).find(|&e| batched(body[e].op.ty)).unwrap_or(body.len());
+            for i in 0..n {
+                v.extend((j..end).map(|k| Step::Op { kernel: body[k].kernel, spec: body[k].spec, idx: (k * t + i) as i32, groups: body[k].groups }));
+            }
+            j = end;
+        }
+        v.push(self.rows.read_back());
+        Ok((vk.record(table.addr, &v)?, table))
+    }
+
+    /// Token `i`'s copy of the activation buffer at `addr` (`len` f32).
+    pub(crate) fn read(&self, vk: &Gpu, addr: u64, i: usize, len: usize) -> Result<Vec<f32>> {
+        let (b, stride) = self.rows.find(addr).context("no such buffer")?;
+        Ok(bytemuck::pod_collect_to_vec(&vk.read_ranges(&self.rows.bufs[b], &[(i * stride, len * 4)])?))
+    }
+}
+
+pub(crate) struct VkSpec {
+    // The graph first: dropped before the buffers it uses.
+    graph: Graph,
+    rows: Rows,
+    ops: Vec<VkOp>,
+    table: Buffer,
+    /// DeltaNet layers: (state, ring) addresses and their copies after each token.
+    snaps: Vec<([u64; 2], [Vec<Buffer>; 2])>,
+}
+
+impl VkSpec {
+    /// `body`: the decode ops through lm_head and argmax; `embed`: the Huffman embedding,
+    /// decoded into the activation buffer at `ebuf`; `recurrent`: the buffers holding the
+    /// DeltaNet state and ring the ops name.
+    pub(crate) fn new(vk: &Gpu, body: &[BodyOp], acts: &[Act], state_src: u64, embed: Option<(&HgemvGpu, u64)>, recurrent: &[Buffer]) -> Result<Self> {
+        let t = SPEC_T;
+        let rows = Rows::new(vk, acts, state_src)?;
+        let ops: Vec<VkOp> = body.iter().flat_map(|b| (0..t).map(|i| rows.token(&b.op, i))).collect();
+        let table = vk.upload(&ops)?;
         let find = |addr: u64| recurrent.iter().find(|b| b.addr == addr).context("verify: no recurrent state buffer");
         let mut snaps = Vec::new();
         for b in body.iter().filter(|b| b.op.ty == OP_DELTA) {
@@ -77,25 +226,14 @@ impl VkSpec {
             snaps.push((live, [copy(live[0])?, copy(live[1])?]));
         }
         let mut v = Vec::new();
-        if let Some((g, addr)) = embed {
-            let e = acts.iter().position(|a| a.addr == addr).context("verify: no embedding buffer")?;
-            v.push(Step::Desc(vk.gather(g, &ids, t, &bufs[e], None)));
+        if let Some(e) = embed {
+            v.push(rows.embed(vk, e, t)?);
         }
-        let batched = |ty: i32| matches!(ty, OP_GEMV | OP_NORM);
         let (mut j, mut delta) = (0, 0);
         while j < body.len() {
             let b = &body[j];
-            let base = (j * t) as i32;
             if batched(b.op.ty) {
-                // One pass over the weights for all tokens, where their inputs (and the LUT and
-                // reduction arrays) fit in shared memory.
-                if b.op.ty == OP_GEMV && 2 * t * b.op.k as usize + 2048 <= vk.spec_shared() {
-                    let kernel = if b.kernel == "op_gemv_hz" { "op_gemv_hz_t4" } else { "op_gemv_t4" };
-                    let spec = [b.spec[0] * t as u32, b.spec[1], b.spec[2]];
-                    v.push(Step::Op { kernel, spec, idx: base, groups: b.groups });
-                } else {
-                    v.push(Step::OpGrid { kernel: b.kernel, spec: b.spec, idx: base, groups: [b.groups, t as u32] });
-                }
+                v.push(batched_step(vk, b, j * t, t, t));
                 j += 1;
                 continue;
             }
@@ -121,11 +259,16 @@ impl VkSpec {
             }
             j = end;
         }
-        v.push(Step::Copy { src: &state, src_off: 0, dst: &readback, dst_off: 0, size: 16 * t as u64 });
+        v.push(rows.read_back());
         let graph = vk.record(table.addr, &v)?;
         drop(v);
-        let srcs = acts.iter().map(|a| a.addr).collect();
-        Ok(Self { graph, bufs, srcs, state, readback, ids, _table: table, snaps })
+        Ok(Self { graph, rows, ops, table, snaps })
+    }
+
+    /// Change the ops in place (another sequence's KV caches).
+    pub(crate) fn repoint(&mut self, vk: &Gpu, f: impl Fn(&mut VkOp)) -> Result<()> {
+        self.ops.iter_mut().for_each(f);
+        vk.write_at(&self.table, 0, &self.ops)
     }
 
     /// After a run of which the first `a` tokens are accepted: the DeltaNet state and ring as
@@ -146,20 +289,16 @@ impl VkSpec {
 
     /// The per-token copies of the activation buffer at `addr` (row t at t x `row_stride`).
     pub(crate) fn rows(&self, addr: u64) -> Option<&Buffer> {
-        self.srcs.iter().position(|&a| a == addr).map(|i| &self.bufs[i])
+        self.rows.find(addr).map(|(i, _)| &self.rows.bufs[i])
     }
 
     pub(crate) fn rows_mut(&mut self, addr: u64) -> Option<&mut Buffer> {
-        self.srcs.iter().position(|&a| a == addr).map(|i| &mut self.bufs[i])
+        self.rows.find(addr).map(|(i, _)| &mut self.rows.bufs[i])
     }
 
     /// Run `tok` (`SPEC_T` ids) at positions p0..; returns the greedy token after each.
     pub(crate) fn run(&self, vk: &Gpu, tok: &[u32], p0: usize) -> Result<Vec<u32>> {
-        let st: Vec<u32> = tok.iter().enumerate().flat_map(|(i, &id)| [id, (p0 + i) as u32, 0, 0]).collect();
-        vk.write_at(&self.state, 0, &st)?;
-        vk.write_at(&self.ids, 0, tok)?;
-        vk.submit(&[(&self.graph, 1)])?;
-        let b = self.readback.host().context("verify: readback not mapped")?;
-        Ok((0..tok.len()).map(|i| u32::from_le_bytes(b[16 * i..16 * i + 4].try_into().unwrap())).collect())
+        let feeds: Vec<_> = tok.iter().enumerate().map(|(i, &id)| (id, p0 + i)).collect();
+        self.rows.run(vk, &self.graph, &feeds)
     }
 }

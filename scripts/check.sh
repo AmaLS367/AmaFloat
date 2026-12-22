@@ -43,8 +43,8 @@ cargo test -p amafloat-engine --no-default-features --features vulkan --release 
 if ((vulkan)); then
   step "Vulkan hardware validation gate (AMAF_REQUIRE_VULKAN=1)"
   AMAF_REQUIRE_VULKAN=1 cargo test -p amafloat-gpu --test vulkan --release -- --nocapture
-  AMAF_REQUIRE_VULKAN=1 cargo test -p amafloat-engine --no-default-features --features vulkan --test vulkan_synthetic --release -- --nocapture
-  AMAF_REQUIRE_VULKAN=1 AMAF_VK_PREFILL=0 cargo test -p amafloat-engine --no-default-features --features vulkan --test vulkan_synthetic --release -- --nocapture
+  AMAF_REQUIRE_VULKAN=1 cargo test -p amafloat-engine --no-default-features --features vulkan --test vulkan_synthetic --test lanes_vulkan --release -- --nocapture
+  AMAF_REQUIRE_VULKAN=1 AMAF_VK_PREFILL=0 cargo test -p amafloat-engine --no-default-features --features vulkan --test vulkan_synthetic --test lanes_vulkan --release -- --nocapture
 fi
 
 if ((metal)); then
@@ -55,7 +55,7 @@ if ((metal)); then
   else
     echo "skipped the macOS build: rustup target add aarch64-apple-darwin"
   fi
-  AMAF_TEST_BACKEND=metal AMAF_REQUIRE_VULKAN=1 cargo test -p amafloat-engine --no-default-features --features metal-emu --test vulkan_synthetic --release
+  AMAF_TEST_BACKEND=metal AMAF_REQUIRE_VULKAN=1 cargo test -p amafloat-engine --no-default-features --features metal-emu --test vulkan_synthetic --test lanes_vulkan --release
 fi
 
 step "amafloat-serve (mock engine) against the OpenAI / Anthropic / Ollama SDKs"

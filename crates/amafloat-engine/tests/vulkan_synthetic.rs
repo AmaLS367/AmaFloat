@@ -73,51 +73,6 @@ fn phi3_like(seed: u64, h: usize, nh: usize, nkv: usize, partial: f64, tied: boo
     model_dir(cfg, &st)
 }
 
-/// LFM3: a gated short-conv layer, a full and a sliding (window 8, partial rotary) attention
-/// layer with output gates; sandwich norms; H 256 (FFN 768: K % 256 == 0 for --hz).
-fn lfm3() -> tempfile::TempDir {
-    let (h, f, nh, nkv, hd, wd) = (256, 768, 4, 2, 64, 3);
-    let mut r = Rng(4);
-    let mut st = St::default();
-    st.bf(&mut r, "model.embed_tokens.weight", &[VOCAB, h], 1.0, 0.0);
-    st.bf(&mut r, "model.embedding_norm.weight", &[h], 0.1, 1.0);
-    let types = ["conv", "full_attention", "sliding_attention"];
-    for (l, ty) in types.iter().enumerate() {
-        let p = format!("model.layers.{l}");
-        for n in ["operator_norm", "ffn_norm", "post_operator_norm", "post_ffn_norm"] {
-            st.bf(&mut r, &format!("{p}.{n}.weight"), &[h], 0.1, 1.0);
-        }
-        if *ty == "conv" {
-            st.bf(&mut r, &format!("{p}.conv.in_proj.weight"), &[3 * h, h], 1.0, 0.0);
-            st.bf(&mut r, &format!("{p}.conv.out_proj.weight"), &[h, h], 1.0, 0.0);
-            st.bf(&mut r, &format!("{p}.conv.conv.weight"), &[h, 1, wd], 0.5, 0.0);
-        } else {
-            let a = format!("{p}.self_attn");
-            st.bf(&mut r, &format!("{a}.q_proj.weight"), &[nh * hd, h], 1.0, 0.0);
-            st.bf(&mut r, &format!("{a}.k_proj.weight"), &[nkv * hd, h], 1.0, 0.0);
-            st.bf(&mut r, &format!("{a}.v_proj.weight"), &[nkv * hd, h], 1.0, 0.0);
-            st.bf(&mut r, &format!("{a}.gate_proj.weight"), &[nh, h], 1.0, 0.0);
-            st.bf(&mut r, &format!("{a}.o_proj.weight"), &[h, nh * hd], 1.0, 0.0);
-            st.bf(&mut r, &format!("{a}.q_norm.weight"), &[hd], 0.1, 1.0);
-            st.bf(&mut r, &format!("{a}.k_norm.weight"), &[hd], 0.1, 1.0);
-        }
-        st.bf(&mut r, &format!("{p}.feed_forward.w1.weight"), &[f, h], 1.0, 0.0);
-        st.bf(&mut r, &format!("{p}.feed_forward.w3.weight"), &[f, h], 1.0, 0.0);
-        st.bf(&mut r, &format!("{p}.feed_forward.w2.weight"), &[h, f], 1.0, 0.0);
-    }
-    let cfg = json!({
-        "model_type": "lfm3", "hidden_size": h, "intermediate_size": f, "num_hidden_layers": 3,
-        "num_attention_heads": nh, "num_key_value_heads": nkv, "head_dim": hd, "norm_eps": 1e-5,
-        "vocab_size": VOCAB, "tie_word_embeddings": true, "use_sandwich_norm": true, "conv_L_cache": wd,
-        "sliding_window": 8, "layer_types": types,
-        "rope_parameters": {
-            "full_attention": {"rope_type": "default", "rope_theta": 1e6},
-            "sliding_attention": {"rope_type": "default", "rope_theta": 1e4, "partial_rotary_factor": 0.5},
-        },
-    });
-    model_dir(cfg, &st)
-}
-
 /// Muse Glimmer: 3 sliding (window 8, RoPE) and 1 global NoPE layer, per-channel attention
 /// gates, weightless q / k norms (q scaled), sandwich (1 + w) norms with their own eps, a
 /// normed embedding, the logit multiplier and softcap; H 256, untied head.
@@ -312,7 +267,7 @@ fn lfm3_3_layers() {
     if !have_vulkan() {
         return;
     }
-    let d = lfm3();
+    let d = lfm3_like();
     #[cfg(feature = "cuda")]
     {
         let mut cr = runtime::load(&EngineArgs { backend: Some(Backend::Cuda), ..args(d.path(), Engine::Fast, false) }).unwrap().runner;
@@ -393,7 +348,7 @@ fn snapshots_qwen3() {
 
 #[test]
 fn snapshots_lfm3() {
-    snapshot_roundtrip(lfm3().path());
+    snapshot_roundtrip(lfm3_like().path());
 }
 
 #[test]
@@ -443,7 +398,7 @@ fn kvz_qwen3_escapes_and_pool() {
 
 #[test]
 fn kvz_lfm3_nanbeige() {
-    kvz_same(lfm3().path(), false);
+    kvz_same(lfm3_like().path(), false);
     kvz_same(nanbeige().path(), false);
 }
 

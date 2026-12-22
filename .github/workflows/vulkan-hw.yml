@@ -38,9 +38,9 @@ jobs:
       - name: amafloat-engine Vulkan synthetic suite (batched prefill)
         env:
           AMAF_VK_DEVICE: ${{ inputs.device }}
-        run: cargo test -p amafloat-engine --no-default-features --features vulkan --test vulkan_synthetic --release -- --nocapture
+        run: cargo test -p amafloat-engine --no-default-features --features vulkan --test vulkan_synthetic --test lanes_vulkan --release -- --nocapture
       - name: amafloat-engine Vulkan synthetic suite (sequential prefill fallback)
         env:
           AMAF_VK_DEVICE: ${{ inputs.device }}
           AMAF_VK_PREFILL: "0"
-        run: cargo test -p amafloat-engine --no-default-features --features vulkan --test vulkan_synthetic --release -- --nocapture
+        run: cargo test -p amafloat-engine --no-default-features --features vulkan --test vulkan_synthetic --test lanes_vulkan --release -- --nocapture

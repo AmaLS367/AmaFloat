@@ -620,22 +620,38 @@ msg = client.messages.create(model="x", max_tokens=512,
   own results can differ in the last bits, see *Prompt speed* below.) Prompts are processed in chunks between the
   steps: a long prompt slows the other requests down but does not stop them. A request that
   is alone runs at full speed, with `--spec` too. The price is VRAM: `n` KV caches of `--ctx`
-  tokens each. CUDA megakernel on one GPU: attention-only models (Llama-like, Qwen2/3, Gemma 4,
-  Muse Glimmer) and LFM3; not Qwen3.5 / Qwen4, `--kvz`, `--mtp`, `--dflash` or `--gpus`.
-  RTX 3050, one step for one request against a step for four (600-token prompts), and the total
-  speed-up:
+  tokens each (plus the DeltaNet and convolution states of Qwen3.5 and LFM3). CUDA megakernel
+  on one GPU, or `--backend vulkan`: every model but Qwen4; not with `--kvz`, `--mtp`,
+  `--dflash` or `--gpus`. It also works on Metal, but without a gain there yet: its kernels
+  read the weights once per request.
 
-  | Model | 1 request | 4 requests | Total tok/s |
-  | :--- | ---: | ---: | ---: |
-  | Qwen3-0.6B BF16 | 8.28 ms | 11.48 ms | ×2.9 |
-  | Qwen3-0.6B `--hz` | 6.97 ms | 12.99 ms | ×2.1 |
-  | LFM3-1.7B BF16 | 21.32 ms | 24.80 ms | ×3.4 |
-  | LFM3-1.7B `--hz` | 17.03 ms | 26.80 ms | ×2.5 |
-  | SmolLM2-360M `--hz` | 5.06 ms | 9.41 ms | ×2.2 |
-  | Gemma 4 E2B `--hz` | 24.85 ms | 46.73 ms | ×2.1 |
+  RTX 3050 Laptop, one step for one request against a step for two and for four (median ms;
+  600-token prompts on CUDA, 200 on Vulkan), and the total speed-up:
 
-  Two requests at a time gain less, down to ×1.1 (Gemma 4 E2B `--hz`): the step always has
-  room for four.
+  | CUDA | 1 request | 2 requests | 4 requests | Total tok/s, 2 / 4 |
+  | :--- | ---: | ---: | ---: | ---: |
+  | Qwen3-0.6B BF16 | 8.24 | 9.36 | 11.55 | ×1.8 / ×2.9 |
+  | Qwen3-0.6B `--hz` | 7.05 | 8.80 | 13.64 | ×1.6 / ×2.1 |
+  | Qwen3.5-0.8B BF16 | 10.05 | 11.00 | 13.76 | ×1.8 / ×2.9 |
+  | Qwen3.5-0.8B `--hz` | 8.37 | 10.15 | 14.53 | ×1.6 / ×2.3 |
+  | LFM3-1.7B BF16 | 21.31 | 22.00 | 24.88 | ×1.9 / ×3.4 |
+  | LFM3-1.7B `--hz` | 17.19 | 20.45 | 27.43 | ×1.7 / ×2.5 |
+  | SmolLM2-360M `--hz` | 5.15 | 6.52 | 9.64 | ×1.6 / ×2.1 |
+  | Gemma 4 E2B `--hz` | 24.83 | 36.60 | 47.51 | ×1.4 / ×2.1 |
+
+  | Vulkan | 1 request | 2 requests | 4 requests | Total tok/s, 2 / 4 |
+  | :--- | ---: | ---: | ---: | ---: |
+  | Qwen3-0.6B BF16 | 9.75 | 12.87 | 15.00 | ×1.5 / ×2.6 |
+  | Qwen3-0.6B `--hz` | 9.00 | 12.40 | 14.92 | ×1.5 / ×2.4 |
+  | Qwen3.5-0.8B BF16 | 11.63 | 14.71 | 16.84 | ×1.6 / ×2.8 |
+  | Qwen3.5-0.8B `--hz` | 10.55 | 14.26 | 17.33 | ×1.5 / ×2.4 |
+  | LFM3-1.7B `--hz` | 20.80 | 25.50 | 37.31 | ×1.6 / ×2.2 |
+  | Gemma 4 E2B `--hz` | 29.01 | 37.87 | 53.89 | ×1.5 / ×2.2 |
+
+  **Reading the numbers.** One or two requests take a two-token step, three or four a
+  four-token one, so a third request makes the step longer and a fourth is almost free.
+  `--hz` gains less than BF16: its single step is already faster, and multiplying the decoded
+  weights by every request's input is work that grows with the requests.
 - **Prefix reuse.** The server keeps the tokens it has already processed. A new prompt
   only processes what it does not share with them. With attention-only models (Llama-like,
   Qwen2/3, Gemma 4) any shared prefix counts, so a regenerated answer or another choice of
@@ -703,7 +719,7 @@ uv run scripts/test_serve.py            # -k <name> for one test, --model <dir> 
 - Structured output needs a byte-level or byte-fallback BPE tokenizer (every supported
   model has one).
 - Text only: no images or audio.
-- At most four requests are generated at a time (`--parallel`), on the CUDA backend and the models listed [above](#conversation-cache) only; elsewhere requests run one by one. The `n` choices of a request run one after the other.
+- At most four requests are generated at a time (`--parallel`), and not with Qwen4, `--kvz`, `--mtp`, `--dflash` or `--gpus`: there requests run one by one. The `n` choices of a request run one after the other.
 - Prompt scoring (`echo` with `logprobs`) makes the other requests wait until the prompt is scored.
 - Speculative decoding is supported for greedy requests: `--spec` / `--mtp` / `--dflash` on the CUDA megakernel; `--spec` / `--dflash` also on Vulkan (attention-only Llama-like models, Muse Glimmer for `--dflash`, and Qwen4; without `--kvz`; a 4-token verify costs about 1.4–1.5 steps on an RTX 3050). With `--dflash`, a conversation restored from the RAM cache (engines that cannot rewind) decodes without drafts until the next new conversation.
 - Metal (`--backend metal`) is verified in CPU emulation and `aarch64-apple-darwin` builds, not yet tuned on Apple Silicon hardware. `--engine candle --cpu` runs on the CPU, but it is a slow reference implementation.

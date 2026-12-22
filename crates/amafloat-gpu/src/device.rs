@@ -246,8 +246,7 @@ impl Gpu {
         }
     }
 
-    /// Warps (32-lane groups) the device keeps busy: pass to [`crate::suggest_slices`].
-    /// Shared memory per workgroup the 4-token GEMV kernels (`op_gemv_t4`, `op_gemv_hz_t4`)
+    /// Shared memory per workgroup the 2- and 4-token GEMV kernels (`op_gemv_t4`, `op_gemv_hz_t4`)
     /// can use; 0 where they are not built (Metal).
     pub fn spec_shared(&self) -> usize {
         match &self.imp {
@@ -258,6 +257,7 @@ impl Gpu {
         }
     }
 
+    /// Warps (32-lane groups) the device keeps busy: pass to [`crate::suggest_slices`].
     pub fn warps(&self) -> usize {
         on!(self, d => d.warps())
     }

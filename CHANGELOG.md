@@ -9,16 +9,21 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ### 🚦 2026-12-22 — Concurrent requests in `amafloat-serve` (`--parallel`)
 - `amafloat-serve --parallel <1-4>`: requests are generated together, one token each per step, instead of
-  one after the other. Every request has its own KV cache ("lane"); one launch of the existing `_spec` verify
-  build runs a token of each lane, so the weights are read and Huffman-decoded once for all of them and each
-  request's logits stay bit-identical to a run alone. No new kernels. RTX 3050, four requests: ×2.9 total
-  tok/s on Qwen3-0.6B and ×3.4 on LFM3-1.7B (BF16), ×2.1 to ×2.5 with `--hz`.
+  one after the other. Every request has its own KV cache and recurrent state ("lane"); one pass over the
+  weights (read and Huffman-decoded once) serves all of them, and each request's logits stay bit-identical to
+  a run alone. RTX 3050, four requests: ×2.9 total tok/s on Qwen3-0.6B and ×3.4 on LFM3-1.7B (BF16), ×2.1 to
+  ×2.5 with `--hz`.
+- Two requests: 2-token `_spec2` megakernel builds instead of the 4-token verify build. Qwen3-0.6B `--hz`
+  11.44 → 8.80 ms per step (×1.6 total instead of ×1.2), Gemma 4 E2B `--hz` 44.7 → 36.6 ms.
+- Qwen3.5: a DeltaNet op per lane, each on its own state. Four requests: ×2.9 (BF16), ×2.3 (`--hz`).
+- Vulkan (`vkfast/lanes.rs`, 2-token GEMV shaders): every model of the engine but Qwen4, ×2.2 to ×2.8 with
+  four requests. The same code runs on Metal, where the weights are still read once per request.
 - Prompts are prefilled in 512-token chunks between decode steps; a lone request keeps full speed and `--spec`;
   a new request goes to the lane that already holds its conversation.
-- CUDA megakernel on one GPU, attention-only models and LFM3. Not with Qwen3.5 / Qwen4, `--kvz`, `--mtp`,
-  `--dflash`, `--gpus`, Vulkan or Metal yet.
-- Tests: `lanes_cuda.rs` (lanes against single runs, logits compared bit for bit), scheduler tests on the mock
-  engine, `parallel_requests` in `scripts/test_serve.py`.
+- One GPU; not with Qwen4, `--kvz`, `--mtp`, `--dflash` or `--gpus`.
+- Tests: `lanes_cuda.rs`, `lanes_vulkan.rs` (lanes against single runs, logits compared bit for bit; Metal in the
+  CPU emulator), a synthetic Qwen3.5 model, scheduler tests on the mock engine, `parallel_requests` in
+  `scripts/test_serve.py`.
 
 ### 🕵️ 2026-12-19 — Hidden quantization detection (`.amaf` v4 & `amafloat-torch`)
 - `amafloat-core::rowint`: automatic bit-exact detection of dequantized BF16 weights stored as

@@ -73,6 +73,11 @@ pub(crate) fn row_stride(size: usize) -> usize {
     size.next_multiple_of(256)
 }
 
+/// Ops of the vkfast.rs engine that name a sequence's KV caches or recurrent state.
+fn has_cache(ty: i32) -> bool {
+    matches!(ty, OP_ATTN_STD | OP_ATTN | OP_ATTN_G | OP_DELTA | OP_CONV)
+}
+
 /// Small bounded LRU cache keyed by chunk size (`usize`), oldest entry at index 0.
 struct LruCache<V> {
     entries: Vec<(usize, V)>,
@@ -140,6 +145,10 @@ struct PfSlab {
     cap: usize,
     dev_bytes: usize,
     table: Buffer,
+    /// The table's ops with KV caches or recurrent state, and whether `repoint` changed them
+    /// since the table was written.
+    caches: Vec<(usize, VkOp)>,
+    stale: bool,
     plan: Vec<PStep>,
     bufs: Vec<Buffer>,
     state: Buffer,
@@ -224,6 +233,16 @@ impl Prefill {
     /// `(allocated_slab_tokens, cached_graphs)`: `(0, 0)` before first use or after fallback.
     pub fn stats(&self) -> (usize, usize) {
         self.slab.as_ref().map_or((0, 0), |s| (s.cap, s.graphs.len()))
+    }
+
+    /// Change the ops with KV caches or recurrent state (another sequence's). The table of the
+    /// allocated chunk is large: it is written by the next `run`.
+    pub fn repoint(&mut self, f: impl Fn(&mut VkOp)) {
+        self.body.iter_mut().filter(|b| has_cache(b.op.ty)).for_each(|b| f(&mut b.op));
+        if let Some(s) = self.slab.as_mut() {
+            s.caches.iter_mut().for_each(|(_, o)| f(o));
+            s.stale = true;
+        }
     }
 
     /// The per-token copies of the activation buffer at `addr` (row t at t x `row_stride`).
@@ -349,7 +368,8 @@ impl Prefill {
         }
         dev_bytes += ops.len() * size_of::<VkOp>();
         let table = vk.upload(&ops)?;
-        Ok(PfSlab { graphs: LruCache::new(GRAPH_CACHE_MAX), cap: m, dev_bytes, table, plan, bufs, state: st, ids, _xy: [x, y] })
+        let caches = ops.iter().copied().enumerate().filter(|(_, o)| has_cache(o.ty)).collect();
+        Ok(PfSlab { graphs: LruCache::new(GRAPH_CACHE_MAX), cap: m, dev_bytes, table, caches, stale: false, plan, bufs, state: st, ids, _xy: [x, y] })
     }
 
     /// Ensure buffers are allocated for the next chunk (`left` tokens to go) and return the
@@ -484,6 +504,13 @@ impl Prefill {
         let slab = self.slab.as_mut().context("prefill: run called before prepare")?;
         if c > slab.cap {
             bail!("prefill chunk {c} exceeds allocated slab capacity {}", slab.cap);
+        }
+        if slab.stale {
+            let sz = size_of::<VkOp>();
+            let at: Vec<_> = slab.caches.iter().map(|(i, _)| (i * sz, sz)).collect();
+            let ops: Vec<VkOp> = slab.caches.iter().map(|c| c.1).collect();
+            vk.write_ranges(&slab.table, &at, bytemuck::cast_slice(&ops))?;
+            slab.stale = false;
         }
         let fresh = !slab.graphs.contains(c);
         if fresh {
