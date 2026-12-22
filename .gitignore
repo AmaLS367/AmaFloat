@@ -1,6 +1,8 @@
 /target
 /models
 *.amaf
+# Test inputs for the AmaBits cross-checks.
+!/crates/amafloat-scan/tests/fixtures/*.amaf
 /out
 /bench-results
 __pycache__/
