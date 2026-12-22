@@ -285,13 +285,14 @@ What was tried on the 3050:
 - 🧩 **ComfyUI's legacy patcher** (`--disable-dynamic-vram`) converts BF16 checkpoints to FP16 at load
   on GPUs where it computes in FP16: start it with `--bf16-unet` then. The default dynamic VRAM mode
   needs nothing.
-- 🩹 **No LoRA on compressed layers** yet: the node refuses weight patches with an error. Patches that do
-  not touch weights (sampling, attention, ...) work.
+- 🩹 **LoRA in ComfyUI:** apply ordinary LoRAs after the compression or compressed-model loader node.
+  ComfyUI's patch calculator runs on individual decoded weights, including fused QKV slices. The
+  experimental bypass loader supports adapters targeting complete weight matrices. Shape-changing
+  and tied-weight patches need additional support; saving compressed checkpoints stores the base weights.
 - 🐍 **No `torch.compile` / CUDA graphs**: the decode schedule runs in Python forward hooks.
 - 🧪 **Inference only** (`torch.no_grad()`).
 
-Next: FLUX.1, Wan2.1 14B and SD3.5 on bigger GPUs, Wan2.1 1.3B with its real text encoder, LoRA on
-compressed layers.
+Next: FLUX.1, Wan2.1 14B and SD3.5 on bigger GPUs, Wan2.1 1.3B with its real text encoder.
 
 <a id="reproduce"></a>
 

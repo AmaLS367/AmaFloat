@@ -197,6 +197,7 @@ class CompressedModel:
         sms = torch.cuda.get_device_properties(device).multi_processor_count
         self.side_grid = sms * int(os.environ.get("AMAF_SIDE_PER_SM", "0")) if side_grid is None else side_grid
         self.root, self.entries, self.device, self.prefetch = root, entries, torch.device(device), prefetch
+        self.weight_transform = None
         self.side = torch.cuda.Stream(self.device, priority=int(os.environ.get("AMAF_SIDE_PRIO", "0")))
         for e in entries:
             e.dense, e.keep, e.pin = None, False, False
@@ -328,7 +329,28 @@ class CompressedModel:
             idx, val = e.exc_for(out.dtype)
             with torch.cuda.stream(stream):
                 out.view(torch.int32 if out.dtype == torch.float32 else torch.int16).index_copy_(0, idx.to(self.device), val.to(self.device))
+        if self.weight_transform is not None:
+            with torch.cuda.stream(stream):
+                self.weight_transform(e, out.as_strided(e.shape, e.stride))
         stream.synchronize()  # keeps `d` alive until the kernel has run
+
+    def set_weight_transform(self, transform):
+        """Apply an optional in-place transform to each decoded weight before use.
+
+        A changed transform invalidates both streamed and resident decoded copies;
+        the compressed source weights are always kept intact.
+        """
+        if transform is self.weight_transform:
+            return
+        was_on_gpu = self.on_gpu
+        if was_on_gpu:
+            self._release()
+        for e in self.entries:
+            e.dense = None
+        self.weight_transform = transform
+        if was_on_gpu:
+            self.on_gpu = False
+            self.onload()
 
     @staticmethod
     def _cost(e):
@@ -459,6 +481,10 @@ class CompressedModel:
             with torch.cuda.stream(stream):
                 for flat, idx, val in fix:
                     flat.index_copy_(0, idx, val)
+        if self.weight_transform is not None:
+            with torch.cuda.stream(stream):
+                for e, view in zip(self.units[u], self.views[u][slot]):
+                    self.weight_transform(e, view)
 
     def _set_views(self, u, slot):
         for e, v in zip(self.units[u], self.views[u][slot]):
@@ -549,6 +575,7 @@ class CompressedModel:
     def remove(self):
         """Decode every weight back into a regular parameter of its original dtype and drop
         the hooks."""
+        self.set_weight_transform(None)
         self.set_dtype(torch.bfloat16)
         if not self.on_gpu:
             self.onload()

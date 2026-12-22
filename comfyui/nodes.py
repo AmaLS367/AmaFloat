@@ -1,8 +1,8 @@
 """ComfyUI nodes for AmaFloat: lossless Huffman-coded BF16 diffusion-model weights in VRAM.
 
 The compressed layers are plain `torch.nn` modules whose `weight` is decoded right before use
-(see `crates/amafloat-torch`). ComfyUI's own weight management (dynamic VRAM, LoRA patching,
-manual casting) does not apply to them; the model's other parameters stay under its control.
+(see `crates/amafloat-torch`). ComfyUI discovers their weight names from metadata-only state
+dict entries. Weight patches are applied to the decoded buffers instead of the compressed blobs.
 The compressed weights follow the model: they go to the GPU when ComfyUI loads the model and
 back to (pinned) host memory when it unloads it.
 """
@@ -10,9 +10,12 @@ back to (pinned) host memory when it unloads it.
 import json
 import logging
 import os
+import weakref
 
 import torch
 
+import comfy.float
+import comfy.lora
 import comfy.model_detection
 import comfy.model_management
 import comfy.model_patcher
@@ -71,6 +74,76 @@ def _detach_from_comfy_ops(cm):
             for attr in ("_v", "_v_weight", "_v_signature", "comfy_cast_weights", "weight_function", "bias_function",
                          "weight_lowvram_function", "bias_lowvram_function"):
                 m.__dict__.pop(attr, None)
+            # Fused ComfyUI linear operations can bypass the forward pre-hook that
+            # activates the decoded weight. Always go through the module's forward.
+            m.comfy_force_forward = True
+
+
+def _weight_key(name):
+    return (name + "." if name else "") + "weight"
+
+
+def _expose_compressed_weights(cm):
+    """Advertise the names and shapes expected by ComfyUI's LoRA key mapping."""
+    if hasattr(cm, "_comfy_metadata_hook"):
+        return
+    placeholders = {
+        _weight_key(name): torch.empty_strided(e.shape, e.stride, dtype=SRC_DTYPE[e.src], device="meta")
+        for e in cm.entries for name in [e.name] + [t for t, _ in e.tied]
+    }
+
+    def state_dict_post_hook(module, state_dict, prefix, local_metadata):
+        if getattr(module, "_amafloat", None) is cm:
+            for name, placeholder in placeholders.items():
+                state_dict.setdefault(prefix + name, placeholder)
+
+    cm._comfy_metadata_hook = cm.root.register_state_dict_post_hook(state_dict_post_hook)
+
+
+def _compressed_patches(mp, cm):
+    """Collect the current clone's patches, without handing scratch weights to ComfyUI."""
+    selected = {}
+    for e in cm.entries:
+        keys = ["diffusion_model." + _weight_key(name) for name in [e.name] + [t for t, _ in e.tied]]
+        for key in keys:
+            if key in mp.weight_wrapper_patches:
+                raise RuntimeError(f"AmaFloat does not support weight wrapper patches on {key}")
+            if key not in mp.patches:
+                continue
+            if len(keys) != 1:
+                raise RuntimeError(f"AmaFloat does not support separate patches on tied weight {key}")
+            patches = mp.patches[key]
+            shape = comfy.lora.calculate_shape(patches, e.module.weight, key)
+            if tuple(shape) != e.shape:
+                raise RuntimeError(f"AmaFloat cannot resize compressed weight {key} from {e.shape} to {shape}")
+            selected[e.name] = (key, patches)
+    return selected
+
+
+def _make_weight_transform(selected, dynamic):
+    """Use the same patch calculator as ComfyUI on one decoded weight at a time."""
+    if not selected:
+        return None
+
+    def transform(entry, weight):
+        patch = selected.get(entry.name)
+        if patch is None:
+            return
+        key, patches = patch
+        if dynamic:
+            # ComfyUI's dynamic loader computes its LowVramPatch in the weight dtype.
+            result = comfy.lora.calculate_weight(patches, weight, key, intermediate_dtype=weight.dtype)
+        else:
+            # Match the conventional ModelPatcher's full-precision merge and rounding.
+            dtype = comfy.model_management.lora_compute_dtype(weight.device)
+            result = comfy.lora.calculate_weight(patches, weight.to(dtype, copy=True), key)
+            result = comfy.float.stochastic_rounding(result, weight.dtype, seed=comfy.utils.string_to_seed(key))
+        if result.shape != weight.shape:
+            raise RuntimeError(f"AmaFloat patch changed the shape of {key}")
+        if result is not weight:
+            weight.copy_(result)
+
+    return transform
 
 
 def _auto_budget(cm, reserve_mb):
@@ -99,15 +172,23 @@ def _layer_dtype(m):
 
 def _install(patcher, cm, budget_mb, reserve_mb):
     """Keep the compressed weights in step with ComfyUI's loading / unloading of the model."""
-    names = {(n + "." if n else "") + "weight" for e in cm.entries for n in [e.name] + [t for t, _ in e.tied]}
+    # Preserve the loader's existing accounting before adding logical weight metadata.
+    patcher.model_size()
+    _expose_compressed_weights(cm)
+    active_patches = object()
+    active_patcher = None
 
     def on_load(mp, device_to, *args, **kw):
-        patched = [k for k in mp.patches if k.startswith("diffusion_model.") and k[len("diffusion_model."):] in names]
-        if patched:
-            raise RuntimeError(f"AmaFloat: {len(patched)} compressed weights have patches (LoRA, ...), e.g. {patched[0]}. "
-                               "Compressed layers cannot be patched; apply LoRAs to a model that is not compressed.")
+        nonlocal active_patches, active_patcher
         if device_to is not None and comfy.model_management.is_device_cpu(device_to):
             return
+        selected = _compressed_patches(mp, cm)
+        patch_id = (mp.patches_uuid, mp.is_dynamic()) if selected else None
+        if patch_id != active_patches:
+            cm.set_weight_transform(_make_weight_transform(selected, mp.is_dynamic()))
+            active_patches = patch_id
+            if selected:
+                logging.info("AmaFloat: applying weight patches to %d compressed layers", len(selected))
         # Decode straight into the dtype ComfyUI would cast each layer's weight to when it loads
         # it (FP16 for most layers where it computes in FP16): no extra cast per forward pass.
         cm.set_dtype(_layer_dtype)
@@ -120,12 +201,28 @@ def _install(patcher, cm, budget_mb, reserve_mb):
                 cm.set_budget(0)
                 cm.profiling = True
             cm.set_budget(_auto_budget(cm, reserve_mb))
+        active_patcher = weakref.ref(mp)
+
+    def on_pre_run(mp):
+        # The legacy ModelPatcher can skip ON_LOAD if the ordinary parameters are
+        # already loaded, even though a previous clone offloaded the compressed ones.
+        if not cm.on_gpu or active_patcher is None or active_patcher() is not mp:
+            on_load(mp, mp.load_device)
 
     def on_detach(mp, *args, **kw):
+        nonlocal active_patches, active_patcher
+        # Clones share the compressed module. A discarded clone must not evict
+        # the weights that another clone is currently using.
+        if active_patcher is not None and active_patcher() is not mp:
+            return
         if cm.on_gpu:
             cm.offload()
+        cm.set_weight_transform(None)
+        active_patches = None
+        active_patcher = None
 
     for cb_type, fn in ((comfy.patcher_extension.CallbacksMP.ON_LOAD, on_load),
+                        (comfy.patcher_extension.CallbacksMP.ON_PRE_RUN, on_pre_run),
                         (comfy.patcher_extension.CallbacksMP.ON_DETACH, on_detach)):
         patcher.remove_callbacks_with_key(cb_type, CB_KEY)
         patcher.add_callback_with_key(cb_type, CB_KEY, fn)
@@ -195,6 +292,8 @@ class AmaFloatSave:
         dm = model.model.diffusion_model
         if getattr(dm, "_amafloat", None) is None:
             raise RuntimeError("AmaFloat Save: the model is not compressed (use AmaFloat Compress first)")
+        if model.patches or model.injections.get("bypass_lora"):
+            raise RuntimeError("AmaFloat Save stores the base weights. Remove the LoRA before saving, or merge it before compression.")
         name = filename if filename.endswith(SUFFIX) else filename + SUFFIX
         path = os.path.join(folder_paths.get_folder_paths("diffusion_models")[0], name)
         amafloat.save(dm, path)

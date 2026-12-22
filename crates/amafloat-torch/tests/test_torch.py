@@ -135,6 +135,39 @@ def test_offload():
             assert torch.equal(a, b), budget
 
 
+def test_weight_transform_updates_streamed_and_resident_weights():
+    ref = model(9).cuda()
+    x = torch.randn(2, 4, 16, 16, device="cuda", dtype=torch.bfloat16)
+    m = copy.deepcopy(ref).cpu()
+    cm = amafloat.compress(m, min_numel=1024, unit_elems=1 << 17, pin_large=False)
+    m.cuda()
+    target = cm.entries[0].name
+    patched = copy.deepcopy(ref)
+    with torch.no_grad():
+        patched.get_submodule(target).weight.add_(0.125)
+    want_base = run(ref, x, reps=1)[0]
+    want_patched = run(patched, x, reps=1)[0]
+    assert not torch.equal(want_base, want_patched)
+
+    def transform(entry, weight):
+        if entry.name == target:
+            weight.add_(0.125)
+
+    for budget in (0, 10**9, 0):
+        cm.set_budget(budget)
+        cm.set_weight_transform(transform)
+        assert all(torch.equal(want_patched, y) for y in run(m, x))
+        cm.offload()
+        cm.onload()
+        assert all(torch.equal(want_patched, y) for y in run(m, x))
+        cm.set_weight_transform(None)
+        assert all(torch.equal(want_base, y) for y in run(m, x))
+
+    cm.set_weight_transform(transform)
+    cm.remove()
+    assert all(torch.equal(want_base, y) for y in run(m, x))
+
+
 def test_fp16_output():
     """Decoding into FP16 equals weight.to(torch.float16), for every BF16 bit pattern."""
     torch.manual_seed(4)
