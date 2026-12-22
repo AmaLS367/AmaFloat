@@ -113,3 +113,22 @@ fn the_decode_window_is_counted_once_per_model() {
     let scratch: u64 = r.findings.iter().map(|f| f.metrics["scratchBytes"].as_u64().unwrap()).sum();
     assert_eq!(scratch, 800 * 84);
 }
+
+#[test]
+fn f32_that_holds_16_bit_values_is_left_to_the_16_bit_codecs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.safetensors");
+    let words = |f: fn(u32) -> u32| (0..1024).flat_map(|i| f(i).to_le_bytes()).collect::<Vec<u8>>();
+    // BF16 values (low 16 bits zero) and FP16 values (low 13 bits zero, FP16 exponent range).
+    let bf = words(|i| (0x3f80 + i % 16) << 16);
+    let fp = words(|i| 0x3f80_0000 + ((i % 16) << 13));
+    let real = words(|i| 0x3f80_0001 + i % 16);
+    let tensors: Vec<(String, &str, Vec<u8>)> = [("bf", bf), ("fp", fp), ("real", real)]
+        .iter()
+        .flat_map(|(name, data)| (0..3).map(move |l| (format!("l.{l}.{name}"), "F32", data.clone())))
+        .collect();
+    safetensors(&path, &tensors);
+    let r = scan(&path).unwrap();
+    let found: Vec<&str> = r.findings.iter().map(|f| f.location.as_str()).collect();
+    assert_eq!(found, ["l.*.real"]);
+}

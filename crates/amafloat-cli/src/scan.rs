@@ -14,6 +14,7 @@ pub fn run(paths: &[PathBuf], json: Option<&Path>, gpu: bool) -> Result<()> {
     let mut failed = 0;
     for path in paths {
         match amafloat_scan::scan(path) {
+            #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
             Ok(mut r) => {
                 println!("{} ({}, {} scanned, {} other tensors skipped)", r.model_name, r.format_label, kb(r.bytes_read), r.tensors_skipped);
                 for f in &r.findings {

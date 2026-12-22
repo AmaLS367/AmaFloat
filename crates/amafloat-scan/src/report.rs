@@ -104,7 +104,7 @@ fn finding(m: &Model, h: Hit, total: u64) -> Finding {
     metrics["dataBytes"] = h.data_bytes.into();
     metrics["tableBytes"] = h.table_bytes.into();
     metrics["scratchBytes"] = h.scratch_bytes.into();
-    let view = if h.encoding == "F32" { "exp_value" } else { "native_code_value" };
+    let view = if h.encoding.starts_with("F32") { "exp_value" } else { "native_code_value" };
     let mut target = json!({ "tensorName": first, "viewMode": { "kind": view }, "row": 0, "col": 0 });
     if m.format == Format::Gguf {
         target["ggufMode"] = json!("raw");

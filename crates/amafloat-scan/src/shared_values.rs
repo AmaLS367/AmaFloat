@@ -26,10 +26,29 @@ pub fn group_key(name: &str) -> String {
         .join(".")
 }
 
+/// Whether an F32 value converts to FP16 and back bit for bit.
+fn is_fp16(x: u32) -> bool {
+    let (exp, mant) = ((x >> 23) & 0xff, x & 0x007f_ffff);
+    match exp {
+        0 => mant == 0,
+        255 | 113..=142 => mant & 0x1fff == 0,
+        // FP16 subnormals: fewer mantissa bits the smaller the value.
+        103..=112 => mant.trailing_zeros() >= 126 - exp,
+        _ => false,
+    }
+}
+
+/// F32 data that only holds BF16 or FP16 values: AmaFloat already stores those as 16-bit
+/// weights (`f32_wide`, `var_bit`), far below what a dictionary over F32 could be compared to.
+fn holds_16_bits(data: &[u8]) -> bool {
+    let words = || data.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b));
+    words().all(|x| x & 0xffff == 0) || words().all(is_fp16)
+}
+
 pub(crate) fn detect(m: &Model) -> Result<Vec<Hit>> {
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, t) in m.tensors.iter().enumerate() {
-        if t.dtype == "F32" {
+        if t.dtype == "F32" && !holds_16_bits(m.data(i)) {
             groups.entry(group_key(&t.name)).or_default().push(i);
         }
     }
@@ -41,7 +60,7 @@ pub(crate) fn detect(m: &Model) -> Result<Vec<Hit>> {
             for (k, original) in data.iter().enumerate() {
                 ensure!(d.decode(k)? == *original, "{group}: shared_dict did not restore {}", m.tensors[members[k]].name);
             }
-            let baseline = data.iter().map(|d| d.len() as u64).sum();
+            let baseline: u64 = data.iter().map(|d| d.len() as u64).sum();
             let cost = d.cost();
             let n = baseline / 4;
             Ok(Some(Hit {
