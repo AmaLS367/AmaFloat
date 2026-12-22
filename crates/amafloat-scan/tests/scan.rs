@@ -87,8 +87,9 @@ fn codes_gguf_blocks_and_counts_one_scratch_window() {
     zero_gguf(&path, &[("blk.0.a.weight", 10, 84, 400), ("blk.1.a.weight", 10, 84, 400)]);
 
     let r = scan(&path).unwrap();
-    assert_eq!(r.findings.len(), 1);
-    let f = &r.findings[0];
+    let coded: Vec<_> = r.findings.iter().filter(|f| f.status != "potential").collect();
+    assert_eq!(coded.len(), 1);
+    let f = coded[0];
     assert_eq!((f.detector.as_str(), f.location.as_str(), f.member_count), ("block_huffman", "Q2_K blocks", 2));
     assert_eq!(f.status, "encoded");
     assert_eq!(f.savings.baseline_bytes, 2 * 400 * 84);
@@ -109,8 +110,9 @@ fn the_decode_window_is_counted_once_per_model() {
     let path = dir.path().join("m.gguf");
     zero_gguf(&path, &[("a", 10, 84, 800), ("b", 11, 110, 400)]);
     let r = scan(&path).unwrap();
-    assert_eq!(r.findings.len(), 2);
-    let scratch: u64 = r.findings.iter().map(|f| f.metrics["scratchBytes"].as_u64().unwrap()).sum();
+    let coded: Vec<_> = r.findings.iter().filter(|f| f.status != "potential").collect();
+    assert_eq!(coded.len(), 2);
+    let scratch: u64 = coded.iter().map(|f| f.metrics["scratchBytes"].as_u64().unwrap()).sum();
     assert_eq!(scratch, 800 * 84);
 }
 

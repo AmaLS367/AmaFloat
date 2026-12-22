@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::model::TensorRef;
+use crate::patterns::quant;
 
 struct Reader<'a> {
     b: &'a [u8],
@@ -51,16 +52,6 @@ impl<'a> Reader<'a> {
         };
         let x = self.uint(size)?;
         Ok(matches!(ty, 0 | 2 | 4 | 10).then_some(x))
-    }
-}
-
-/// Bytes per 256-weight block of the quantized types that are coded.
-fn quant_block(ty: u64) -> Option<u64> {
-    match ty {
-        10 => Some(84),  // Q2_K
-        11 => Some(110), // Q3_K
-        34 => Some(54),  // TQ1_0
-        _ => None,
     }
 }
 
@@ -117,10 +108,11 @@ pub(crate) fn parse(b: &[u8]) -> Result<(Vec<TensorRef>, Vec<(usize, usize)>)> {
                 let bytes = shape.iter().try_fold(size, |a: u64, &d| a.checked_mul(d)).with_context(|| format!("tensor {name}: size overflows"))?;
                 (dtype.to_string(), bytes)
             }
-            // Quantized rows are whole 256-weight blocks.
-            None if quant_block(ty).is_some() && shape.last().is_some_and(|&d| d % 256 == 0) => {
-                let blocks = shape.iter().try_fold(1u64, |a, &d| a.checked_mul(d)).with_context(|| format!("tensor {name}: size overflows"))? / 256;
-                let bytes = blocks.checked_mul(quant_block(ty).unwrap_or(0)).with_context(|| format!("tensor {name}: size overflows"))?;
+            // Quantized rows are whole blocks.
+            None if quant::by_type(ty).is_some_and(|q| shape.last().is_some_and(|&d| d % q.block_size as u64 == 0)) => {
+                let q = quant::by_type(ty).context("block type")?;
+                let weights = shape.iter().try_fold(1u64, |a, &d| a.checked_mul(d)).with_context(|| format!("tensor {name}: size overflows"))?;
+                let bytes = (weights / q.block_size as u64).checked_mul(q.block_bytes as u64).with_context(|| format!("tensor {name}: size overflows"))?;
                 (format!("ggml:{ty}"), bytes)
             }
             None => {

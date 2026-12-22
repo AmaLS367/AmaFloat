@@ -8,6 +8,21 @@ fn kb(bytes: u64) -> String {
     format!("{:.1} KB", bytes as f64 / 1e3)
 }
 
+/// Patterns with no codec yet: estimates, never added to the VRAM total.
+fn print_potential(r: &amafloat_scan::ScanReport) {
+    let potential = r.findings.iter().filter(|f| f.status == "potential");
+    let count = potential.clone().count();
+    if count == 0 {
+        return;
+    }
+    println!("  potential (no codec, not VRAM; --json has all {count}), pooled across tensors:");
+    for f in potential.filter(|f| f.scope == "model_wide").take(10) {
+        println!("    {}  {}  {:.4}% of model", f.title, kb(f.savings.net_bytes), f.savings.pct_of_model);
+    }
+    let best = r.summary["topIndependentEstimateBytes"].as_u64().unwrap_or(0);
+    println!("  non-overlapping potential: {} ({:.4}% of model)", kb(best), r.summary["topIndependentEstimatePct"].as_f64().unwrap_or(0.0));
+}
+
 pub fn run(paths: &[PathBuf], json: Option<&Path>, gpu: bool) -> Result<()> {
     ensure!(!gpu || cfg!(feature = "cuda"), "--gpu needs a build with `--features cuda`");
     let mut reports = Vec::new();
@@ -17,7 +32,7 @@ pub fn run(paths: &[PathBuf], json: Option<&Path>, gpu: bool) -> Result<()> {
             #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
             Ok(mut r) => {
                 println!("{} ({}, {} scanned, {} other tensors skipped)", r.model_name, r.format_label, kb(r.bytes_read), r.tensors_skipped);
-                for f in &r.findings {
+                for f in r.findings.iter().filter(|f| f.status != "potential") {
                     println!(
                         "  {}  {} tensors  {} -> {} in VRAM  -{:.4}% of model  [{}]",
                         f.location,
@@ -28,8 +43,10 @@ pub fn run(paths: &[PathBuf], json: Option<&Path>, gpu: bool) -> Result<()> {
                         f.status
                     );
                 }
-                let net: u64 = r.findings.iter().map(|f| f.savings.net_bytes).sum();
-                println!("  total: {} findings, {} saved ({:.4}% of model)", r.findings.len(), kb(net), net as f64 * 100.0 / r.total_model_bytes.max(1) as f64);
+                let coded: Vec<u64> = r.findings.iter().filter(|f| f.status != "potential").map(|f| f.savings.net_bytes).collect();
+                let net: u64 = coded.iter().sum();
+                println!("  total: {} findings, {} saved ({:.4}% of model)", coded.len(), kb(net), net as f64 * 100.0 / r.total_model_bytes.max(1) as f64);
+                print_potential(&r);
                 if gpu {
                     #[cfg(feature = "cuda")]
                     if let Err(e) = measure::run(path, &mut r) {
@@ -82,7 +99,7 @@ mod measure {
         let gpu = Gpu::new()?;
         let mut pass = 0.0;
         println!("  GPU (every tensor decoded and compared byte for byte):");
-        for f in &mut r.findings {
+        for f in r.findings.iter_mut().filter(|f| f.status != "potential") {
             if f.detector == "lo_given_hi" {
                 pass += low_bytes(&gpu, &model, f)?;
                 continue;
