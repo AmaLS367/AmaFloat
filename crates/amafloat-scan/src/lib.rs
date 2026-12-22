@@ -14,7 +14,7 @@ pub mod report;
 mod shared_values;
 
 pub use block_huffman::kind_of;
-pub use low_bytes::{LOW_BYTE_ENCODING, planes};
+pub use low_bytes::LOW_BYTE_ENCODING;
 pub use report::ScanReport;
 pub use shared_values::group_key;
 

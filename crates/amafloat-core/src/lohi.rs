@@ -11,6 +11,32 @@ use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 
 use crate::blockcodec::{Reader, Writer, codebook};
+use crate::codec::{Bf16View, decode_bf16_range};
+use crate::huffman;
+
+/// Values handled at once: a tensor of any size costs tens of MB to code and check.
+pub const CHUNK_VALUES: usize = 1 << 22;
+
+/// Walk a coded BF16 tensor in chunks of whole blocks, at least `values` long:
+/// `f(first block, high bytes, low bytes)`. `crc32` of the original bytes is checked at the end.
+pub fn for_each_chunk(v: &Bf16View, crc32: Option<u32>, values: usize, mut f: impl FnMut(usize, &[u8], &[u8]) -> Result<()>) -> Result<()> {
+    let bs = v.block_size as usize;
+    ensure!(bs > 0, "lohi: block size is 0");
+    let n = usize::try_from(v.n)?;
+    ensure!(v.lo.len() == n, "lohi: low-byte plane size mismatch");
+    let chunk = values.max(1).next_multiple_of(bs);
+    let cb = huffman::Codebook::from_lengths(v.lengths)?;
+    let mut hasher = crc32fast::Hasher::new();
+    for start in (0..n).step_by(chunk) {
+        let mut decoded = vec![0u16; chunk.min(n - start)];
+        decoded.par_chunks_mut(bs).enumerate().try_for_each(|(b, out)| decode_bf16_range(v, &cb, (start + b * bs) as u64, out))?;
+        hasher.update(bytemuck::cast_slice(&decoded));
+        let hi: Vec<u8> = decoded.iter().map(|&x| (x >> 8) as u8).collect();
+        f(start / bs, &hi, &v.lo[start..start + hi.len()])?;
+    }
+    ensure!(crc32.is_none_or(|want| want == hasher.finalize()), "lohi: checksum mismatch (file is corrupt)");
+    Ok(())
+}
 
 pub const TOP_BITS: u32 = 5;
 const RAW_BITS: u32 = 8 - TOP_BITS;

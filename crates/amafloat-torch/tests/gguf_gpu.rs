@@ -71,3 +71,28 @@ fn dictionary_decoder_matches_the_input() {
     let m = gpu.measure_dict(&refs).unwrap();
     assert_eq!(m.tensors, 3);
 }
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn amaf_blocks_decode_with_coded_low_bytes() {
+    let gpu = Gpu::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (src, amaf) = (dir.path().join("m.safetensors"), dir.path().join("m.amaf"));
+    let mut r = rng(3);
+    // A short last block, and a second tensor.
+    let tensors: Vec<Vec<u8>> =
+        [10_001usize, 700_000].iter().map(|&n| (0..n).flat_map(|_| [(r() % 256).min(r() % 256) as u8, 0x3b + (r() % 3) as u8]).collect()).collect();
+    let header = r#"{"a":{"dtype":"BF16","shape":[10001],"data_offsets":[0,20002]},"b":{"dtype":"BF16","shape":[700000],"data_offsets":[20002,1420002]}}"#;
+    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    bytes.extend(header.bytes());
+    tensors.iter().for_each(|t| bytes.extend(t));
+    std::fs::write(&src, bytes).unwrap();
+    let st = amafloat_core::safetensors::SafeTensorsFile::open(&src).unwrap();
+    amafloat_core::container::compress(&st, &amaf, 4096).unwrap();
+
+    let file = amafloat_core::container::AmafFile::open(&amaf).unwrap();
+    let entries: Vec<_> = file.manifest.tensors.iter().collect();
+    let m = gpu.measure_low_bytes(&file, &entries, u64::MAX).unwrap();
+    assert_eq!((m.coded.tensors, m.coded.decoded_bytes), (2, 1_420_002));
+    assert!(m.raw_seconds > 0.0);
+}

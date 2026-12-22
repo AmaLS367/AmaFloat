@@ -63,9 +63,10 @@ pub fn run(paths: &[PathBuf], json: Option<&Path>, gpu: bool) -> Result<()> {
 mod measure {
     use std::path::Path;
 
-    use _amafloat::gguf::Gpu;
+    use _amafloat::gguf::{Gpu, Measured};
     use amafloat_scan::ScanReport;
     use amafloat_scan::model::Model;
+    use amafloat_scan::report::Finding;
     use anyhow::{Context, Result};
     use serde_json::json;
 
@@ -82,6 +83,10 @@ mod measure {
         let mut pass = 0.0;
         println!("  GPU (every tensor decoded and compared byte for byte):");
         for f in &mut r.findings {
+            if f.detector == "lo_given_hi" {
+                pass += low_bytes(&gpu, &model, f)?;
+                continue;
+            }
             let data = f
                 .members
                 .iter()
@@ -97,27 +102,50 @@ mod measure {
                 }
             };
             pass += m.seconds;
-            let computed = m.sample.native_bytes.saturating_sub(m.sample.coded_bytes);
-            let measured = m.sample.native_vram.saturating_sub(m.sample.coded_vram);
-            let visible = computed >= VISIBLE;
-            if visible && measured * 10 >= computed * 9 {
-                f.status = "measured".into();
-            }
-            let vram = if visible {
-                format!(
-                    "VRAM saved on a {:.0} MB sample: {:.1} MB computed, {:.1} MB measured",
-                    m.sample.native_bytes as f64 / 1e6,
-                    computed as f64 / 1e6,
-                    measured as f64 / 1e6
-                )
-            } else {
-                "saving too small for the driver's VRAM counter".to_string()
-            };
-            println!("    {}  {:.2} GB/s, {:.1} ms per pass  [{}] {vram}", f.location, m.gb_per_s(), m.seconds * 1e3, f.status);
-            f.metrics["gpu"] = json!({ "decodedBytes": m.decoded_bytes, "seconds": m.seconds, "sampleNativeBytes": m.sample.native_bytes,
-                "sampleComputedSaving": computed, "sampleMeasuredSaving": measured, "windowBytes": m.window_bytes });
+            let verdict = verdict(f, &m);
+            println!("    {}  {:.2} GB/s, {:.1} ms per pass  {verdict}", f.location, m.gb_per_s(), m.seconds * 1e3);
         }
         println!("  decoding everything once takes {pass:.3} s on this GPU");
         Ok(())
+    }
+
+    /// Judge the VRAM sample of a finding, note it in the report and describe it.
+    fn verdict(f: &mut Finding, m: &Measured) -> String {
+        let computed = m.sample.native_bytes.saturating_sub(m.sample.coded_bytes);
+        let measured = m.sample.native_vram.saturating_sub(m.sample.coded_vram);
+        let visible = computed >= VISIBLE;
+        if visible && measured * 10 >= computed * 9 {
+            f.status = "measured".into();
+        }
+        f.metrics["gpu"] = json!({ "decodedBytes": m.decoded_bytes, "seconds": m.seconds, "sampleNativeBytes": m.sample.native_bytes,
+            "sampleComputedSaving": computed, "sampleMeasuredSaving": measured, "windowBytes": m.window_bytes });
+        let vram = if visible {
+            format!(
+                "VRAM saved on a {:.0} MB sample: {:.1} MB computed, {:.1} MB measured",
+                m.sample.native_bytes as f64 / 1e6,
+                computed as f64 / 1e6,
+                measured as f64 / 1e6
+            )
+        } else {
+            "saving too small for the driver's VRAM counter".to_string()
+        };
+        format!("[{}] {vram}", f.status)
+    }
+
+    fn low_bytes(gpu: &Gpu, model: &Model, f: &mut Finding) -> Result<f64> {
+        let file = model.amaf().context("not an .amaf model")?;
+        let members: std::collections::HashSet<&str> = f.members.iter().map(String::as_str).collect();
+        let entries: Vec<_> = file.manifest.tensors.iter().filter(|t| members.contains(t.name.as_str())).collect();
+        let m = gpu.measure_low_bytes(file, &entries, SAMPLE)?;
+        let verdict = verdict(f, &m.coded);
+        let raw = m.coded.decoded_bytes as f64 / 1e9 / m.raw_seconds.max(1e-9);
+        println!(
+            "    {}  {:.2} GB/s ({raw:.2} with raw low bytes), {:.1} ms per pass ({:.1})  {verdict}",
+            f.location,
+            m.coded.gb_per_s(),
+            m.coded.seconds * 1e3,
+            m.raw_seconds * 1e3
+        );
+        Ok(m.coded.seconds)
     }
 }

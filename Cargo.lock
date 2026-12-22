@@ -130,6 +130,7 @@ dependencies = [
  "cudarc",
  "pyo3",
  "rayon",
+ "tempfile",
 ]
 
 [[package]]

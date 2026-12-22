@@ -169,7 +169,7 @@ amafloat decompress derived.amaf restored.safetensors --base base.safetensors
 ## Pattern scan
 
 ```bash
-amafloat scan model.gguf                  # or .safetensors, or a directory of shards
+amafloat scan model.gguf                  # or .amaf, .safetensors, or a directory of shards
 amafloat scan a.gguf b/ --json scan.json  # several models, JSON report
 ```
 
@@ -177,12 +177,17 @@ amafloat scan a.gguf b/ --json scan.json  # several models, JSON report
 cargo run --release -p amafloat-cli --features cuda -- scan model.gguf --gpu
 ```
 
-Two codecs, both lossless and counted in VRAM bytes:
+Three codecs, all lossless and counted in VRAM bytes:
 
 - `shared_dict`: F32 tensors of the same role across layers that share a small set of values.
 - `block_huffman`: GGUF TQ1_0, Q2_K and Q3_K blocks, Huffman-coded in independent streams of
   16 blocks, with tables shared by the type. The count includes one 8 MiB decode window per
   model: it assumes the runtime decodes large tensors a window at a time.
+- `lo_given_hi`: the low bytes of `.amaf` BF16 tensors (stored raw there), top 5 bits
+  Huffman-coded with a table per high byte, decoded in the same pass as the high bytes.
+
+F32 tensors that only hold BF16 or FP16 values are left out of `shared_dict`: AmaFloat
+already stores them as 16-bit weights.
 
 `encoded` means every tensor was coded and decoded bit for bit on the CPU. With `--gpu`
 (build with `--features cuda`) every tensor is also decoded on the GPU and compared, the

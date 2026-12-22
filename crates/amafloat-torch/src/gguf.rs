@@ -5,6 +5,9 @@ use std::ffi::{CString, c_void};
 use std::time::Instant;
 
 use amafloat_core::blockcodec::{Coded, Kind, STREAM_BLOCKS, Tables, WINDOW_BYTES};
+use amafloat_core::container::{AmafFile, TensorEntry};
+use amafloat_core::huffman;
+use amafloat_core::lohi::{self, LoHi};
 use amafloat_core::shared_dict;
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::sys;
@@ -39,6 +42,15 @@ impl Measured {
     pub fn gb_per_s(&self) -> f64 {
         self.decoded_bytes as f64 / 1e9 / self.seconds.max(1e-9)
     }
+}
+
+/// [`Gpu::measure_low_bytes`]: decoding with coded low bytes, and with raw ones for scale.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LowBytes {
+    /// `sample` counts both planes, stored as in `.amaf` against low-byte coded.
+    pub coded: Measured,
+    /// The same kernel over the same tensors reading the low bytes raw.
+    pub raw_seconds: f64,
 }
 
 pub struct Gpu {
@@ -255,5 +267,75 @@ impl Gpu {
             coded_vram: vram_of(&parts)?,
         };
         Ok(m)
+    }
+
+    /// Decode `.amaf` BF16 tensors on the GPU with their low bytes coded, compare with the
+    /// container's own bytes, and measure VRAM on the first `sample` low bytes.
+    pub fn measure_low_bytes(&self, file: &AmafFile, tensors: &[&TensorEntry], sample: u64) -> Result<LowBytes> {
+        let mut r = LowBytes::default();
+        let (mut kept, mut kept_lo) = (Vec::new(), 0u64);
+        let mut warm = false;
+        for t in tensors {
+            let view = file.bf16_view(t)?.context("not stored with the BF16 codec")?;
+            let cb = huffman::Codebook::from_lengths(view.lengths)?;
+            let lut: &[u8] = bytemuck::cast_slice(&cb.lut);
+            let bs = view.block_size as usize;
+            // Chunk by chunk, so that a tensor of any size needs little host memory.
+            lohi::for_each_chunk(&view, t.crc32, lohi::CHUNK_VALUES, |first, hi, lo| {
+                let c: LoHi = lohi::encode(hi, lo, view.block_size)?;
+                let offsets = &view.offsets[first..=first + hi.len().div_ceil(bs)];
+                let (from, to) = (offsets[0] as usize, offsets[offsets.len() - 1] as usize);
+                let mut stream = view.stream.get(from..to).context("bad stream offsets")?.to_vec();
+                stream.push(0); // the kernel may look one word ahead
+                let offsets: Vec<u32> = offsets.iter().map(|&o| o - from as u32).collect();
+                let original: Vec<u8> = hi.iter().zip(lo).flat_map(|(&h, &l)| [l, h]).collect();
+                let parts = [lut, words(&offsets), words(&stream), lo, words(&c.tables), words(&c.offsets), words(&c.stream), words(&c.raw)];
+                let bufs = parts.iter().map(|p| Buf::holding(p)).collect::<Result<Vec<_>>>()?;
+                let out = Buf::alloc(original.len())?;
+                let mut back = vec![0u8; original.len()];
+                for coded in [false, true] {
+                    let mut p: Vec<u64> = bufs.iter().map(|b| b.0).collect();
+                    if !coded {
+                        p[4] = 0;
+                    }
+                    p.push(out.0);
+                    let (mut n, mut block) = (i64::try_from(c.n)?, i32::try_from(view.block_size)?);
+                    let items = c.n.div_ceil(bs);
+                    let mut params: Vec<*mut c_void> = p.iter_mut().map(|x| (&raw mut *x).cast()).collect();
+                    params.extend([(&raw mut n).cast::<c_void>(), (&raw mut block).cast()]);
+                    if !warm {
+                        self.run("lohi_decode", items, &mut params)?; // warm-up: not timed
+                        warm = true;
+                    }
+                    let seconds = self.run("lohi_decode", items, &mut params)?;
+                    out.download(&mut back)?;
+                    ensure!(back == original, "{}: GPU output differs (coded low bytes: {coded})", t.name);
+                    if coded {
+                        r.coded.seconds += seconds;
+                    } else {
+                        r.raw_seconds += seconds;
+                    }
+                }
+                r.coded.decoded_bytes += original.len() as u64;
+                if kept.is_empty() || kept_lo + lo.len() as u64 <= sample {
+                    kept_lo += lo.len() as u64;
+                    let shared = [words(&offsets).to_vec(), words(&stream).to_vec()];
+                    kept.push((shared, lo.to_vec(), c));
+                }
+                Ok(())
+            })?;
+            r.coded.tensors += 1;
+        }
+
+        let native: Vec<&[u8]> = kept.iter().flat_map(|(s, lo, _)| [&s[0][..], &s[1][..], lo]).collect();
+        let coded: Vec<&[u8]> =
+            kept.iter().flat_map(|(s, _, c)| [&s[0][..], &s[1][..], words(&c.tables), words(&c.offsets), words(&c.stream), words(&c.raw)]).collect();
+        r.coded.sample = Sample {
+            native_bytes: native.iter().map(|p| p.len() as u64).sum(),
+            coded_bytes: coded.iter().map(|p| p.len() as u64).sum(),
+            native_vram: vram_of(&native)?,
+            coded_vram: vram_of(&coded)?,
+        };
+        Ok(r)
     }
 }

@@ -51,3 +51,24 @@ fn bad_input_is_an_error_not_a_panic() {
     c.offsets[1] = u32::MAX;
     assert!(c.decode(&hi).is_err());
 }
+
+#[test]
+fn a_coded_tensor_is_walked_in_bounded_chunks() {
+    use amafloat_core::codec::encode_bf16;
+    let (hi, lo) = planes(10_000);
+    let data: Vec<u8> = hi.iter().zip(&lo).flat_map(|(&h, &l)| [l, h]).collect();
+    let e = encode_bf16(&data, 128).unwrap();
+    let crc = crc32fast::hash(&data);
+    let (mut got, mut firsts) = (Vec::new(), Vec::new());
+    lohi::for_each_chunk(&e.view(), Some(crc), 1000, |first_block, h, l| {
+        assert!(h.len() <= 1024 && h.len() == l.len());
+        firsts.push(first_block);
+        got.extend(h.iter().zip(l).flat_map(|(&h, &l)| [l, h]));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(got, data);
+    // Chunks are whole blocks: 1000 values round up to 8 blocks of 128.
+    assert_eq!(&firsts[..3], &[0, 8, 16]);
+    assert!(lohi::for_each_chunk(&e.view(), Some(crc ^ 1), 1000, |_, _, _| Ok(())).is_err());
+}

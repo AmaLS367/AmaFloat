@@ -172,3 +172,56 @@ extern "C" __global__ void dict_decode(const u32* __restrict__ dict, const u32* 
     if (sh + width > 32) x |= (u64)__ldg(words + (bit >> 5) + 1) << (32 - sh);
     out[i] = __ldg(dict + (u32)(x & ((1ull << width) - 1)));
 }
+
+// .amaf BF16 blocks: the high byte from its MSB-first 12-bit Huffman stream and the low
+// byte either raw (`lo`) or coded by the high byte (lohi, when `tables` is set). One thread
+// per block of `block` values. Mirrors codec::decode_bf16 and LoHi::decode.
+#define TOP_BITS 5
+#define RAW_BITS 3
+
+extern "C" __global__ void lohi_decode(const unsigned short* __restrict__ hi_lut, const u32* __restrict__ hi_off,
+                                       const u32* __restrict__ hi_stream, const u8* __restrict__ lo,
+                                       const u32* __restrict__ tables, const u32* __restrict__ lo_off,
+                                       const u32* __restrict__ lo_stream, const u32* __restrict__ raw,
+                                       unsigned short* __restrict__ out, long long n, int block) {
+    const long long b = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long first = b * block;
+    if (first >= n) return;
+    const long long last = min(n, first + block);
+    const u32* h = hi_stream + __ldg(hi_off + b);
+    u64 hbuf = 0;  // left-aligned
+    u32 hcnt = 0;
+    Bits low = {tables ? lo_stream + __ldg(lo_off + b) : 0, 0, 0};
+    u64 rawbit = (u64)first * RAW_BITS;
+    for (long long i = first; i < last; i++) {
+        if (hcnt < 12) {
+            hbuf |= (u64)__ldg(h++) << (32 - hcnt);
+            hcnt += 32;
+        }
+        const u32 e = __ldg(hi_lut + (u32)(hbuf >> 52));
+        hbuf <<= e >> 8;
+        hcnt -= e >> 8;
+        const u32 hi = e & 0xff;
+        u32 v;
+        if (!tables) {
+            v = __ldg(lo + i);
+        } else {
+            const u32 at = __ldg(tables + hi);
+            u32 top;
+            if (at == 0) {
+                top = low.get(TOP_BITS);
+            } else {
+                const u32 c = low.peek(8);
+                const u32 t = (__ldg(tables + at + c / 2) >> (16 * (c & 1))) & 0xffff;
+                low.skip(t & 0xff);
+                top = t >> 8;
+            }
+            const u32 sh = rawbit & 31;
+            u32 r = __ldg(raw + (rawbit >> 5)) >> sh;
+            if (sh + RAW_BITS > 32) r |= __ldg(raw + (rawbit >> 5) + 1) << (32 - sh);
+            rawbit += RAW_BITS;
+            v = top << RAW_BITS | (r & ((1u << RAW_BITS) - 1));
+        }
+        out[i] = (unsigned short)(hi << 8 | v);
+    }
+}
