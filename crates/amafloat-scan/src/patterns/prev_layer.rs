@@ -1,7 +1,7 @@
 //! A tensor predicted from the same tensor of the layer before: `a · previous + b`.
 //!
-//! The saving is measured against predicting by the mean alone, so values that are merely
-//! close to each other do not count as following the previous layer.
+//! The saving is measured against the cheaper of storing the values as they are and predicting
+//! them by their mean, so neither closeness nor being centred on zero counts as following.
 
 use serde_json::json;
 
@@ -44,6 +44,18 @@ fn cost(x: &Values, predicted: impl Iterator<Item = f64>) -> f64 {
 }
 
 /// `t` describes `current`, the tensor the bytes are saved in; `previous` is its predictor.
+/// Bits to store the values with no prediction: the entropy of sign and exponent, the
+/// mantissa as it is.
+fn plain_cost(x: &Values) -> f64 {
+    let mantissa = if x.bf16 { 7 } else { 23 };
+    let mut counts = [0u64; 512];
+    for v in &x.v {
+        counts[(v.to_bits() >> 23) as usize] += 1;
+    }
+    let n = x.v.len() as f64;
+    counts.iter().filter(|&&c| c > 0).map(|&c| c as f64 * (n / c as f64).log2()).sum::<f64>() + n * f64::from(mantissa)
+}
+
 pub(crate) fn analyze(t: &Tensor, previous_name: &str, previous: &Values, current: &Values) -> Option<Finding> {
     let n = current.v.len();
     if n < 64 || previous.v.len() != n || previous.bf16 != current.bf16 || previous.v.iter().chain(&current.v).any(|v| !v.is_finite()) {
@@ -57,7 +69,8 @@ pub(crate) fn analyze(t: &Tensor, previous_name: &str, previous: &Values, curren
         xx += (f64::from(x) - mx).powi(2);
     }
     let a = if xx > 0.0 { xy / xx } else { 0.0 };
-    let alone = cost(current, std::iter::repeat(my));
+    // Whichever is cheaper without the previous layer.
+    let alone = cost(current, std::iter::repeat(my)).min(plain_cost(current));
     let with = cost(current, previous.v.iter().map(|&x| my + a * (f64::from(x) - mx)));
     let gain = (alone - with) / 8.0;
     if gain <= 0.0 {
@@ -82,7 +95,7 @@ pub(crate) fn analyze(t: &Tensor, previous_name: &str, previous: &Values, curren
             z: chi_to_z(2.0 * std::f64::consts::LN_2 * 8.0 * gain, 2.0),
             samples: n as u64,
             coverage: 1.0,
-            method: "residual cost against the mean-only residual",
+            method: "residual cost against the cheaper of plain and mean-only",
             metrics: json!({ "scale": a, "savedBitsPerWeight": gain * 8.0 / n as f64 }),
             target: json!({ "tensorName": name, "ggufMode": "dequantized", "viewMode": { "kind": "exp_value" }, "row": 0, "col": 0 }),
             ..Draft::default()
