@@ -604,3 +604,63 @@ fn verify_nanbeige() {
 fn verify_muse() {
     verify_same(muse_like().path());
 }
+
+/// The Vulkan drafter against the z-lab reference fixtures (scripts/dflash2/make_fixture.py),
+/// as tests/dflash_cuda.rs holds the CUDA one.
+fn drafter_matches(name: &str, bound: f32) {
+    use amafloat_engine::loader::load_raw;
+    use amafloat_engine::vkdflash::{DflashConfig, VkDflash};
+    use amafloat_gpu::device::{Api, Gpu};
+    if !have_vulkan() {
+        return;
+    }
+    let f = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+    let cfg = DflashConfig::from_file(&f.join("draft/config.json")).unwrap();
+    let w = load_raw(&[f.join("draft/model.safetensors")], "").unwrap();
+    let t = load_raw(&[f.join("target.safetensors")], "").unwrap();
+    let (embed, head) = (t["model.embed_tokens.weight"].bf16().unwrap(), t["lm_head.weight"].bf16().unwrap());
+    let vk = Gpu::new(Api::Vulkan, None).unwrap();
+    let mut d = VkDflash::new(&vk, cfg.clone(), &w, &embed, &head, 256).unwrap();
+    let fx: serde_json::Value = serde_json::from_slice(&std::fs::read(f.join("cycles.json")).unwrap()).unwrap();
+    let nums = |v: &serde_json::Value| -> Vec<f32> {
+        v.as_array().unwrap().iter().flat_map(|r| r.as_array().unwrap().iter().map(|x| x.as_f64().unwrap() as f32)).collect()
+    };
+    let append = |d: &mut VkDflash, v: &serde_json::Value| {
+        let r: Vec<u16> = nums(v).into_iter().map(bf16).collect();
+        let n = r.len() / (cfg.target_layer_ids.len() * cfg.hidden);
+        if n > 0 {
+            let buf = vk.upload(&r).unwrap();
+            let pos0 = d.len();
+            d.append(&vk, &buf, 0, n, pos0).unwrap();
+        }
+    };
+    append(&mut d, &fx["feats"]);
+    let (mut same, mut total) = (0, 0);
+    for (ci, c) in fx["cycles"].as_array().unwrap().iter().enumerate() {
+        append(&mut d, &c["append"]);
+        let pos = c["pos"].as_u64().unwrap() as usize;
+        assert_eq!(d.len(), pos, "cycle {ci}: context length");
+        let drafts = d.propose(&vk, c["anchor"].as_u64().unwrap() as u32, pos).unwrap();
+        let want: Vec<u32> = c["drafts"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect();
+        let (hid, rf) = (d.draft_hidden(&vk).unwrap(), nums(&c["draft_hidden"]));
+        assert_eq!(hid.len(), rf.len(), "cycle {ci}: draft hidden size");
+        let err = hid.iter().zip(&rf).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        let bf16_err = c["bf16_err"].as_f64().unwrap() as f32;
+        eprintln!("cycle {ci}: hidden max |diff| {err:.4} (BF16 reference {bf16_err:.4}), drafts {drafts:?} ref {want:?}");
+        assert!(err <= bound * bf16_err, "cycle {ci}: draft hidden off by {err}, the BF16 reference by {bf16_err}");
+        total += c["bf16_same"].as_u64().unwrap() as usize;
+        let alt = c["bf16_drafts"].as_array();
+        same += drafts.iter().zip(&want).enumerate().filter(|&(j, (a, b))| a == b || alt.is_some_and(|x| x[j].as_u64() == Some(u64::from(*a)))).count();
+    }
+    assert!(same + 1 >= total, "drafts: {same} positions agree with the fp32 reference, its BF16 run {total}");
+}
+
+#[test]
+fn drafter_matches_reference() {
+    drafter_matches("dflash2", 1.25);
+}
+
+#[test]
+fn sliding_drafter_matches_reference() {
+    drafter_matches("dflash2_sliding", 1.25);
+}

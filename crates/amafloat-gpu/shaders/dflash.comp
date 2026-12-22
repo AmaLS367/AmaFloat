@@ -1,0 +1,354 @@
+// DFlash 2 draft model (amafloat-engine vkdflash.rs): the Vulkan port of the small kernels of
+// amafloat-engine kernels/dflash.cu; its matrix products are ops.comp K_GEMM. Ops come from
+// a table like ops.comp's (same `Op`, same push constants); what changes per pass (positions,
+// the anchor) is read from a state buffer. Rounding follows the BF16 PyTorch reference.
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+
+#define K_RMSNORM 1
+#define K_GATHER 2
+#define K_CONV 3
+#define K_NORM_ROPE 4
+#define K_SILU_MUL 5
+#define K_ATTN 6
+#define K_MERGE 7
+#define K_TOPK 8
+#define K_SELECT 9
+#define K_TOBF 10
+
+#define NT 256u
+layout(local_size_x = 256) in;
+// Unused (the engine specializes every ops kernel with three constants).
+layout(constant_id = 0) const uint S0 = 1;
+layout(constant_id = 1) const uint S1 = 0;
+layout(constant_id = 2) const uint S2 = 0;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer RF32 { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer RU32 { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer RI32 { int v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) buffer RBF { uint16_t v[]; };
+
+struct Op {
+    int ty, in_mode, out_mode, N, K, i0, i1, i2, i3, i4;
+    float f0, f1, f2, f3;
+    uint64_t w, x, y;
+    uint64_t p[8];
+    uint64_t s[4];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer ROps { Op o[]; };
+layout(push_constant) uniform PC {
+    uint64_t ops;
+    int idx;
+    int pad;
+} pc;
+Op op;
+
+// The state words (at p7): anchor, pos (of the block's first row), kbase, pos0 (append).
+#define ST_ANCHOR 0
+#define ST_POS 1
+#define ST_KBASE 2
+#define ST_POS0 3
+int state(int i) { return RI32(op.p[7]).v[i]; }
+
+float bf2f(uint b) { return uintBitsToFloat(b << 16); }
+uint f2bf(float f) {
+    uint u = floatBitsToUint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (u >> 16) | 0x40u;  // NaN
+    u += 0x7fffu + ((u >> 16) & 1u);  // round to nearest even
+    return u >> 16;
+}
+float bfr(float f) { return bf2f(f2bf(f)); }
+float ldbf(uint64_t a, uint i) { return bf2f(uint(RBF(a).v[i])); }
+void stbf(uint64_t a, uint i, float f) { RBF(a).v[i] = uint16_t(f2bf(f)); }
+
+shared float red[NT];
+// Sum / max of one value per invocation; every invocation gets the result.
+float wg_sum(float v) {
+    const uint t = gl_LocalInvocationIndex;
+    red[t] = v;
+    barrier();
+    for (uint s = NT / 2u; s > 0u; s >>= 1) {
+        if (t < s) red[t] += red[t + s];
+        barrier();
+    }
+    const float r = red[0];
+    barrier();
+    return r;
+}
+float wg_max(float v) {
+    const uint t = gl_LocalInvocationIndex;
+    red[t] = v;
+    barrier();
+    for (uint s = NT / 2u; s > 0u; s >>= 1) {
+        if (t < s) red[t] = max(red[t], red[t + s]);
+        barrier();
+    }
+    const float r = red[0];
+    barrier();
+    return r;
+}
+
+#if KERNEL == K_RMSNORM
+// y = bf16(w * bf16(x * rsqrt(mean(x^2) + f0))), rows of K. Workgroup per row (y).
+void main() {
+    op = ROps(pc.ops).o[pc.idx];
+    const uint n = uint(op.K), row = gl_WorkGroupID.x * n;
+    float ss = 0.0;
+    for (uint i = gl_LocalInvocationIndex; i < n; i += NT) {
+        const float f = ldbf(op.x, row + i);
+        ss += f * f;
+    }
+    const float inv = inversesqrt(wg_sum(ss) / float(n) + op.f0);
+    for (uint i = gl_LocalInvocationIndex; i < n; i += NT) stbf(op.y, row + i, ldbf(op.w, i) * bfr(ldbf(op.x, row + i) * inv));
+}
+#elif KERNEL == K_GATHER
+// Embedding rows: y[r] = w[ids[r]] (K values), ids at p0: the anchor (state), then i0 (mask).
+void main() {
+    op = ROps(pc.ops).o[pc.idx];
+    const uint r = gl_WorkGroupID.x, n = uint(op.K);
+    const uint id = r == 0u ? uint(state(ST_ANCHOR)) : uint(op.i0);
+    for (uint i = gl_LocalInvocationIndex; i < n; i += NT) RBF(op.y).v[r * n + i] = RBF(op.w).v[id * n + i];
+}
+#elif KERNEL == K_CONV
+// Grouped dynamic causal conv (kernel size 2) over the rows of one block: x rows of K,
+// base p0 ([2][K]), per-row kernels p1 (row stride i1, slice i2 values in), groups of i0.
+// out_mode 0: y = out; 1: y += out. Workgroup per row (y = rows).
+void main() {
+    op = ROps(pc.ops).o[pc.idx];
+    const uint t = gl_WorkGroupID.x, n = uint(op.K), gs = uint(op.i0), groups = n / gs;
+    const uint base = uint(op.i2 != 0 ? 2 * op.K : 0), dyn = uint(op.i2 != 0 ? 2 * int(groups) : 0);
+    for (uint c = gl_LocalInvocationIndex; c < n; c += NT) {
+        float o = 0.0;
+        for (uint k = 0u; k < 2u && k <= t; k++) {
+            const float v = ldbf(op.x, (t - k) * n + c);
+            o = bfr(o + bfr(ldbf(op.p[0], base + k * n + c) * v));
+            o = bfr(o + ldbf(op.p[1], t * uint(op.i1) + dyn + k * groups + c / gs) * v);
+        }
+        if (op.out_mode != 0) stbf(op.y, t * n + c, ldbf(op.y, t * n + c) + o);
+        else stbf(op.y, t * n + c, o);
+    }
+}
+#elif KERNEL == K_NORM_ROPE
+// Per head (i0 heads of i1 = hd <= 256 values, x [rows][heads][hd]): RMSNorm (weight w,
+// eps f0), then rotate-half RoPE (inv_freq p0) at position pos(state i2) + row, written to
+// the cache y [heads][cap = i3][hd] at that position, or in place (i3 == 0, y == x).
+// in_mode 1: a plain copy (values). Workgroups (rows, heads).
+shared float buf[NT];
+void main() {
+    op = ROps(pc.ops).o[pc.idx];
+    const uint row = gl_WorkGroupID.x, h = gl_WorkGroupID.y, nh = uint(op.i0), hd = uint(op.i1), d = gl_LocalInvocationIndex;
+    const uint at = (row * nh + h) * hd;
+    const uint pos = uint(state(op.i2)) + row;
+    float v = d < hd ? ldbf(op.x, at + d) : 0.0;
+    if (op.in_mode == 0) {
+        const float inv = inversesqrt(wg_sum(v * v) / float(hd) + op.f0);
+        v = d < hd ? bfr(ldbf(op.w, d) * bfr(v * inv)) : 0.0;
+        buf[d] = v;
+        barrier();
+        if (d < hd) {
+            const uint half_ = hd / 2u, f = d % half_;
+            const float ang = float(pos) * RF32(op.p[0]).v[f];
+            const float c = bfr(cos(ang)), s = bfr(sin(ang));
+            const float other = d < half_ ? -buf[d + half_] : buf[d - half_];
+            v = bfr(bfr(v * c) + bfr(other * s));
+        }
+    }
+    if (d < hd) {
+        if (op.i3 != 0) stbf(op.y, (h * uint(op.i3) + pos) * hd + d, v);
+        else stbf(op.y, at + d, v);
+    }
+}
+#elif KERNEL == K_ATTN
+// Attention of i0 query rows (x [nq][nh][hd]) over the caches p0 / p1 ([nkv][cap][hd]):
+// heads i1, kv heads i2, hd i3, cap i4, scale f1, causal in_mode, window out_mode. Query b
+// sits at position pos + b and sees the keys of positions < pos + nq (those of the block
+// rows included), less the causal / window ones. Workgroups (nh, splits of 256 keys from
+// key kbase). Partials: m, l (p2, p3) [nh][ns = N][nq], acc (p4) [nh][ns][nq][hd].
+#define MAXQH 4096
+#define MAXQ 16
+shared float qs[MAXQH];
+shared float pr[MAXQ * 256];
+void main() {
+    op = ROps(pc.ops).o[pc.idx];
+    const uint h = gl_WorkGroupID.x, sp = gl_WorkGroupID.y, t = gl_LocalInvocationIndex;
+    const uint nq = uint(op.i0), nh = uint(op.i1), hd = uint(op.i3), ns = uint(op.N), cap = uint(op.i4);
+    const uint kh = h / (nh / uint(op.i2));
+    const int pos = state(ST_POS), k0 = state(ST_KBASE) + int(sp) * 256;
+    const int nk = min(256, pos + int(nq) - k0);
+    const uint pi = (h * ns + sp) * nq;
+    if (nk <= 0) {  // no key in this split
+        if (t < nq) RF32(op.p[2]).v[pi + t] = -uintBitsToFloat(0x7f800000u);
+        return;
+    }
+    for (uint i = t; i < nq * hd; i += NT) qs[i] = ldbf(op.x, ((i / hd) * nh + h) * hd + i % hd);
+    barrier();
+    const uint kb = (kh * cap + uint(k0)) * hd;
+    const float ninf = -uintBitsToFloat(0x7f800000u);
+    for (uint b = 0u; b < nq; b++) {
+        const int q = pos + int(b), j = k0 + int(t);
+        bool see = int(t) < nk;
+        if (op.in_mode != 0 && j > q) see = false;
+        if (op.out_mode > 0 && abs(q - j) >= op.out_mode) see = false;
+        float s = 0.0;
+        if (see)
+            for (uint d = 0u; d < hd; d++) s += qs[b * hd + d] * ldbf(op.p[0], kb + t * hd + d);
+        pr[b * 256u + t] = see ? s * op.f1 : ninf;
+    }
+    barrier();
+    for (uint b = 0u; b < nq; b++) {
+        const float m = wg_max(pr[b * 256u + t]);
+        const float e = pr[b * 256u + t] > ninf ? exp(pr[b * 256u + t] - m) : 0.0;  // no NaN in a split with no visible key
+        const float l = wg_sum(e);
+        pr[b * 256u + t] = e;
+        if (t == 0u) {
+            RF32(op.p[2]).v[pi + b] = m;
+            RF32(op.p[3]).v[pi + b] = l;
+        }
+    }
+    barrier();
+    for (uint i = t; i < nq * hd; i += NT) {
+        const uint b = i / hd, d = i % hd;
+        float a = 0.0;
+        for (uint j = 0u; j < uint(nk); j++) a += pr[b * 256u + j] * ldbf(op.p[1], kb + j * hd + d);
+        RF32(op.p[4]).v[(pi + b) * hd + d] = a;
+    }
+}
+#elif KERNEL == K_MERGE
+// The splits' partials to y [nq][nh][hd] (bf16). Workgroups (nh, nq); args as K_ATTN.
+void main() {
+    op = ROps(pc.ops).o[pc.idx];
+    const uint h = gl_WorkGroupID.x, b = gl_WorkGroupID.y, d = gl_LocalInvocationIndex;
+    const uint nq = uint(op.i0), nh = uint(op.i1), hd = uint(op.i3), ns = uint(op.N);
+    if (d >= hd) return;
+    const float ninf = -uintBitsToFloat(0x7f800000u);
+    float m = ninf;
+    for (uint s = 0u; s < ns; s++) m = max(m, RF32(op.p[2]).v[(h * ns + s) * nq + b]);
+    float l = 0.0, a = 0.0;
+    for (uint s = 0u; s < ns; s++) {
+        const uint pi = (h * ns + s) * nq + b;
+        const float ms = RF32(op.p[2]).v[pi];
+        if (!(ms > ninf)) continue;
+        const float w = exp(ms - m);
+        l += w * RF32(op.p[3]).v[pi];
+        a += w * RF32(op.p[4]).v[pi * hd + d];
+    }
+    stbf(op.y, (b * nh + h) * hd + d, a / l);
+}
+#elif KERNEL == K_SILU_MUL
+// y = bf16(bf16(silu(g)) * u), g / u the f32 GEMM outputs rounded to bf16 first (x, w); N values.
+void main() {
+    op = ROps(pc.ops).o[pc.idx];
+    for (uint i = gl_WorkGroupID.x * NT + gl_LocalInvocationIndex; i < uint(op.N); i += gl_NumWorkGroups.x * NT) {
+        const float g = bfr(RF32(op.x).v[i]);
+        stbf(op.y, i, bfr(g / (1.0 + exp(-g))) * bfr(RF32(op.w).v[i]));
+    }
+}
+#elif KERNEL == K_TOBF
+// The f32 GEMM output x rounded to bf16 y; N values.
+void main() {
+    op = ROps(pc.ops).o[pc.idx];
+    for (uint i = gl_WorkGroupID.x * NT + gl_LocalInvocationIndex; i < uint(op.N); i += gl_NumWorkGroups.x * NT) stbf(op.y, i, RF32(op.x).v[i]);
+}
+#elif KERNEL == K_TOPK
+// Top k = i0 (<= 32) of each row of logits x (f32 [rows][N], rounded to bf16, times f1, then
+// tanh-capped at f2): largest first, ties by lower id, to p0 (values) / p1 (ids).
+// Workgroup per row; 128 threads keep lists.
+#define KMAX 32
+#define TKT 128
+shared float cv[TKT * KMAX];
+shared uint ci[TKT * KMAX];
+shared float rv[TKT];
+shared uint ri[TKT];
+void main() {
+    op = ROps(pc.ops).o[pc.idx];
+    const uint row = gl_WorkGroupID.x, v = uint(op.N), k = uint(op.i0), t = gl_LocalInvocationIndex;
+    float lv[KMAX];
+    uint li[KMAX];
+    uint n = 0u;
+    if (t < TKT) {
+        for (uint i = t; i < v; i += TKT) {
+            float x = bfr(RF32(op.x).v[row * v + i]);
+            if (op.f1 != 1.0) x = bfr(x * op.f1);
+            if (op.f2 > 0.0) x = bfr(bfr(tanh(bfr(x / op.f2))) * op.f2);
+            uint j;
+            if (n < k) j = n++;
+            else if (x > lv[k - 1u]) j = k - 1u;
+            else continue;
+            while (j > 0u && lv[j - 1u] < x) {
+                lv[j] = lv[j - 1u];
+                li[j] = li[j - 1u];
+                j--;
+            }
+            lv[j] = x;
+            li[j] = i;
+        }
+        for (uint j = 0u; j < k; j++) {
+            cv[t * k + j] = j < n ? lv[j] : -uintBitsToFloat(0x7f800000u);
+            ci[t * k + j] = j < n ? li[j] : 0xffffffffu;
+        }
+    }
+    barrier();
+    // k rounds: each thread's best remaining candidate (its list is sorted), then the best.
+    uint head = 0u;
+    for (uint r = 0u; r < k; r++) {
+        if (t < TKT) {
+            rv[t] = head < k ? cv[t * k + head] : -uintBitsToFloat(0x7f800000u);
+            ri[t] = head < k ? ci[t * k + head] : 0xffffffffu;
+        }
+        barrier();
+        for (uint s = TKT / 2u; s > 0u; s >>= 1) {
+            if (t < s && (rv[t + s] > rv[t] || (rv[t + s] == rv[t] && ri[t + s] < ri[t]))) {
+                rv[t] = rv[t + s];
+                ri[t] = ri[t + s];
+            }
+            barrier();
+        }
+        const uint win = ri[0];
+        if (t == 0u) {
+            RF32(op.p[0]).v[row * k + r] = rv[0];
+            RU32(op.p[1]).v[row * k + r] = win;
+        }
+        if (t < TKT && head < k && ci[t * k + head] == win) head++;
+        barrier();
+    }
+}
+#elif KERNEL == K_SELECT
+// Greedy walk of the candidate selector: from pred = the anchor, per row j of i1:
+// score = unary (p0) + bf16(sum_r bf16(pred_cb[pred][r] g[j][r]) succ_cb[cand][r]); pred =
+// the best candidate (ids p1, i0 per row, rank i2; g: f32 x rounded; pred_cb w, succ_cb p2).
+// Tokens to y.
+shared uint pred;
+void main() {
+    op = ROps(pc.ops).o[pc.idx];
+    const uint k = uint(op.i0), rows = uint(op.i1), rank = uint(op.i2), t = gl_LocalInvocationIndex;
+    if (t == 0u) pred = uint(state(ST_ANCHOR));
+    barrier();
+    for (uint j = 0u; j < rows; j++) {
+        float best = -uintBitsToFloat(0x7f800000u);
+        uint bi = 0u;
+        for (uint c = 0u; c < k; c++) {
+            const uint cand = RU32(op.p[1]).v[j * k + c];
+            float s = 0.0;
+            for (uint r = t; r < rank; r += NT) {
+                const float a = bfr(ldbf(op.w, pred * rank + r) * bfr(RF32(op.x).v[j * rank + r]));
+                s += a * ldbf(op.p[2], cand * rank + r);
+            }
+            const float sc = bfr(RF32(op.p[0]).v[j * k + c] + bfr(wg_sum(s)));
+            if (sc > best) {
+                best = sc;
+                bi = cand;
+            }
+        }
+        barrier();
+        if (t == 0u) {
+            pred = bi;
+            RU32(op.y).v[j] = bi;
+        }
+        barrier();
+    }
+}
+#endif

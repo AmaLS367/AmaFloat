@@ -6,6 +6,8 @@ extern crate self as amafloat_engine;
 pub mod chat;
 #[cfg(feature = "cuda")]
 pub mod dflash;
+#[cfg(any(feature = "cuda", feature = "gpu"))]
+pub mod dflash_config;
 #[cfg(feature = "cuda")]
 pub mod fast;
 #[cfg(feature = "cuda")]
@@ -21,6 +23,8 @@ pub mod sampling;
 pub mod snapshot;
 pub mod spec;
 pub mod tools;
+#[cfg(feature = "gpu")]
+pub mod vkdflash;
 #[cfg(feature = "gpu")]
 pub mod vkfast;
 #[cfg(feature = "gpu")]

@@ -31,6 +31,17 @@ const VARIANTS: &[(&str, &str, &str, &[&str])] = &[
     ("op_gemv_pfs", "ops.comp", "K_GEMV", &["PF_STAGE"]),
     ("op_gemv_pff", "ops.comp", "K_GEMV", &["PF_FINISH"]),
     ("op_dequant", "ops.comp", "K_GEMV", &["HZ", "PF_DEQUANT"]),
+    // The DFlash 2 drafter (amafloat-engine vkdflash.rs; Vulkan only).
+    ("op_df_rmsnorm", "dflash.comp", "K_RMSNORM", &[]),
+    ("op_df_gather", "dflash.comp", "K_GATHER", &[]),
+    ("op_df_conv", "dflash.comp", "K_CONV", &[]),
+    ("op_df_norm_rope", "dflash.comp", "K_NORM_ROPE", &[]),
+    ("op_df_silu_mul", "dflash.comp", "K_SILU_MUL", &[]),
+    ("op_df_attn", "dflash.comp", "K_ATTN", &[]),
+    ("op_df_merge", "dflash.comp", "K_MERGE", &[]),
+    ("op_df_topk", "dflash.comp", "K_TOPK", &[]),
+    ("op_df_select", "dflash.comp", "K_SELECT", &[]),
+    ("op_df_tobf", "dflash.comp", "K_TOBF", &[]),
 ];
 
 fn main() {
@@ -63,7 +74,7 @@ fn main() {
             sc.spawn(move || {
                 let dst = out.join(format!("{name}{}{}.spv", if u64 { "_u64" } else { "" }, if dp { "_dp" } else { "" }));
                 let status = Command::new(glslc)
-                    .args([if *src == "ops.comp" { "--target-env=vulkan1.2" } else { "--target-env=vulkan1.1" }, "-O", &format!("-DKERNEL={kernel}")])
+                    .args([if *src != "amafloat.comp" { "--target-env=vulkan1.2" } else { "--target-env=vulkan1.1" }, "-O", &format!("-DKERNEL={kernel}")])
                     .args(defs.iter().map(|d| format!("-D{d}")))
                     .args(u64.then_some("-DU64"))
                     .args(dp.then_some("-DDENORM_PRESERVE"))
