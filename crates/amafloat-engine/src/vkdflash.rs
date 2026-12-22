@@ -389,8 +389,8 @@ impl VkDflash {
     }
 
     /// Append the context features of positions `pos0 ..`: `rows` rows of
-    /// `target_layer_ids.len() * hidden` BF16 values in `src` from byte `off`.
-    pub fn append(&mut self, vk: &Gpu, src: &Buffer, off: u64, rows: usize, pos0: usize) -> Result<()> {
+    /// `target_layer_ids.len() * hidden` BF16 values in `src`, `stride` bytes apart.
+    pub fn append(&mut self, vk: &Gpu, src: &Buffer, stride: usize, rows: usize, pos0: usize) -> Result<()> {
         ensure!(pos0 == self.len, "draft context append at {pos0}, context has {}", self.len);
         ensure!(pos0 + rows + self.cfg.block <= self.max_ctx, "draft context full ({} positions)", self.max_ctx);
         let fw = self.cfg.target_layer_ids.len() * self.cfg.hidden * 2;
@@ -403,7 +403,8 @@ impl VkDflash {
             }
             vk.write_at(&self.state, 4 * ST_POS0, &[(pos0 + done) as u32])?;
             vk.write_at(&self.state, 4 * M_APPEND, &[n as u32])?;
-            vk.copy_many(&[(src, off as usize + done * fw, &self.feats, 0, n * fw)])?;
+            let copies: Vec<_> = (0..n).map(|i| (src, (done + i) * stride, &self.feats, i * fw, fw)).collect();
+            vk.copy_many(&copies)?;
             vk.submit(&[(&self.appends[&n].0, 1)])?;
             done += n;
         }
@@ -424,7 +425,7 @@ impl VkDflash {
         vk.write_at(&self.state, 4 * M_BLOCK, &st[4..])?;
         vk.submit(&[(&self.block.0, 1)])?;
         let b = self.readback.host().context("draft: readback not mapped")?;
-        Ok(b[..(c.block - 1) * 4].chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect())
+        Ok(b[..(c.block - 1) * 4].as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)).collect())
     }
 
     /// The last `propose`'s draft rows (after the final norm), `[block - 1][hidden]`.

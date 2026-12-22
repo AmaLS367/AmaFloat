@@ -85,7 +85,6 @@ impl VkSpec {
     }
 
     /// The per-token copies of the activation buffer at `addr` (row t at t x `row_stride`).
-    #[allow(dead_code)]
     pub(crate) fn rows(&self, addr: u64) -> Option<&Buffer> {
         self.srcs.iter().position(|&a| a == addr).map(|i| &self.bufs[i])
     }

@@ -475,6 +475,12 @@ impl Prefill {
         vk.record(slab.table.addr, &v)
     }
 
+    /// The last chunk's copies of the activation buffer at `addr` (row t at t x `row_stride`).
+    pub(crate) fn act_rows(&self, addr: u64) -> Option<&Buffer> {
+        let i = self.srcs.iter().position(|&a| a == addr)?;
+        self.slab.as_ref().map(|s| &s.bufs[i])
+    }
+
     /// Run a chunk: `ids` at positions p0.. (`ids.len()` from `prepare`). Adapts the chunk size
     /// to ~1 s per submission at most (`AMAF_VK_PF_SECS`; i915 preempts compute after 7.5 s
     /// and kills contexts that miss heartbeats), at least 8 tokens.

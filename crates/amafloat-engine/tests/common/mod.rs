@@ -254,3 +254,21 @@ pub fn muse_like() -> tempfile::TempDir {
     });
     model_dir(cfg, &st)
 }
+
+/// The fixture drafter cut to the target layers `ids` (hidden 256, vocab 512).
+pub fn drafter(ids: &[usize]) -> tempfile::TempDir {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dflash2_sliding/draft");
+    let mut cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(src.join("config.json")).unwrap()).unwrap();
+    cfg["dflash_config"]["target_layer_ids"] = json!(ids);
+    let w = amafloat_engine::loader::load_raw(&[src.join("model.safetensors")], "").unwrap();
+    let mut st = St::default();
+    for (name, t) in w {
+        let (mut shape, mut v) = (t.shape.clone(), t.bf16().unwrap());
+        if name == "fc.weight" {
+            v = v.chunks(shape[1]).flat_map(|r| r[..ids.len() * 256].to_vec()).collect();
+            shape[1] = ids.len() * 256;
+        }
+        st.0.push((name, "BF16", shape, v.iter().flat_map(|x| x.to_le_bytes()).collect()));
+    }
+    model_dir(cfg, &st)
+}

@@ -631,7 +631,7 @@ fn drafter_matches(name: &str, bound: f32) {
         if n > 0 {
             let buf = vk.upload(&r).unwrap();
             let pos0 = d.len();
-            d.append(&vk, &buf, 0, n, pos0).unwrap();
+            d.append(&vk, &buf, cfg.target_layer_ids.len() * cfg.hidden * 2, n, pos0).unwrap();
         }
     };
     append(&mut d, &fx["feats"]);
@@ -663,4 +663,52 @@ fn drafter_matches_reference() {
 #[test]
 fn sliding_drafter_matches_reference() {
     drafter_matches("dflash2_sliding", 1.25);
+}
+
+/// With a drafter attached (captures, context appends): the tokens of the plain run, from
+/// plain steps and from its drafts + verify, and the same drafts at the same positions.
+fn dflash_same(dir: &Path, ids: &[usize]) {
+    if !have_vulkan() {
+        return;
+    }
+    let drafter = common::drafter(ids);
+    for hz in [false, true] {
+        let (want, _) = greedy(&mut runtime::load(&args(dir, Engine::Fast, hz)).unwrap().runner, 40);
+        let mut a = args(dir, Engine::Fast, hz);
+        a.dflash = Some(drafter.path().to_path_buf());
+        let mut r = runtime::load(&a).unwrap().runner;
+        assert!(r.has_dflash());
+        let prompt: Vec<u32> = PROMPT.iter().map(|&b| b as u32).collect();
+        let mut plain = vec![r.feed(&prompt).unwrap()];
+        let mut drafts = Vec::new();
+        for _ in 0..36 {
+            drafts.push(r.dflash_drafts(*plain.last().unwrap()).unwrap());
+            assert!(!drafts.last().unwrap().is_empty(), "hz {hz}: the drafter is out of step");
+            plain.push(r.next(*plain.last().unwrap()).unwrap());
+        }
+        assert_eq!(plain[..36], want[..36], "hz {hz}: plain steps");
+        r.reset().unwrap();
+        let mut got = vec![r.feed(&prompt).unwrap()];
+        assert_eq!(r.spec_tokens(), 4);
+        while got.len() < 36 {
+            let prev = *got.last().unwrap();
+            let d = r.dflash_drafts(prev).unwrap();
+            assert_eq!(d, drafts[got.len() - 1], "hz {hz}: drafts after {} tokens", got.len());
+            // The drafter's guesses, then right ones now and then, so verifies of every length append.
+            let n = got.len();
+            let guess = if n % 3 == 0 { d } else { want[n..(n + 1 + n % 3).min(40)].to_vec() };
+            got.extend(r.verify(prev, &guess).unwrap());
+        }
+        assert_eq!(got[..36], want[..36], "hz {hz}: verify");
+    }
+}
+
+#[test]
+fn dflash_qwen3() {
+    dflash_same(qwen3().path(), &[0, 1]);
+}
+
+#[test]
+fn dflash_muse() {
+    dflash_same(muse_like().path(), &[0, 2]);
 }

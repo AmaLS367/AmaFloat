@@ -1,7 +1,7 @@
 //! Loading a model into one of the engines and stepping it: shared by `amafloat-run`
 //! and `amafloat-serve`.
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "gpu"))]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -176,19 +176,19 @@ pub fn validate_gpus(ids: &[usize]) -> Result<()> {
 
 /// A DFlash draft model read from `--dflash`, with the target's BF16 input embedding and
 /// lm_head (`lm_head.weight`, or the embedding when tied), before it goes to the GPU.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "gpu"))]
 struct Draft {
     dir: PathBuf,
-    cfg: crate::dflash::DflashConfig,
+    cfg: crate::dflash_config::DflashConfig,
     weights: HashMap<String, loader::RawTensor>,
     embed: Vec<u16>,
     head: Vec<u16>,
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "gpu"))]
 impl Draft {
     fn load(dir: &Path, target: &HashMap<String, loader::RawTensor>, embed: &str) -> Result<Self> {
-        let cfg = crate::dflash::DflashConfig::from_file(&dir.join("config.json"))?;
+        let cfg = crate::dflash_config::DflashConfig::from_file(&dir.join("config.json"))?;
         // .amaf files of the draft model when the directory has them, else its safetensors.
         let dir_buf = dir.to_path_buf();
         let files = expand_weights(std::slice::from_ref(&dir_buf)).or_else(|_| amafloat_core::safetensors::find_files(dir))?;
@@ -200,11 +200,13 @@ impl Draft {
     }
 
     /// VRAM to keep free for it: its weights, the two target matrices, caches and scratch.
+    #[cfg(feature = "cuda")]
     fn bytes(&self) -> usize {
         let w: usize = self.weights.values().map(|t| 2 * t.shape.iter().product::<usize>()).sum();
         w + 2 * (self.embed.len() + self.head.len()) + (768 << 20)
     }
 
+    #[cfg(feature = "cuda")]
     fn build(
         self,
         ctx: &std::sync::Arc<cudarc::driver::CudaContext>,
@@ -297,7 +299,24 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         }
         #[cfg(feature = "gpu")]
         Engine::Fast if backend != Backend::Cuda => {
-            let m = VkModel::new(&arch, a.hz, a.kvz, a.ctx, api, a.device, &loader::load_raw(&weights, prefix)?)?;
+            let w = loader::load_raw(&weights, prefix)?;
+            let draft = match &a.dflash {
+                Some(dir) => {
+                    anyhow::ensure!(!a.kvz && !a.mtp, "--dflash: without --kvz / --mtp");
+                    let Arch::Llama(c) = &arch else { anyhow::bail!("--dflash on {}: Llama-like and Muse Glimmer target models only", api.name()) };
+                    let muse = c.family == llama::Family::Muse;
+                    Some(Draft::load(dir, &w, if muse { "model.language_model.embed_tokens.weight" } else { "model.embed_tokens.weight" })?)
+                }
+                None => None,
+            };
+            let mut m = VkModel::new(&arch, a.hz, a.kvz, a.ctx, api, a.device, &w)?;
+            drop(w);
+            if let Some(d) = draft {
+                m.enable_capture(&d.cfg.target_layer_ids)?;
+                let (layers, block) = (d.cfg.layers, d.cfg.block);
+                m.attach_dflash(d.cfg, &d.weights, &d.embed, &d.head)?;
+                println!("dflash: {} ({layers} layers, block {block})", d.dir.display());
+            }
             let (nops, nsteps) = m.graph_info();
             println!(
                 "{}: {}, GEMV weights {:.1} MiB{}, {nops} ops ({nsteps} dispatches per token), context {}, KV cache {:.1} MiB{}",
@@ -575,6 +594,8 @@ impl Runner {
             Runner::Pipeline(m) => m.has_dflash(),
             #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.dflash().is_some(),
+            #[cfg(feature = "gpu")]
+            Runner::Vk(m) => m.has_dflash(),
             _ => false,
         }
     }
@@ -588,6 +609,8 @@ impl Runner {
             Runner::Pipeline(m) => m.root().dflash_drafts(prev),
             #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.dflash_drafts(prev),
+            #[cfg(feature = "gpu")]
+            Runner::Vk(m) => m.dflash_drafts(prev),
             _ => {
                 let _ = prev;
                 Ok(Vec::new())
