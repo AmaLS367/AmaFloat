@@ -1,0 +1,12 @@
+{"totals": [48387, 74694], "findings": [
+["inter_dup:token_embd.weight:output.weight", "inter_tensor_duplicate", 34752],
+["inter_pair:blk.0.codes.weight:blk.1.codes.weight", "inter_tensor_sign_corr", 3788],
+["inter_pair:blk.0.nibbles.weight:blk.1.nibbles.weight", "inter_tensor_scale_delta_verified", 306],
+["inter_pair:blk.0.scaled.weight:blk.0.mixed.weight", "inter_tensor_scale_delta_verified", 1012],
+["inter_pair:blk.0.scaled.weight:blk.1.scaled.weight", "inter_tensor_scale_delta_verified", 936],
+["inter_pair:blk.0.scaled.weight:blk.2.scaled.weight", "inter_tensor_scale_delta_verified", 930],
+["inter_pair:blk.0.signs.weight:blk.1.signs.weight", "inter_tensor_sign_corr", 4063],
+["inter_pair:blk.1.nibbles.weight:blk.1.mixed.weight", "inter_tensor_scale_delta_verified", 454],
+["inter_pair:blk.1.scaled.weight:blk.2.scaled.weight", "inter_tensor_scale_delta_verified", 927],
+["inter_pair:token_embd.weight:output.weight", "inter_tensor_scale_delta_verified", 1219]
+]}

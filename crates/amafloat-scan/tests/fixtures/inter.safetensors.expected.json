@@ -1,0 +1,20 @@
+{"totals": [55171, 114582], "findings": [
+["expert.a.weight:exp_inter_region", "float_exp_inter_region", 2901],
+["expert.a.weight:sign_inter_region", "float_sign_inter_region", 981],
+["expert.b.weight:exp_inter_region", "float_exp_inter_region", 2784],
+["expert.b.weight:sign_inter_region", "float_sign_inter_region", 984],
+["expert.c.weight:exp_inter_region", "float_exp_inter_region", 2825],
+["expert.c.weight:sign_inter_region", "float_sign_inter_region", 999],
+["inter_dup:token_embd.weight:output.weight", "inter_tensor_duplicate", 12224],
+["inter_pair:blk.0.flipped_bf16.weight:blk.1.flipped_bf16.weight", "inter_tensor_byte_xor_verified", 2133],
+["inter_pair:blk.0.flipped_f16.weight:blk.1.flipped_f16.weight", "inter_tensor_byte_xor_verified", 1736],
+["inter_pair:blk.0.mixed.weight:blk.1.mixed.weight", "inter_tensor_byte_xor_verified", 252],
+["inter_pair:blk.0.near.weight:blk.1.near.weight", "inter_tensor_byte_xor_verified", 7809],
+["inter_pair:blk.0.scales_bf16.weight:blk.1.scales_bf16.weight", "inter_tensor_byte_xor_verified", 1290],
+["inter_pair:blk.0.scales_f32.weight:blk.1.scales_f32.weight", "inter_tensor_byte_xor_verified", 873],
+["inter_pair:blk.0.signs_bf16.weight:blk.1.signs_bf16.weight", "inter_tensor_byte_xor_verified", 171],
+["inter_pair:blk.0.values.weight:blk.0.mixed.weight", "inter_tensor_scale_corr", 1189],
+["inter_pair:blk.0.values.weight:blk.1.values.weight", "inter_tensor_byte_xor_verified", 5872],
+["inter_pair:blk.1.values.weight:blk.1.mixed.weight", "inter_tensor_scale_corr", 706],
+["inter_pair:token_embd.weight:output.weight", "inter_tensor_byte_xor_verified", 9442]
+]}

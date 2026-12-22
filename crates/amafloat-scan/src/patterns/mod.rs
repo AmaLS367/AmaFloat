@@ -2,7 +2,7 @@
 
 use rayon::prelude::*;
 
-use amafloat_core::container::{AmafFile, Payload};
+use amafloat_core::container::Payload;
 use anyhow::{Context, Result};
 
 use crate::model::Model;
@@ -17,6 +17,7 @@ mod finding;
 mod float;
 mod gguf;
 mod hilo;
+mod inter;
 mod local_bits;
 mod low_rank;
 mod mantissa;
@@ -29,6 +30,7 @@ mod stats;
 mod tq1;
 
 pub(crate) use aggregate::{Aggregate, Meta, aggregate};
+use inter::{Print, Stored};
 
 /// The block type of a quantized GGUF tensor.
 pub(crate) fn spec_of(dtype: &str) -> Option<&'static quant::Spec> {
@@ -49,34 +51,47 @@ fn encoding_of(dtype: &str) -> &'static str {
     }
 }
 
-/// Findings of one tensor of an `.amaf` container.
-fn detect_amaf(file: &AmafFile, i: usize, info: &finding::Tensor) -> Result<Vec<Finding>> {
-    let entry = &file.manifest.tensors[i];
-    match (&entry.payload, dtype::dtype_of(&entry.dtype)) {
+/// One tensor's findings and, for comparisons with the others, its print.
+type Scanned<'a> = (Vec<Finding>, Option<Print<'a>>);
+
+fn detect_tensor<'a>(m: &'a Model, i: usize, total: u64) -> Result<Scanned<'a>> {
+    let t = &m.tensors[i];
+    let info = finding::Tensor { name: &t.name, encoding: encoding_of(&t.dtype), bytes: t.stored_bytes, model_bytes: total };
+    let print = |dtype, data, grid_mode, view, sketch| {
+        Some(Print { name: &t.name, shape: &t.shape, label: info.encoding, dtype, stored_bytes: t.stored_bytes, data, grid_mode, view, sketch })
+    };
+    let float = |d: &'static dtype::Dtype, data: &'a [u8]| {
+        let found = float::analyze(d, &info, data, &t.shape);
+        (found, print(d.id, Stored::Raw(data), "dequantized", "exp_value", float::sketch(d, data, &t.shape)))
+    };
+    if let Some(file) = m.amaf() {
+        let entry = &file.manifest.tensors[i];
+        let d = dtype::dtype_of(&entry.dtype);
         // Stored as is: the same bytes a safetensors file holds.
-        (Payload::Raw { data }, Some(d)) => Ok(float::analyze(d, info, file.bytes(*data)?, &entry.shape)),
-        _ => amaf::analyze(file, entry, info).with_context(|| entry.name.clone()),
+        if let (Payload::Raw { data }, Some(d)) = (&entry.payload, d) {
+            return Ok(float(d, file.bytes(*data)?));
+        }
+        let (found, sketch) = amaf::analyze(file, entry, &info).with_context(|| entry.name.clone())?;
+        let data = Stored::Coded(amaf::first_section(file, entry)?);
+        return Ok((found, d.and_then(|d| print(d.id, data, "raw", "raw_byte_value", sketch))));
     }
+    Ok(match (spec_of(&t.dtype), dtype::dtype_of(&t.dtype)) {
+        (Some(spec), _) => {
+            let data = m.data(i);
+            // AmaBits calls a quantized tensor F32, what it decodes to.
+            (gguf::analyze(spec, &info, data, &t.shape), print("F32", Stored::Quant(spec, data), "scales", "exp_value", gguf::sketch(spec, data)))
+        }
+        (None, Some(d)) => float(d, m.data(i)),
+        _ => (Vec::new(), None),
+    })
 }
 
 pub(crate) fn detect(m: &Model) -> Result<Aggregate> {
     let total: u64 = m.tensors.iter().map(|t| t.stored_bytes).sum();
-    let found: Vec<Vec<Finding>> = m
-        .tensors
-        .par_iter()
-        .enumerate()
-        .map(|(i, t)| {
-            let info = finding::Tensor { name: &t.name, encoding: encoding_of(&t.dtype), bytes: t.stored_bytes, model_bytes: total };
-            if let Some(file) = m.amaf() {
-                return detect_amaf(file, i, &info);
-            }
-            Ok(match (spec_of(&t.dtype), dtype::dtype_of(&t.dtype)) {
-                (Some(spec), _) => gguf::analyze(spec, &info, m.data(i), &t.shape),
-                (None, Some(d)) => float::analyze(d, &info, m.data(i), &t.shape),
-                _ => Vec::new(),
-            })
-        })
-        .collect::<Result<_>>()?;
+    let scanned: Vec<Scanned> = (0..m.tensors.len()).into_par_iter().map(|i| detect_tensor(m, i, total)).collect::<Result<_>>()?;
+    let (found, prints): (Vec<_>, Vec<_>) = scanned.into_iter().unzip();
+    let prints: Vec<Print> = prints.into_iter().flatten().collect();
+    let inter = inter::analyze(&prints, total);
     let meta: Vec<Meta> = m.tensors.iter().map(|t| Meta { name: t.name.clone(), encoding: encoding_of(&t.dtype), bytes: t.stored_bytes }).collect();
-    Ok(aggregate(found.into_iter().flatten().collect(), &meta, total))
+    Ok(aggregate(found.into_iter().flatten().collect(), inter, &meta, total))
 }

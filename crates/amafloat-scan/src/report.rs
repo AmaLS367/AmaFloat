@@ -41,6 +41,9 @@ pub struct Finding {
     pub description: String,
     pub location: String,
     pub tensor_name: String,
+    /// The tensor an inter-tensor finding saves bytes in; `tensor_name` is what predicts it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secondary_tensor_name: Option<String>,
     pub member_count: usize,
     pub savings: Savings,
     pub significance: Value,
@@ -133,6 +136,7 @@ fn finding(m: &Model, h: Hit, total: u64) -> Finding {
         description: h.description,
         location: h.group,
         tensor_name: first,
+        secondary_tensor_name: None,
         member_count: members.len(),
         savings: Savings {
             gross_bytes: h.baseline - h.data_bytes,

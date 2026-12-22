@@ -178,10 +178,10 @@ cargo run --release -p amafloat-cli --features cuda -- scan model.gguf --gpu
 ```
 
 On float tensors (safetensors and GGUF), quantized GGUF tensors and the stored sections of `.amaf`
-tensors the scan also runs AmaBits'
-detectors (same ids and byte counts). Their
-findings have status `potential`: structure with an estimated saving and no codec yet, listed apart
-and never added to the VRAM total.
+tensors the scan also runs AmaBits' detectors, and compares tensors with each other (duplicates,
+correlated pairs, alike row bands). Ids and byte counts match AmaBits' deep scan. Their findings
+have status `potential`: structure with an estimated saving and no codec yet, listed apart and
+never added to the VRAM total.
 
 Three codecs, all lossless and counted in VRAM bytes:
 

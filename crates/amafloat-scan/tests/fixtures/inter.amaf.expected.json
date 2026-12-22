@@ -1,0 +1,9 @@
+{"totals": [46502, 29102], "findings": [
+["inter_dup:blk.0.near.weight:blk.1.near.weight", "inter_tensor_duplicate", 6804],
+["inter_dup:blk.0.values.weight:blk.1.values.weight", "inter_tensor_duplicate", 13624],
+["inter_dup:token_embd.weight:output.weight", "inter_tensor_duplicate", 8176],
+["inter_pair:blk.0.near.weight:blk.1.near.weight", "inter_tensor_value_corr", 4199],
+["inter_pair:blk.0.scales_f32.weight:blk.1.scales_f32.weight", "inter_tensor_value_corr", 205],
+["inter_pair:blk.0.values.weight:blk.1.values.weight", "inter_tensor_value_corr", 8441],
+["inter_pair:token_embd.weight:output.weight", "inter_tensor_value_corr", 5053]
+]}

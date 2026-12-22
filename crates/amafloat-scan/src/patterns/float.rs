@@ -1,5 +1,6 @@
 //! Detectors on float tensors (AmaBits `analyzeFloatTensor` at deep depth).
 
+use super::inter::Sketch;
 use std::collections::HashSet;
 
 use serde_json::{Value, json};
@@ -52,6 +53,23 @@ struct Float<'a> {
     width: usize,
     total: usize,
     out: Vec<Finding>,
+}
+
+/// The samples compared between tensors; `data` holds the whole tensor.
+pub(crate) fn sketch(d: &Dtype, data: &[u8], shape: &[u64]) -> Sketch {
+    let total: usize = shape.iter().map(|&x| x as usize).product();
+    let total = total.min(data.len() / d.bytes);
+    let element = |i: usize| &data[i * d.bytes..(i + 1) * d.bytes];
+    let negative = |i: usize| d.sign_bits > 0 && element(i)[d.bytes - 1] >> 7 == 1;
+    let every = |wanted: usize| (0..total).step_by((total / wanted).max(1)).take(wanted);
+    let mut s = Sketch { hash: hash_pair(&data[..data.len().min(65_536)]), ..Sketch::default() };
+    if d.sign_bits > 0 {
+        every(256).for_each(|i| s.push_sign(negative(i)));
+    }
+    s.values = every(256).map(|i| f64::from(d.exponent(element(i))) * if negative(i) { -1.0 } else { 1.0 }).collect();
+    s.scales = every(128).map(|i| f64::from(d.exponent(element(i)))).collect();
+    s.has_scales = s.scales.len() >= 16;
+    s
 }
 
 pub(crate) fn analyze(d: &'static Dtype, t: &Tensor, data: &[u8], shape: &[u64]) -> Vec<Finding> {

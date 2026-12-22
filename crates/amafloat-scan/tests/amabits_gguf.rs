@@ -27,3 +27,12 @@ fn matches_amabits_findings_on_every_quant_type() {
         &extra[..extra.len().min(12)]
     );
 }
+
+#[test]
+fn scale_predictors_name_themselves_as_amabits_does() {
+    let report = scan(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/quant.gguf")).unwrap();
+    for (detector, predictor) in [("gguf_scale_delta_h", "left"), ("gguf_scale_delta_v", "up"), ("gguf_scale_delta_2d", "avg_left_up")] {
+        let f = report.findings.iter().find(|f| f.detector == detector && f.scope == "tensor").unwrap_or_else(|| panic!("no {detector}"));
+        assert_eq!(f.detector_params, serde_json::json!({ "predictor": predictor, "minGainBits": 0.08 }), "{detector}");
+    }
+}

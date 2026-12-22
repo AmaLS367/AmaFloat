@@ -1,5 +1,6 @@
 //! Detectors on quantized GGUF tensors (AmaBits `analyzeGgufQuantTensor` at deep depth).
 
+use super::inter::Sketch;
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
@@ -99,6 +100,38 @@ struct Counts {
     native_markov: Vec<u32>,
     native_pairs: u64,
     previous_codes: Option<[i16; 256]>,
+}
+
+/// The samples compared between tensors.
+pub(crate) fn sketch(spec: &Spec, data: &[u8]) -> Sketch {
+    let blocks = data.len() / spec.block_bytes;
+    let block = |i: usize| &data[i * spec.block_bytes..(i + 1) * spec.block_bytes];
+    let mut s = Sketch { hash: hash_pair(&data[..data.len().min(65_536)]), ..Sketch::default() };
+    let scale_at = spec.field(Kind::Scale).map_or(0, |f| f.offset);
+    s.scales = (0..blocks)
+        .step_by((blocks / 128).max(1))
+        .take(128)
+        .map(|i| {
+            let v = f16_to_f32(u16::from_le_bytes([block(i)[scale_at], block(i)[scale_at + 1]]));
+            if v.is_finite() { v } else { 0.0 }
+        })
+        .collect();
+    s.has_scales = blocks >= 16;
+    let threshold = if spec.code_min < 0 { 0.0 } else { f64::from(spec.code_min + spec.code_max) * 0.5 };
+    let mut codes = [0i16; 256];
+    for i in (0..blocks).step_by((blocks / MAX_NATIVE_BLOCKS).max(1)).take(MAX_NATIVE_BLOCKS) {
+        if s.values.len() >= 256 {
+            break;
+        }
+        spec.native(block(i), &mut codes);
+        for &v in codes[..spec.block_size].iter().step_by((spec.block_size / 8).max(1)) {
+            if s.values.len() < 256 {
+                s.values.push(f64::from(v));
+                s.push_sign(f64::from(v) < threshold);
+            }
+        }
+    }
+    s
 }
 
 pub(crate) fn analyze(spec: &'static Spec, t: &Tensor, data: &[u8], shape: &[u64]) -> Vec<Finding> {

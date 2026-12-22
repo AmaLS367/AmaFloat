@@ -133,6 +133,7 @@ fn model_wide(per_tensor: &[Finding], model_bytes: u64) -> Vec<Finding> {
             },
             location: format!("{count} tensors · best: {}", best.location),
             tensor_name: best.tensor_name.clone(),
+            secondary_tensor_name: None,
             member_count: count,
             savings: Savings {
                 gross_bytes: gross,
@@ -159,6 +160,7 @@ fn model_wide(per_tensor: &[Finding], model_bytes: u64) -> Vec<Finding> {
 /// Each tensor's best non-overlapping combination; marks the chosen findings.
 fn account(findings: &mut [Finding], wide: &[Finding], meta: &[Meta], model_bytes: u64) -> (Value, u64) {
     let naive: u64 = findings.iter().map(|f| f.savings.net_bytes).sum();
+    let inter: u64 = findings.iter().filter(|f| f.secondary_tensor_name.is_some() || f.detector.ends_with("_inter_region")).map(|f| f.savings.net_bytes).sum();
     let wide_sum: u64 = wide.iter().map(|f| f.savings.net_bytes).sum();
     let stored: HashMap<&str, &Meta> = meta.iter().map(|m| (m.name.as_str(), m)).collect();
     let mut encodings: Vec<(&str, usize, u64, u64)> = Vec::new();
@@ -172,7 +174,7 @@ fn account(findings: &mut [Finding], wide: &[Finding], meta: &[Meta], model_byte
     let mut categories: HashMap<String, u64> = HashMap::new();
     let mut tensors: Vec<(u64, Value)> = Vec::new();
     let mut total = 0u64;
-    for (name, members) in group(findings.iter().enumerate().map(|(i, f)| (f.tensor_name.clone(), i))) {
+    for (name, members) in group(findings.iter().enumerate().map(|(i, f)| (f.secondary_tensor_name.clone().unwrap_or_else(|| f.tensor_name.clone()), i))) {
         let meta = stored[name.as_str()];
         let mut baseline = meta.bytes;
         let mut whole: Option<usize> = None;
@@ -247,7 +249,7 @@ fn account(findings: &mut [Finding], wide: &[Finding], meta: &[Meta], model_byte
         .iter()
         .map(|&(label, count, baseline, saved)| json!({ "encodingLabel": label, "tensorCount": count, "baselineBytes": baseline, "nonOverlappingNetBytes": saved, "pctOfEncoding": pct(saved, baseline), "pctOfModel": pct(saved, model_bytes) }))
         .collect();
-    let value = json!({ "rawSumPerTensorBytes": naive, "rawSumInterTensorBytes": 0, "rawSumModelWideBytes": wide_sum, "rawSumAllFindingsBytes": naive + wide_sum,
+    let value = json!({ "rawSumPerTensorBytes": naive - inter, "rawSumInterTensorBytes": inter, "rawSumModelWideBytes": wide_sum, "rawSumAllFindingsBytes": naive + wide_sum,
         "nonOverlappingTotalBytes": total, "nonOverlappingTotalPct": pct(total, model_bytes), "overlapRemovedBytes": (naive + wide_sum).saturating_sub(total),
         "byCategoryNonOverlapping": by_category, "byEncoding": by_encoding, "byTensor": tensors.into_iter().map(|t| t.1).collect::<Vec<_>>() });
     (value, total)
@@ -260,8 +262,10 @@ pub(crate) struct Aggregate {
     pub non_overlapping: u64,
 }
 
-pub(crate) fn aggregate(mut per_tensor: Vec<Finding>, meta: &[Meta], model_bytes: u64) -> Aggregate {
+pub(crate) fn aggregate(mut per_tensor: Vec<Finding>, inter: Vec<Finding>, meta: &[Meta], model_bytes: u64) -> Aggregate {
     let mut findings = model_wide(&per_tensor, model_bytes);
+    // Only findings of single tensors pool into model-wide ones.
+    per_tensor.extend(inter);
     let (accounting, non_overlapping) = account(&mut per_tensor, &findings, meta, model_bytes);
     findings.append(&mut per_tensor);
     let z = |f: &Finding| f.significance["zScore"].as_f64().unwrap_or(0.0);

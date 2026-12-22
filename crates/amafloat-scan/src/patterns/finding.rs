@@ -40,6 +40,20 @@ pub(crate) struct Draft {
     pub rounded_gross: bool,
 }
 
+/// What a detector was run with, as AmaBits records it.
+fn params(detector: &str) -> Value {
+    let delta = |predictor: &str| json!({ "predictor": predictor, "minGainBits": 0.08 });
+    match detector {
+        "gguf_scale_delta_h" => delta("left"),
+        "gguf_scale_delta_v" => delta("up"),
+        "gguf_scale_delta_2d" => delta("avg_left_up"),
+        "gguf_scale_mirror_sym" => json!({ "axis": "horizontal" }),
+        "gguf_scale_dup_rows" => json!({ "minDupFrac": 0.01 }),
+        "gguf_inverted_blocks" => json!({ "minInvFrac": 0.005 }),
+        _ => json!({ "minZThreshold": MIN_Z, "ransInefficiencyBitsPerSym": super::stats::RANS_LOSS, "minNetBytes": 16 }),
+    }
+}
+
 pub(crate) fn significance(z: f64, samples: u64, coverage: f64, method: &str) -> Value {
     let z = if z.is_finite() && z > 0.0 { z } else { 0.0 };
     let log10 = log10_p(z);
@@ -69,7 +83,7 @@ pub(crate) fn finding(t: &Tensor, d: Draft) -> Option<Finding> {
         partition_key: d.partition.clone(),
         overlap_group: d.partition,
         detector: d.detector.into(),
-        detector_params: json!({ "minZThreshold": MIN_Z, "ransInefficiencyBitsPerSym": super::stats::RANS_LOSS, "minNetBytes": 16 }),
+        detector_params: params(d.detector),
         selected_in_non_overlapping: false,
         category: d.category.into(),
         scope: "tensor".into(),
@@ -77,6 +91,7 @@ pub(crate) fn finding(t: &Tensor, d: Draft) -> Option<Finding> {
         description: d.description,
         location: d.location,
         tensor_name: t.name.into(),
+        secondary_tensor_name: None,
         member_count: 1,
         savings: Savings {
             gross_bytes: js_round(gross) as u64,
