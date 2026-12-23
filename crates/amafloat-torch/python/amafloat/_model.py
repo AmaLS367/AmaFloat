@@ -646,12 +646,36 @@ def compress(module, device="cuda", min_numel=1 << 16, exclude=(), gps=0, offloa
     Other parameters are left where they are (move the model with `.to()` as usual; the
     compressed weights do not move; use `offload()` / `onload()` of the returned
     CompressedModel). `offloaded=True` keeps them in host memory until `onload()`."""
+    targets = _targets(module, min_numel, exclude, dtypes)
+    return _compress(module, targets, lambda _, m: m._parameters["weight"], device, gps, offloaded, grid, kw)
+
+
+def compress_from(module, sources, device="cuda", gps=0, offloaded=False, grid=True, **kw):
+    """`compress` for weights that are not in `module` yet (e.g. it was built without them):
+    `sources` maps a submodule name to a function returning its weight in host memory. The
+    weights are fetched and encoded one at a time, so they are never all held uncompressed.
+    A name whose F32 weight cannot be compressed is left out of the result's `entries`;
+    load it into the module as usual."""
+    mods = dict(module.named_modules(remove_duplicate=False))
+    groups = {}  # modules sharing one parameter get one entry
+    for name in sources:
+        w = mods[name]._parameters.get("weight")
+        groups.setdefault(id(w) if w is not None else name, (name, mods[name], []))
+    for name, m in mods.items():
+        w = m._parameters.get("weight")
+        group = groups.get(id(w)) if w is not None else None
+        if group and m is not group[1] and all(t is not m for _, t in group[2]):
+            group[2].append((name, m))
+    return _compress(module, groups.values(), lambda name, _: sources[name](), device, gps, offloaded, grid, kw)
+
+
+def _compress(module, targets, weight_of, device, gps, offloaded, grid, kw):
     torch.cuda.init()
     entries = []
-    for name, m, tied in _targets(module, min_numel, exclude, dtypes):
+    for name, m, tied in targets:
         e = _Entry()
         e.name, e.module, e.tied = name, m, tied
-        if not _encode(e, m._parameters["weight"], gps, "cpu" if offloaded or kw.get("host_streaming") else device, grid):
+        if not _encode(e, weight_of(name, m), gps, "cpu" if offloaded or kw.get("host_streaming") else device, grid):
             continue
         for t in e.mods():
             t._parameters["weight"] = None  # free the original copy as soon as possible

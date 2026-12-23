@@ -318,6 +318,9 @@ pub fn launch(descs: u64, nd: usize, blocks: usize, nt: usize, grid: usize, stre
 
 #[cfg(feature = "python")]
 mod py {
+    use std::path::PathBuf;
+
+    use amafloat_core::container;
     use pyo3::exceptions::PyRuntimeError;
     use pyo3::prelude::*;
     use pyo3::types::PyBytes;
@@ -413,8 +416,39 @@ mod py {
         super::grid_launch(sym, scale, offset, table, out, n, geom, code_min, neg_zero, bits, fmt, stream).map_err(err)
     }
 
+    /// An `.amaf` container (`amafloat compress`), decoded tensor by tensor on the CPU.
+    #[pyclass(frozen)]
+    struct AmafFile(container::AmafFile);
+
+    #[pymethods]
+    impl AmafFile {
+        #[new]
+        fn new(path: PathBuf) -> PyResult<Self> {
+            container::AmafFile::open(&path).map(Self).map_err(err)
+        }
+
+        /// The source safetensors header (JSON).
+        fn header(&self) -> &str {
+            &self.0.manifest.source_header
+        }
+
+        /// Tensor names, in the order `decode` indexes them.
+        fn names(&self) -> Vec<String> {
+            self.0.manifest.tensors.iter().map(|t| t.name.clone()).collect()
+        }
+
+        /// decode(index, ptr, len): write one tensor's original bytes to host memory at
+        /// `ptr` (checks its CRC-32).
+        fn decode(&self, py: Python<'_>, index: usize, ptr: usize, len: usize) -> PyResult<()> {
+            let t = self.0.manifest.tensors.get(index).ok_or_else(|| err(anyhow::anyhow!("no tensor {index}")))?;
+            let out: &mut [u8] = if len == 0 { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, len) } };
+            py.detach(|| self.0.decode_tensor(t, out)).map_err(err)
+        }
+    }
+
     #[pymodule]
     fn _amafloat(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_class::<AmafFile>()?;
         m.add_function(wrap_pyfunction!(grid_encode, m)?)?;
         m.add_function(wrap_pyfunction!(grid_launch, m)?)?;
         m.add_function(wrap_pyfunction!(encode, m)?)?;

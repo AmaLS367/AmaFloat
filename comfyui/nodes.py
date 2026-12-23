@@ -7,6 +7,7 @@ The compressed weights follow the model: they go to the GPU when ComfyUI loads t
 back to (pinned) host memory when it unloads it.
 """
 
+import functools
 import json
 import logging
 import os
@@ -24,10 +25,14 @@ import comfy.utils
 import folder_paths
 
 import amafloat
+from amafloat._amaf import DTYPES
 from amafloat._model import BLOB_PREFIX, EXC_IDX_PREFIX, EXC_VAL_PREFIX, FORMATS, META_KEY, SRC_DTYPE
 
 CB_KEY = "amafloat"
 SUFFIX = ".amaf.safetensors"
+AMAF_SUFFIX = ".amaf"
+MIN_NUMEL = 1 << 16  # weights with fewer values stay as they are
+COMPRESSIBLE = (torch.bfloat16, torch.float16, torch.float32)
 _OUR_PREFIXES = (BLOB_PREFIX, EXC_IDX_PREFIX, EXC_VAL_PREFIX)
 
 
@@ -255,7 +260,7 @@ class AmaFloatCompress:
         return {"required": {
             "model": ("MODEL",),
             **_budget_inputs(),
-            "min_numel": ("INT", {"default": 65536, "min": 1, "max": 1 << 30,
+            "min_numel": ("INT", {"default": MIN_NUMEL, "min": 1, "max": 1 << 30,
                                   "tooltip": "Weights with fewer values stay BF16."}),
         }, "optional": _host_streaming_input()}
 
@@ -311,24 +316,17 @@ class AmaFloatSave:
 
 
 def _amaf_files():
-    return [f for f in folder_paths.get_filename_list("diffusion_models") if f.endswith(SUFFIX)]
+    files = [f for f in folder_paths.get_filename_list("diffusion_models") if f.endswith(SUFFIX)]
+    # ComfyUI does not list the .amaf extension (and its own loaders could not read it).
+    for root in folder_paths.get_folder_paths("diffusion_models"):
+        if os.path.isdir(root):
+            files += [f for f in folder_paths.recursive_search(root)[0] if f.endswith(AMAF_SUFFIX)]
+    return sorted(set(files))
 
 
-def load_compressed(path, budget_mb=0, reserve_mb=1024, host_streaming="auto"):
-    """Build a ComfyUI MODEL from a file written by AmaFloat Save, without ever holding the
-    BF16 weights."""
-    from safetensors import safe_open
-
-    with safe_open(path, framework="pt", device="cpu") as f:
-        meta = json.loads(f.metadata()[META_KEY])
-        sd = {k: f.get_slice(k) for k in f.keys() if not k.startswith(_OUR_PREFIXES)}
-        sd = {k: torch.empty(v.get_shape(), dtype=_st_dtype(v.get_dtype()), device="meta") for k, v in sd.items()}
-    for name, md in meta.items():
-        dt = SRC_DTYPE[md.get("src", "bf16")]
-        for n in [name] + md.get("tied", []):
-            sd[(n + "." if n else "") + "weight"] = torch.empty(md["shape"], dtype=dt, device="meta")
-
-    model_config = comfy.model_detection.model_config_from_unet(sd, "")
+def _build_model(sd, path, metadata=None):
+    """The empty ComfyUI model (and its patcher) for a state dict of meta tensors."""
+    model_config = comfy.model_detection.model_config_from_unet(sd, "", metadata=metadata)
     if model_config is None:
         raise RuntimeError(f"AmaFloat: could not detect the model type of {path}")
     load_device = comfy.model_management.get_torch_device()
@@ -343,6 +341,60 @@ def load_compressed(path, budget_mb=0, reserve_mb=1024, host_streaming="auto"):
     patcher = comfy.model_patcher.CoreModelPatcher(model, load_device=load_device, offload_device=offload_device)
     if not comfy.model_management.is_device_cpu(offload_device):
         model.to(offload_device)
+    return model, patcher, load_device
+
+
+def _load_amaf(path, budget_mb, reserve_mb):
+    """`load_compressed` for a `.amaf` file (`amafloat compress` of a BF16 checkpoint): the
+    tensors are decoded on the CPU one at a time and re-encoded for the GPU."""
+    f = amafloat.AmafFile(path)
+    sd = {k: f.empty(k) for k in f.keys()}
+    source = {id(t): k for k, t in sd.items()}  # survives ComfyUI's key renaming
+    # As ComfyUI's loader: strip the prefix a full checkpoint has.
+    prefix = comfy.model_detection.unet_prefix_from_state_dict(sd)
+    sd = comfy.utils.state_dict_prefix_replace(dict(sd), {prefix: ""}, filter_keys=True) or sd
+    model, patcher, load_device = _build_model(sd, path, f.metadata)
+    dm = model.diffusion_model
+    modules = dict(dm.named_modules(remove_duplicate=False))
+    weights = {}  # module name -> name in the file
+    for key, t in model.model_config.process_unet_state_dict(dict(sd)).items():
+        name, _, leaf = key.rpartition(".")
+        if (leaf == "weight" and id(t) in source and t.numel() >= MIN_NUMEL and t.dtype in COMPRESSIBLE
+                and hasattr(modules.get(name), "weight")):
+            weights[name] = source[id(t)]
+    try:
+        cm = amafloat.compress_from(dm, {n: functools.partial(f.tensor, k) for n, k in weights.items()},
+                                    device=load_device, offloaded=True)
+    except ValueError:
+        raise RuntimeError(f"AmaFloat: {path} has no compressible weights (BF16, FP16, or BF16/FP16 values in F32)")
+    done = {source_name for e in cm.entries for n in [e.name] + [t for t, _ in e.tied] if (source_name := weights.get(n))}
+    # Everything else goes through ComfyUI's own loading, under the file's (unrenamed) keys.
+    rest = {k: f.tensor(source[id(t)]) for k, t in sd.items() if source[id(t)] not in done}
+    model.load_model_weights(rest, "", assign=patcher.is_dynamic())
+    _detach_from_comfy_ops(cm)
+    _install(patcher, cm, budget_mb, reserve_mb)
+    st = cm.stats()
+    logging.info(f"AmaFloat: {st['layers']} layers, {st['bf16_bytes'] / 2**20:.0f} -> {st['compressed_bytes'] / 2**20:.0f} MiB")
+    return patcher
+
+
+def load_compressed(path, budget_mb=0, reserve_mb=1024, host_streaming="auto"):
+    """Build a ComfyUI MODEL from a file written by AmaFloat Save, without ever holding the
+    BF16 weights."""
+    if path.endswith(AMAF_SUFFIX):
+        return _load_amaf(path, budget_mb, reserve_mb)
+    from safetensors import safe_open
+
+    with safe_open(path, framework="pt", device="cpu") as f:
+        meta = json.loads(f.metadata()[META_KEY])
+        sd = {k: f.get_slice(k) for k in f.keys() if not k.startswith(_OUR_PREFIXES)}
+        sd = {k: torch.empty(v.get_shape(), dtype=DTYPES[v.get_dtype()], device="meta") for k, v in sd.items()}
+    for name, md in meta.items():
+        dt = SRC_DTYPE[md.get("src", "bf16")]
+        for n in [name] + md.get("tied", []):
+            sd[(n + "." if n else "") + "weight"] = torch.empty(md["shape"], dtype=dt, device="meta")
+
+    model, patcher, load_device = _build_model(sd, path)
     cm = amafloat.load(model.diffusion_model, path, device=load_device, offloaded=True, state=False,
                        host_streaming=_host_streaming(host_streaming))
     # The other tensors go through ComfyUI's own loading (dtype handling, lazy init).
@@ -356,14 +408,8 @@ def load_compressed(path, budget_mb=0, reserve_mb=1024, host_streaming="auto"):
     return patcher
 
 
-def _st_dtype(name):
-    return {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32, "F64": torch.float64,
-            "I64": torch.int64, "I32": torch.int32, "I16": torch.int16, "I8": torch.int8, "U8": torch.uint8,
-            "BOOL": torch.bool, "F8_E4M3": torch.float8_e4m3fn, "F8_E5M2": torch.float8_e5m2}[name]
-
-
 class AmaFloatLoader:
-    """Load a compressed diffusion model (*.amaf.safetensors in models/diffusion_models)."""
+    """Load a compressed diffusion model (*.amaf.safetensors or *.amaf in models/diffusion_models)."""
 
     @classmethod
     def INPUT_TYPES(cls):

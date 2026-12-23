@@ -24,7 +24,13 @@ ln -s "$PWD/../../comfyui" /path/to/ComfyUI/custom_nodes/ComfyUI-AmaFloat
 | :--- | :--- |
 | 🗜️ **AmaFloat Compress Model** | `MODEL` → `MODEL`. Put it right after *Load Diffusion Model* (BF16 checkpoint, `weight_dtype` default). Encodes on the CPU (a few seconds per GB). |
 | 💾 **AmaFloat Save Compressed Model** | Writes `models/diffusion_models/<name>.amaf.safetensors` (compressed weights + everything else). |
-| 📂 **AmaFloat Load Compressed Model** | Loads such a file: the BF16 weights are never materialized, in RAM or VRAM. |
+| 📂 **AmaFloat Load Compressed Model** | Loads such a file: the BF16 weights are never materialized, in RAM or VRAM. Also loads a `.amaf` file in `models/diffusion_models` (`amafloat compress`) directly. |
+
+> [!TIP]
+> `amafloat compress model.safetensors models/diffusion_models/model.amaf` needs no GPU and no
+> ComfyUI. The loader decodes it one tensor at a time on the CPU and re-encodes it for the GPU,
+> so loading takes longer than for a saved `.amaf.safetensors`. The checkpoint must use ComfyUI's
+> own key layout (not diffusers).
 
 `budget_mb`: extra VRAM for layers kept decoded (no decode work for them). `0` = fully compressed
 (least memory), `-1` = what is free after the first sampling step, minus `reserve_mb`.

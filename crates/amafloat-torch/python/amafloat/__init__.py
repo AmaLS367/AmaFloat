@@ -14,6 +14,7 @@ weights are bit-identical to the originals, so outputs are identical to the BF16
 Inference only: decoded weights are overwritten as soon as later layers need the buffer.
 """
 
-from ._model import CompressedModel, compress, load, save, set_budget, stats
+from ._amaf import AmafFile
+from ._model import CompressedModel, compress, compress_from, load, save, set_budget, stats
 
-__all__ = ["CompressedModel", "compress", "load", "save", "set_budget", "stats"]
+__all__ = ["AmafFile", "CompressedModel", "compress", "compress_from", "load", "save", "set_budget", "stats"]

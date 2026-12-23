@@ -1,7 +1,13 @@
 """Bit-exactness of amafloat.compress / save / load against the BF16 module (needs CUDA)."""
 import copy
+import functools
+import os
+import shutil
+import subprocess
 
+import pytest
 import torch
+from safetensors.torch import save_file
 from torch import nn
 
 import amafloat
@@ -429,3 +435,26 @@ def test_f32_wide_grid_weights_decode_exactly(tmp_path):
     m2._amafloat.remove()
     for (k, a), (k2, b) in zip(sorted(ref.state_dict().items()), sorted(m2.state_dict().items())):
         assert k == k2 and a.dtype == b.dtype and torch.equal(a, b), k
+
+
+def test_compress_from_amaf(tmp_path):
+    """`.amaf` (amafloat compress) into a module built without its weights."""
+    cli = os.environ.get("AMAFLOAT_CLI") or shutil.which("amafloat")
+    if cli is None:
+        pytest.skip("needs the amafloat CLI (AMAFLOAT_CLI or PATH)")
+    ref = model().cuda()
+    x = torch.randn(2, 4, 16, 16, device="cuda", dtype=torch.bfloat16)
+    want = run(ref, x)
+    save_file({k: v.cpu() for k, v in ref.state_dict().items()}, tmp_path / "m.safetensors")
+    subprocess.run([cli, "compress", tmp_path / "m.safetensors", tmp_path / "m.amaf"], check=True)
+    f = amafloat.AmafFile(tmp_path / "m.amaf")
+    with torch.device("meta"):
+        m = model()
+    names = [k[: -len(".weight")] for k in f.keys() if k.endswith(".weight") and f.empty(k).numel() >= 1024]
+    cm = amafloat.compress_from(m, {n: functools.partial(f.tensor, n + ".weight") for n in names}, offloaded=True)
+    done = {e.name + ".weight" for e in cm.entries}
+    m.load_state_dict({k: f.tensor(k) for k in f.keys() if k not in done}, strict=False, assign=True)
+    m.cuda()
+    cm.onload()
+    for a, b in zip(want, run(m, x)):
+        assert torch.equal(a, b)
