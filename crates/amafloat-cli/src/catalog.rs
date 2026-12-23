@@ -2,7 +2,8 @@
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
-    env, fs, io,
+    env, fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -19,6 +20,10 @@ pub struct Artifact {
     pub sha256: Option<String>,
 }
 
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 pub fn root() -> Result<PathBuf> {
     if let Some(path) = env::var_os("AMAFLOAT_MODELS") {
         return Ok(path.into());
@@ -28,7 +33,7 @@ pub fn root() -> Result<PathBuf> {
 
 impl Model {
     pub fn dir(&self, root: &Path) -> PathBuf {
-        root.join(format!("{:x}", Sha256::digest(self.repo.as_bytes()))).join(&self.revision)
+        root.join(hex(&Sha256::digest(self.repo.as_bytes()))).join(&self.revision)
     }
 
     pub fn cached(&self, dir: &Path) -> bool {
@@ -92,8 +97,16 @@ impl Artifact {
         ensure!(path.metadata()?.len() == self.size, "Unexpected size for {}", self.name);
         if let Some(expected) = &self.sha256 {
             let mut hash = Sha256::new();
-            io::copy(&mut fs::File::open(path)?, &mut hash)?;
-            ensure!(format!("{:x}", hash.finalize()) == *expected, "SHA-256 mismatch for {}", self.name);
+            let mut file = fs::File::open(path)?;
+            let mut buf = vec![0; 1 << 20];
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buf[..n]);
+            }
+            ensure!(hex(&hash.finalize()) == *expected, "SHA-256 mismatch for {}", self.name);
         }
         Ok(())
     }
@@ -123,7 +136,7 @@ mod tests {
         let mut m = Model { repo: "example/test".into(), revision: "abc".into(), weights_mib: 0, files: vec![] };
         let header = br#"{"weight":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#;
         let bytes = [&(header.len() as u64).to_le_bytes()[..], header, &[0, 1, 2, 3]].concat();
-        m.files = vec![Artifact { name: "model.safetensors".into(), size: bytes.len() as u64, sha256: Some(format!("{:x}", Sha256::digest(&bytes))) }];
+        m.files = vec![Artifact { name: "model.safetensors".into(), size: bytes.len() as u64, sha256: Some(hex(&Sha256::digest(&bytes))) }];
         let dir = m.dir(root.path());
         fs::create_dir_all(&dir)?;
         let part = dir.join("model.safetensors.part");
