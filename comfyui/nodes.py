@@ -238,6 +238,15 @@ def _budget_inputs():
     }
 
 
+def _host_streaming_input():
+    return {"host_streaming": (["auto", "on", "off"], {"default": "auto",
+        "tooltip": "Keep compressed weights in pinned host RAM and stream layer groups to CUDA. Auto enables this when the full compressed model exceeds GPU capacity."})}
+
+
+def _host_streaming(value):
+    return "auto" if value == "auto" else value == "on"
+
+
 class AmaFloatCompress:
     """Compress the BF16 weights of a diffusion model (in place, on the CPU)."""
 
@@ -248,20 +257,20 @@ class AmaFloatCompress:
             **_budget_inputs(),
             "min_numel": ("INT", {"default": 65536, "min": 1, "max": 1 << 30,
                                   "tooltip": "Weights with fewer values stay BF16."}),
-        }}
+        }, "optional": _host_streaming_input()}
 
     RETURN_TYPES = ("MODEL",)
     FUNCTION = "run"
     CATEGORY = "AmaFloat"
     DESCRIPTION = "Lossless: keeps the model's large BF16 weights Huffman-coded in VRAM (~2/3 of the size); outputs are bit-identical."
 
-    def run(self, model, budget_mb, reserve_mb, min_numel):
+    def run(self, model, budget_mb, reserve_mb, min_numel, host_streaming="auto"):
         dm = model.model.diffusion_model
         cm = getattr(dm, "_amafloat", None)
         if cm is None:
             device = comfy.model_management.get_torch_device()
             try:
-                cm = amafloat.compress(dm, device=device, min_numel=min_numel, offloaded=True)
+                cm = amafloat.compress(dm, device=device, min_numel=min_numel, offloaded=True, host_streaming=_host_streaming(host_streaming))
             except ValueError:
                 raise RuntimeError("AmaFloat: the model has no compressible weights (BF16, FP16, or BF16/FP16 values in F32; "
                                    "load it with weight_dtype 'default' on a GPU with BF16 support, or start ComfyUI with --bf16-unet)")
@@ -305,7 +314,7 @@ def _amaf_files():
     return [f for f in folder_paths.get_filename_list("diffusion_models") if f.endswith(SUFFIX)]
 
 
-def load_compressed(path, budget_mb=0, reserve_mb=1024):
+def load_compressed(path, budget_mb=0, reserve_mb=1024, host_streaming="auto"):
     """Build a ComfyUI MODEL from a file written by AmaFloat Save, without ever holding the
     BF16 weights."""
     from safetensors import safe_open
@@ -334,13 +343,16 @@ def load_compressed(path, budget_mb=0, reserve_mb=1024):
     patcher = comfy.model_patcher.CoreModelPatcher(model, load_device=load_device, offload_device=offload_device)
     if not comfy.model_management.is_device_cpu(offload_device):
         model.to(offload_device)
-    cm = amafloat.load(model.diffusion_model, path, device=load_device, offloaded=True, state=False)
+    cm = amafloat.load(model.diffusion_model, path, device=load_device, offloaded=True, state=False,
+                       host_streaming=_host_streaming(host_streaming))
     # The other tensors go through ComfyUI's own loading (dtype handling, lazy init).
     with safe_open(path, framework="pt", device="cpu") as f:
         rest = {k: f.get_tensor(k) for k in f.keys() if not k.startswith(_OUR_PREFIXES)}
     model.load_model_weights(rest, "", assign=patcher.is_dynamic())
     _detach_from_comfy_ops(cm)
     _install(patcher, cm, budget_mb, reserve_mb)
+    if cm.host_streaming:
+        logging.info("AmaFloat: streaming compressed weights from host RAM")
     return patcher
 
 
@@ -358,15 +370,15 @@ class AmaFloatLoader:
         return {"required": {
             "unet_name": (_amaf_files(),),
             **_budget_inputs(),
-        }}
+        }, "optional": _host_streaming_input()}
 
     RETURN_TYPES = ("MODEL",)
     FUNCTION = "run"
     CATEGORY = "AmaFloat"
 
-    def run(self, unet_name, budget_mb, reserve_mb):
+    def run(self, unet_name, budget_mb, reserve_mb, host_streaming="auto"):
         path = folder_paths.get_full_path_or_raise("diffusion_models", unet_name)
-        return (load_compressed(path, budget_mb, reserve_mb),)
+        return (load_compressed(path, budget_mb, reserve_mb, host_streaming),)
 
 
 NODE_CLASS_MAPPINGS = {

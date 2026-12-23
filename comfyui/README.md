@@ -29,6 +29,11 @@ ln -s "$PWD/../../comfyui" /path/to/ComfyUI/custom_nodes/ComfyUI-AmaFloat
 `budget_mb`: extra VRAM for layers kept decoded (no decode work for them). `0` = fully compressed
 (least memory), `-1` = what is free after the first sampling step, minus `reserve_mb`.
 
+`host_streaming`: `auto` streams compressed layer groups from pinned host RAM when the compressed
+model and its decode buffers exceed GPU capacity. `on` forces host streaming, and `off` keeps the
+compressed weights in VRAM. Host streaming supports larger models at the cost of PCIe transfers
+on each denoising pass.
+
 The compressed weights follow ComfyUI's model management: they move to the GPU when ComfyUI loads
 the model and back to host memory when it unloads it (e.g. to make room for the VAE or the text
 encoder).

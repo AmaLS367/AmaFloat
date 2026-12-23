@@ -60,9 +60,11 @@ class _Entry:
             return self.exc_idx, self.exc_val.view(torch.bfloat16).to(torch.float16).view(torch.int16)
         return self.exc_idx, self.exc_val
 
-    def grid_parts(self):
+    def grid_parts(self, base=None):
         """Device addresses of the grid parts in the blob."""
-        base, g = self.blob.data_ptr(), self.grid
+        if base is None:
+            base = self.blob.data_ptr()
+        g = self.grid
         return tuple(base + o if o is not None else 0 for o in (g["o_sym"], g["o_scale"], g["o_offset"], g["o_table"]))
 
     def meta(self):
@@ -191,28 +193,33 @@ class CompressedModel:
     cost no decode time. Weights with the least compute per weight byte (measured on the
     first forward pass) become resident first, since their decode is the hardest to hide."""
 
-    def __init__(self, root, entries, device, slots=2, prefetch=True, unit_elems=UNIT_ELEMS, block=64, side_grid=None, budget=None, offloaded=False, pin_large=True):
+    def __init__(self, root, entries, device, slots=2, prefetch=True, unit_elems=UNIT_ELEMS, block=64, side_grid=None, budget=None, offloaded=False, pin_large=True, host_streaming=False):
         assert slots >= 2
         self.block, self.nslots, self.unit_elems = block, slots, unit_elems
-        sms = torch.cuda.get_device_properties(device).multi_processor_count
+        properties = torch.cuda.get_device_properties(device)
+        sms = properties.multi_processor_count
         self.side_grid = sms * int(os.environ.get("AMAF_SIDE_PER_SM", "0")) if side_grid is None else side_grid
         self.root, self.entries, self.device, self.prefetch = root, entries, torch.device(device), prefetch
         self.weight_transform = None
+        if host_streaming == "auto":
+            compressed = sum(e.blob.numel() + e.exc_bytes() for e in entries)
+            host_streaming = compressed + slots * self._slot_bytes(entries) + (1 << 30) > properties.total_memory
+        self.host_streaming = bool(host_streaming)
         self.side = torch.cuda.Stream(self.device, priority=int(os.environ.get("AMAF_SIDE_PRIO", "0")))
         for e in entries:
             e.dense, e.keep, e.pin = None, False, False
             for m in e.mods():
                 m._parameters.pop("weight", None)
-        if pin_large:
+        if pin_large and not self.host_streaming:
             self._pin_large()
         # Activation rows per weight row (≈ FLOPs per weight byte), recorded on the first pass.
         self.rows_seen, self.profiling, self.pending = {}, True, None
-        self.hooks, self.units, self.scratch, self.table = [], [], [], None
+        self.hooks, self.units, self.scratch, self.staging, self.table = [], [], [], [], None
         self.root_hook = root.register_forward_hook(self._after_forward)
         self.on_gpu = False
-        if offloaded:
+        if offloaded or self.host_streaming:
             self.offload()
-        else:
+        if not offloaded:
             self.onload()
         if budget is not None:
             self.set_budget(budget)
@@ -262,22 +269,40 @@ class CompressedModel:
             size += e.nbytes()
         if cur:
             self.units.append(cur)
-        self.scratch, self.table = [], None  # free the old slots before allocating new ones
+        self.scratch, self.staging, self.table = [], [], None  # free the old slots before allocating new ones
         slots = self.nslots if self.units else 0
         self.slot_bytes = max((sum(e.nbytes() for e in u) for u in self.units), default=0)
         self.scratch = [torch.empty(self.slot_bytes, dtype=torch.uint8, device=self.device) for _ in range(slots)]
+        # Host-resident entries use two bounded staging slots. Each compressed blob
+        # starts at a 256-byte boundary, just as it would in a separate CUDA allocation.
+        self.staging_offsets = []
+        if self.host_streaming:
+            staging_sizes = []
+            for unit in self.units:
+                offsets, size = [], 0
+                for entry in unit:
+                    size = (size + 255) // 256 * 256
+                    offsets.append(size)
+                    size += entry.blob.numel()
+                self.staging_offsets.append(offsets)
+                staging_sizes.append(size)
+            staging_size = max(staging_sizes, default=0)
+            self.staging = [torch.empty(staging_size, dtype=torch.uint8, device=self.device) for _ in range(slots)]
         # Descriptors for every (unit, slot), the weight views and the exception scatters.
         table, self.launch_args, self.views, self.fixups = bytearray(), [], [], []
-        for u in self.units:
+        for unit_index, u in enumerate(self.units):
             args, views, fixups = [], [], []
             for s in range(slots):
                 start, block0, nd, grids = len(table), 0, 0, []
                 out = self.scratch[s].data_ptr()
-                for e in u:
+                for entry_index, e in enumerate(u):
+                    blob_ptr = e.blob.data_ptr()
+                    if self.host_streaming:
+                        blob_ptr = self.staging[s].data_ptr() + self.staging_offsets[unit_index][entry_index]
                     if e.grid is not None:
-                        grids.append((e, out + e.pos))
+                        grids.append((e, out + e.pos, blob_ptr))
                         continue
-                    table += _C.desc(e.blob.data_ptr(), tuple(e.offsets), out + e.pos, e.slices, e.rows // _C.HR, block0, e.fmt())
+                    table += _C.desc(blob_ptr, tuple(e.offsets), out + e.pos, e.slices, e.rows // _C.HR, block0, e.fmt())
                     block0 += self._blocks(e)
                     nd += 1
                 args.append((start, nd, block0, grids))
@@ -312,9 +337,9 @@ class CompressedModel:
     def _blocks(self, e):
         return (e.slices * 32 * _C.HR + self.block - 1) // self.block
 
-    def _grid_launch(self, e, out, stream, dtype=None):
+    def _grid_launch(self, e, out, stream, dtype=None, blob_ptr=None):
         g = e.grid
-        _C.grid_launch(*e.grid_parts(), out, e.n, tuple(g["geom"]), g["code_min"], g["neg_zero"], g["bits"], e.gfmt(dtype), stream.cuda_stream)
+        _C.grid_launch(*e.grid_parts(blob_ptr), out, e.n, tuple(g["geom"]), g["code_min"], g["neg_zero"], g["bits"], e.gfmt(dtype), stream.cuda_stream)
 
     def _decode_one(self, e, out, stream):
         """Decode entry `e` into `out` (its output dtype; its blob must be on the GPU)."""
@@ -352,10 +377,9 @@ class CompressedModel:
             self.on_gpu = False
             self.onload()
 
-    @staticmethod
-    def _cost(e):
+    def _cost(self, e):
         """Extra VRAM of keeping `e` resident: its decoded copy minus the compressed blob."""
-        return e.nbytes() - e.blob.numel()
+        return e.nbytes() if self.host_streaming else e.nbytes() - e.blob.numel()
 
     # --- budget ---------------------------------------------------------------------------
 
@@ -393,7 +417,7 @@ class CompressedModel:
         torch.cuda.synchronize(self.device)
         for h in self.hooks:
             h.remove()
-        self.hooks, self.units, self.scratch, self.views, self.fixups, self.table = [], [], [], [], [], None
+        self.hooks, self.units, self.scratch, self.staging, self.views, self.fixups, self.table = [], [], [], [], [], [], None
         for e in self.entries:  # drop the views, so the memory behind them can be freed
             e.set_weight(torch.empty(e.shape, dtype=e.dtype, device="meta"))
 
@@ -429,13 +453,13 @@ class CompressedModel:
                     blob = e.blob.to(self.device, non_blocking=True)
                     e.blob, keep_cpu = blob, e.blob
                     e.dense = torch.empty(e.padded(), dtype=e.dtype, device=self.device)
-                    if e.exc_idx is not None and e.exc_idx.device != self.device:
+                    if not self.host_streaming and e.exc_idx is not None and e.exc_idx.device != self.device:
                         e.exc_idx, e.exc_val = e.exc_idx.to(self.device), e.exc_val.to(self.device)
                     self._decode_one(e, e.dense, cs)
                     e.blob = keep_cpu if keep_cpu.device.type == "cpu" else blob.to("cpu")
-            elif e.blob.device.type == "cpu":
+            elif not self.host_streaming and e.blob.device.type == "cpu":
                 e.blob = e.blob.to(self.device, non_blocking=True)
-            if e.exc_idx is not None and e.exc_idx.device.type == "cpu":
+            if not self.host_streaming and e.exc_idx is not None and e.exc_idx.device.type == "cpu":
                 e.exc_idx, e.exc_val = e.exc_idx.to(self.device), e.exc_val.to(self.device)
         self.on_gpu = True
         self._build()
@@ -472,15 +496,19 @@ class CompressedModel:
 
     def _launch(self, u, slot, stream, grid=0):
         p, nd, blocks, grids = self.launch_args[u][slot]
+        if self.host_streaming:
+            with torch.cuda.stream(stream):
+                for e, offset in zip(self.units[u], self.staging_offsets[u]):
+                    self.staging[slot][offset : offset + e.blob.numel()].copy_(e.blob, non_blocking=True)
         if nd:
             _C.launch(p, nd, blocks, self.block, grid, stream.cuda_stream)
-        for e, out in grids:
-            self._grid_launch(e, out, stream)
+        for e, out, blob_ptr in grids:
+            self._grid_launch(e, out, stream, blob_ptr=blob_ptr)
         fix = self.fixups[u][slot]
         if fix:  # values off the grid / neither BF16 nor FP16 values: written over the decode
             with torch.cuda.stream(stream):
                 for flat, idx, val in fix:
-                    flat.index_copy_(0, idx, val)
+                    flat.index_copy_(0, idx.to(self.device, non_blocking=True), val.to(self.device, non_blocking=True))
         if self.weight_transform is not None:
             with torch.cuda.stream(stream):
                 for e, view in zip(self.units[u], self.views[u][slot]):
@@ -564,12 +592,14 @@ class CompressedModel:
             "compressed_bytes": comp,
             "ratio": comp / orig if orig else 1.0,
             "scratch_bytes": sum(t.numel() for t in self.scratch),
+            "staging_bytes": sum(t.numel() for t in self.staging),
+            "host_streaming": self.host_streaming,
             "resident_layers": len(res),
             "pinned_layers": sum(e.pin for e in self.entries),
             "resident_bytes": sum(e.nbytes() for e in res),
-            "vram_bytes": sum(e.blob.numel() for e in self.entries if e.dense is None)
-            + sum(e.exc_bytes() for e in self.entries)
-            + sum(e.nbytes() for e in res) + sum(t.numel() for t in self.scratch),
+            "vram_bytes": sum(e.blob.numel() for e in self.entries if e.blob.device.type != "cpu")
+            + sum(e.exc_bytes() for e in self.entries if e.exc_idx is not None and e.exc_idx.device.type != "cpu")
+            + sum(e.nbytes() for e in res) + sum(t.numel() for t in self.scratch + self.staging),
         }
 
     def remove(self):
@@ -621,7 +651,7 @@ def compress(module, device="cuda", min_numel=1 << 16, exclude=(), gps=0, offloa
     for name, m, tied in _targets(module, min_numel, exclude, dtypes):
         e = _Entry()
         e.name, e.module, e.tied = name, m, tied
-        if not _encode(e, m._parameters["weight"], gps, "cpu" if offloaded else device, grid):
+        if not _encode(e, m._parameters["weight"], gps, "cpu" if offloaded or kw.get("host_streaming") else device, grid):
             continue
         for t in e.mods():
             t._parameters["weight"] = None  # free the original copy as soon as possible
@@ -693,11 +723,11 @@ def load(module, path, device="cuda", offloaded=False, state=True, **kw):
         e.src = md.get("src", "bf16")
         e.grid = md.get("grid")
         e.dtype = SRC_DTYPE[e.src]
-        e.blob = blobs[name] if offloaded else blobs[name].to(device)
+        e.blob = blobs[name] if offloaded or kw.get("host_streaming") else blobs[name].to(device)
         e.exc_idx = e.exc_val = None
         if name in exc:
             idx, val = exc[name]
-            e.exc_idx, e.exc_val = (idx, val) if offloaded else (idx.to(device), val.to(device))
+            e.exc_idx, e.exc_val = (idx, val) if offloaded or kw.get("host_streaming") else (idx.to(device), val.to(device))
         # A placeholder, so lazy-init loaders do not allocate the missing weight.
         ph = nn.Parameter(torch.empty(e.shape, dtype=e.dtype, device="meta"), requires_grad=False)
         for m in e.mods():

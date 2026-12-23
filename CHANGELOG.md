@@ -8,6 +8,7 @@ Benchmark numbers come from the commits that introduced them; current results li
 ## [Unreleased]
 
 - ComfyUI: support LoRA weight patches on compressed diffusion models, including streamed and resident decoded weights.
+- ComfyUI: optionally stream compressed weights from pinned host RAM through double-buffered CUDA staging and decode slots, enabling models larger than VRAM.
 
 ### 🚦 2026-12-22 — Concurrent requests in `amafloat-serve` (`--parallel`)
 - `amafloat-serve --parallel <1-4>`: requests are generated together, one token each per step, instead of
