@@ -38,6 +38,10 @@ encoder).
 - BF16 checkpoints only, and the weights must reach the model as BF16: that is the case with
   ComfyUI's default dynamic VRAM mode. With `--disable-dynamic-vram`, ComfyUI converts BF16
   checkpoints to FP16 at load on GPUs where it computes in FP16; start it with `--bf16-unet` then.
-- LoRAs and other weight patches cannot be applied to compressed layers (the node raises an error).
-  Model patches that do not touch weights (sampling, attention, ...) work.
+- Load ordinary LoRAs after `AmaFloat Load Compressed Model` or `AmaFloat Compress Model` using
+  ComfyUI's `Load LoRA (Model Only)`. Patches are applied to each decoded layer during sampling.
+  The experimental `Load LoRA (Bypass, Model Only)` also supports adapters targeting complete
+  weight matrices. Use the standard loader for adapters targeting separate slices of fused QKV weights.
+- Shape-changing and tied-weight patches require additional support. Save the base compressed
+  checkpoint before applying adapters, or merge the adapters before compression.
 - No `torch.compile` on the compressed layers.
