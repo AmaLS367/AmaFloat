@@ -36,3 +36,10 @@ needless_range_loop = "allow"
 too_many_arguments = "allow"
 type_complexity = "allow"
 large_enum_variant = "allow"
+
+# Keep target/ small: line numbers in backtraces for our crates, no debug info for dependencies.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
