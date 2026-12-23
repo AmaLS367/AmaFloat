@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use amafloat_core::codec::DEFAULT_BLOCK_SIZE;
-use amafloat_core::container::{self, AmafFile};
+use amafloat_core::container::{self, AmafFile, BaseTensors};
 use amafloat_core::safetensors::{SafeTensorsFile, find_files};
 use amafloat_core::stats::{Bf16Stats, VarBitStats, hist16};
 use amafloat_core::varbit::dtype_bit_width;
@@ -61,6 +61,9 @@ enum Cmd {
         /// Values per independently decodable block.
         #[arg(long, default_value_t = DEFAULT_BLOCK_SIZE)]
         block_size: u32,
+        /// Base model (.safetensors or .amaf): store only the difference from it.
+        #[arg(long)]
+        base: Option<PathBuf>,
         /// Overwrite existing outputs.
         #[arg(short, long)]
         force: bool,
@@ -69,12 +72,21 @@ enum Cmd {
     Decompress {
         input: PathBuf,
         output: PathBuf,
+        /// The base model a delta .amaf was compressed against.
+        #[arg(long)]
+        base: Option<PathBuf>,
         /// Overwrite existing outputs.
         #[arg(short, long)]
         force: bool,
     },
     /// Check that an .amaf decodes to exactly the original .safetensors.
-    Verify { original: PathBuf, amaf: PathBuf },
+    Verify {
+        original: PathBuf,
+        amaf: PathBuf,
+        /// The base model a delta .amaf was compressed against.
+        #[arg(long)]
+        base: Option<PathBuf>,
+    },
     /// Decode every tensor and check its checksum: integrity without the original file.
     Check {
         /// An .amaf file or a directory of them.
@@ -114,19 +126,24 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Analyze { path, per_tensor } => analyze(&path, per_tensor),
-        Cmd::Compress { input, output, block_size, force } => {
+        Cmd::Compress { input, output, block_size, base, force } => {
             ensure!(block_size > 0, "--block-size must be > 0");
+            let base = open_base(base.as_deref(), &input)?;
             let jobs = pairs(&input, &output, "safetensors", "amaf", force)?;
             for (src, dst) in jobs {
-                compress(&src, &dst, block_size)?;
+                compress(&src, &dst, base.as_deref(), block_size)?;
             }
             Ok(())
         }
-        Cmd::Decompress { input, output, force } => {
+        Cmd::Decompress { input, output, base, force } => {
+            let base = open_base(base.as_deref(), &input)?;
             for (src, dst) in pairs(&input, &output, "amaf", "safetensors", force)? {
                 let t = Instant::now();
                 let f = AmafFile::open(&src)?;
-                let n = write_atomic(&dst, |tmp| f.decompress_to(tmp))?;
+                let n = write_atomic(&dst, |tmp| match &base {
+                    Some(b) => f.decompress_with(b.as_ref(), tmp),
+                    None => f.decompress_to(tmp),
+                })?;
                 println!("{} -> {}: {} in {:.2}s", src.display(), dst.display(), gb(n), t.elapsed().as_secs_f64());
             }
             Ok(())
@@ -134,16 +151,24 @@ fn main() -> Result<()> {
         Cmd::Check { path } => check(&path),
         Cmd::Info { path, tensors } => info::run(&path, tensors),
         Cmd::Bench { model, iters, threads } => bench::run(&model, iters, threads),
-        Cmd::Verify { original, amaf } => {
+        Cmd::Verify { original, amaf, base } => {
+            let base = open_base(base.as_deref(), &amaf)?;
             let src = SafeTensorsFile::open(&original)?;
             let a = AmafFile::open(&amaf)?;
             let t = Instant::now();
-            let n = a.verify_against(&src)?;
+            let n = a.verify_against_with(&src, base.as_deref())?;
             let s = t.elapsed().as_secs_f64();
             println!("OK: {n} tensors bit-identical, decoded {} in {s:.2}s ({:.2} GB/s)", gb(src.data_len()), src.data_len() as f64 / s / 1e9);
             Ok(())
         }
     }
+}
+
+/// The base model of a delta. It belongs to one file, so `input` must be one.
+fn open_base(path: Option<&Path>, input: &Path) -> Result<Option<Box<dyn BaseTensors>>> {
+    let Some(path) = path else { return Ok(None) };
+    ensure!(!input.is_dir(), "--base works on single files, {} is a directory", input.display());
+    Ok(Some(if path.extension().is_some_and(|e| e == "amaf") { Box::new(AmafFile::open(path)?) } else { Box::new(SafeTensorsFile::open(path)?) }))
 }
 
 /// Input files and their output paths: file -> file, dir -> dir/<stem>.<to>.
@@ -226,12 +251,15 @@ fn check(path: &Path) -> Result<()> {
         match res {
             Ok((ver, r)) => {
                 let s = t.elapsed().as_secs_f64();
-                let crc = if r.checksummed == r.tensors {
+                let crc = if r.checksummed + r.need_base == r.tensors {
                     "all checksums match".to_string()
                 } else {
                     format!("decodes, {} of {} tensors have checksums (format v{ver})", r.checksummed, r.tensors)
                 };
                 println!("OK   {}: {} tensors, {}, {crc} ({s:.2}s)", p.display(), r.tensors, gb(r.bytes));
+                if r.need_base > 0 {
+                    println!("     {} tensors need the base model and were not checked (use verify --base)", r.need_base);
+                }
             }
             Err(e) => {
                 bad += 1;
@@ -243,10 +271,13 @@ fn check(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn compress(src: &Path, dst: &Path, block_size: u32) -> Result<()> {
+fn compress(src: &Path, dst: &Path, base: Option<&dyn BaseTensors>, block_size: u32) -> Result<()> {
     let t = Instant::now();
     let f = SafeTensorsFile::open(src)?;
-    let r = write_atomic(dst, |tmp| container::compress(&f, tmp, block_size))?;
+    let r = write_atomic(dst, |tmp| match base {
+        Some(b) => container::compress_delta(&f, b, tmp, block_size),
+        None => container::compress(&f, tmp, block_size),
+    })?;
     let s = t.elapsed().as_secs_f64();
     println!("{} -> {}\n  file     {} -> {} ({:.2}%)", src.display(), dst.display(), gb(r.src_bytes), gb(r.out_bytes), pct(r.out_bytes, r.src_bytes),);
     for (dtype, &(src_b, out_b)) in &r.by_dtype {

@@ -666,6 +666,8 @@ pub struct CheckReport {
     pub tensors: usize,
     /// Tensors whose CRC-32 was checked (all of them from format v3 on).
     pub checksummed: usize,
+    /// Tensors stored against a base model: only their sections were checked.
+    pub need_base: usize,
     pub bytes: u64,
 }
 
@@ -785,7 +787,8 @@ impl AmafFile {
             self.decode_tensor(t, &mut buf)
         })?;
         let checksummed = self.manifest.tensors.iter().filter(own).filter(|t| t.crc32.is_some()).count();
-        Ok(CheckReport { tensors: self.manifest.tensors.len(), checksummed, bytes: self.manifest.source_data_len })
+        let need_base = self.manifest.tensors.iter().filter(|t| !own(t)).count();
+        Ok(CheckReport { tensors: self.manifest.tensors.len(), checksummed, need_base, bytes: self.manifest.source_data_len })
     }
 
     fn bytes(&self, s: Section) -> Result<&[u8]> {
@@ -977,12 +980,17 @@ impl AmafFile {
     /// Compare against the source file without writing anything.
     /// Returns the number of tensors checked.
     pub fn verify_against(&self, src: &SafeTensorsFile) -> Result<usize> {
+        self.verify_against_with(src, None)
+    }
+
+    /// [`Self::verify_against`] for a file that may refer to a base model.
+    pub fn verify_against_with(&self, src: &SafeTensorsFile, base: Option<&dyn BaseTensors>) -> Result<usize> {
         ensure!(self.manifest.source_header == src.header, "header differs");
         ensure!(self.manifest.tensors.len() == src.tensors.len(), "tensor count differs");
         self.manifest.tensors.par_iter().zip(&src.tensors).try_for_each(|(t, s)| {
             ensure!(t.name == s.name && t.src_start == s.start, "tensor order differs at {}", t.name);
             let mut buf = vec![0u8; t.src_len() as usize];
-            self.decode_tensor(t, &mut buf)?;
+            self.decode_tensor_with(t, base, &mut buf)?;
             if buf != src.data(s) {
                 let i = buf.iter().zip(src.data(s)).position(|(a, b)| a != b).unwrap_or(0);
                 bail!("tensor {} differs at byte {i}", t.name);

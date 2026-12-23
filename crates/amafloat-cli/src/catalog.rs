@@ -72,7 +72,7 @@ impl Model {
         let dst = file.destination(dir);
         if file.convert() {
             eprintln!("Compressing {} locally…", file.name);
-            super::compress(&part, &dst, super::DEFAULT_BLOCK_SIZE)?;
+            super::compress(&part, &dst, None, super::DEFAULT_BLOCK_SIZE)?;
             fs::remove_file(part)?;
         } else {
             fs::rename(part, dst)?;
