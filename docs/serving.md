@@ -174,6 +174,16 @@ prefill and decode speed.
 
 <a id="config-file"></a>
 
+### Model variants
+
+`--variant NAME=PATH` (repeatable) serves edited copies of the model next to it. `PATH` is a delta `.amaf` (`amafloat compress --base`), ordinary weights (`.amaf` / `.safetensors`) or a directory of them. Tensors equal to the base's are shared in VRAM.
+
+```bash
+amafloat-serve --model models/lfm3-1.7b --hz --variant heretic=heretic.amaf
+```
+
+A request whose `model` is `heretic` runs those weights; any other name runs the base. `/v1/models` and `/api/tags` list both. Switching takes tens of milliseconds, and each model keeps its own entries in the conversation cache. LFM3 on the CUDA megakernel only; not with `--parallel`, `--spec`, `--kvz`, `--mtp`, `--dflash` or `--gpus`.
+
 ### Config file
 
 Every option can also come from a TOML (or `.json`) file: keys are the long option names,

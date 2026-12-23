@@ -37,6 +37,7 @@
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#speculative-decoding">Speculative &amp; MTP</a> ·
   <a href="#qwen4-moe">Qwen4 MoE</a> ·
+  <a href="#variants">Model Variants</a> ·
   <a href="#diffusion">Diffusion &amp; ComfyUI</a> ·
   <a href="#vulkan-engine">Vulkan &amp; Metal</a> ·
   <a href="#mistralrs">mistral.rs</a> ·
@@ -336,6 +337,35 @@ Full placement & prefill benchmarks: [docs/model-benchmarks.md#qwen4-35b-a3b-rou
 - At `8192` context on RTX 3050, Qwen3.5-0.8B (`head_dim 256`, `0.77×`) drops `96 → 74 MiB` and decodes `12.66 → 11.15 ms/tok` at ~6.7k tokens (KVZ splits keys over idle blocks). On Qwen4 (also with `--kv-host`), QSA writes and decodes only selected KVZ rows.
 
 </details>
+
+---
+
+<a id="variants"></a>
+
+## 🧬 Model Variants (`--base`, `--variant`)
+
+An edited copy of a model (abliteration and other low-rank edits) costs almost nothing on disk and a fraction of the model in VRAM. Both are **bit-exact**: the delta restores the derived `.safetensors` byte for byte.
+
+```bash
+# On disk: only the difference from the base model
+amafloat compress --base base/model.safetensors derived/model.safetensors derived.amaf
+amafloat decompress derived.amaf restored.safetensors --base base/model.safetensors
+
+# In VRAM: serve both, the request's "model" picks one
+amafloat-serve --model base --hz --variant heretic=derived.amaf
+```
+
+| LFM3-1.7B + LFM3-1.7B-heretic | Without variants | With variants |
+| :--- | ---: | ---: |
+| Second model on disk | `3.458 GB` | **`17.2 MB`** |
+| Weights of both in VRAM (`--hz`) | `4500 MiB` (does not fit 4 GB) | **`2805 MiB`** |
+| Decode, RTX 3050 | `58.5 tok/s` | `58.2 tok/s` |
+
+- **Disk:** tensors equal to the base's are references; an edited matrix is stored as a rank-1 factor pair plus the exact correction per weight. 242 of the 286 tensors are identical here, 44 are deltas; encoding takes 13 s.
+- **VRAM:** identical tensors are loaded once; only the edited matrices get their own compressed copy. The kernels are unchanged, and the variant's output equals the derived model's own run.
+
+> [!NOTE]
+> A delta pays off when the edit is low-rank. An ordinary fine-tune changes every weight independently, so `compress --base` then stores those tensors as usual. `--variant` is for LFM3 on the CUDA megakernel, without `--kvz`, `--spec`, `--parallel` or `--gpus`.
 
 ---
 

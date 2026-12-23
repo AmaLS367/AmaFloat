@@ -147,6 +147,14 @@ amafloat decompress model.amaf restored.safetensors
 
 `verify` compares against the original. `check` decodes the file and checks any available tensor checksums. Use `amafloat bench model.safetensors` for the CPU GEMV comparison.
 
+For a model that is a small edit of another one, `--base` stores only the difference (single files; the base is needed to decode):
+
+```bash
+amafloat compress --base base.safetensors derived.safetensors derived.amaf
+amafloat verify derived.safetensors derived.amaf --base base.safetensors
+amafloat decompress derived.amaf restored.safetensors --base base.safetensors
+```
+
 ## Source builds
 
 For a Vulkan build, install Rust and `glslc`, then run these commands from the repository root.
