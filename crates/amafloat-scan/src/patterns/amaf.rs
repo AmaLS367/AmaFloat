@@ -93,6 +93,8 @@ fn plane_sections<'a>(planes: &'a [PlanePayload], block: u32, n: u64, grid: (usi
 fn payload_sections<'a>(p: &'a Payload, grid: (usize, usize), out: &mut Vec<Sec<'a>>, wide: bool) {
     let (w, h) = grid;
     match p {
+        // References to a base model: nothing here to scan without the base.
+        Payload::Same { .. } | Payload::Delta { .. } => {}
         Payload::Raw { data } => {
             if wide {
                 let mut s = Sec::new("inner_raw", "Inner BF16", "Raw BF16 high halves inside f32_wide".into(), Kind::RawInner, *data);
