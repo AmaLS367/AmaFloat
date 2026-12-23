@@ -409,7 +409,8 @@ impl Tiles {
             Layout::Group => (1, unit_len),
             Layout::Tile => (tile_h, unit_len),
         };
-        Tiles { rows, cols, th, tw }
+        // A tile ends at the matrix: a larger one (a damaged file) must not overflow the sizes.
+        Tiles { rows, cols, th: th.min(rows.max(1)), tw: tw.min(cols.max(1)) }
     }
 
     fn per_row(&self) -> usize {
@@ -742,6 +743,23 @@ mod tests {
         decode(shape, &syms, e.code_min, e.offsets.as_deref(), e.neg_zero, &e.scales, &e.exc_idx, &e.exc_val, &mut out).unwrap();
         assert_eq!(out, data);
         e
+    }
+
+    /// A tile larger than the matrix (only a damaged manifest says so) is the whole matrix.
+    #[test]
+    fn oversized_tiles_decode_like_full_ones() {
+        let syms: Vec<u8> = (0..8).collect();
+        let decode_as = |layout, unit_len, tile_h| {
+            let sh = Shape { layout, codebook: Codebook::E4m3, rows: 2, cols: 4, unit_len, tile_h };
+            let mut out = vec![0u8; 16];
+            let scales = vec![1.0; sh.units().unwrap()];
+            decode(sh, &syms, 0, None, None, &scales, &[], &[], &mut out).unwrap();
+            out
+        };
+        let whole = decode_as(Layout::Tile, 4, 2);
+        assert_eq!(decode_as(Layout::Tile, 4, usize::MAX / 2), whole);
+        assert_eq!(decode_as(Layout::Tile, usize::MAX / 2, usize::MAX), whole);
+        assert_eq!(decode_as(Layout::Group, usize::MAX / 2, 0), decode_as(Layout::Group, 4, 0));
     }
 
     #[test]
