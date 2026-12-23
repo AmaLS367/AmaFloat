@@ -226,6 +226,83 @@ impl Mat {
     }
 }
 
+/// How this model's BF16 matrices go to VRAM.
+#[derive(Clone, Copy)]
+struct MatLayout {
+    hz: bool,
+    hz2: bool,
+    compact: bool,
+    nw: usize,
+    gps: usize,
+    split: usize,
+}
+
+impl MatLayout {
+    fn slices_for(self, n: usize, k: usize) -> usize {
+        let g_cnt = n / HZ_ROWS;
+        let want = (self.nw * ((g_cnt as f64 / (self.nw * self.gps) as f64).round() as usize).max(1)).min(g_cnt);
+        amafloat_core::hgemv::best_slices(n, k, HZ_ROWS, want, self.nw)
+    }
+
+    /// A BF16 matrix (row-major, K = kd) as uploaded: BF16, or Huffman-coded under --hz
+    /// (`rows`: with row offsets for embedding lookups).
+    fn upload(self, stream: &Arc<CudaStream>, v: Vec<u16>, kd: usize, rows: bool) -> Result<(Mat, usize)> {
+        let Self { hz, hz2, compact, nw, split, .. } = self;
+        let n = v.len() / kd;
+        if !hz {
+            return Ok((Mat::Bf(stream.clone_htod(&v)?), n));
+        }
+        ensure!(kd >= 256, "--hz needs K >= 256 (got {kd})");
+        let sp = if rows { 0 } else { split_slices(n, kd, nw, split) };
+        let slices = if sp > 0 { sp } else { self.slices_for(n, kd) };
+        let every = if rows { HZ_EVERY } else { 0 };
+        let (st, off, lo, lut, go) = if hz2 {
+            use amafloat_core::hgemv2;
+            let (l, go) = if sp > 0 {
+                (hgemv2::encode_split(&v, n, kd, sp)?, Vec::new())
+            } else {
+                hgemv2::encode_with_offsets(&v, n, kd, slices, hgemv2::Alpha::Hi, 8, 1, every)?
+            };
+            let mut meta = l.meta();
+            let go = if compact && let Some(packed) = hgemv2::pack_anchors(&go) {
+                if std::env::var_os("AMAF_HZ_STATS").is_some() {
+                    eprintln!("HZ2 packed anchors: {} bytes", packed.len() * 2);
+                }
+                for m in meta.as_chunks_mut::<2>().0 {
+                    m[1] |= hgemv2::PACKED_ANCHORS;
+                }
+                packed
+            } else {
+                go
+            };
+            (stream.clone_htod(&l.stream)?, stream.clone_htod(&meta)?, stream.clone_htod(&l.lo)?, stream.clone_htod(&l.lut_u16_rev())?, go)
+        } else {
+            use amafloat_core::hgemv;
+            let (l, go) = if sp > 0 {
+                (hgemv::encode_split(&v, n, kd, HZ_ROWS, sp, HZ_LB)?, Vec::new())
+            } else {
+                hgemv::encode_with_offsets(&v, n, kd, HZ_ROWS, slices, HZ_LB, every)?
+            };
+            (stream.clone_htod(&l.stream)?, stream.clone_htod(&l.slice_off)?, stream.clone_htod(&l.lo)?, stream.clone_htod(&l.lut)?, go)
+        };
+        let goff = if rows { Some(stream.clone_htod(&go)?) } else { None };
+        let desc = [
+            st.device_ptr(stream).0,
+            off.device_ptr(stream).0,
+            lo.device_ptr(stream).0,
+            lut.device_ptr(stream).0,
+            slices as u64 | (n as u64) << 32,
+            goff.as_ref().map_or(0, |g| g.device_ptr(stream).0),
+        ];
+        // Count device payload including guard words, packed metadata and descriptor.
+        let bytes = (st.len() + off.len()) * 4 + lo.len() + (lut.len() + go.len()) * 2 + std::mem::size_of_val(&desc);
+        Ok((
+            Mat::Hz(HzMat { bytes, desc: stream.clone_htod(&desc)?, _stream: st, _off: off, _lo: lo, _lut: lut, _goff: goff, slices, n, k: kd, split: sp > 0 }),
+            n,
+        ))
+    }
+}
+
 struct DeltaLayer {
     w_in: Mat, // [qkv | z | b | a] x hidden
     w_out: Mat,
@@ -440,7 +517,36 @@ struct Layer {
     ple: Option<PleLayer>,
 }
 
+/// A matrix of a layer that a variant can replace.
+#[derive(Clone, Copy)]
+enum Slot {
+    In,
+    Out,
+    GateUp,
+    Down,
+}
+
+impl Layer {
+    fn slot_mut(&mut self, s: Slot) -> Result<&mut Mat> {
+        Ok(match (s, &mut self.mixer) {
+            (Slot::GateUp, _) => &mut self.w_gate_up,
+            (Slot::Down, _) => &mut self.w_down,
+            (Slot::In, Mixer::Std(a)) => &mut a.w_in,
+            (Slot::Out, Mixer::Std(a)) => &mut a.w_out,
+            (Slot::In, Mixer::Conv(c)) => &mut c.w_in,
+            (Slot::Out, Mixer::Conv(c)) => &mut c.w_out,
+            _ => anyhow::bail!("no such matrix in this layer"),
+        })
+    }
+}
+
 pub struct FastModel {
+    mat_layout: MatLayout,
+    /// Variants of the weights: the matrices that differ, swapped into the layers when active.
+    variants: Vec<Vec<(usize, Slot, Mat)>>,
+    variant: Option<usize>,
+    /// LFM3 without column padding: what `add_variant` handles.
+    lfm3: bool,
     d: Dims,
     _ctx: Arc<CudaContext>,
     stream: Arc<CudaStream>,
@@ -1028,7 +1134,6 @@ impl FastModel {
         let sms = ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as u32;
 
         let g = |n: &str| w.get(n).with_context(|| format!("missing tensor {n}"));
-        let up16 = |v: &[u16]| stream.clone_htod(v);
         let up32 = |v: &[f32]| stream.clone_htod(v);
         let gps: usize = std::env::var("AMAF_HZ_GPS").ok().map(|v| v.parse()).transpose()?.unwrap_or(16);
         // Warps of the megakernel grid (2 blocks of 8 warps per SM), for the slice count.
@@ -1054,79 +1159,9 @@ impl FastModel {
         };
         // Load one or more row-concatenated matrices (BF16 or 8-bit FP8/INT8). Each BF16
         // part is zero-padded to `part_rows` rows if given.
-        let slices_for = |n: usize, k: usize| {
-            let g_cnt = n / HZ_ROWS;
-            let want = (nw * ((g_cnt as f64 / (nw * gps) as f64).round() as usize).max(1)).min(g_cnt);
-            amafloat_core::hgemv::best_slices(n, k, HZ_ROWS, want, nw)
-        };
-        // A BF16 matrix (row-major, K = kd) as uploaded: BF16, or Huffman-coded under --hz
-        // (`rows`: with row offsets for embedding lookups).
-        let from_bf16 = |v: Vec<u16>, kd: usize, rows: bool| -> Result<(Mat, usize)> {
-            let n = v.len() / kd;
-            if !hz {
-                return Ok((Mat::Bf(up16(&v)?), n));
-            }
-            ensure!(kd >= 256, "--hz needs K >= 256 (got {kd})");
-            let sp = if rows { 0 } else { split_slices(n, kd, nw, split) };
-            let slices = if sp > 0 { sp } else { slices_for(n, kd) };
-            let every = if rows { HZ_EVERY } else { 0 };
-            let (st, off, lo, lut, go) = if hz2 {
-                use amafloat_core::hgemv2;
-                let (l, go) = if sp > 0 {
-                    (hgemv2::encode_split(&v, n, kd, sp)?, Vec::new())
-                } else {
-                    hgemv2::encode_with_offsets(&v, n, kd, slices, hgemv2::Alpha::Hi, 8, 1, every)?
-                };
-                let mut meta = l.meta();
-                let go = if compact && let Some(packed) = hgemv2::pack_anchors(&go) {
-                    if std::env::var_os("AMAF_HZ_STATS").is_some() {
-                        eprintln!("HZ2 packed anchors: {} bytes", packed.len() * 2);
-                    }
-                    for m in meta.as_chunks_mut::<2>().0 {
-                        m[1] |= hgemv2::PACKED_ANCHORS;
-                    }
-                    packed
-                } else {
-                    go
-                };
-                (stream.clone_htod(&l.stream)?, stream.clone_htod(&meta)?, stream.clone_htod(&l.lo)?, stream.clone_htod(&l.lut_u16_rev())?, go)
-            } else {
-                use amafloat_core::hgemv;
-                let (l, go) = if sp > 0 {
-                    (hgemv::encode_split(&v, n, kd, HZ_ROWS, sp, HZ_LB)?, Vec::new())
-                } else {
-                    hgemv::encode_with_offsets(&v, n, kd, HZ_ROWS, slices, HZ_LB, every)?
-                };
-                (stream.clone_htod(&l.stream)?, stream.clone_htod(&l.slice_off)?, stream.clone_htod(&l.lo)?, stream.clone_htod(&l.lut)?, go)
-            };
-            let goff = if rows { Some(stream.clone_htod(&go)?) } else { None };
-            let desc = [
-                st.device_ptr(&stream).0,
-                off.device_ptr(&stream).0,
-                lo.device_ptr(&stream).0,
-                lut.device_ptr(&stream).0,
-                slices as u64 | (n as u64) << 32,
-                goff.as_ref().map_or(0, |g| g.device_ptr(&stream).0),
-            ];
-            // Count device payload including guard words, packed metadata and descriptor.
-            let bytes = (st.len() + off.len()) * 4 + lo.len() + (lut.len() + go.len()) * 2 + std::mem::size_of_val(&desc);
-            Ok((
-                Mat::Hz(HzMat {
-                    bytes,
-                    desc: stream.clone_htod(&desc)?,
-                    _stream: st,
-                    _off: off,
-                    _lo: lo,
-                    _lut: lut,
-                    _goff: goff,
-                    slices,
-                    n,
-                    k: kd,
-                    split: sp > 0,
-                }),
-                n,
-            ))
-        };
+        let slices_for = |n: usize, k: usize| MatLayout { hz, hz2, compact, nw, gps, split }.slices_for(n, k);
+        let lay = MatLayout { hz, hz2, compact, nw, gps, split };
+        let from_bf16 = |v: Vec<u16>, kd: usize, rows: bool| lay.upload(&stream, v, kd, rows);
         // BF16 matrices, columns zero-padded from k_dim to kd.
         let load_mat_k = |names: &[String], k_dim: usize, kd: usize, rows: bool, part_rows: Option<usize>| -> Result<(Mat, usize)> {
             let first = g(&names[0])?;
@@ -1578,6 +1613,10 @@ impl FastModel {
             boundary_norm,
             embed,
             lm_head,
+            mat_layout: lay,
+            variants: Vec::new(),
+            variant: None,
+            lfm3: matches!(arch, Arch::Llama(c) if c.family == Family::Lfm3) && !d.kpad,
             hz,
             hz2,
             final_norm,
@@ -2664,6 +2703,96 @@ impl FastModel {
     }
 
     /// Bytes of all GEMV weights and the embedding as stored in VRAM.
+    /// Add weights that differ from the loaded ones (`changed`, `loader::changed_tensors`):
+    /// only the matrices holding them are uploaded, the rest is shared with the base.
+    /// `base`: the maps the model was built from. Returns the variant's number.
+    pub fn add_variant(&mut self, base: &HashMap<String, RawTensor>, changed: &HashMap<String, RawTensor>) -> Result<usize> {
+        ensure!(self.lfm3, "weight variants: LFM3 only for now");
+        ensure!(!self.kvz_on && !self.shard.split() && self.lanes.is_none(), "weight variants: one GPU, no --kvz, no --parallel");
+        ensure!(self.variant.is_none(), "add variants while the base is active");
+        let mut used = std::collections::HashSet::new();
+        let mut mats = Vec::new();
+        for (i, l) in self.layers.iter().enumerate() {
+            let p = format!("model.layers.{i}");
+            let a = format!("{p}.self_attn");
+            let (w_in, out) = match &l.mixer {
+                Mixer::Std(_) => {
+                    let mut names = vec![format!("{a}.q_proj.weight"), format!("{a}.k_proj.weight"), format!("{a}.v_proj.weight")];
+                    if base.contains_key(&format!("{a}.qkv_proj.weight")) {
+                        names = vec![format!("{a}.qkv_proj.weight")];
+                    }
+                    names.push(format!("{a}.gate_proj.weight"));
+                    (names, format!("{a}.o_proj.weight"))
+                }
+                _ => (vec![format!("{p}.conv.in_proj.weight")], format!("{p}.conv.out_proj.weight")),
+            };
+            let slots = [
+                (Slot::In, w_in),
+                (Slot::Out, vec![out]),
+                (Slot::GateUp, vec![format!("{p}.feed_forward.w1.weight"), format!("{p}.feed_forward.w3.weight")]),
+                (Slot::Down, vec![format!("{p}.feed_forward.w2.weight")]),
+            ];
+            for (slot, names) in slots {
+                if !names.iter().any(|n| changed.contains_key(n)) {
+                    continue;
+                }
+                let mut v = Vec::new();
+                let mut k = 0;
+                for n in &names {
+                    let t = changed.get(n).or_else(|| base.get(n)).with_context(|| format!("missing tensor {n}"))?;
+                    ensure!(t.shape.len() == 2 && t.dtype == "BF16", "{n}: a variant matrix must be 2-D BF16");
+                    k = t.shape[1];
+                    v.extend(t.bf16()?);
+                    used.insert(n.clone());
+                }
+                mats.push((i, slot, self.mat_layout.upload(&self.stream, v, k, false)?.0));
+            }
+        }
+        if let Some(n) = changed.keys().filter(|n| !used.contains(*n)).min() {
+            anyhow::bail!("{n}: differs from the base model, and only the attention, conv and MLP matrices can");
+        }
+        self.variants.push(mats);
+        Ok(self.variants.len() - 1)
+    }
+
+    /// Run a variant (`None`: the base weights). A change clears the KV cache and states.
+    pub fn set_variant(&mut self, v: Option<usize>) -> Result<()> {
+        ensure!(v.is_none_or(|v| v < self.variants.len()), "no such weight variant");
+        if v == self.variant {
+            return Ok(());
+        }
+        // (pointer before, pointer after) of every matrix swapped, to repoint the op tables.
+        let mut moved = HashMap::new();
+        for i in [self.variant, v].into_iter().flatten() {
+            for (layer, slot, mat) in &mut self.variants[i] {
+                let cur = self.layers[*layer].slot_mut(*slot)?;
+                let before = cur.ptr(&self.stream);
+                std::mem::swap(cur, mat);
+                let after = cur.ptr(&self.stream);
+                // Back to the base and on to the next variant: one move, from the first pointer.
+                let first = moved.iter().find(|&(_, &to)| to == before).map_or(before, |(&from, _)| from);
+                moved.insert(first, after);
+            }
+        }
+        self.variant = v;
+        if let Some(m) = self.mega.as_mut() {
+            for (table, dev) in [(&mut m.host.0, &mut m.ops), (&mut m.host.1, &mut m.pre_ops)] {
+                for o in table.iter_mut().filter(|o| o.ty == OP_GEMV) {
+                    o.w = moved.get(&o.w).copied().unwrap_or(o.w);
+                }
+                // SAFETY: Op is repr(C) plain data.
+                let bytes = unsafe { std::slice::from_raw_parts(table.as_ptr().cast::<u8>(), std::mem::size_of_val(table.as_slice())) };
+                self.stream.memcpy_htod(bytes, dev)?;
+            }
+        }
+        // Built from the layers' matrices when next needed.
+        self.prefill = None;
+        self.pf_tried = false;
+        self.graph = None;
+        self.spec = None;
+        self.reset()
+    }
+
     pub fn weight_bytes(&self) -> usize {
         let l: usize = self
             .layers
@@ -2675,7 +2804,8 @@ impl FastModel {
             .sum();
         let t =
             self.mtp.as_ref().map_or(0, |t| [&t.fc_e, &t.fc_h, &t.attn.w_in, &t.attn.w_out, &t.w_gate_up, &t.w_down, &t.head].iter().map(|m| m.bytes()).sum());
-        l + t + self.embed.as_ref().map_or(0, Mat::bytes) + self.lm_head.as_ref().map_or(0, Mat::bytes)
+        let v: usize = self.variants.iter().flatten().map(|(_, _, m)| m.bytes()).sum();
+        l + t + v + self.embed.as_ref().map_or(0, Mat::bytes) + self.lm_head.as_ref().map_or(0, Mat::bytes)
     }
 
     /// One MTP step (`MtpHead`) on the activation buffers of `ab`: hidden `h_in` normed with

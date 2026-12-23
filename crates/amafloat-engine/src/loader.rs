@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use amafloat_core::safetensors::SafeTensorsFile;
 
-use amafloat_core::container::AmafFile;
+use amafloat_core::container::{AmafFile, BaseTensor, BaseTensors};
 use anyhow::{Context, Result, bail};
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
@@ -191,6 +191,53 @@ impl RawTensor {
             d => bail!("expected BF16 or F32, got {d}"),
         }
     }
+}
+
+/// Loaded tensors as the base of a delta.
+struct Base<'a>(&'a HashMap<String, RawTensor>);
+
+impl BaseTensors for Base<'_> {
+    fn tensor(&self, name: &str) -> Result<Option<BaseTensor<'_>>> {
+        let Some(t) = self.0.get(name) else { return Ok(None) };
+        Ok(Some(BaseTensor { dtype: t.dtype.clone(), shape: t.shape.iter().map(|&d| d as u64).collect(), data: t.data()? }))
+    }
+}
+
+/// The tensors of a variant's weights that differ from `base`: what has to go to the GPU.
+/// `paths`: the derived model's .safetensors or .amaf files, or a delta .amaf.
+pub fn changed_tensors(paths: &[impl AsRef<Path>], prefix: &str, base: &HashMap<String, RawTensor>) -> Result<HashMap<String, RawTensor>> {
+    let mut changed = HashMap::new();
+    let mut seen = 0;
+    let mut check = |name: &str, dtype: &str, shape: Vec<usize>, data: std::borrow::Cow<'_, [u8]>| -> Result<()> {
+        let b = base.get(name).with_context(|| format!("{name}: not in the base model"))?;
+        anyhow::ensure!(b.dtype == dtype && b.shape == shape, "{name}: dtype or shape differs from the base model");
+        if *b.data()? != *data {
+            changed.insert(name.to_owned(), RawTensor { dtype: dtype.to_owned(), shape, bytes: Bytes::Owned(data.into_owned()), file: None });
+        }
+        seen += 1;
+        Ok(())
+    };
+    for p in paths {
+        let p = p.as_ref();
+        let delta = p.extension().is_some_and(|e| e == "amaf").then(|| AmafFile::open(p)).transpose()?.filter(|f| f.needs_base());
+        match delta {
+            Some(f) => {
+                for t in f.manifest.tensors.iter().filter(|t| wanted(&t.name, prefix)) {
+                    let mut buf = vec![0u8; (t.src_end - t.src_start) as usize];
+                    f.decode_tensor_with(t, Some(&Base(base)), &mut buf)?;
+                    check(&t.name, &t.dtype, t.shape.iter().map(|&d| d as usize).collect(), buf.into())?;
+                }
+            }
+            None => {
+                for (name, t) in load_raw(&[p], prefix)? {
+                    anyhow::ensure!(t.file.is_none(), "{name}: not supported in a variant");
+                    check(&name, &t.dtype, t.shape.clone(), t.data()?)?;
+                }
+            }
+        }
+    }
+    anyhow::ensure!(seen == base.len(), "the variant has {seen} tensors, the base model {}", base.len());
+    Ok(changed)
 }
 
 /// Load tensors whose names start with `prefix`. `.amaf` files are decoded on the
