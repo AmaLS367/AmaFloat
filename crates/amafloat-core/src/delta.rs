@@ -203,3 +203,59 @@ impl TensorDelta {
         Ok(())
     }
 }
+
+fn put_varint(out: &mut Vec<u8>, mut x: u32) {
+    while x >= 0x80 {
+        out.push(x as u8 | 0x80);
+        x >>= 7;
+    }
+    out.push(x as u8);
+}
+
+fn varints(b: &[u8]) -> Result<Vec<u32>> {
+    let (mut out, mut x, mut shift) = (Vec::new(), 0u64, 0);
+    for &byte in b {
+        ensure!(shift < 35, "delta: damaged residual stream");
+        x |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            out.push(u32::try_from(x)?);
+            (x, shift) = (0, 0);
+        } else {
+            shift += 7;
+        }
+    }
+    ensure!(shift == 0, "delta: residual stream ends inside a number");
+    Ok(out)
+}
+
+/// The residual as two byte streams for an entropy coder: gaps between the ascending
+/// indices and zigzag values, both LEB128.
+pub fn pack_residual(idx: &[u32], val: &[i16]) -> (Vec<u8>, Vec<u8>) {
+    let (mut gaps, mut vals) = (Vec::new(), Vec::new());
+    let mut prev = 0;
+    for &i in idx {
+        put_varint(&mut gaps, i - prev);
+        prev = i;
+    }
+    for &v in val {
+        let v = i32::from(v);
+        put_varint(&mut vals, ((v << 1) ^ (v >> 31)) as u32);
+    }
+    (gaps, vals)
+}
+
+/// Inverse of [`pack_residual`].
+pub fn unpack_residual(gaps: &[u8], vals: &[u8]) -> Result<(Vec<u32>, Vec<i16>)> {
+    let mut at = 0u32;
+    let idx = varints(gaps)?
+        .into_iter()
+        .map(|g| {
+            at = at.checked_add(g)?;
+            Some(at)
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| anyhow::anyhow!("delta: index overflow"))?;
+    let val = varints(vals)?.into_iter().map(|z| i16::try_from((z >> 1) as i32 ^ -((z & 1) as i32))).collect::<Result<Vec<_>, _>>()?;
+    ensure!(idx.len() == val.len(), "delta: residual streams differ in length");
+    Ok((idx, val))
+}

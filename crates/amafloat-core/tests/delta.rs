@@ -60,3 +60,116 @@ fn rejects_shapes() {
     let base = weights(4 * 100, 5);
     assert!(TensorDelta::encode(&base, &base[1..], 4, 100).is_err());
 }
+
+// --- delta .amaf -------------------------------------------------------------
+
+use amafloat_core::codec::DEFAULT_BLOCK_SIZE;
+use amafloat_core::container::{self, AmafFile};
+use amafloat_core::safetensors::SafeTensorsFile;
+use std::path::{Path, PathBuf};
+
+const N: usize = 256;
+const K: usize = 512;
+
+fn write_st(path: &Path, tensors: &[(&str, &[usize], &[u16])]) {
+    let mut at = 0;
+    let header: Vec<String> = tensors
+        .iter()
+        .map(|(name, shape, w)| {
+            let e = at + w.len() * 2;
+            let s = format!("\"{name}\":{{\"dtype\":\"BF16\",\"shape\":{shape:?},\"data_offsets\":[{at},{e}]}}");
+            at = e;
+            s
+        })
+        .collect();
+    let header = format!("{{{}}}", header.join(","));
+    let mut out = (header.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(header.as_bytes());
+    for (_, _, w) in tensors {
+        out.extend(w.iter().flat_map(|x| x.to_le_bytes()));
+    }
+    std::fs::write(path, out).unwrap();
+}
+
+struct Pair {
+    dir: PathBuf,
+    base: PathBuf,
+    derived: PathBuf,
+    amaf: PathBuf,
+}
+
+/// Three tensors: unchanged, rank-1 edited, unrelated.
+fn pair(name: &str) -> Pair {
+    let dir = std::env::temp_dir().join(format!("amaf_delta_{name}_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (a, b, c) = (weights(N * K, 11), weights(N * K, 12), weights(N * K, 13));
+    let b2 = edited(&b, N, K);
+    let c2 = weights(N * K, 14);
+    let p = Pair { base: dir.join("base.safetensors"), derived: dir.join("derived.safetensors"), amaf: dir.join("d.amaf"), dir };
+    write_st(&p.base, &[("a", &[N, K], &a), ("b", &[N, K], &b), ("c", &[N, K], &c)]);
+    write_st(&p.derived, &[("a", &[N, K], &a), ("b", &[N, K], &b2), ("c", &[N, K], &c2)]);
+    let (base, derived) = (SafeTensorsFile::open(&p.base).unwrap(), SafeTensorsFile::open(&p.derived).unwrap());
+    container::compress_delta(&derived, &base, &p.amaf, DEFAULT_BLOCK_SIZE).unwrap();
+    p
+}
+
+#[test]
+fn delta_round_trips_byte_identical() {
+    let p = pair("round");
+    let f = AmafFile::open(&p.amaf).unwrap();
+    assert!(f.needs_base());
+    assert_eq!(f.version(), 5);
+    let modes: Vec<String> = f.manifest.tensors.iter().map(|t| t.encoding()).collect();
+    assert_eq!(modes[..2], ["same", "delta"]);
+    assert!(modes[2] != "same" && modes[2] != "delta", "{modes:?}");
+    let base = SafeTensorsFile::open(&p.base).unwrap();
+    let out = p.dir.join("out.safetensors");
+    f.decompress_with(&base, &out).unwrap();
+    assert!(std::fs::read(&out).unwrap() == std::fs::read(&p.derived).unwrap());
+    // An .amaf of the base serves as the base too.
+    let based = p.dir.join("base.amaf");
+    container::compress(&base, &based, DEFAULT_BLOCK_SIZE).unwrap();
+    std::fs::remove_file(&out).unwrap();
+    f.decompress_with(&AmafFile::open(&based).unwrap(), &out).unwrap();
+    assert!(std::fs::read(&out).unwrap() == std::fs::read(&p.derived).unwrap());
+}
+
+#[test]
+fn wrong_base_is_named() {
+    let p = pair("wrong");
+    let other = p.dir.join("other.safetensors");
+    let (a, b, c) = (weights(N * K, 11), weights(N * K, 99), weights(N * K, 13));
+    write_st(&other, &[("a", &[N, K], &a), ("b", &[N, K], &b), ("c", &[N, K], &c)]);
+    let out = p.dir.join("out.safetensors");
+    let e = AmafFile::open(&p.amaf).unwrap().decompress_with(&SafeTensorsFile::open(&other).unwrap(), &out).unwrap_err();
+    assert!(format!("{e:#}").contains("tensor b"), "{e:#}");
+    assert!(!out.exists());
+}
+
+#[test]
+fn plain_decompress_of_a_delta_asks_for_the_base() {
+    let p = pair("plain");
+    let e = AmafFile::open(&p.amaf).unwrap().decompress_to(&p.dir.join("o")).unwrap_err();
+    assert!(format!("{e:#}").contains("--base"), "{e:#}");
+}
+
+#[test]
+fn truncated_or_flipped_is_an_error() {
+    let p = pair("damage");
+    let bytes = std::fs::read(&p.amaf).unwrap();
+    let base = SafeTensorsFile::open(&p.base).unwrap();
+    let want = std::fs::read(&p.derived).unwrap();
+    let out = p.dir.join("out");
+    let step = bytes.len() / 150;
+    for cut in (0..bytes.len()).step_by(step) {
+        assert!(AmafFile::from_bytes(&bytes[..cut]).is_err());
+    }
+    for i in 0..200 {
+        let mut b = bytes.clone();
+        b[(i * 7919 * 131) % bytes.len()] ^= 0x40;
+        let Ok(f) = AmafFile::from_bytes(&b) else { continue };
+        if f.decompress_with(&base, &out).is_ok() {
+            assert!(std::fs::read(&out).unwrap() == want, "flip {i} changed the output");
+        }
+    }
+}

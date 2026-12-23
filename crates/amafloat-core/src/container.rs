@@ -1,5 +1,6 @@
-//! `.amaf` container, format versions 1 to 4 (written: 3, or 4 when a tensor uses the
-//! `row_int` encoding, so files without it stay readable by v3 builds).
+//! `.amaf` container, format versions 1 to 5 (written: 3; 4 when a tensor uses the
+//! `row_int` encoding; 5 for a delta against a base model), so a file stays readable
+//! by the oldest build that can decode it.
 //!
 //! ```text
 //! "AMAF" | version u32 | zero pad to 64
@@ -18,6 +19,7 @@
 //! section ranges) before anything is decoded, so a damaged file fails with an
 //! error instead of a panic or a huge allocation.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -29,14 +31,17 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::codec::{self, Bf16View};
+use crate::delta;
 use crate::rowint::{self, Codebook, Layout};
-use crate::safetensors::SafeTensorsFile;
+use crate::safetensors::{SafeTensorsFile, StTensor};
 use crate::varbit::{self, EncodedPlane, EncodedVarBit, PlaneSpec, PlaneView, VarBitView};
 
 pub const MAGIC: &[u8; 4] = b"AMAF";
 pub const TAIL: &[u8; 8] = b"AMAFTAIL";
 /// Newest format version this build reads and writes.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
+/// Version written when a tensor needs `row_int` or `f32_wide`.
+const ROWINT_VERSION: u32 = 4;
 /// Version written when no tensor needs a v4 encoding.
 const BASE_VERSION: u32 = 3;
 /// Oldest format version this build reads.
@@ -118,6 +123,25 @@ pub enum Payload {
         exc_idx: Section,
         exc_lo: Section,
     },
+    /// Equal to the base model's tensor of the same name.
+    Same {
+        base_crc32: u32,
+    },
+    /// A rank-1 edit of the base's `n x k` BF16 tensor (delta.rs). `gaps` and `vals`
+    /// code the residual's two byte streams.
+    Delta {
+        base_crc32: u32,
+        n: u64,
+        k: u64,
+        u: Section,
+        v: Section,
+        gaps_len: u64,
+        gaps: Box<Payload>,
+        vals_len: u64,
+        vals: Box<Payload>,
+        exc_idx: Section,
+        exc_val: Section,
+    },
 }
 
 /// An F32 tensor is coded as [`Payload::F32Wide`] only if at most this share of its low
@@ -160,8 +184,39 @@ impl TensorEntry {
     }
 }
 
+/// One tensor of the base model a delta refers to.
+pub struct BaseTensor<'a> {
+    pub dtype: String,
+    pub shape: Vec<u64>,
+    pub data: Cow<'a, [u8]>,
+}
+
+/// The model a delta `.amaf` is written against and decoded with.
+pub trait BaseTensors: Sync {
+    /// `None` if the model has no tensor of that name.
+    fn tensor(&self, name: &str) -> Result<Option<BaseTensor<'_>>>;
+}
+
+impl BaseTensors for SafeTensorsFile {
+    fn tensor(&self, name: &str) -> Result<Option<BaseTensor<'_>>> {
+        let t = self.tensors.iter().find(|t| t.name == name);
+        Ok(t.map(|t| BaseTensor { dtype: t.dtype.clone(), shape: t.shape.clone(), data: Cow::Borrowed(self.data(t)) }))
+    }
+}
+
+impl BaseTensors for AmafFile {
+    fn tensor(&self, name: &str) -> Result<Option<BaseTensor<'_>>> {
+        let Some(t) = self.manifest.tensors.iter().find(|t| t.name == name) else { return Ok(None) };
+        let mut data = vec![0u8; t.src_len() as usize];
+        self.decode_tensor(t, &mut data).context("base model")?;
+        Ok(Some(BaseTensor { dtype: t.dtype.clone(), shape: t.shape.clone(), data: Cow::Owned(data) }))
+    }
+}
+
 fn payload_encoding(p: &Payload) -> String {
     match p {
+        Payload::Same { .. } => "same".into(),
+        Payload::Delta { .. } => "delta".into(),
         Payload::Raw { .. } => "raw".into(),
         Payload::Bf16HiHuff { .. } => "bf16_hi_huff".into(),
         Payload::VarBit { .. } => "var_bit".into(),
@@ -186,6 +241,13 @@ fn payload_encoding(p: &Payload) -> String {
 fn payload_sections(p: &Payload) -> Vec<Section> {
     {
         match p {
+            Payload::Same { .. } => Vec::new(),
+            Payload::Delta { u, v, gaps, vals, exc_idx, exc_val, .. } => {
+                let mut s = vec![*u, *v, *exc_idx, *exc_val];
+                s.extend(payload_sections(gaps));
+                s.extend(payload_sections(vals));
+                s
+            }
             Payload::Raw { data } => vec![*data],
             Payload::Bf16HiHuff { offsets, stream, lo, .. } => vec![*offsets, *stream, *lo],
             Payload::VarBit { planes, .. } => plane_sections(planes),
@@ -353,7 +415,7 @@ fn write_bf16_payload(out: &mut Out, enc: EncodedBf16, data: &[u8], block_size: 
             let scales = out.section(bytemuck::cast_slice(&g.scales))?;
             let exc_idx = out.section(bytemuck::cast_slice(&g.exc_idx))?;
             let exc_val = out.section(bytemuck::cast_slice(&g.exc_val))?;
-            *version = VERSION;
+            *version = ROWINT_VERSION;
             let p = Payload::RowInt {
                 n: g.rows * g.cols,
                 layout: g.layout,
@@ -411,11 +473,83 @@ fn try_f32_wide(out: &mut Out, data: &[u8], shape: &[u64], block_size: u32, limi
     let (inner, _) = write_bf16_payload(out, inner, &hi, block_size, version)?;
     let exc_idx = out.section(bytemuck::cast_slice(&exc_idx))?;
     let exc_lo = out.section(bytemuck::cast_slice(&exc_lo))?;
-    *version = VERSION;
+    *version = ROWINT_VERSION;
     Ok(Some(Payload::F32Wide { n: n as u64, inner: Box::new(inner), exc_idx, exc_lo }))
 }
 
 pub fn compress(src: &SafeTensorsFile, dst: &Path, block_size: u32) -> Result<CompressReport> {
+    write_container(src, None, dst, block_size)
+}
+
+/// Compress `src` against `base`: tensors equal to the base's are references, BF16
+/// matrices close to theirs are stored as a delta, the rest as in [`compress`].
+pub fn compress_delta(src: &SafeTensorsFile, base: &dyn BaseTensors, dst: &Path, block_size: u32) -> Result<CompressReport> {
+    write_container(src, Some(base), dst, block_size)
+}
+
+/// Bytes as a coded section: Huffman planes if that is smaller, else as they are.
+fn byte_stream(out: &mut Out, data: &[u8], block_size: u32) -> Result<Payload> {
+    if !data.is_empty() {
+        let enc = varbit::encode_bytes(data, 8, block_size)?;
+        if enc.encoded_bytes() < data.len() as u64 {
+            let planes = out.planes(&enc)?;
+            return Ok(Payload::VarBit { n: enc.n, bit_width: enc.bit_width, block_size, planes });
+        }
+    }
+    Ok(Payload::Raw { data: out.section(data)? })
+}
+
+/// `Same` or `Delta` if the base has a tensor worth referring to.
+fn against_base(out: &mut Out, t: &StTensor, data: &[u8], base: &dyn BaseTensors, block_size: u32) -> Result<Option<Payload>> {
+    let Some(b) = base.tensor(&t.name)? else { return Ok(None) };
+    if b.dtype != t.dtype || b.shape != t.shape || b.data.len() != data.len() {
+        return Ok(None);
+    }
+    let base_crc32 = crc32fast::hash(&b.data);
+    if b.data[..] == data[..] {
+        return Ok(Some(Payload::Same { base_crc32 }));
+    }
+    let &[n, k] = &t.shape[..] else { return Ok(None) };
+    if t.dtype != "BF16" || data.len() as u64 > u64::from(u32::MAX) {
+        return Ok(None);
+    }
+    let d = delta::TensorDelta::encode(&words16(&b.data), &words16(data), n as usize, k as usize)?;
+    let (gaps, vals) = delta::pack_residual(&d.idx, &d.val);
+    // A dense residual (an ordinary fine-tune) is no better than the tensor itself.
+    let cost = (d.u.len() + d.v.len()) as u64 * 4 + coded_len(&gaps, block_size)? + coded_len(&vals, block_size)? + d.exc.len() as u64 * 6;
+    let plain = encode_bf16(data, &t.shape, block_size)?.encoded_bytes(data.len() as u64);
+    if cost >= plain {
+        return Ok(None);
+    }
+    let exc_idx: Vec<u8> = d.exc.iter().flat_map(|e| e.0.to_le_bytes()).collect();
+    let exc_val: Vec<u8> = d.exc.iter().flat_map(|e| e.1.to_le_bytes()).collect();
+    Ok(Some(Payload::Delta {
+        base_crc32,
+        n,
+        k,
+        u: out.section(bytemuck::cast_slice(&d.u))?,
+        v: out.section(bytemuck::cast_slice(&d.v))?,
+        gaps_len: gaps.len() as u64,
+        gaps: Box::new(byte_stream(out, &gaps, block_size)?),
+        vals_len: vals.len() as u64,
+        vals: Box::new(byte_stream(out, &vals, block_size)?),
+        exc_idx: out.section(&exc_idx)?,
+        exc_val: out.section(&exc_val)?,
+    }))
+}
+
+fn coded_len(data: &[u8], block_size: u32) -> Result<u64> {
+    if data.is_empty() {
+        return Ok(0);
+    }
+    Ok(varbit::encode_bytes(data, 8, block_size)?.encoded_bytes().min(data.len() as u64))
+}
+
+fn words16(b: &[u8]) -> Vec<u16> {
+    b.as_chunks::<2>().0.iter().map(|x| u16::from_le_bytes(*x)).collect()
+}
+
+fn write_container(src: &SafeTensorsFile, base: Option<&dyn BaseTensors>, dst: &Path, block_size: u32) -> Result<CompressReport> {
     let file = File::create(dst).with_context(|| format!("create {}", dst.display()))?;
     let mut out = Out { w: BufWriter::with_capacity(8 << 20, file), pos: 0 };
     out.write(MAGIC)?;
@@ -432,7 +566,15 @@ pub fn compress(src: &SafeTensorsFile, dst: &Path, block_size: u32) -> Result<Co
         let data = src.data(t);
         let start = out.pos;
         let mut was_compressed = false;
-        let payload = if t.dtype == "BF16" && !data.is_empty() {
+        let referred = match base {
+            Some(base) => against_base(&mut out, t, data, base, block_size).with_context(|| format!("tensor {}", t.name))?,
+            None => None,
+        };
+        let payload = if let Some(p) = referred {
+            version = version.max(VERSION);
+            was_compressed = true;
+            p
+        } else if t.dtype == "BF16" && !data.is_empty() {
             let enc = encode_bf16(data, &t.shape, block_size)?;
             let (p, c) = write_bf16_payload(&mut out, enc, data, block_size, &mut version)?;
             was_compressed = c;
@@ -583,6 +725,18 @@ impl AmafFile {
 
     fn validate_payload(&self, p: &Payload, size: u64) -> Result<()> {
         match p {
+            Payload::Same { .. } => ensure!(self.manifest.format_version >= 5, "a base reference needs format v5"),
+            Payload::Delta { n, k, u, v, gaps_len, gaps, vals_len, vals, exc_idx, exc_val, .. } => {
+                ensure!(self.manifest.format_version >= 5, "a delta needs format v5");
+                ensure!(n.checked_mul(*k).and_then(|e| e.checked_mul(2)) == Some(size), "element count mismatch");
+                ensure!(n.checked_mul(4) == Some(u.len) && k.checked_mul(4) == Some(v.len), "factor size mismatch");
+                for (len, stream) in [(gaps_len, gaps), (vals_len, vals)] {
+                    ensure!(*len <= size.saturating_mul(3), "residual longer than the tensor");
+                    ensure!(matches!(**stream, Payload::Raw { .. } | Payload::VarBit { .. }), "residual stream encoding");
+                    self.validate_payload(stream, *len)?;
+                }
+                ensure!(exc_idx.len % 4 == 0 && exc_val.len * 2 == exc_idx.len, "exception tables mismatch");
+            }
             Payload::Raw { data } => ensure!(data.len == size, "raw size mismatch"),
             Payload::Bf16HiHuff { n, block_size, lengths, offsets, stream, lo } => {
                 ensure!(n.checked_mul(2) == Some(size), "element count mismatch");
@@ -624,11 +778,13 @@ impl AmafFile {
 
     /// Decode every tensor and check its CRC-32 (v3 files), without the source file.
     pub fn check(&self) -> Result<CheckReport> {
-        self.manifest.tensors.par_iter().try_for_each(|t| {
+        // What refers to a base cannot be decoded without it: only its sections were checked.
+        let own = |t: &&TensorEntry| !matches!(t.payload, Payload::Same { .. } | Payload::Delta { .. });
+        self.manifest.tensors.par_iter().filter(own).try_for_each(|t| {
             let mut buf = vec![0u8; t.src_len() as usize];
             self.decode_tensor(t, &mut buf)
         })?;
-        let checksummed = self.manifest.tensors.iter().filter(|t| t.crc32.is_some()).count();
+        let checksummed = self.manifest.tensors.iter().filter(own).filter(|t| t.crc32.is_some()).count();
         Ok(CheckReport { tensors: self.manifest.tensors.len(), checksummed, bytes: self.manifest.source_data_len })
     }
 
@@ -655,8 +811,13 @@ impl AmafFile {
     /// Decode one tensor into `out` (its original bytes); checks its CRC-32 when the
     /// file has one.
     pub fn decode_tensor(&self, t: &TensorEntry, out: &mut [u8]) -> Result<()> {
+        self.decode_tensor_with(t, None, out)
+    }
+
+    /// [`Self::decode_tensor`] for a file that may refer to a base model.
+    pub fn decode_tensor_with(&self, t: &TensorEntry, base: Option<&dyn BaseTensors>, out: &mut [u8]) -> Result<()> {
         ensure!(out.len() as u64 == t.src_len(), "output size mismatch for {}", t.name);
-        self.decode_payload(t, out).with_context(|| format!("tensor {}", t.name))?;
+        self.decode_payload(t, base, out).with_context(|| format!("tensor {}", t.name))?;
         if let Some(want) = t.crc32 {
             let got = crc32fast::hash(out);
             ensure!(got == want, "tensor {}: checksum mismatch (file is corrupt)", t.name);
@@ -688,12 +849,42 @@ impl AmafFile {
         Ok(views)
     }
 
-    fn decode_payload(&self, t: &TensorEntry, out: &mut [u8]) -> Result<()> {
-        self.decode_any(&t.payload, out)
+    /// Whether decoding needs the base model (a delta).
+    pub fn needs_base(&self) -> bool {
+        self.manifest.tensors.iter().any(|t| matches!(t.payload, Payload::Same { .. } | Payload::Delta { .. }))
+    }
+
+    fn decode_payload(&self, t: &TensorEntry, base: Option<&dyn BaseTensors>, out: &mut [u8]) -> Result<()> {
+        let (Payload::Same { base_crc32 } | Payload::Delta { base_crc32, .. }) = &t.payload else {
+            return self.decode_any(&t.payload, out);
+        };
+        let base = base.context("stored against a base model: pass it (--base)")?;
+        let b = base.tensor(&t.name)?.context("the base model has no such tensor")?;
+        ensure!(b.data.len() == out.len() && crc32fast::hash(&b.data) == *base_crc32, "the base tensor differs from the one the delta was made against");
+        match &t.payload {
+            Payload::Delta { n, k, u, v, gaps_len, gaps, vals_len, vals, exc_idx, exc_val, .. } => {
+                let floats = |s: Section| -> Result<Vec<f32>> { Ok(self.bytes(s)?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()) };
+                let stream = |p: &Payload, len: u64| -> Result<Vec<u8>> {
+                    let mut b = vec![0u8; len as usize];
+                    self.decode_any(p, &mut b)?;
+                    Ok(b)
+                };
+                let (idx, val) = delta::unpack_residual(&stream(gaps, *gaps_len)?, &stream(vals, *vals_len)?)?;
+                let exc = self.bytes(*exc_idx)?.as_chunks::<4>().0.iter().zip(self.bytes(*exc_val)?.as_chunks::<2>().0);
+                let exc = exc.map(|(i, w)| (u32::from_le_bytes(*i), u16::from_le_bytes(*w))).collect();
+                let d = delta::TensorDelta { n: *n as usize, k: *k as usize, u: floats(*u)?, v: floats(*v)?, idx, val, exc };
+                let mut w = vec![0u16; d.n * d.k];
+                d.apply(&words16(&b.data), &mut w)?;
+                out.copy_from_slice(bytemuck::cast_slice(&w));
+            }
+            _ => out.copy_from_slice(&b.data),
+        }
+        Ok(())
     }
 
     fn decode_any(&self, p: &Payload, out: &mut [u8]) -> Result<()> {
         match p {
+            Payload::Same { .. } | Payload::Delta { .. } => bail!("a base reference cannot be nested"),
             Payload::Raw { data } => out.copy_from_slice(self.bytes(*data)?),
             Payload::Bf16HiHuff { n, block_size, lengths, offsets, stream, lo } => {
                 let lengths: &[u8; 256] = lengths.as_slice().try_into().context("codebook must have 256 lengths")?;
@@ -750,6 +941,18 @@ impl AmafFile {
 
     /// Rebuild the source `.safetensors` file.
     pub fn decompress_to(&self, dst: &Path) -> Result<u64> {
+        ensure!(!self.needs_base(), "a delta against a base model: pass it (--base)");
+        self.write_safetensors(None, dst)
+    }
+
+    /// [`Self::decompress_to`] for a delta; nothing is left behind if the base does not fit.
+    pub fn decompress_with(&self, base: &dyn BaseTensors, dst: &Path) -> Result<u64> {
+        self.write_safetensors(Some(base), dst).inspect_err(|_| {
+            std::fs::remove_file(dst).ok();
+        })
+    }
+
+    fn write_safetensors(&self, base: Option<&dyn BaseTensors>, dst: &Path) -> Result<u64> {
         let file = File::create(dst).with_context(|| format!("create {}", dst.display()))?;
         let mut w = BufWriter::with_capacity(8 << 20, file);
         let h = self.manifest.source_header.as_bytes();
@@ -762,7 +965,7 @@ impl AmafFile {
                 bail!("manifest tensors do not tile the data section at {}", t.name);
             }
             buf.resize(t.src_len() as usize, 0);
-            self.decode_tensor(t, &mut buf)?;
+            self.decode_tensor_with(t, base, &mut buf)?;
             w.write_all(&buf)?;
             pos = t.src_end;
         }
