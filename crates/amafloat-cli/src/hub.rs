@@ -106,7 +106,7 @@ fn parse(bytes: &[u8]) -> Result<Model> {
 
 pub fn lookup(input: &str) -> Result<Model> {
     let repo = repository(input)?;
-    let dir = root()?.join(format!("{:x}", Sha256::digest(repo.as_bytes())));
+    let dir = root()?.join(crate::catalog::hex(&Sha256::digest(repo.as_bytes())));
     fs::create_dir_all(&dir)?;
     let snapshot = dir.join("snapshot.json");
     if snapshot.is_file() {
