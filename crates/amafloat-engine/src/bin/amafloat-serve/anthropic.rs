@@ -115,6 +115,7 @@ fn chat_in(b: &Value) -> Result<ChatIn, ApiError> {
 
 fn gen_params(s: &AppState, b: &Value) -> Gen {
     let mut g = Gen::new(s);
+    g.variant = s.variant_of(&b["model"]);
     let f = |k: &str| b[k].as_f64().map(|x| x as f32);
     if let Some(x) = f("temperature") {
         g.sampling.temperature = x;
@@ -163,7 +164,7 @@ pub async fn messages(State(s): State<Arc<AppState>>, h: HeaderMap, Json(b): Jso
     let (tx, rx) = mpsc::unbounded_channel();
     submit(&s, p, gen_params(&s, &b), tx)?;
     let id = request_id("msg");
-    let model = s.model_id.clone();
+    let model = s.name_of(s.variant_of(&b["model"]));
 
     if !stream {
         let (outs, u) = collect(rx, 1).await?;

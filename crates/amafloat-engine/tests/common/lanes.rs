@@ -14,6 +14,7 @@ fn load(be: Backend, model: &Path, hz: bool, ctx: usize) -> Runner {
         device: None,
         gpus: vec![],
         gpu_layers: vec![],
+        variants: vec![],
         no_mega: false,
         hz,
         kvz: false,

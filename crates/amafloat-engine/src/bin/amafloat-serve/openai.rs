@@ -19,16 +19,17 @@ use crate::{
 
 pub async fn models(State(s): State<Arc<AppState>>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
     check_key(&s, &h)?;
-    Ok(Json(json!({
-        "object": "list",
-        "data": [{"id": s.model_id, "object": "model", "created": now(), "owned_by": "amafloat",
-                  "meta": {"n_ctx": s.context, "model_type": s.model_type}}]
-    })))
+    let data: Vec<Value> = std::iter::once(&s.model_id)
+        .chain(&s.variants)
+        .map(|id| json!({"id": id, "object": "model", "created": now(), "owned_by": "amafloat", "meta": {"n_ctx": s.context, "model_type": s.model_type}}))
+        .collect();
+    Ok(Json(json!({"object": "list", "data": data})))
 }
 
 /// Sampling and output settings of an OpenAI request; `chat` selects the logprobs form.
 fn gen_params(s: &AppState, b: &Value, chat: bool) -> Result<Gen, ApiError> {
     let mut g = Gen::new(s);
+    g.variant = s.variant_of(&b["model"]);
     let p = &mut g.sampling;
     let f = |k: &str| b[k].as_f64().map(|x| x as f32);
     if let Some(x) = f("temperature") {
@@ -165,7 +166,7 @@ pub async fn chat_completions(State(s): State<Arc<AppState>>, h: HeaderMap, Json
     submit(&s, p, g, tx)?;
 
     let id = request_id("chatcmpl");
-    let (model, created) = (s.model_id.clone(), now());
+    let (model, created) = (s.name_of(s.variant_of(&b["model"])), now());
     if !stream {
         let (outs, u) = collect(rx, n).await?;
         let choices: Vec<Value> = outs
@@ -267,7 +268,7 @@ pub async fn completions(State(s): State<Arc<AppState>>, h: HeaderMap, Json(b): 
     submit(&s, p, g, tx)?;
 
     let id = request_id("cmpl");
-    let (model, created) = (s.model_id.clone(), now());
+    let (model, created) = (s.name_of(s.variant_of(&b["model"])), now());
     if !stream {
         let (outs, u) = collect(rx, n).await?;
         let prompt_lps = &outs[0].prompt_logprobs;

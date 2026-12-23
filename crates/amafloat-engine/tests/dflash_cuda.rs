@@ -288,6 +288,7 @@ fn engine_args(model: &Path, hz: bool, ctx: usize, dflash: bool) -> runtime::Eng
         device: None,
         gpus: vec![],
         gpu_layers: vec![],
+        variants: vec![],
         no_mega: false,
         hz,
         kvz: false,

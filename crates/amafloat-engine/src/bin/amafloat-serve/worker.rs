@@ -45,6 +45,8 @@ pub struct Job {
     pub logit_bias: Vec<(u32, f32)>,
     /// Choices (generated one after the other, seeds seed, seed + 1, ...).
     pub n: usize,
+    /// Which weights: a `--variant`, or the model's own.
+    pub variant: Option<usize>,
     pub tx: mpsc::UnboundedSender<Event>,
 }
 
@@ -112,6 +114,8 @@ pub struct Metrics {
 /// A saved conversation state.
 struct Slot {
     tokens: Vec<u32>,
+    /// The weights that computed it.
+    variant: Option<usize>,
     snap: Snapshot,
     used: Instant,
 }
@@ -186,6 +190,8 @@ pub struct Worker {
     given: Vec<Instant>,
     live: usize,
     slots: Vec<Slot>,
+    /// The weights the model runs now.
+    variant: Option<usize>,
 }
 
 /// Do not save states shorter than this (re-prefilling them is cheap).
@@ -212,6 +218,7 @@ impl Worker {
             given: vec![Instant::now()],
             live: 0,
             slots: Vec::new(),
+            variant: None,
         }
     }
 
@@ -383,8 +390,11 @@ impl Worker {
         }
         if advance {
             let fed = &self.fed;
-            self.slots.retain(|s| !fed.starts_with(&s.tokens));
-        } else if let Some(s) = self.slots.iter_mut().find(|s| self.fed.starts_with(&s.tokens) && self.fed.len() - s.tokens.len() < NEAR) {
+            let v = self.variant;
+            self.slots.retain(|s| s.variant != v || !fed.starts_with(&s.tokens));
+        } else if let Some(s) =
+            self.slots.iter_mut().find(|s| s.variant == self.variant && self.fed.starts_with(&s.tokens) && self.fed.len() - s.tokens.len() < NEAR)
+        {
             // A saved state that this one only extends a little (the answer after a
             // saved conversation) is enough: keep that one fresh instead.
             s.used = Instant::now();
@@ -399,7 +409,7 @@ impl Worker {
             let old = self.slots.iter().enumerate().min_by_key(|(_, s)| s.used).map(|(i, _)| i).unwrap();
             self.slots.swap_remove(old);
         }
-        self.slots.push(Slot { tokens: self.fed.clone(), snap, used: Instant::now() });
+        self.slots.push(Slot { tokens: self.fed.clone(), variant: self.variant, snap, used: Instant::now() });
         self.metrics.slots.store(self.slots.len() as u64, Ordering::Relaxed);
         self.metrics.slot_bytes.store(self.slots.iter().map(|s| s.snap.bytes() as u64).sum(), Ordering::Relaxed);
         Ok(())
@@ -409,7 +419,8 @@ impl Worker {
     fn prepare(&mut self, prompt: &[u32]) -> Result<usize> {
         let rw = self.r.can_rewind();
         let live = Self::usable(&self.fed, prompt, rw);
-        let best = self.slots.iter().map(|s| Self::usable(&s.tokens, prompt, rw)).max();
+        let v = self.variant;
+        let best = self.slots.iter().filter(|s| s.variant == v).map(|s| Self::usable(&s.tokens, prompt, rw)).max();
         if let Some(n) = best
             && n > live + MIN_SAVE / 2
         {
@@ -417,7 +428,7 @@ impl Worker {
                 self.stash(false)?;
             }
             // The stash may have evicted entries: find the slot again.
-            if let Some(s) = self.slots.iter_mut().find(|s| Self::usable(&s.tokens, prompt, rw) == n) {
+            if let Some(s) = self.slots.iter_mut().find(|s| s.variant == v && Self::usable(&s.tokens, prompt, rw) == n) {
                 s.used = Instant::now();
                 self.r.restore(&s.snap)?;
                 self.fed = s.tokens.clone();
@@ -455,6 +466,13 @@ impl Worker {
             let t0 = Instant::now();
             // Prompt log probabilities need the logits after every prompt token: start over.
             let score = job.echo && job.logprobs.is_some() && a.i == 0;
+            if job.variant != self.variant {
+                // Keep the conversation: the switch clears the model's state.
+                self.stash(false)?;
+                self.r.set_variant(job.variant)?;
+                self.variant = job.variant;
+                self.fed.clear();
+            }
             let reuse = self.prepare(if score { &[] } else { &job.prompt })?;
             if a.i == 0 {
                 self.metrics.cached_tokens.fetch_add(reuse as u64, Ordering::Relaxed);
@@ -1045,6 +1063,23 @@ mod cache_tests {
         assert!(w.metrics.slots.load(Ordering::Relaxed) == 1 && w.metrics.slot_bytes.load(Ordering::Relaxed) > 0);
     }
 
+    #[test]
+    fn variants_do_not_share_cached_states() {
+        let mut w = worker(8);
+        let p = prompt(1, 200);
+        let run = |w: &mut Worker, variant| {
+            let (mut j, _rx) = job(p.clone(), 1, None, false);
+            j.variant = variant;
+            let before = w.metrics.cached_tokens.load(Ordering::Relaxed);
+            serve(w, vec![j]);
+            w.metrics.cached_tokens.load(Ordering::Relaxed) - before
+        };
+        run(&mut w, None);
+        assert_eq!(run(&mut w, Some(0)), 0, "another model's state");
+        assert!(run(&mut w, None) > 150, "the base's state was kept");
+        assert!(run(&mut w, Some(0)) > 150);
+    }
+
     /// Serve jobs together until all are done.
     fn serve(w: &mut Worker, jobs: Vec<Job>) {
         let mut act = Vec::new();
@@ -1059,6 +1094,7 @@ mod cache_tests {
     fn job(prompt: Vec<u32>, max_tokens: usize, logprobs: Option<usize>, echo: bool) -> (Job, mpsc::UnboundedReceiver<Event>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let job = Job {
+            variant: None,
             prompt,
             sampling: SamplingParams { temperature: 0.0, ..SamplingParams::default() },
             max_tokens,

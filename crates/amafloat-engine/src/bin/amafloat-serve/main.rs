@@ -24,7 +24,7 @@ use amafloat_engine::grammar::{self, Grammars};
 use amafloat_engine::runtime::{self, EngineArgs};
 use amafloat_engine::sampling::SamplingParams;
 use amafloat_engine::tools::ToolFormat;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -114,6 +114,8 @@ pub struct AppState {
     grammars: Option<Arc<Grammars>>,
     model_type: String,
     model_id: String,
+    /// `--variant` names: a request's `model` picks one.
+    variants: Vec<String>,
     context: usize,
     api_keys: Vec<String>,
     max_queue: usize,
@@ -189,7 +191,7 @@ fn main() -> Result<()> {
     let metrics = Arc::new(Metrics::default());
 
     // The worker loads the model and owns it (the CUDA state stays on its thread).
-    type Ready = (Tokenizer, String, usize, Option<Arc<Grammars>>, u64);
+    type Ready = (Tokenizer, String, usize, Option<Arc<Grammars>>, u64, Vec<String>);
     let (job_tx, job_rx) = std_mpsc::channel::<Job>();
     let (ready_tx, ready_rx) = std_mpsc::channel::<Result<Ready>>();
     let engine = a.engine;
@@ -198,6 +200,7 @@ fn main() -> Result<()> {
     let wm = metrics.clone();
     let (slots, slot_ram, spec) = (a.cache_slots, a.cache_ram << 20, a.spec || engine.mtp || engine.dflash.is_some());
     let parallel = a.parallel as usize;
+    ensure!(engine.variants.is_empty() || (parallel == 1 && !spec), "--variant: not with --parallel or --spec");
     let worker = std::thread::spawn(move || {
         let t0 = Instant::now();
         let loaded = match runtime::load(&engine) {
@@ -207,7 +210,7 @@ fn main() -> Result<()> {
                 return;
             }
         };
-        let runtime::Loaded { runner: mut r, tok, model_type, weights, .. } = loaded;
+        let runtime::Loaded { runner: mut r, tok, model_type, weights, variants, .. } = loaded;
         println!("weights: {}", weights.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
         let size = weights.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
         if let Err(e) = r.enable_lanes(parallel) {
@@ -237,13 +240,13 @@ fn main() -> Result<()> {
         if r.can_snapshot() && slots > 0 {
             println!("conversation cache: {slots} slots, {} MiB{}", slot_ram >> 20, if r.can_rewind() { ", rewind" } else { "" });
         }
-        let _ = ready_tx.send(Ok((tok.clone(), model_type, r.context(), grammars.clone(), size)));
+        let _ = ready_tx.send(Ok((tok.clone(), model_type, r.context(), grammars.clone(), size, variants)));
         let mut w = worker::Worker::new(r, tok, eos, grammars, slots, slot_ram, wm);
         w.spec = spec;
         w.set_lanes(parallel);
         w.run(job_rx);
     });
-    let (tok, model_type, context, grammars, size) = ready_rx.recv().context("worker died")??;
+    let (tok, model_type, context, grammars, size, variants) = ready_rx.recv().context("worker died")??;
 
     let template = match ChatTemplate::from_dir(&model_dir, &tok, &model_type) {
         Ok(t) => {
@@ -262,6 +265,7 @@ fn main() -> Result<()> {
         grammars,
         model_type,
         model_id,
+        variants,
         context,
         api_keys: a.api_key.into_iter().filter(|k| !k.is_empty()).collect(),
         max_queue: a.max_queue,
@@ -516,13 +520,29 @@ pub struct Gen {
     /// Return the prompt too (OpenAI completions `echo`).
     pub echo: bool,
     pub logit_bias: Vec<(u32, f32)>,
+    /// The weights to run: a `--variant`, or the model's own.
+    pub variant: Option<usize>,
+}
+
+impl AppState {
+    /// The variant a request's `model` names (any other name: the model's own weights).
+    pub fn variant_of(&self, model: &Value) -> Option<usize> {
+        let m = model.as_str()?;
+        let m = m.strip_suffix(":latest").unwrap_or(m);
+        self.variants.iter().position(|v| v == m)
+    }
+
+    /// The name of those weights, for responses.
+    pub fn name_of(&self, variant: Option<usize>) -> String {
+        variant.map_or_else(|| self.model_id.clone(), |v| self.variants[v].clone())
+    }
 }
 
 impl Gen {
     pub fn new(s: &AppState) -> Self {
         let mut sampling = s.defaults.clone();
         sampling.seed = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
-        Gen { sampling, max_tokens: None, stop: Vec::new(), n: 1, logprobs: None, echo: false, logit_bias: Vec::new() }
+        Gen { sampling, max_tokens: None, stop: Vec::new(), n: 1, logprobs: None, echo: false, logit_bias: Vec::new(), variant: None }
     }
 }
 
@@ -659,6 +679,7 @@ pub fn submit(s: &AppState, p: Prepared, g: Gen, tx: mpsc::UnboundedSender<Event
         echo: g.echo,
         logit_bias: g.logit_bias,
         n: g.n.clamp(1, 16),
+        variant: g.variant,
         tx,
     };
     s.metrics.queued.fetch_add(1, Ordering::Relaxed);

@@ -20,6 +20,7 @@ fn args(model: &Path, hz: bool) -> EngineArgs {
         device: None,
         gpus: vec![],
         gpu_layers: vec![],
+        variants: vec![],
         no_mega: false,
         hz,
         kvz: false,

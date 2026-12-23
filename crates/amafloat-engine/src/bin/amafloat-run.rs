@@ -23,6 +23,9 @@ struct Args {
     interactive: bool,
     #[command(flatten)]
     engine: EngineArgs,
+    /// Run the weights of this `--variant`.
+    #[arg(long, value_name = "NAME")]
+    use_variant: Option<String>,
     #[arg(long, default_value = "The capital of France is")]
     prompt: String,
     /// Wrap the prompt in the chat template (ChatML or Llama 3; Qwen3 thinking disabled).
@@ -111,7 +114,11 @@ fn main() -> Result<()> {
         return probe(a.engine.backend, &a.engine.gpus);
     }
     let t0 = Instant::now();
-    let runtime::Loaded { runner: mut r, tok, model_type, weights, .. } = runtime::load(&a.engine)?;
+    let runtime::Loaded { runner: mut r, tok, model_type, weights, variants, .. } = runtime::load(&a.engine)?;
+    if let Some(name) = &a.use_variant {
+        let v = variants.iter().position(|v| v == name).ok_or_else(|| anyhow::anyhow!("--use-variant {name}: no such --variant"))?;
+        r.set_variant(Some(v))?;
+    }
     r.sync()?;
     if a.interactive {
         return conversation(&a, &mut r, &tok, &model_type);

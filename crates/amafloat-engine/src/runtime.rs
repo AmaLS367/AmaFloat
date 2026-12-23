@@ -121,6 +121,22 @@ pub struct EngineArgs {
     /// targets such as Nanbeige 4.3; not with --kvz / --mtp).
     #[arg(long)]
     pub dflash: Option<PathBuf>,
+    /// NAME=PATH (repeatable): more weights to serve under NAME, sharing the tensors equal to
+    /// the model's own. PATH: a delta .amaf (`compress --base`), .amaf / .safetensors, or a
+    /// directory. CUDA megakernel, LFM3; not with --kvz / --mtp / --dflash / --gpus.
+    #[arg(long = "variant", value_name = "NAME=PATH")]
+    pub variants: Vec<String>,
+}
+
+/// `--variant` values as (name, path).
+pub fn parse_variants(v: &[String]) -> Result<Vec<(String, PathBuf)>> {
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    for s in v {
+        let (name, path) = s.split_once('=').filter(|(n, p)| !n.is_empty() && !p.is_empty()).with_context(|| format!("--variant {s}: expected NAME=PATH"))?;
+        anyhow::ensure!(out.iter().all(|(n, _)| n != name), "--variant {name}: given twice");
+        out.push((name.to_owned(), PathBuf::from(path)));
+    }
+    Ok(out)
 }
 
 /// One interface over the engines.
@@ -160,6 +176,8 @@ pub struct Loaded {
     /// `model_type` of config.json, normalized (`qwen3_5`, `qwen4_moe`, ...).
     pub model_type: String,
     pub weights: Vec<PathBuf>,
+    /// Names of the `--variant` weights, by the number `Runner::set_variant` takes.
+    pub variants: Vec<String>,
 }
 
 pub fn validate_gpus(ids: &[usize]) -> Result<()> {
@@ -242,6 +260,11 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         anyhow::ensure!(fast && backend == Backend::Cuda && !a.no_mega && !a.cpu, "--gpus requires the fast CUDA megakernel");
         anyhow::ensure!(!(a.mtp || a.dflash.is_some()) || !a.kvz, "draft models do not support --kvz");
         validate_gpus(&a.gpus)?;
+    }
+    let variants = parse_variants(&a.variants)?;
+    if !variants.is_empty() {
+        anyhow::ensure!(fast && backend == Backend::Cuda && !a.no_mega, "--variant needs the fast CUDA megakernel");
+        anyhow::ensure!(!a.kvz && !a.mtp && a.dflash.is_none() && a.gpus.is_empty(), "--variant: not with --kvz, --mtp, --dflash or --gpus");
     }
     let mut arch = Arch::from_dir(&a.model)?;
     if let Arch::Llama(c) = &mut arch {
@@ -443,6 +466,18 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                 } else if matches!(arch, Arch::Llama(_)) {
                     anyhow::bail!("Llama-like models run only in the megakernel (BF16 weights)");
                 }
+                for (name, path) in &variants {
+                    let files = if path.is_dir() {
+                        amafloat_core::safetensors::find_files(path).or_else(|_| expand_weights(std::slice::from_ref(path)))?
+                    } else {
+                        vec![path.clone()]
+                    };
+                    let changed = loader::changed_tensors(&files, prefix, &w).with_context(|| format!("--variant {name}"))?;
+                    let before = m.weight_bytes();
+                    m.add_variant(&w, &changed).with_context(|| format!("--variant {name}"))?;
+                    let mib = (m.weight_bytes() - before) as f64 / (1 << 20) as f64;
+                    println!("variant {name}: {} tensors differ, +{mib:.1} MiB VRAM", changed.len());
+                }
                 Runner::Fast(Box::new(m))
             };
             if let Some(draft) = dflash {
@@ -487,10 +522,23 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
             Runner::Candle { model, dev, last: None }
         }
     };
-    Ok(Loaded { runner, tok, arch, model_type, weights })
+    Ok(Loaded { runner, tok, arch, model_type, weights, variants: variants.into_iter().map(|v| v.0).collect() })
 }
 
 impl Runner {
+    /// Run a `--variant`'s weights (`None`: the model's own). A change clears the state.
+    pub fn set_variant(&mut self, v: Option<usize>) -> Result<()> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Runner::Fast(m) => m.set_variant(v),
+            Runner::Mock(_) => self.reset(),
+            _ => {
+                anyhow::ensure!(v.is_none(), "this engine has no weight variants");
+                Ok(())
+            }
+        }
+    }
+
     pub fn reset(&mut self) -> Result<()> {
         match self {
             #[cfg(feature = "cuda")]
@@ -948,6 +996,7 @@ mod tests {
             device: None,
             gpus: vec![],
             gpu_layers: vec![],
+            variants: vec![],
             no_mega: false,
             hz: false,
             kvz: false,

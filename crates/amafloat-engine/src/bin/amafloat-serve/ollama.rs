@@ -40,19 +40,20 @@ fn details(s: &AppState) -> Value {
            "parameter_size": "", "quantization_level": "BF16 (lossless)"})
 }
 
-fn model_entry(s: &AppState) -> Value {
-    json!({"name": s.model_id, "model": s.model_id, "modified_at": rfc3339(s.started), "size": s.size,
+fn model_entry(s: &AppState, name: &str) -> Value {
+    json!({"name": name, "model": name, "modified_at": rfc3339(s.started), "size": s.size,
            "digest": "", "details": details(s)})
 }
 
 pub async fn tags(State(s): State<Arc<AppState>>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
     check_key(&s, &h)?;
-    Ok(Json(json!({"models": [model_entry(&s)]})))
+    let models: Vec<Value> = std::iter::once(&s.model_id).chain(&s.variants).map(|n| model_entry(&s, n)).collect();
+    Ok(Json(json!({"models": models})))
 }
 
 pub async fn ps(State(s): State<Arc<AppState>>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
     check_key(&s, &h)?;
-    let mut m = model_entry(&s);
+    let mut m = model_entry(&s, &s.model_id);
     m["size_vram"] = s.size.into();
     m["context_length"] = s.context.into();
     m["expires_at"] = "2100-01-01T00:00:00Z".into();
@@ -81,6 +82,7 @@ pub async fn show(State(s): State<Arc<AppState>>, h: HeaderMap) -> Result<Json<V
 /// Ollama `options` (and `format`) to generation settings.
 fn gen_params(s: &AppState, b: &Value) -> Gen {
     let mut g = Gen::new(s);
+    g.variant = s.variant_of(&b["model"]);
     let o = &b["options"];
     let p = &mut g.sampling;
     let f = |k: &str| o[k].as_f64().map(|x| x as f32);
@@ -177,8 +179,8 @@ enum Kind {
 /// The NDJSON stream or the single response of a job.
 async fn respond(s: &AppState, kind: Kind, p: Prepared, g: Gen, stream: bool) -> Result<Response, ApiError> {
     let (tx, rx) = mpsc::unbounded_channel();
+    let model = s.name_of(g.variant);
     submit(s, p, g, tx)?;
-    let model = s.model_id.clone();
     let piece = move |content: &str, thinking: &str, calls: Option<Value>| -> Value {
         let mut v = json!({"model": model, "created_at": rfc3339(SystemTime::now())});
         if kind == Kind::Chat {
