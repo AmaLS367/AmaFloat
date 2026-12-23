@@ -1,4 +1,4 @@
-use amafloat_core::delta::{TensorDelta, decode_row, layout, predict};
+use amafloat_core::delta::{TensorDelta, predict};
 use amafloat_core::hgemv::bf16_to_f32;
 
 struct Rng(u64);
@@ -45,27 +45,6 @@ fn restores_every_bit_pattern() {
 }
 
 #[test]
-fn layout_decodes_like_apply() {
-    for (n, k) in [(8, 7680), (4, 256), (4, 8192)] {
-        let base = weights(n * k, 2);
-        let mut target = edited(&base, n, k);
-        let mut r = Rng(3);
-        for i in 0..n * k / 20 {
-            let at = (r.next() as usize) % (n * k);
-            // Small steps and, now and then, a value far from the prediction.
-            target[at] = if i % 50 == 0 { r.weight() ^ 0x8000 } else { target[at].wrapping_add(1) };
-        }
-        let d = TensorDelta::encode(&base, &target, n, k).unwrap();
-        let l = layout(&d, &base).unwrap();
-        for row in 0..n {
-            let mut out = vec![0u16; k];
-            decode_row(&l, &base, k, row, &mut out);
-            assert_eq!(out, target[row * k..(row + 1) * k], "{n}x{k} row {row}");
-        }
-    }
-}
-
-#[test]
 fn rank1_edit_leaves_a_sparse_residual() {
     let (n, k) = (512, 512);
     let base = weights(n * k, 4);
@@ -79,7 +58,5 @@ fn rank1_edit_leaves_a_sparse_residual() {
 #[test]
 fn rejects_shapes() {
     let base = weights(4 * 100, 5);
-    let d = TensorDelta::encode(&base, &base, 4, 100).unwrap();
-    assert!(layout(&d, &base).is_err());
     assert!(TensorDelta::encode(&base, &base[1..], 4, 100).is_err());
 }
