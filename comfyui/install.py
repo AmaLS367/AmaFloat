@@ -143,7 +143,9 @@ def main():
         if subprocess.run([*pip_command(python), "--no-deps", *what]).returncode != 0:
             fail("the package install failed, see above" + (" (close ComfyUI and retry)" if os.name == "nt" else ""))
 
-    dest = root / "custom_nodes" / FOLDER
+    # ComfyUI Manager names the folder in lower case: update that one instead of adding a second.
+    nodes = root / "custom_nodes"
+    dest = next((d for d in nodes.iterdir() if d.name.lower() == FOLDER.lower()), nodes / FOLDER)
     if dest.is_symlink():
         print(f"{dest} is a link: nodes left as they are")
     else:

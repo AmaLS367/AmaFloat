@@ -19,6 +19,7 @@ on:
       - ".github/workflows/cli.yml"
       - ".github/workflows/pypi.yml"
       - ".github/workflows/torch.yml"
+      - ".github/workflows/comfy-registry.yml"
       - ".github/workflows/vulkan-hw.yml"
   pull_request:
     paths-ignore:
@@ -37,6 +38,7 @@ on:
       - ".github/workflows/cli.yml"
       - ".github/workflows/pypi.yml"
       - ".github/workflows/torch.yml"
+      - ".github/workflows/comfy-registry.yml"
       - ".github/workflows/vulkan-hw.yml"
   workflow_dispatch:
 
