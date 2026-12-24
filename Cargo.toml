@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/amafloat-core", "crates/amafloat-cli", "crates/amafloat-engine", "crates/amafloat-gpu", "crates/amafloat-torch"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 # candle needs 1.94; amafloat-core, -cli and -gpu build with 1.88 (their own rust-version).
 rust-version = "1.94"

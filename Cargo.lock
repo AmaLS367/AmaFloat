@@ -33,7 +33,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "amafloat-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "amafloat-core",
  "anyhow",
@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "amafloat-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "amafloat-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "amafloat-core",
  "amafloat-gpu",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "amafloat-gpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "amafloat-core",
  "anyhow",
@@ -107,7 +107,7 @@ dependencies = [
 
 [[package]]
 name = "amafloat-torch"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "amafloat-core",
  "anyhow",

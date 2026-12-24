@@ -7,8 +7,33 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
-- ComfyUI: support LoRA weight patches on compressed diffusion models, including streamed and resident decoded weights.
-- ComfyUI: optionally stream compressed weights from pinned host RAM through double-buffered CUDA staging and decode slots, enabling models larger than VRAM.
+## [0.2.0] - 2026-12-24
+
+### ✨ Also in this release
+- **Several GPUs:** `--gpus 0,1` splits a model's layers across CUDA devices, for models larger than one card.
+- **DFlash 2 drafts:** `--dflash <dir>` (`amafloat-run`, `amafloat-serve`; CUDA and Vulkan) speeds up greedy decoding with
+  a draft model, output unchanged. Speculative verify now runs on Vulkan too.
+- **Model variants:** `amafloat compress --base` stores a fine-tune as a delta against its base model, and `--variant`
+  serves both with shared tensors.
+
+### 🎨 `amafloat-torch` 0.2.0 — PyTorch, diffusers and ComfyUI
+- **Install:** prebuilt wheels for Windows and Linux (NVIDIA driver 550+) and a one-command ComfyUI installer
+  (`comfyui/install.py`), also for updates. No Rust or CUDA toolkit needed.
+- **Models larger than VRAM:** compressed weights can stay in pinned host RAM and be streamed to the GPU
+  (`host_streaming`, automatic when the compressed model does not fit) (#31).
+- **LoRA in ComfyUI:** ordinary LoRA patches work on compressed weights, streamed or resident (#30).
+- **`.amaf` files in ComfyUI:** the loader node reads files made by `amafloat compress` directly.
+- **More weight formats:** FP16, and F32 weights that hold BF16 or FP16 values.
+- **Hidden quantization:** BF16 weights that came from a quantized model (int, FP8, FP4) are detected and kept
+  as packed 2/4/8-bit codes, still bit-exact.
+- **Less VRAM:** tied weights are stored once, scratch buffers are sized to the model, and the largest weights
+  stay decoded when streaming them would cost more than it saves.
+
+### 💬 Terminal chat in `amafloat run`
+- A new interface: header with the model and GPU, an input field with history and multi-line editing, `/` command
+  hints, answers with formatted markdown, tables and highlighted code while they stream, token count and speed.
+  `Esc` stops an answer. The conversation stays in the terminal's scrollback; piped use is unchanged.
+- Model downloads show a progress bar with speed and time left.
 
 ### 🚦 2026-12-22 — Concurrent requests in `amafloat-serve` (`--parallel`)
 - `amafloat-serve --parallel <1-4>`: requests are generated together, one token each per step, instead of
@@ -93,6 +118,8 @@ Benchmark numbers come from the commits that introduced them; current results li
   `LB = 12` saves another > 2 %; supported by the CUDA, Vulkan, Metal and CPU decoders. Costs 0.6–1.3 pp of size.
 - RTX 3050, Qwen3.5-0.8B `--no-mega --hz`: FP8 111 → 127 tok/s, INT8 109 → 125 tok/s (plain 8-bit: 173 / 170);
   kernel x0.53–0.60 → x0.67–0.79 of plain 8-bit on CUDA, x0.45 → x0.58–0.62 on Vulkan. Bit-exact everywhere.
+
+## [0.1.0] - 2026-12-17
 
 ### 🎯 2026-12-17 — MTP drafts for speculative decoding (Qwen3.5)
 - `--mtp` (`amafloat-run`, `amafloat-serve`; CUDA megakernel, BF16 and `--hz`, not `--kvz`): loads Qwen3.5's
