@@ -138,8 +138,9 @@ All on an **RTX 3050 Laptop GPU** (4 GB, sm_86, 40 W), PyTorch 2.14.1 + CUDA 13.
 | Decoded PNG | | | ✅ **byte-identical** |
 | Transformer weights in VRAM (285 layers) | 1124 MiB | **835 MiB** | 68.6 % compressed + 63 MiB scratch |
 | Allocated after load (transformer + VAE) | 1735 MiB | **1453 MiB** | −282 MiB |
-| Peak while generating | 1815 MiB | **1535 MiB** | −280 MiB |
-| Time per image | 7.19 s | 7.50 s | +4.3 % |
+| Peak while denoising | 1815 MiB | **1535 MiB** | −280 MiB |
+| Peak with the VAE decode, not tiled | 3416 MiB | **3136 MiB** | −280 MiB |
+| Denoising time per image | 7.19 s | 7.50 s | +4.3 % |
 | Load (`from_pretrained` + compress + `.to`) | 0.75 s | 1.41 s | +0.66 s, CPU encode |
 
 Transformer step alone (CFG batch 2), ms, mean of 3 interleaved rounds:
