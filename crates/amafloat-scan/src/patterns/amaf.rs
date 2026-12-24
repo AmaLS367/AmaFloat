@@ -115,6 +115,10 @@ fn payload_sections<'a>(p: &'a Payload, grid: (usize, usize), out: &mut Vec<Sec<
             out.push(l);
         }
         Payload::VarBit { n, block_size, planes, .. } => plane_sections(planes, *block_size, *n, grid, "", "", out),
+        // The stream switches tables per tile, so it has no single code to scan it with.
+        Payload::TileBook { offsets, .. } => {
+            out.push(Sec::new("offsets", "Offsets", "tile_book block word offsets (u32)".into(), Kind::Offsets, *offsets));
+        }
         Payload::RowInt { n, layout, tile_h, rows, cols, unit_len, block_size, codes, scales, offsets, exc_idx, exc_val, .. } => {
             use amafloat_core::rowint::Layout;
             let (rows, cols, unit) = (*rows as usize, *cols as usize, (*unit_len as usize).max(1));
