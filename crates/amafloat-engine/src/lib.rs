@@ -23,6 +23,7 @@ pub mod sampling;
 pub mod snapshot;
 pub mod spec;
 pub mod tools;
+pub mod tui;
 #[cfg(feature = "gpu")]
 pub mod vkdflash;
 #[cfg(feature = "gpu")]

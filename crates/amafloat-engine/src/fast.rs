@@ -3659,7 +3659,7 @@ impl FastModel {
         if self.prefill.is_none() && !self.pf_tried && ids.len() > 2 && std::env::var("AMAF_PREFILL").map_or(true, |v| v != "0") {
             self.pf_tried = true;
             if let Err(e) = self.prefill_setup() {
-                eprintln!("batched prefill off ({e:#}): prompts run token by token");
+                crate::runtime::note!("batched prefill off ({e:#}): prompts run token by token");
             }
         }
         if let Some(t) = self.prefill.as_ref().map(|p| p.t) {

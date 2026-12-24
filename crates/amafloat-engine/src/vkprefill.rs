@@ -414,7 +414,7 @@ impl Prefill {
                             return Some(left.min(cur_cap));
                         }
                         Err(e2) => {
-                            eprintln!("vulkan batched prefill off ({e2:#}): prompts run token by token");
+                            crate::runtime::note!("vulkan batched prefill off ({e2:#}): prompts run token by token");
                             self.disable();
                             return None;
                         }
@@ -427,7 +427,7 @@ impl Prefill {
         let allowed = self.allowed_dev_bytes(vk);
         let Some(budget_cap) = max_cap_for_budget(allowed, self.fixed_dev, self.per_tok_dev, self.max_cap) else {
             let min_need = self.fixed_dev.saturating_add(PF_MIN.saturating_mul(self.per_tok_dev));
-            eprintln!(
+            crate::runtime::note!(
                 "vulkan batched prefill off (needs {:.1} MiB, budget {:.1} MiB): prompts run token by token",
                 min_need as f64 / (1 << 20) as f64,
                 allowed as f64 / (1 << 20) as f64
@@ -439,7 +439,7 @@ impl Prefill {
             match vk.alloc(self.deq_bytes) {
                 Ok(d) => self.deq = Some(d),
                 Err(e) => {
-                    eprintln!("vulkan batched prefill off ({e:#}): prompts run token by token");
+                    crate::runtime::note!("vulkan batched prefill off ({e:#}): prompts run token by token");
                     self.disable();
                     return None;
                 }
@@ -461,7 +461,7 @@ impl Prefill {
                 }
                 Err(e) => {
                     if target <= PF_MIN {
-                        eprintln!("vulkan batched prefill off ({e:#}): prompts run token by token");
+                        crate::runtime::note!("vulkan batched prefill off ({e:#}): prompts run token by token");
                         self.disable();
                         return None;
                     }

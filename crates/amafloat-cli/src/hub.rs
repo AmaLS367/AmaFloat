@@ -30,13 +30,18 @@ fn repository(input: &str) -> Result<String> {
 }
 
 // Keep credentials out of process arguments and never forward them across origins.
-pub fn curl(url: &str, output: &Path, resume: bool) -> Result<()> {
+/// `progress`: a large file of this size, resumed if partly there, with a progress bar.
+pub fn curl(url: &str, output: &Path, progress: Option<u64>) -> Result<()> {
+    let bar = progress.filter(|_| crate::progress::enabled());
     let mut cmd = Command::new("curl");
     cmd.args(["-q", "--fail", "--location", "--proto", "=https", "--retry", "3", "--connect-timeout", "20", "--speed-time", "60", "--speed-limit", "1024"]);
-    if resume {
-        cmd.args(["--progress-bar", "--continue-at", "-"]);
-    } else {
+    if progress.is_some() {
+        cmd.args(["--continue-at", "-"]);
+    }
+    if progress.is_none() || bar.is_some() {
         cmd.args(["--silent", "--show-error"]);
+    } else {
+        cmd.arg("--progress-bar");
     }
     let token = env::var("HF_TOKEN").ok().filter(|v| !v.is_empty());
     if let Some(t) = &token {
@@ -46,6 +51,13 @@ pub fn curl(url: &str, output: &Path, resume: bool) -> Result<()> {
     let mut child = cmd.arg("--output").arg(output).arg(url).spawn().context("Install curl to download models")?;
     if let Some(t) = token {
         writeln!(child.stdin.take().unwrap(), "Authorization: Bearer {t}")?;
+    }
+    if let Some(size) = bar {
+        let mut bar = crate::progress::Bar::new(size, output);
+        while child.try_wait()?.is_none() {
+            bar.draw();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
     ensure!(child.wait()?.success(), "Download failed for {url}. For private or gated models set HF_TOKEN and check access. Retry to resume.");
     Ok(())
@@ -115,7 +127,7 @@ pub fn lookup(input: &str) -> Result<Model> {
     let lock = fs::File::create(dir.join(".metadata.lock"))?;
     fs2::FileExt::try_lock_exclusive(&lock).context("Model lookup already in progress")?;
     let part = dir.join("snapshot.part");
-    curl(&format!("https://huggingface.co/api/models/{repo}?blobs=true"), &part, false)?;
+    curl(&format!("https://huggingface.co/api/models/{repo}?blobs=true"), &part, None)?;
     let model = parse(&fs::read(&part)?)?;
     fs::rename(part, snapshot)?;
     Ok(model)

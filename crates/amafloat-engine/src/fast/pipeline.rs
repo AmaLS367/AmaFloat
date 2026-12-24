@@ -204,7 +204,7 @@ impl Pipeline {
                 m.enable_capture(capture)?;
             }
             m.enable_mega(None).with_context(|| format!("megakernel on CUDA {d}"))?;
-            println!(
+            crate::runtime::status!(
                 "CUDA {d} ({}): layers {:?}, weights {:.1} MiB, KV {:.1} MiB{}{}",
                 m._ctx.name()?,
                 m.shard.layers,
@@ -498,7 +498,7 @@ impl Pipeline {
         ensure!(ids.len() <= self.context() - self.stages[0].host_pos, "context limit {} reached", self.context());
         if !self.has_mtp() && self.stages[0].d.loops == 1 && ids.len() > 2 && self.batch.is_none() && std::env::var("AMAF_PREFILL").map_or(true, |v| v != "0") {
             self.batch = Some(self.setup_batch().unwrap_or_else(|e| {
-                eprintln!("multi-GPU batched prefill off ({e:#})");
+                crate::runtime::note!("multi-GPU batched prefill off ({e:#})");
                 for m in &mut self.stages {
                     m.prefill = None;
                 }

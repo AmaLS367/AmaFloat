@@ -1573,7 +1573,7 @@ impl Q4Fast {
         if batched && self.pf.is_none() && !self.pf_tried {
             self.pf_tried = true;
             if let Err(e) = self.prefill_setup() {
-                eprintln!("batched prefill off ({e:#}): prompts run token by token");
+                crate::runtime::note!("batched prefill off ({e:#}): prompts run token by token");
             }
         }
         if batched && let Some(t) = self.pf.as_ref().map(|p| p.t) {
@@ -2625,7 +2625,7 @@ impl Q4Pipeline {
             let d = shard.device;
             let m = Q4Fast::stage(cfg, hz, ctx, &mut w, experts, cache, kv_host, kvz, d, shard.layers.clone())
                 .with_context(|| format!("loading Qwen4 on CUDA {d}"))?;
-            println!(
+            crate::runtime::status!(
                 "CUDA {d} ({}): layers {:?}, {} MiB VRAM, expert weights {} MiB VRAM + {} MiB host",
                 m._ctx.name()?,
                 shard.layers,
@@ -2692,7 +2692,7 @@ impl Q4Pipeline {
                 m.prefill_setup()
             });
             if let Err(e) = setup {
-                eprintln!("Qwen4 multi-GPU batched prefill off ({e:#})");
+                crate::runtime::note!("Qwen4 multi-GPU batched prefill off ({e:#})");
                 for m in &mut self.stages {
                     m._ctx.bind_to_thread()?;
                     m.pf = None;

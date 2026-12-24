@@ -57,6 +57,29 @@ impl Backend {
     }
 }
 
+/// Set by programs with their own interface: no status messages on the terminal.
+static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_quiet(quiet: bool) {
+    QUIET.store(quiet, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn quiet() -> bool {
+    QUIET.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `println!`, or nothing after [`set_quiet`].
+macro_rules! status {
+    ($($t:tt)*) => { if !$crate::runtime::quiet() { println!($($t)*) } };
+}
+/// `eprintln!`, or nothing after [`set_quiet`].
+#[allow(unused_macros)]
+macro_rules! note {
+    ($($t:tt)*) => { if !$crate::runtime::quiet() { eprintln!($($t)*) } };
+}
+#[allow(unused_imports)]
+pub(crate) use {note, status};
+
 /// Engine options common to the binaries.
 #[derive(clap::Args, Clone)]
 pub struct EngineArgs {
@@ -315,12 +338,12 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                 m.enable_capture(&d.cfg.target_layer_ids)?;
                 let (layers, block) = (d.cfg.layers, d.cfg.block);
                 m.attach_dflash(d.cfg, &d.weights, &d.embed, &d.head)?;
-                println!("dflash: {} ({layers} layers, block {block})", d.dir.display());
+                status!("dflash: {} ({layers} layers, block {block})", d.dir.display());
             }
             let (d, h) = m.mem_bytes();
             let (nops, nsteps) = m.graph_info();
             let mib = |b: usize| b as f64 / (1 << 20) as f64;
-            println!(
+            status!(
                 "{} qwen4: {}, {:.0} MiB device + {:.0} MiB host-visible memory; experts {:.0} MiB device{} + {:.0} MiB host; {nops} ops ({nsteps} dispatches per token), context {}{}{}",
                 api.name(),
                 m.device_name(),
@@ -353,10 +376,10 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                 m.enable_capture(&d.cfg.target_layer_ids)?;
                 let (layers, block) = (d.cfg.layers, d.cfg.block);
                 m.attach_dflash(d.cfg, &d.weights, &d.embed, &d.head)?;
-                println!("dflash: {} ({layers} layers, block {block})", d.dir.display());
+                status!("dflash: {} ({layers} layers, block {block})", d.dir.display());
             }
             let (nops, nsteps) = m.graph_info();
-            println!(
+            status!(
                 "{}: {}, GEMV weights {:.1} MiB{}, {nops} ops ({nsteps} dispatches per token), context {}, KV cache {:.1} MiB{}",
                 api.name(),
                 m.device_name(),
@@ -409,7 +432,7 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                 }
                 let (d, h) = m.mem_bytes();
                 let mib = |b: usize| b as f64 / (1 << 20) as f64;
-                println!(
+                status!(
                     "qwen4 megakernel: {:.0} MiB VRAM, {:.0} MiB host RAM; experts {:.0} MiB VRAM + {:.0} MiB RAM; context {}",
                     mib(d),
                     mib(h),
@@ -448,14 +471,14 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                 if !capture.is_empty() {
                     m.enable_capture(capture)?;
                 }
-                println!("GEMV weights in VRAM: {:.1} MiB", m.weight_bytes() as f64 / (1 << 20) as f64);
+                status!("GEMV weights in VRAM: {:.1} MiB", m.weight_bytes() as f64 / (1 << 20) as f64);
                 anyhow::ensure!(!a.kvz || (!a.no_mega && !m.is_u8()), "--kvz needs the megakernel (BF16 or --hz weights)");
                 if !a.no_mega && !m.is_u8() {
                     // AMAF_MEGA_PTX: load an alternative megakernel build (A/B benchmarks).
                     let alt = std::env::var("AMAF_MEGA_PTX").ok().map(std::fs::read_to_string).transpose()?;
                     m.enable_mega(alt.as_deref())?;
                     let (g, n) = m.mega_info().unwrap();
-                    println!(
+                    status!(
                         "megakernel: {g} blocks, {n} ops, context {}, KV cache {:.1} MiB{}",
                         m.context(),
                         m.kv_bytes() as f64 / (1 << 20) as f64,
@@ -476,7 +499,7 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                     let before = m.weight_bytes();
                     m.add_variant(&w, &changed).with_context(|| format!("--variant {name}"))?;
                     let mib = (m.weight_bytes() - before) as f64 / (1 << 20) as f64;
-                    println!("variant {name}: {} tensors differ, +{mib:.1} MiB VRAM", changed.len());
+                    status!("variant {name}: {} tensors differ, +{mib:.1} MiB VRAM", changed.len());
                 }
                 Runner::Fast(Box::new(m))
             };
@@ -497,7 +520,7 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         Engine::Fast => unreachable!("checked above"),
         Engine::Mock => {
             let eos = eos_ids(&tok, &a.model).first().copied().context("mock: no end-of-sequence token in the tokenizer")?;
-            println!("mock engine: no weights, replies with <<reply>>...<</reply>> from the prompt");
+            status!("mock engine: no weights, replies with <<reply>>...<</reply>> from the prompt");
             Runner::Mock(Box::new(MockModel::new(tok.clone(), eos, a.ctx.unwrap_or(4096))))
         }
         Engine::Candle => {
@@ -889,6 +912,17 @@ impl Runner {
             #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.restore(s),
             _ => anyhow::bail!("snapshots not supported"),
+        }
+    }
+
+    /// GPU memory of the weights, where the engine reports it.
+    pub fn weight_bytes(&self) -> Option<usize> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Runner::Fast(m) => Some(m.weight_bytes()),
+            #[cfg(feature = "gpu")]
+            Runner::Vk(m) => Some(m.weight_bytes()),
+            _ => None,
         }
     }
 

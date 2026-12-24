@@ -11,7 +11,18 @@ pip install amafloat
 amafloat run HuggingFaceTB/SmolLM2-135M-Instruct
 ```
 
-Wait for `>>>`, type a message and press Enter. The answer streams into the terminal. The model stays loaded between turns. Use `/clear` to forget the conversation or `/exit` to unload the model and quit. Chat history lasts for the session. Downloaded weights stay on disk.
+Type a message and press Enter. The answer streams in with its headings, lists, tables and code formatted, followed by its token count and speed. The model stays loaded between turns. Chat history lasts for the session. Downloaded weights stay on disk.
+
+| Key or command | Action |
+| --- | --- |
+| `Alt+Enter`, `Ctrl+J`, or `\` then `Enter` | New line |
+| `Up` / `Down` | Earlier messages |
+| `Esc` | Stop the answer and keep what was written |
+| `Ctrl+C` | Stop the answer or clear the input, twice to quit |
+| `/clear` | Start a new conversation |
+| `/help`, `/exit` | Show all keys, unload the model and quit |
+
+With piped input or output, `run` prints plain text without the interface. Set `NO_COLOR=1` to turn colors off.
 
 **Without Python**, download the ZIP for your platform from [GitHub Releases](https://github.com/AmaLS367/AmaFloat/releases/latest). Extract all three executables into the same folder. From that folder, use `./amafloat` on Linux or `.\amafloat.exe` in Windows PowerShell in place of `amafloat` below.
 

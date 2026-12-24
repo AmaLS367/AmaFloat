@@ -71,8 +71,13 @@ impl Model {
         file.download(&url, &part)?;
         let dst = file.destination(dir);
         if file.convert() {
-            eprintln!("Compressing {} locally…", file.name);
-            super::compress(&part, &dst, None, super::DEFAULT_BLOCK_SIZE)?;
+            if crate::progress::enabled() {
+                let _spin = crate::progress::Spinner::start("Compressing, lossless");
+                super::write_atomic(&dst, |tmp| super::container::compress(&super::SafeTensorsFile::open(&part)?, tmp, super::DEFAULT_BLOCK_SIZE))?;
+            } else {
+                eprintln!("Compressing {} locally…", file.name);
+                super::compress(&part, &dst, None, super::DEFAULT_BLOCK_SIZE)?;
+            }
             fs::remove_file(part)?;
         } else {
             fs::rename(part, dst)?;
@@ -116,9 +121,13 @@ impl Artifact {
             eprintln!("{} ({:.1} MB)", self.name, self.size as f64 / 1e6);
         }
         if !part.metadata().is_ok_and(|m| m.len() == self.size) {
-            crate::hub::curl(url, part, self.size > 1_000_000)?;
+            crate::hub::curl(url, part, (self.size > 1_000_000).then_some(self.size))?;
         }
-        if let Err(e) = self.verify(part) {
+        let verified = {
+            let _spin = (self.size > 1_000_000).then(|| crate::progress::Spinner::start("Verifying"));
+            self.verify(part)
+        };
+        if let Err(e) = verified {
             fs::remove_file(part)?;
             return Err(e);
         }

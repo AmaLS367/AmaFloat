@@ -15,6 +15,7 @@ mod catalog;
 mod hub;
 mod info;
 mod launch;
+mod progress;
 
 #[derive(Parser)]
 #[command(

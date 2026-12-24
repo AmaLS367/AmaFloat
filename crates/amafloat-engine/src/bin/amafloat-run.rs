@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use amafloat_engine::chat::{Channel, Channels, ChatTemplate};
 use amafloat_engine::runtime::{self, EngineArgs, Runner, encode};
+use amafloat_engine::tui::{self, End};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use tokenizers::Tokenizer;
@@ -21,6 +23,11 @@ struct Args {
     /// Stream a terminal conversation using the model chat template.
     #[arg(long)]
     interactive: bool,
+    /// Model and GPU names for the header of the chat (used by the CLI).
+    #[arg(long, hide = true)]
+    title: Option<String>,
+    #[arg(long, hide = true)]
+    gpu_name: Option<String>,
     #[command(flatten)]
     engine: EngineArgs,
     /// Run the weights of this `--variant`.
@@ -114,6 +121,9 @@ fn main() -> Result<()> {
         return probe(a.engine.backend, &a.engine.gpus);
     }
     let t0 = Instant::now();
+    let tui = a.interactive && tui::available();
+    runtime::set_quiet(tui);
+    let loading = tui.then(|| tui::Loading::start(&format!("Loading {}", title(&a))));
     let runtime::Loaded { runner: mut r, tok, model_type, weights, variants, .. } = runtime::load(&a.engine)?;
     if let Some(name) = &a.use_variant {
         let v = variants.iter().position(|v| v == name).ok_or_else(|| anyhow::anyhow!("--use-variant {name}: no such --variant"))?;
@@ -121,7 +131,9 @@ fn main() -> Result<()> {
     }
     r.sync()?;
     if a.interactive {
-        return conversation(&a, &mut r, &tok, &model_type);
+        let mut chat = Chat::new(&a, &mut r, &tok, &model_type)?;
+        drop(loading);
+        return if tui { chat.terminal() } else { chat.plain() };
     }
     println!("weights: {}", weights.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
     println!("load: {:.2}s, VRAM: {}", t0.elapsed().as_secs_f64(), vram_mib(!a.engine.gpus.is_empty()));
@@ -435,78 +447,159 @@ fn probe(requested: Option<runtime::Backend>, gpus: &[usize]) -> Result<()> {
     anyhow::bail!("{backend:?} unavailable in this build")
 }
 
-fn conversation(a: &Args, r: &mut Runner, tok: &Tokenizer, model_type: &str) -> Result<()> {
-    use amafloat_engine::chat::Channel;
-    use serde_json::json;
-    use std::io::{self, IsTerminal, Write};
-    let template = amafloat_engine::chat::ChatTemplate::from_dir(&a.engine.model, tok, model_type)?;
-    let eos = runtime::eos_ids(tok, &a.engine.model);
-    let mut options = serde_json::Map::new();
-    options.insert("enable_thinking".into(), json!(false));
-    let mut history = Vec::new();
-    println!("Ready. /clear resets the conversation. /exit quits.");
-    loop {
-        print!(">>> ");
-        io::stdout().flush()?;
-        let mut line = String::new();
-        if io::stdin().read_line(&mut line)? == 0 {
-            return Ok(());
+/// The model's name for people.
+fn title(a: &Args) -> String {
+    a.title.clone().unwrap_or_else(|| {
+        let dir = a.engine.model.canonicalize().unwrap_or_else(|_| a.engine.model.clone());
+        dir.file_name().map_or_else(|| "model".into(), |n| n.to_string_lossy().into_owned())
+    })
+}
+
+/// A terminal conversation (`--interactive`).
+struct Chat<'a> {
+    a: &'a Args,
+    r: &'a mut Runner,
+    tok: &'a Tokenizer,
+    model_type: &'a str,
+    template: ChatTemplate,
+    eos: Vec<u32>,
+    options: serde_json::Map<String, serde_json::Value>,
+    history: Vec<serde_json::Value>,
+}
+
+const TOO_LONG: &str = "Prompt exceeds context. Use /clear or shorten the message.";
+
+impl<'a> Chat<'a> {
+    fn new(a: &'a Args, r: &'a mut Runner, tok: &'a Tokenizer, model_type: &'a str) -> Result<Self> {
+        let template = ChatTemplate::from_dir(&a.engine.model, tok, model_type)?;
+        let eos = runtime::eos_ids(tok, &a.engine.model);
+        let mut options = serde_json::Map::new();
+        options.insert("enable_thinking".into(), serde_json::json!(false));
+        Ok(Self { a, r, tok, model_type, template, eos, options, history: Vec::new() })
+    }
+
+    /// The prompt's tokens after adding a message, `None` (and no message) if it is too long.
+    fn prompt(&mut self, message: &str) -> Result<Option<Vec<u32>>> {
+        self.history.push(serde_json::json!({"role":"user","content":message}));
+        let text = self.template.render(&serde_json::json!(self.history), None, &self.options)?;
+        let ids = runtime::encode_with(self.tok, &text, self.model_type, false)?;
+        if ids.is_empty() || ids.len() >= self.r.context() {
+            self.history.pop();
+            return Ok(None);
         }
-        match line.trim() {
-            "" => continue,
-            "/exit" | "/quit" => return Ok(()),
-            "/clear" => {
-                history.clear();
-                continue;
-            }
-            prompt => history.push(json!({"role":"user","content":prompt})),
-        }
-        let text = template.render(&json!(history), None, &options)?;
-        let ids = runtime::encode_with(tok, &text, model_type, false)?;
-        let limit = r.context().saturating_sub(ids.len()).min(a.max_tokens);
-        if limit == 0 || ids.is_empty() {
-            history.pop();
-            eprintln!("Prompt exceeds context. Use /clear or shorten the message.");
-            continue;
-        }
-        r.reset()?;
-        let mut token = r.feed(&ids)?;
-        // Muse Glimmer: keep the markup to tell reasoning (dimmed) from the answer.
-        let mut channels = amafloat_engine::chat::Channels::for_tokenizer(tok);
-        let dim = io::stdout().is_terminal();
-        let mut stream = tok.decode_stream(channels.is_none());
+        Ok(Some(ids))
+    }
+
+    /// Generate the answer. `on` gets the text of every token and returns `false` to stop.
+    /// Returns the tokens in the context.
+    fn reply(&mut self, ids: &[u32], on: &mut dyn FnMut(Vec<(Channel, String)>) -> Result<bool>) -> Result<(usize, End)> {
+        let limit = (self.r.context() - ids.len()).min(self.a.max_tokens);
+        self.r.reset()?;
+        let mut token = self.r.feed(ids)?;
+        // Muse Glimmer: keep the markup to tell reasoning from the answer.
+        let mut channels = Channels::for_tokenizer(self.tok);
+        let mut stream = self.tok.decode_stream(channels.is_none());
         let mut answer = String::new();
-        let show = |parts: Vec<(Channel, String)>, answer: &mut String| -> io::Result<()> {
-            for (ch, body) in parts {
-                match ch {
-                    Channel::Answer => {
-                        print!("{body}");
-                        answer.push_str(&body);
-                    }
-                    _ if dim => print!("\x1b[2m{body}\x1b[0m"),
-                    _ => print!("{body}"),
-                }
-            }
-            io::stdout().flush()
+        let mut show = |parts: Vec<(Channel, String)>| {
+            parts.iter().filter(|(ch, _)| *ch == Channel::Answer).for_each(|(_, s)| answer.push_str(s));
+            on(parts)
         };
-        for i in 0..limit {
-            if eos.contains(&token) {
+        let (mut n, mut end) = (0, End::Limit);
+        while n < limit {
+            if self.eos.contains(&token) {
+                end = End::Done;
                 break;
             }
-            if let Some(chunk) = stream.step(token).map_err(anyhow::Error::msg)? {
-                match channels.as_mut() {
-                    Some(c) => show(c.push(&chunk), &mut answer)?,
-                    None => show(vec![(Channel::Answer, chunk)], &mut answer)?,
-                }
+            n += 1;
+            let parts = match (stream.step(token).map_err(anyhow::Error::msg)?, channels.as_mut()) {
+                (Some(chunk), Some(c)) => c.push(&chunk),
+                (Some(chunk), None) => vec![(Channel::Answer, chunk)],
+                (None, _) => Vec::new(),
+            };
+            if !show(parts)? {
+                end = End::Stopped;
+                break;
             }
-            if i + 1 < limit {
-                token = r.next(token)?;
+            if n < limit {
+                token = self.r.next(token)?;
             }
         }
         if let Some(c) = channels.as_mut() {
-            show(c.finish(), &mut answer)?;
+            show(c.finish())?;
         }
-        println!();
-        history.push(json!({"role":"assistant","content":answer}));
+        self.history.push(serde_json::json!({"role":"assistant","content":answer}));
+        Ok((ids.len() + n, end))
+    }
+
+    fn terminal(&mut self) -> Result<()> {
+        let title = title(self.a);
+        let mut info = vec![("Model", title.clone())];
+        if let Some(b) = self.r.weight_bytes() {
+            info.push(("Weights", format!("{:.0} MiB in VRAM, lossless", b as f64 / (1 << 20) as f64)));
+        }
+        if let Some(g) = &self.a.gpu_name {
+            info.push(("GPU", g.clone()));
+        }
+        info.push(("Context", format!("{} tokens", self.r.context())));
+        let mut ui = tui::Ui::new(&title, info, self.r.context())?;
+        loop {
+            let message = match ui.read()? {
+                tui::Input::Exit => return Ok(()),
+                tui::Input::Clear => {
+                    self.history.clear();
+                    ui.clear();
+                    continue;
+                }
+                tui::Input::Message(m) => m,
+            };
+            let Some(ids) = self.prompt(&message)? else {
+                ui.error(TOO_LONG);
+                continue;
+            };
+            ui.used = ui.answer(|sink| {
+                self.reply(&ids, &mut |parts| {
+                    for (ch, text) in parts {
+                        sink.text(text, ch != Channel::Answer);
+                    }
+                    Ok(sink.token())
+                })
+            })?;
+        }
+    }
+
+    /// Without a terminal (pipes, scripts): plain text.
+    fn plain(&mut self) -> Result<()> {
+        use std::io::{self, IsTerminal, Write};
+        let dim = io::stdout().is_terminal();
+        println!("Ready. /clear resets the conversation. /exit quits.");
+        loop {
+            print!(">>> ");
+            io::stdout().flush()?;
+            let mut line = String::new();
+            if io::stdin().read_line(&mut line)? == 0 {
+                return Ok(());
+            }
+            let ids = match line.trim() {
+                "" => continue,
+                "/exit" | "/quit" => return Ok(()),
+                "/clear" => {
+                    self.history.clear();
+                    continue;
+                }
+                message => self.prompt(message)?,
+            };
+            let Some(ids) = ids else {
+                eprintln!("{TOO_LONG}");
+                continue;
+            };
+            self.reply(&ids, &mut |parts| {
+                for (ch, body) in parts {
+                    if ch != Channel::Answer && dim { print!("\x1b[2m{body}\x1b[0m") } else { print!("{body}") }
+                }
+                io::stdout().flush()?;
+                Ok(true)
+            })?;
+            println!();
+        }
     }
 }
