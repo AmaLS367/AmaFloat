@@ -119,6 +119,11 @@ __device__ __forceinline__ void put8(float* xs, int c, const float (&v)[8]) {
 #define TOKP(T, p, tk) ((T)(p))
 #endif
 
+// Pascal (sm_6x) has no acquire / release instructions.
+#if !defined(BARRIER_FENCE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+#define BARRIER_FENCE
+#endif
+
 __device__ __forceinline__ void grid_sync(unsigned long long* bar, unsigned long long target) {
     __syncthreads();
     if (threadIdx.x == 0) {

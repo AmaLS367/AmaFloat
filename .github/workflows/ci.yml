@@ -150,6 +150,35 @@ jobs:
           cargo clippy -p amafloat-engine --all-targets -- -D warnings
           cargo clippy -p amafloat-torch --all-targets -- -D warnings
 
+  cuda-pascal:
+    name: CUDA kernels for Pascal (sm_60, CUDA 12)
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.6.3-devel-ubuntu22.04
+    env:
+      CUDA_ROOT: /usr/local/cuda
+      AMAF_PTX_ARCH: "60"
+      CUDA_COMPUTE_CAP: "70"
+      CUDARC_CUDA_VERSION: "12060"
+    steps:
+      - name: build tools
+        run: |
+          for i in 1 2 3; do
+            apt-get update && apt-get install -y --no-install-recommends --fix-missing curl ca-certificates build-essential pkg-config python3 git && exit 0
+            sleep 20
+          done
+          exit 1
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p amafloat-engine
+      - run: cargo check -p amafloat-torch
+      # nvcc -ptx accepts instructions the target lacks; only ptxas rejects them.
+      - name: assemble every kernel for sm_60
+        run: |
+          find target/debug/build -path '*amafloat*' -name '*.ptx' ! -name 'fattn.ptx' > ptx.txt
+          test "$(wc -l < ptx.txt)" -gt 50
+          xargs -a ptx.txt -P "$(nproc)" -I{} ptxas -arch=sm_60 {} -o /dev/null
+
   msrv:
     name: minimum Rust version
     runs-on: ubuntu-latest

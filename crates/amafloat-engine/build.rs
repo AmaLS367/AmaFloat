@@ -4,7 +4,8 @@
 //! with CUDA 13), not the local GPU: the driver JIT-compiles it for whatever GPU runs it
 //! (T4, A10/A100, L4, H100, B200, RTX 20xx-50xx ...). nvcc emits the same PTX for sm_75..sm_90
 //! except for the `.target` line, so this costs nothing on newer GPUs.
-//! `AMAF_PTX_ARCH=<cap>` overrides the target. `CUDA_COMPUTE_CAP` is only read by candle.
+//! `AMAF_PTX_ARCH=<cap>` overrides the target; 60 builds for Pascal (GTX 10xx, P100) and needs
+//! CUDA 12 (13 dropped sm_60). `CUDA_COMPUTE_CAP` is only read by candle.
 use std::{
     env,
     path::{Path, PathBuf},
@@ -48,8 +49,9 @@ fn main() {
         Ok(v) => v.trim().trim_start_matches("sm_").parse().expect("AMAF_PTX_ARCH: a compute capability like 75"),
         Err(_) => lowest_arch(&nvcc),
     };
-    // The kernels need sm_70 (red.release / ld.acquire grid barrier).
-    assert!(cap >= 70, "AMAF_PTX_ARCH={cap}: the kernels need sm_70 or newer");
+    // Below sm_70 the grid barrier uses fences (BARRIER_FENCE in mega.cu) and loads bypass L1 (`uncached_loads`).
+    assert!(cap >= 60, "AMAF_PTX_ARCH={cap}: the kernels need sm_60 or newer");
+    assert!(cap >= 70 || target_archs(&nvcc).contains(&cap), "AMAF_PTX_ARCH={cap}: {} cannot target sm_{cap}, use a CUDA 12 toolkit", nvcc.display());
     println!("cargo:rustc-env=AMAF_PTX_ARCH={cap}");
     // mega_hz: the megakernel with Huffman-coded weights; mega_hz_anyk: also K % 256 != 0.
     let builds = [
@@ -155,6 +157,10 @@ fn main() {
                                 panic!("failed to run {}: {e} (is the CUDA toolkit installed and CUDA_PATH / CUDA_ROOT set?)", nvcc.display())
                             });
                         assert!(status.success(), "nvcc failed on {src} {defs}");
+                        if cap < 70 && src == "kernels/mega.cu" {
+                            let ptx = std::fs::read_to_string(&out).unwrap();
+                            std::fs::write(&out, uncached_loads(&ptx)).unwrap();
+                        }
                     })
                 })
                 .collect();
@@ -194,13 +200,36 @@ fn find_nvcc() -> (PathBuf, Option<PathBuf>) {
     (PathBuf::from(exe), None)
 }
 
-/// The oldest of sm_70 / sm_75 / sm_80 this nvcc can target.
+/// Plain global loads (`ld.global.<type>`) as `ld.global.cg`: before sm_70 the L1 caches of
+/// different SMs are not coherent within a launch, and the ops of the megakernel pass
+/// activations between blocks. `nc` loads (weights, never written) keep using L1.
+fn uncached_loads(ptx: &str) -> String {
+    let mut out = String::with_capacity(ptx.len() + ptx.len() / 64);
+    let mut parts = ptx.split("ld.global.");
+    out.push_str(parts.next().unwrap());
+    for rest in parts {
+        out.push_str("ld.global.");
+        if !["cg.", "nc.", "ca.", "cs."].iter().any(|c| rest.starts_with(c)) {
+            out.push_str("cg.");
+        }
+        out.push_str(rest);
+    }
+    out
+}
+
+/// The oldest of sm_70 / sm_75 / sm_80 this nvcc can target. Not sm_60, which would cost
+/// newer GPUs the acquire / release barrier: Pascal builds ask for it (`AMAF_PTX_ARCH=60`).
 fn lowest_arch(nvcc: &Path) -> u32 {
+    let caps = target_archs(nvcc);
+    [70, 75, 80].into_iter().find(|c| caps.contains(c)).unwrap_or(80)
+}
+
+/// Compute capabilities this nvcc can target.
+fn target_archs(nvcc: &Path) -> Vec<u32> {
     let out = Command::new(nvcc)
         .arg("--list-gpu-arch")
         .output()
         .unwrap_or_else(|e| panic!("failed to run {}: {e} (is the CUDA toolkit installed and CUDA_PATH / CUDA_ROOT set?)", nvcc.display()));
     let list = String::from_utf8_lossy(&out.stdout);
-    let caps: Vec<u32> = list.split_whitespace().filter_map(|a| a.strip_prefix("compute_")?.parse().ok()).collect();
-    [70, 75, 80].into_iter().find(|c| caps.contains(c)).unwrap_or(80)
+    list.split_whitespace().filter_map(|a| a.strip_prefix("compute_")?.parse().ok()).collect()
 }

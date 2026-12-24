@@ -144,6 +144,7 @@ impl Dflash {
         head: &[u16],
         max_ctx: usize,
     ) -> Result<Self> {
+        crate::fast::check_bf16_gemm(ctx, s).context("--dflash")?;
         let c = &cfg;
         let (h, hd, nh, nkv, im) = (c.hidden, c.head_dim, c.heads, c.kv_heads, c.inter);
         let groups = h / c.conv_group;

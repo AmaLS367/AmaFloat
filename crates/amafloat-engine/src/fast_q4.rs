@@ -1611,6 +1611,7 @@ impl Q4Fast {
     /// experts outside VRAM (two, or one when two do not fit).
     fn prefill_setup(&mut self) -> Result<()> {
         let s = self.stream.clone();
+        fast::check_bf16_gemm(&self._ctx, &s)?;
         let d = self.net.d;
         let (h, topk, im) = (d.h, d.topk, d.im);
         let hz = !self.hzinfo.is_empty();

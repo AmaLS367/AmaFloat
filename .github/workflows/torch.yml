@@ -24,7 +24,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       NVCC_APPEND_FLAGS: -allow-unsupported-compiler
-      AMAF_PTX_ARCH: "70"
+      AMAF_PTX_ARCH: "60"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

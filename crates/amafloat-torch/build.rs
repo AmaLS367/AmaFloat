@@ -1,4 +1,4 @@
-//! Compile kernels/flat.cu to PTX (sm_75, or sm_70 with CUDA 12; `AMAF_PTX_ARCH` overrides),
+//! Compile kernels/flat.cu to PTX (sm_75, or sm_60 with CUDA 12; `AMAF_PTX_ARCH` overrides),
 //! JIT-compiled by the driver for the GPU at hand.
 use std::{env, path::PathBuf, process::Command};
 
@@ -28,7 +28,7 @@ fn main() {
                 .output()
                 .unwrap_or_else(|e| panic!("failed to run {}: {e} (is the CUDA toolkit installed and CUDA_PATH / CUDA_ROOT set?)", nvcc.display()));
             let list = String::from_utf8_lossy(&out.stdout).to_string();
-            [70, 75, 80].into_iter().find(|c| list.contains(&format!("compute_{c}"))).unwrap_or(80)
+            [60, 70, 75, 80].into_iter().find(|c| list.contains(&format!("compute_{c}"))).unwrap_or(80)
         }
     };
     let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("flat.ptx");

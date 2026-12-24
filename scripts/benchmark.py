@@ -381,6 +381,14 @@ def gpu_info() -> dict | None:
     }
 
 
+def needs_pascal_build(gpu: dict | None) -> bool:
+    """GTX 10xx / P100: the default CUDA build does not run there (docs/serving.md#pascal)."""
+    try:
+        return bool(gpu) and float(gpu["compute_cap"]) < 7 and "AMAF_PTX_ARCH" not in os.environ
+    except (TypeError, ValueError):
+        return False
+
+
 def other_gpus() -> list[str]:
     """Display adapters from lspci (Linux) when nvidia-smi sees none."""
     if shutil.which("nvidia-smi") and out_of(["nvidia-smi", "-L"]):
@@ -1271,7 +1279,7 @@ def main() -> None:
 
     sysi = system_info()
     if a.suite == "auto":
-        suites = {"codec", "cpu"} | ({"gpu"} if sysi["gpu"] else {"vulkan"} if sysi["vulkan_driver"] else set())
+        suites = {"codec", "cpu"} | ({"gpu"} if sysi["gpu"] and not needs_pascal_build(sysi["gpu"]) else {"vulkan"} if sysi["vulkan_driver"] else set())
     else:
         suites = set(a.suite.split(","))
     if bad := suites - {"codec", "cpu", "gpu", "vulkan"}:
@@ -1287,6 +1295,9 @@ def main() -> None:
     log(f"CPU {sysi['cpu']} · GPU {gname} · suites {', '.join(sorted(suites))}")
     if not sysi["gpu"] and a.suite == "auto":
         log("gpu suite skipped: needs an NVIDIA GPU sm_75+ (Turing or newer) with the NVIDIA driver"
+            + ("; running the vulkan suite instead" if "vulkan" in suites else ""))
+    if a.suite == "auto" and needs_pascal_build(sysi["gpu"]):
+        log("gpu suite skipped: this GPU needs a Pascal build (AMAF_PTX_ARCH=60 and CUDA 12, docs/serving.md#pascal)"
             + ("; running the vulkan suite instead" if "vulkan" in suites else ""))
     if egpu and egpu.get("backend") == "cuda" and egpu.get("laptop") and a.cool_to is None and (suites & {"gpu"}):
         log("tip: laptop NVIDIA GPU detected; consider `--cool-to 55` to avoid thermal throttling across rounds")

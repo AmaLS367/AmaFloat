@@ -18,7 +18,9 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::sys::{CUevent_flags, CUgraphInstantiate_flags_enum, CUstreamCaptureMode};
-use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::driver::{
+    CudaContext, CudaEvent, CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg,
+};
 use cudarc::nvrtc::Ptx;
 
 use crate::Arch;
@@ -29,7 +31,8 @@ use cudarc::driver::sys as cu;
 /// Compute capability the embedded PTX targets (build.rs); the driver JITs it for newer GPUs.
 pub(crate) const PTX_ARCH: &str = env!("AMAF_PTX_ARCH");
 
-/// The GPU must be at least the PTX target (sm_75 with CUDA 13, sm_70 with CUDA 12).
+/// The GPU must be at least the PTX target (sm_75 with CUDA 13, sm_70 with CUDA 12, sm_60 with
+/// `AMAF_PTX_ARCH=60`).
 pub(crate) fn check_device(ctx: &CudaContext) -> Result<()> {
     use cudarc::driver::sys::CUdevice_attribute as A;
     let cap = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)? * 10 + ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
@@ -38,8 +41,57 @@ pub(crate) fn check_device(ctx: &CudaContext) -> Result<()> {
     ensure!(
         cap >= need,
         "{name} is sm_{cap}, this build needs sm_{need}+{}",
-        if need > 70 && cap >= 70 { " (sm_70 works with a CUDA 12 toolkit)" } else { "" }
+        match cap {
+            70.. => " (sm_70 works with a CUDA 12 toolkit)",
+            60.. => " (Pascal: build with a CUDA 12 toolkit and AMAF_PTX_ARCH=60, or use the Vulkan build)",
+            _ => " (CUDA needs sm_60 or newer; the Vulkan build may work)",
+        }
     );
+    Ok(())
+}
+
+/// Pascal: run a small BF16 GEMM before relying on cuBLAS for it (batched prefill, DFlash).
+/// Never tried on such a GPU, so both an error and wrong values count as unsupported.
+pub(crate) fn check_bf16_gemm(ctx: &CudaContext, s: &Arc<CudaStream>) -> Result<()> {
+    if std::env::var_os("AMAF_CHECK_GEMM").is_none() && ctx.attribute(cu::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)? >= 7 {
+        return Ok(());
+    }
+    use cudarc::cublas::sys::{cublasComputeType_t, cublasGemmAlgo_t, cublasOperation_t, cudaDataType};
+    const N: usize = 16;
+    // Small integers: exact in BF16, and so are the sums in f32.
+    let val = |i: usize, m: usize| ((i * m) % 7) as f32 - 3.0;
+    let bf = |m: usize| (0..N * N).map(|i| (val(i, m).to_bits() >> 16) as u16).collect::<Vec<u16>>();
+    let (w, x) = (s.clone_htod(&bf(3))?, s.clone_htod(&bf(5))?);
+    let mut y = s.alloc_zeros::<f32>(N * N)?;
+    let blas = cudarc::cublas::CudaBlas::new(s.clone())?;
+    let (n, one, zero) = (N as i32, 1.0f32, 0.0f32);
+    // SAFETY: three N x N buffers of the element types passed.
+    unsafe {
+        cudarc::cublas::result::gemm_ex(
+            *blas.handle(),
+            cublasOperation_t::CUBLAS_OP_T,
+            cublasOperation_t::CUBLAS_OP_N,
+            n,
+            n,
+            n,
+            &one as *const f32 as *const _,
+            w.device_ptr(s).0 as *const _,
+            cudaDataType::CUDA_R_16BF,
+            n,
+            x.device_ptr(s).0 as *const _,
+            cudaDataType::CUDA_R_16BF,
+            n,
+            &zero as *const f32 as *const _,
+            y.device_ptr_mut(s).0 as *mut _,
+            cudaDataType::CUDA_R_32F,
+            n,
+            cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+        )
+        .context("cuBLAS has no BF16 GEMM for this GPU")?;
+    }
+    let ok = s.clone_dtoh(&y)?.iter().enumerate().all(|(i, &v)| v == (0..N).map(|k| val(i % N * N + k, 3) * val(i / N * N + k, 5)).sum::<f32>());
+    ensure!(ok, "the cuBLAS BF16 GEMM is wrong on this GPU");
     Ok(())
 }
 
@@ -2496,7 +2548,9 @@ impl FastModel {
         let ctx = self._ctx.clone();
         let anyk = [self.d.hp, self.d.ip, self.d.qp].iter().any(|k| k % 256 != 0);
         ensure!(self.gemma.is_none() || self.d.sandwich, "Gemma 4 needs the sandwich builds");
-        let pk = self.hz && !self.d.sandwich && self.d.ip > PK_IP;
+        // Pascal has 48 KB per block for the staged input and the static tables together.
+        let limit = self._ctx.attribute(cu::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize;
+        let pk = self.hz && !self.d.sandwich && (self.d.ip > PK_IP || self.d.ip * 4 + 4096 > limit);
         let c = self.d.clone();
         ensure!(c.llama || c.hd == 256, "megakernel attention assumes head_dim == 256 (= block size)");
         // HZ embedding row: x f32, the row bf16, stream words, LUT (hz_row in mega.cu).
@@ -3700,6 +3754,7 @@ impl FastModel {
     /// model has matrices it cannot GEMM (8-bit).
     fn prefill_setup(&mut self) -> Result<()> {
         let s = self.stream.clone();
+        check_bf16_gemm(&self._ctx, &s)?;
         // GEMV weights: BF16 (None) or Huffman (slices, rows, K, split).
         let mut mats: HashMap<u64, Option<(usize, usize, usize, bool)>> = HashMap::new();
         let mut ok = true;
