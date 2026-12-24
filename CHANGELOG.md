@@ -7,6 +7,10 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+- **`amafloat scan`:** finds compressible patterns in `.gguf`, `.safetensors` and `.amaf` models and prices them in
+  bytes, with a JSON report. Each finding says whether it is only a potential saving or one with a codec behind it
+  ([docs](docs/cli.md)).
+- **Identical tensors are stored once** in `.amaf`; existing readers open such files unchanged.
 - **`.amaf` v6, `tile_book`:** quantized weights (packed AWQ / GPTQ int4, INT8, FP8) get a Huffman table per
   quantizer group instead of one per tensor; the group shape is found from the data. On one-layer samples, the
   file shrinks by 11.8 % instead of 8.8 % for Qwen2.5-7B AWQ, 16.0 % instead of 15.4 % for its GPTQ-Int4 and
