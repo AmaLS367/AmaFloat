@@ -120,7 +120,7 @@ same weights fit with room to spare and decode at **42.5 tok/s**.
 | **Qwen2.5-7B-Instruct** | 14525 MiB | **does not fit** | 9990 MiB | **10344 MiB** | **16.7** (16.5–16.9) | 5.6715 |
 | **Qwen3-8B** | ~15620 MiB | **does not fit** (out of memory) | 10834 MiB | **11528 MiB** | **15.4** (15.35–15.36) | 6.9200 |
 | **Qwen3.5-9B** | ~17400 MiB | **does not fit** (out of memory) | 11681 MiB | **12104 MiB** | **15.2** (one run) | 5.5244 |
-| **SenseNova-Loop-9B** ³ | ~17250 MiB | **does not fit** | 11549 MiB | **12754 MiB** | **8.3** (one run) | — |
+| **SenseNova-Loop-9B** ³ | ~17076 MiB | **does not fit** | 11549 MiB | **12754 MiB** | **8.3** (one run) | — |
 
 BF16 GEMV sizes marked ~ are computed from the shapes: the BF16 run stops before printing them.
 
