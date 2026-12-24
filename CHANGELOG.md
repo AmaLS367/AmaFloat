@@ -7,6 +7,8 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+- ComfyUI nodes 0.2.3: a new prompt no longer fails with *VRAM grow failed* when the text encoder does not fit
+  beside the compressed model. The weights move to RAM after sampling when another model needs the space.
 - ComfyUI nodes 0.2.2: `budget_mb` = 0 typed in the interface stays 0 (it became -1, all free VRAM); *Save Compressed
   Model* writes to `models/diffusion_models` instead of `models/unet`.
 

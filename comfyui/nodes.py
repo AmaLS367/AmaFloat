@@ -175,6 +175,14 @@ def _layer_dtype(m):
     return d if ("bf16", d) in FORMATS else torch.bfloat16
 
 
+def _others_need_room(patcher):
+    """Whether another loaded model has more weights outside VRAM than there is free VRAM."""
+    dev = patcher.load_device
+    others = [m.model for m in comfy.model_management.current_loaded_models if m.device == dev]
+    missing = [o.model_size() - o.loaded_size() for o in others if o is not None and o.model is not patcher.model]
+    return max(missing, default=0) > comfy.model_management.get_free_memory(dev)
+
+
 def _install(patcher, cm, budget_mb, reserve_mb):
     """Keep the compressed weights in step with ComfyUI's loading / unloading of the model."""
     # Preserve the loader's existing accounting before adding logical weight metadata.
@@ -226,8 +234,17 @@ def _install(patcher, cm, budget_mb, reserve_mb):
         active_patches = None
         active_patcher = None
 
+    def on_cleanup(mp):
+        # Sampling is over. With dynamic VRAM, ComfyUI does not unload a model for another one:
+        # it pages weights out on demand, but it cannot page ours. Make room ourselves when a
+        # model it may run next (text encoder, VAE) does not fit beside them. ON_PRE_RUN reloads.
+        if cm.on_gpu and mp.is_dynamic() and _others_need_room(mp):
+            cm.offload()
+            comfy.model_management.soft_empty_cache()
+
     for cb_type, fn in ((comfy.patcher_extension.CallbacksMP.ON_LOAD, on_load),
                         (comfy.patcher_extension.CallbacksMP.ON_PRE_RUN, on_pre_run),
+                        (comfy.patcher_extension.CallbacksMP.ON_CLEANUP, on_cleanup),
                         (comfy.patcher_extension.CallbacksMP.ON_DETACH, on_detach)):
         patcher.remove_callbacks_with_key(cb_type, CB_KEY)
         patcher.add_callback_with_key(cb_type, CB_KEY, fn)

@@ -3,7 +3,7 @@
 # Also the folder in custom_nodes: a folder named `amafloat` would shadow the Python package.
 name = "comfyui-amafloat"
 description = "Lossless compression of diffusion models in VRAM: BF16 weights take about 2/3 of the space, images stay bit-identical. NVIDIA GPUs."
-version = "0.2.2"
+version = "0.2.3"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.9"
 dynamic = ["dependencies"]
