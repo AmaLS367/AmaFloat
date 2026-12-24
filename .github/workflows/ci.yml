@@ -78,9 +78,9 @@ jobs:
       - name: glslc (Vulkan shaders of amafloat-gpu)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends glslc
       - name: clippy
-        run: cargo clippy -p amafloat-core -p amafloat-cli -p amafloat-gpu --all-targets -- -D warnings
+        run: cargo clippy -p amafloat-core -p amafloat-scan -p amafloat-cli -p amafloat-gpu --all-targets -- -D warnings
       - name: tests (codec, container, CPU decoder, kernels' CPU replica; GPU tests skip without Vulkan HW — see vulkan-hw.yml)
-        run: cargo test -p amafloat-core -p amafloat-cli -p amafloat-gpu --release
+        run: cargo test -p amafloat-core -p amafloat-scan -p amafloat-cli -p amafloat-gpu --release
 
   cpu-engine:
     name: engine + serve (clippy + tests, no GPU)
@@ -195,6 +195,6 @@ jobs:
       - name: glslc
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends glslc
       - name: core, cli, gpu (rust-version 1.88)
-        run: cargo +1.88 check -p amafloat-core -p amafloat-cli -p amafloat-gpu --all-targets
+        run: cargo +1.88 check -p amafloat-core -p amafloat-scan -p amafloat-cli -p amafloat-gpu --all-targets
       - name: engine (rust-version 1.94, candle)
         run: cargo +1.94 check -p amafloat-engine --no-default-features --all-targets
