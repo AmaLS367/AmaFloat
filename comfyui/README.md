@@ -119,6 +119,10 @@ checkpoint must use ComfyUI's key layout, not the diffusers one.
 
 </details>
 
+> [!TIP]
+> **Try a ready-made file:** [Wan2.1 T2V 1.3B](https://huggingface.co/AmaLS367/Wan2.1-T2V-1.3B-AmaFloat), 1.95 GB
+> instead of 2.84 GB. Put it into `models/diffusion_models/`.
+
 ## 📊 What you save
 
 It depends on the format of the checkpoint, not on the kind of model:

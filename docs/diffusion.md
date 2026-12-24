@@ -130,6 +130,8 @@ All on an **RTX 3050 Laptop GPU** (4 GB, sm_86, 40 W), PyTorch 2.14.1 + CUDA 13.
 [SANA 600M 1024px](https://hf.co/Efficient-Large-Model/Sana_600M_1024px_diffusers), diffusers 0.43.0,
 1024×1024, 20 steps, CFG, seed 42.
 
+📦 **Ready to download:** [Sana-600M-1024px-AmaFloat](https://huggingface.co/AmaLS367/Sana-600M-1024px-AmaFloat), 0.81 GB.
+
 | | BF16 | AmaFloat | |
 | :--- | ---: | ---: | :--- |
 | Final latents | `f38b0fb58a80e1a3…` | `f38b0fb58a80e1a3…` | ✅ **identical** (max abs diff 0.0) |
@@ -164,6 +166,8 @@ Transformer step alone (CFG batch 2), ms, mean of 3 interleaved rounds:
 ComfyUI 0.48.0 with its default dynamic VRAM,
 [`wan2.1_t2v_1.3B_bf16.safetensors`](https://hf.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged), text to
 video, 480×320, 17 frames, 10 steps, CFG 5, euler.
+
+📦 **Ready to download:** [Wan2.1-T2V-1.3B-AmaFloat](https://huggingface.co/AmaLS367/Wan2.1-T2V-1.3B-AmaFloat), 1.95 GB.
 
 | | BF16 | AmaFloat | |
 | :--- | ---: | ---: | :--- |
