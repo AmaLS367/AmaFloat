@@ -1,11 +1,18 @@
 # 🧩 AmaFloat nodes for ComfyUI
 
-Lossless compression of a diffusion model's BF16 weights in VRAM: the large layers stay
-Huffman-coded on the GPU (~69 % of BF16) and are decoded right before each use.
+**The same images from less VRAM.** AmaFloat keeps the large layers of a diffusion model compressed on the
+GPU and decodes each one right before it runs. The compression is lossless: nothing is quantized, and
+the result matches the original model **pixel for pixel**.
 
-> [!NOTE]
-> Sampling results are **bit-identical** to the uncompressed model. Wan2.1 1.3B on a 4 GB RTX 3050:
-> **−896 MiB** of peak VRAM, +2.4 % per step. Details and benchmarks: [docs/diffusion.md](../docs/diffusion.md#comfyui).
+<img src="https://raw.githubusercontent.com/AmaLS367/AmaFloat/master/docs/assets/comfyui/compress.webp" alt="A ComfyUI workflow with the AmaFloat Compress Model node between Load Checkpoint and KSampler, and the generated picture of a fox" width="900">
+
+**Start:** [Install](#-install) · [First workflow](#-first-workflow) · [Save and reload](#-save-once-load-compressed)
+
+**Tune:** [What you save](#-what-you-save) · [Settings](#%EF%B8%8F-settings) · [LoRA](#-lora) · [Limitations](#%EF%B8%8F-limitations) · [Troubleshooting](#-troubleshooting)
+
+> [!TIP]
+> **In one line:** put **AmaFloat Compress Model** between your model loader and the sampler. Models in
+> **BF16** gain the most, about a third of their weights.
 
 ## 📦 Install
 
@@ -59,41 +66,152 @@ python3 ../../comfyui/install.py --comfyui /path/to/ComfyUI --wheel dist/amafloa
 
 </details>
 
-## 🗂️ Nodes
+## 🚀 First workflow
 
-| Node | |
+**1. Find the node.** Double-click an empty spot of the canvas and type `AmaFloat`.
+
+<img src="https://raw.githubusercontent.com/AmaLS367/AmaFloat/master/docs/assets/comfyui/search.webp" alt="The ComfyUI node search with the three AmaFloat nodes" width="800">
+
+**2. Connect it.** Take the `MODEL` output of *Load Checkpoint* or *Load Diffusion Model* (with
+`weight_dtype` on `default`), pass it through **AmaFloat Compress Model** and on to the sampler. CLIP and VAE
+stay connected as they were, as in the picture at the top.
+
+**3. Press Run.** The first run encodes the weights on the CPU, a few seconds per GB. ComfyUI's console then
+shows what it saved:
+
+```text
+AmaFloat: 280 layers, 1639 -> 1435 MiB
+```
+
+**Is it really the same image?** Same seed and settings, Stable Diffusion 1.5, with and without AmaFloat:
+
+<img src="https://raw.githubusercontent.com/AmaLS367/AmaFloat/master/docs/assets/comfyui/identical.webp" alt="The original picture, the AmaFloat picture and their difference, which is black: zero in every pixel" width="900">
+
+## 💾 Save once, load compressed
+
+Skip the encoding next time and keep a smaller file on disk. Run this once:
+
+<img src="https://raw.githubusercontent.com/AmaLS367/AmaFloat/master/docs/assets/comfyui/save.webp" alt="Load Checkpoint, AmaFloat Compress Model and AmaFloat Save Compressed Model in a row" width="900">
+
+It writes `models/diffusion_models/<filename>.amaf.safetensors`. From then on, use **AmaFloat Load
+Compressed Model** in place of the original loader. The full-size weights are never unpacked as a whole,
+neither in RAM nor in VRAM.
+
+<img src="https://raw.githubusercontent.com/AmaLS367/AmaFloat/master/docs/assets/comfyui/load.webp" alt="A workflow with AmaFloat Load Compressed Model feeding the KSampler, while CLIP and VAE come from Load Checkpoint" width="900">
+
+> [!NOTE]
+> The file holds the diffusion model only. CLIP and VAE still come from their own loaders, or from the
+> original checkpoint as above. If a new file is missing from the list, press `R` to refresh the nodes.
+
+<details>
+<summary><b>Compress without ComfyUI or a GPU</b></summary>
+
+The [`amafloat` command line](https://github.com/AmaLS367/AmaFloat/blob/master/docs/cli.md) makes `.amaf`
+files that the same loader reads:
+
+```bash
+pip install amafloat
+amafloat compress model.safetensors models/diffusion_models/model.amaf
+```
+
+The loader re-encodes such a file for the GPU, so it takes longer to load than an `.amaf.safetensors`. The
+checkpoint must use ComfyUI's key layout, not the diffusers one.
+
+</details>
+
+## 📊 What you save
+
+It depends on the format of the checkpoint, not on the kind of model:
+
+| Weights in the file | Typical saving | |
+| :--- | ---: | :--- |
+| **BF16** | **about 31 %** | ✅ The best case: Wan2.1, MOSS Image and most recent models released in BF16 |
+| **FP16** | about 12 % | 🟡 A small gain: Stable Diffusion 1.5 and other older checkpoints |
+| **F32** that holds BF16 or FP16 values | from about 45 % | ✅ Detected automatically |
+| FP8, GGUF, NF4 | none | ❌ Already quantized, not supported |
+
+Measured on an RTX 3050 Laptop GPU with 4 GB:
+
+| | Wan2.1 1.3B, **BF16** | Stable Diffusion 1.5, **FP16** |
+| :--- | ---: | ---: |
+| Model weights in VRAM | 2704 → **1922 MiB** | 1639 → **1435 MiB** ¹ |
+| Peak VRAM | 3370 → **2474 MiB** | 2934 → **2710 MiB** |
+| Time | +2.4 % per step | 6.0 → 6.9 s per image |
+| Output | ✅ identical latents | ✅ identical pixels, 6 of 6 seeds |
+
+<sub>¹ Without the decode buffers, which the Wan2.1 figure includes. Wan2.1: 480×320, 17 frames. SD 1.5: 512×512, 20 steps, later runs with the model loaded.</sub>
+
+**Reading the numbers**
+
+- 💾 **BF16 is where it pays off:** almost 900 MiB less on a 4 GB card, room for a longer clip or a higher
+  resolution.
+- 🟡 **FP16 has less to squeeze.** Its values use more of their bits, so a lossless coder finds less to remove. With
+  SD 1.5 you free about 220 MiB and wait about a second longer per image. If the model already fits, you
+  do not need AmaFloat for it.
+- ⏱️ **Small, fast steps show the decoding more** than large ones: the work per step is the same, and there is less
+  computation to hide it behind.
+
+More benchmarks and how it works: [diffusion guide](https://github.com/AmaLS367/AmaFloat/blob/master/docs/diffusion.md).
+
+## 🎛️ Settings
+
+| Setting | Default | What it does |
+| :--- | :--- | :--- |
+| `budget_mb` | `0` | Extra VRAM, in MiB, for layers that stay decoded. They cost no decoding time. |
+| `reserve_mb` | `1024` | With `budget_mb = -1`: how much VRAM to leave free for the VAE and other work. |
+| `host_streaming` | `auto` | Keep the compressed weights in RAM and stream them to the GPU. |
+| `min_numel` | `65536` | Weights with fewer values stay as they are. No need to change it. |
+
+**Which `budget_mb`?**
+
+| You want | Set |
 | :--- | :--- |
-| 🗜️ **AmaFloat Compress Model** | `MODEL` → `MODEL`. Put it right after *Load Diffusion Model* (BF16 checkpoint, `weight_dtype` default). Encodes on the CPU (a few seconds per GB). |
-| 💾 **AmaFloat Save Compressed Model** | Writes `models/diffusion_models/<name>.amaf.safetensors` (compressed weights + everything else). |
-| 📂 **AmaFloat Load Compressed Model** | Loads such a file: the BF16 weights are never materialized, in RAM or VRAM. Also loads a `.amaf` file in `models/diffusion_models` (`amafloat compress`) directly. |
+| 💾 The least VRAM | `0` |
+| ⚖️ A bit more speed | for example `768`: Wan2.1 goes from +2.4 % to +1.0 % per step |
+| 🏎️ To use whatever is free | `-1`: measured after the first step, minus `reserve_mb` |
 
-> [!TIP]
-> `amafloat compress model.safetensors models/diffusion_models/model.amaf` needs no GPU and no
-> ComfyUI. The loader decodes it one tensor at a time on the CPU and re-encodes it for the GPU,
-> so loading takes longer than for a saved `.amaf.safetensors`. The checkpoint must use ComfyUI's
-> own key layout (not diffusers).
+Raise the budget only when the model already fits: the peak VRAM grows with it. The images stay
+identical with every value.
 
-`budget_mb`: extra VRAM for layers kept decoded (no decode work for them). `0` = fully compressed
-(least memory), `-1` = what is free after the first sampling step, minus `reserve_mb`.
+**Model larger than your VRAM?** Leave `host_streaming` on `auto`. When the compressed model does not fit, its
+layers are streamed from RAM on every step. It is slower, as everything crosses the PCIe bus, but it runs.
+`on` forces this mode and `off` keeps the weights in VRAM.
 
-`host_streaming`: `auto` streams compressed layer groups from pinned host RAM when the compressed
-model and its decode buffers exceed GPU capacity. `on` forces host streaming, and `off` keeps the
-compressed weights in VRAM. Host streaming supports larger models at the cost of PCIe transfers
-on each denoising pass.
+ComfyUI still manages the memory: the compressed weights leave the GPU when it needs room for the
+text encoder or the VAE.
 
-The compressed weights follow ComfyUI's model management: they move to the GPU when ComfyUI loads
-the model and back to host memory when it unloads it (e.g. to make room for the VAE or the text
-encoder).
+## 🎨 LoRA
+
+Load LoRAs **after** the AmaFloat node:
+
+```text
+AmaFloat Compress Model  →  Load LoRA (Model Only)  →  KSampler
+```
+
+- The LoRA is applied to each layer as it is decoded. The compressed weights do not change, so you can switch LoRAs
+  freely.
+- Save the compressed model **before** adding a LoRA: *AmaFloat Save Compressed Model* stores only the base
+  weights and refuses a model with a LoRA on it.
+- The experimental *Load LoRA (Bypass, Model Only)* works for adapters that target whole weight matrices. Use
+  the standard loader for the ones that target slices of fused QKV weights.
 
 ## ⚠️ Limitations
 
-- BF16 checkpoints only, and the weights must reach the model as BF16: that is the case with
-  ComfyUI's default dynamic VRAM mode. With `--disable-dynamic-vram`, ComfyUI converts BF16
-  checkpoints to FP16 at load on GPUs where it computes in FP16; start it with `--bf16-unet` then.
-- Load ordinary LoRAs after `AmaFloat Load Compressed Model` or `AmaFloat Compress Model` using
-  ComfyUI's `Load LoRA (Model Only)`. Patches are applied to each decoded layer during sampling.
-  The experimental `Load LoRA (Bypass, Model Only)` also supports adapters targeting complete
-  weight matrices. Use the standard loader for adapters targeting separate slices of fused QKV weights.
-- Shape-changing and tied-weight patches require additional support. Save the base compressed
-  checkpoint before applying adapters, or merge the adapters before compression.
+- NVIDIA GPUs only, on Windows and Linux.
+- Checkpoints in BF16, FP16, or F32 that holds such values. Quantized files are not supported.
+- With `--disable-dynamic-vram`, ComfyUI converts BF16 checkpoints to FP16 at load on some GPUs, and most of
+  the saving is lost. Start it with `--bf16-unet` in that case.
+- No LoRA or patch that changes the shape of a weight, or that patches tied weights separately.
 - No `torch.compile` on the compressed layers.
+
+## 🩹 Troubleshooting
+
+| What you see | What to do |
+| :--- | :--- |
+| No AmaFloat nodes in the search | Restart ComfyUI. If they are still missing, look for `AmaFloat` in the console: the message has the command to run. |
+| *the model has no compressible weights* | The checkpoint is quantized (FP8, GGUF, …), or `weight_dtype` is not `default`. |
+| *the model is not compressed* when saving | Put **AmaFloat Compress Model** before the save node. |
+| Little or no VRAM saved | Check that the checkpoint is BF16 and `budget_mb` is `0`. |
+| Out of memory anyway | Set `host_streaming` to `on`, then lower the resolution or the number of frames. |
+
+Something else? [Open an issue](https://github.com/AmaLS367/AmaFloat/issues/new/choose) with ComfyUI's console output.

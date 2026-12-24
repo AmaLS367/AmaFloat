@@ -72,7 +72,10 @@ run under `torch.no_grad()`.
 
 ## 🧩 ComfyUI
 
-Three nodes in [`comfyui/`](../comfyui), category **AmaFloat**:
+Three nodes in [`comfyui/`](../comfyui), category **AmaFloat**. The
+**[illustrated guide](../comfyui/README.md)** covers installation, workflows, settings and LoRA.
+
+<img src="assets/comfyui/compress.webp" alt="A ComfyUI workflow with the AmaFloat Compress Model node between Load Checkpoint and KSampler" width="900">
 
 | Node | |
 | :--- | :--- |

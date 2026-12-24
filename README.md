@@ -395,7 +395,7 @@ Full `diffusers` API, `save`/`load`, ComfyUI nodes, and speed-vs-budget curves: 
 
 ### Install the ComfyUI nodes
 
-One command in the ComfyUI folder, nothing to compile ([Windows portable and details](comfyui/README.md#-install)):
+One command in the ComfyUI folder, nothing to compile ([Windows portable](comfyui/README.md#-install), [illustrated guide](comfyui/README.md)):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/AmaLS367/AmaFloat/master/comfyui/install.py | python3 -
