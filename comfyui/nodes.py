@@ -235,7 +235,8 @@ def _install(patcher, cm, budget_mb, reserve_mb):
 
 def _budget_inputs():
     return {
-        "budget_mb": ("INT", {"default": 0, "min": -1, "max": 1 << 20, "step": 64,
+        # Step 1: the frontend rounds to min + k * step, a larger one would turn 0 into -1.
+        "budget_mb": ("INT", {"default": 0, "min": -1, "max": 1 << 20, "step": 1,
                               "tooltip": "Extra VRAM (MiB) for layers kept decoded as BF16 (no decode cost). "
                                          "0 = fully compressed, -1 = all free VRAM minus reserve_mb."}),
         "reserve_mb": ("INT", {"default": 1024, "min": 0, "max": 1 << 20, "step": 64,
@@ -309,7 +310,10 @@ class AmaFloatSave:
         if model.patches or model.injections.get("bypass_lora"):
             raise RuntimeError("AmaFloat Save stores the base weights. Remove the LoRA before saving, or merge it before compression.")
         name = filename if filename.endswith(SUFFIX) else filename + SUFFIX
-        path = os.path.join(folder_paths.get_folder_paths("diffusion_models")[0], name)
+        # ComfyUI lists the old models/unet first.
+        roots = folder_paths.get_folder_paths("diffusion_models")
+        root = next((r for r in roots if os.path.basename(os.path.normpath(r)) == "diffusion_models"), roots[0])
+        path = os.path.join(root, name)
         amafloat.save(dm, path)
         logging.info(f"AmaFloat: saved {path}")
         return ()
