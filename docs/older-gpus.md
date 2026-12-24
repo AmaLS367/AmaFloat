@@ -95,8 +95,10 @@ vulkaninfo | grep -E 'deviceName|apiVersion|shaderInt64|bufferDeviceAddress |sca
 
 Want `--mtp` and the megakernel? NVIDIA dropped Pascal from CUDA 13, but **CUDA 12 still builds for it**, and so do we.
 
-**You need:** Linux, [Rust](https://rustup.rs), a CUDA **12.4–12.9** toolkit and an NVIDIA driver that supports it (the 580
+**You need:** [Rust](https://rustup.rs), a CUDA **12.4–12.9** toolkit and an NVIDIA driver that supports it (the 580
 series is the last one for Pascal).
+
+### 🐧 Linux
 
 ```bash
 git clone https://github.com/AmaLS367/AmaFloat
@@ -106,6 +108,41 @@ AMAF_PTX_ARCH=60 CUDA_COMPUTE_CAP=70 CUDARC_CUDA_VERSION=12060 \
 ```
 
 That is for CUDA 12.6. With 12.4 write `12040`, with 12.8 `12080`. Toolkit in an unusual place? Add `CUDA_ROOT=/path/to/cuda`.
+
+<a id="windows"></a>
+
+### 🪟 Windows
+
+**Install first:**
+
+- 🧰 [Visual Studio 2022 Build Tools](https://aka.ms/vs/17/release/vs_BuildTools.exe) with **Desktop development with C++**
+- 🦀 [Rust](https://rustup.rs), [Git](https://git-scm.com) and Python
+- 🟩 [CUDA Toolkit 12.6](https://developer.nvidia.com/cuda-toolkit-archive), **not 13**. Pick *Custom* and untick the driver if yours is newer
+
+Then open **x64 Native Tools Command Prompt for VS 2022** from the Start menu (not PowerShell):
+
+```bat
+git clone https://github.com/AmaLS367/AmaFloat
+cd AmaFloat
+
+set "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6"
+set "CUDA_ROOT=%CUDA_PATH%"
+set "PATH=%CUDA_PATH%\bin;%PATH%"
+set "NVCC_APPEND_FLAGS=-allow-unsupported-compiler"
+set "AMAF_PTX_ARCH=60"
+set "CUDA_COMPUTE_CAP=70"
+set "CUDARC_CUDA_VERSION=12060"
+
+nvcc --version
+cargo build --release -p amafloat-cli -p amafloat-engine
+```
+
+`nvcc --version` should say 12.6. The first build takes a while, so put the kettle on. ☕
+
+> [!NOTE]
+> 🧪 **Double pioneer territory.** Neither this build nor the megakernel on Windows + Pascal has been tried yet. The megakernel
+> needs a *cooperative launch*, and we do not know if the Windows driver allows it on these cards. If it refuses,
+> [tell us](#report). The [Vulkan engine](#vulkan) does not need it.
 
 > [!TIP]
 > **Keep this build for Pascal.** It runs on newer cards too, just slower: by about 5 % on an RTX 3050 (Qwen3-0.6B `--hz`) and
@@ -140,6 +177,28 @@ run --hz --spec            # 3️⃣ compressed + speculative decoding
 AMAF_PREFILL=0 run --hz    # 4️⃣ the prompt token by token
 ```
 
+<details>
+<summary><b>🪟 The same on Windows</b></summary>
+
+In the Command Prompt window you built in:
+
+```bat
+pip install -U huggingface_hub
+hf download Qwen/Qwen3-0.6B --local-dir models/qwen3-0.6b
+
+set "P=The history of computing began long before electronics. People used tables, gears and looms to calculate. Then came relays, vacuum tubes and transistors, and every step made machines smaller and faster."
+set "R=target\release\amafloat-run --model models/qwen3-0.6b --ctx 1024 --max-tokens 100 --ignore-eos"
+
+nvidia-smi
+%R% --prompt "%P%"
+%R% --prompt "%P%" --hz
+%R% --prompt "%P%" --hz --spec
+set "AMAF_PREFILL=0"
+%R% --prompt "%P%" --hz
+```
+
+</details>
+
 - 🎯 **1, 2 and 3 print the same text?** That is lossless at work, and your GTX moves from 🧪 to ✅.
 - 🔁 **4 differs by a word or two?** Fine: it adds the same numbers in another order.
 - 🚨 **Nonsense, or two identical runs that disagree?** You found a real Pascal bug. We want that one most of all.
@@ -162,6 +221,7 @@ Both move this page forward.
 | `batched prefill off (...)` | Answers stay correct, long prompts are just slower. Please tell us: we want to know if Pascal does this. |
 | `--dflash` stops with a cuBLAS error | Same cause. `--spec` does not need it. |
 | `need ... shared bytes per block, device limit ...` | This model's MLP is too wide for the card in BF16. Try `--hz`: it packs that input into half the space. |
+| `NOT_SUPPORTED` at the first run on Windows | The driver may not allow cooperative launches on this card. Use [Vulkan](#vulkan) and please report it. |
 | `--engine candle` fails | Expected, it needs `sm_70`. The default engine is the fast one anyway. |
 
 </details>
