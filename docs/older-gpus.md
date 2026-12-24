@@ -1,0 +1,190 @@
+# 🕰️ Old GPU, full-precision weights: GTX 10xx, P100 and friends
+
+**Your GTX 1060 is not done yet.** On a card with 3, 6 or 8 GB, a third less VRAM is the difference between
+*out of memory* and a model that runs. AmaFloat gives you that third back **without quantizing anything**: the weights
+stay losslessly compressed on the GPU, and the answers are the same as BF16, bit for bit.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/older-gpus-vram-dark.svg">
+  <img src="assets/older-gpus-vram-light.svg" alt="Total VRAM of BF16 and AmaFloat --hz against the size of the card: LFM3-1.7B fits a 3 GB card and Phi-3.5-mini an 8 GB card only with --hz" width="900">
+</picture>
+
+**Start:** [Find your card](#find-your-card) · [What fits](#what-fits) · [Two-minute start](#vulkan) · [CUDA on Pascal](#cuda)
+
+**Then:** [Be the first to report](#report) · [Troubleshooting](#troubleshooting) · [ComfyUI](#comfyui) · [Under the hood](#under-the-hood)
+
+> [!IMPORTANT]
+> 🧪 **Pioneers wanted.** The Pascal build already passes everything we can check without the card: every kernel
+> assembles for `sm_60`, and on an RTX 3050 it matches the normal build bit for bit. What it has **not** done yet
+> is run on a real GTX 10xx. Got one? [Four commands](#report), and your card is the first on the list.
+
+---
+
+<a id="find-your-card"></a>
+
+## 🔍 Find your card
+
+| Your GPU | Family | ⚡ CUDA megakernel | 🌋 Vulkan |
+| :--- | :--- | :--- | :--- |
+| **GTX 16xx, RTX 20xx and newer**, T4 | Turing+ · `sm_75+` | ✅ [normal build](serving.md#2-build) | ✅ `pip install amafloat` |
+| **Titan V, V100** | Volta · `sm_70` | 🧪 normal build with CUDA 12 | 🧪 try it |
+| **GTX 1050 – 1080 Ti**, Titan Xp, P4, P40, P100 | Pascal · `sm_60` / `sm_61` | 🧪 [**Pascal build**](#cuda) | 🧪 try it |
+| **GTX 750 Ti, 9xx** | Maxwell · `sm_5x` | — | 🧪 try it |
+| **GTX 6xx / 7xx**, GT 730 (GK208) | Kepler · `sm_3x` | — | 🎲 [if the driver allows](#vulkan) |
+| **GTX 4xx / 5xx**, GT 730 (GF108) | Fermi · `sm_2x` | — | — no Vulkan driver, time to rest 🪦 |
+
+✅ measured · 🧪 should work, nobody has reported a run yet · 🎲 a long shot
+
+Yes, the GT 730 is there twice: two different chips were sold under one name. To see which family you have:
+
+```bash
+nvidia-smi --query-gpu=name,compute_cap --format=csv     # 6.1 means sm_61, Pascal
+```
+
+<a id="what-fits"></a>
+
+## 🎒 What fits
+
+| Your card | Model | BF16 | AmaFloat `--hz` | |
+| :--- | :--- | ---: | ---: | :--- |
+| **2–3 GB** · GTX 1050, 1060 3 GB | Qwen3-0.6B | 1672 MiB | **1320 MiB** | room for a longer chat |
+| | Qwen3.5-0.8B | 1640 MiB | **1192 MiB** | room for a longer chat |
+| **3 GB** · GTX 1060 3 GB | **LFM3-1.7B** | 3496 MiB ❌ | **2440 MiB** ✅ | **only with AmaFloat** |
+| **4–6 GB** · GTX 1050 Ti, 1060 6 GB | **Gemma 4 E2B** | 4384 MiB for the weights alone | **3144 MiB** ✅ | on 4 GB **only with AmaFloat** |
+| **8 GB** · GTX 1070, 1080 | Phi-4-mini | 8050 MiB, to the brim | **5938 MiB** ✅ | 2 GB to spare |
+| | **Phi-3.5-mini** | 9042 MiB ❌ | **6930 MiB** ✅ | **only with AmaFloat** |
+| **16 GB** · P100 | **Qwen2.5-7B** | out of memory | **10344 MiB** ✅ | **only with AmaFloat** |
+
+**Reading the numbers**
+
+- 💾 **The savings travel with you.** The weights are exactly the same size on any GPU, so these totals, measured on an
+  RTX 3050 and a T4, are a good guide for your card. Leave some room for a desktop on the same GPU.
+- 🏎️ **An old card is not a slow one here.** Decoding is mostly about memory speed, and a GTX 1060 6 GB has
+  **192 GB/s** on paper, on par with the RTX 3050 Laptop (~172 GB/s measured) we benchmark on.
+- ⚖️ ***Honest boundary:*** unpacking the weights also takes compute, and Pascal has less of it. On some GPUs `--hz` is slower
+  than BF16 when both fit. We print no tok/s for Pascal until somebody measures it.
+
+<a id="vulkan"></a>
+
+## 🌋 Two-minute start: Vulkan
+
+No Rust, no CUDA toolkit, nothing to compile. **Try this one first:**
+
+```bash
+pip install amafloat
+amafloat doctor                  # does it see your card?
+amafloat run Qwen/Qwen3-0.6B     # chat
+```
+
+<details>
+<summary><b>On something older than Pascal? Check the driver first</b></summary>
+
+AmaFloat needs Vulkan 1.2 with these features set to `true`, and subgroups of 32:
+
+```bash
+vulkaninfo | grep -E 'deviceName|apiVersion|shaderInt64|bufferDeviceAddress |scalarBlockLayout|storageBuffer16BitAccess|subgroupSize '
+```
+
+`vulkaninfo` comes with the `vulkan-tools` package on Linux.
+
+</details>
+
+<a id="cuda"></a>
+
+## ⚡ Full power: the CUDA megakernel on Pascal
+
+Want `--mtp` and the megakernel? NVIDIA dropped Pascal from CUDA 13, but **CUDA 12 still builds for it**, and so do we.
+
+**You need:** Linux, [Rust](https://rustup.rs), a CUDA **12.4–12.9** toolkit and an NVIDIA driver that supports it (the 580
+series is the last one for Pascal).
+
+```bash
+git clone https://github.com/AmaLS367/AmaFloat
+cd AmaFloat
+AMAF_PTX_ARCH=60 CUDA_COMPUTE_CAP=70 CUDARC_CUDA_VERSION=12060 \
+  cargo build --release -p amafloat-cli -p amafloat-engine
+```
+
+That is for CUDA 12.6. With 12.4 write `12040`, with 12.8 `12080`. Toolkit in an unusual place? Add `CUDA_ROOT=/path/to/cuda`.
+
+> [!TIP]
+> **Keep this build for Pascal.** It runs on newer cards too, just slower: by about 5 % on an RTX 3050 (Qwen3-0.6B `--hz`) and
+> 16–18 % with `--spec`. They deserve the [normal build](serving.md#2-build).
+
+<details>
+<summary><b>No Rust on that old PC? Build on another one with Docker</b></summary>
+
+```bash
+scripts/build_colab.sh --pascal      # → target/colab-pascal/amafloat-<commit>-pascal.tar.gz
+```
+
+Copy the archive over and unpack it. The old PC needs only its driver and the CUDA 12 libraries, no compiler.
+
+</details>
+
+<a id="report"></a>
+
+## 🏁 Be the first: four commands and a report
+
+```bash
+pip install -U huggingface_hub
+hf download Qwen/Qwen3-0.6B --local-dir models/qwen3-0.6b
+
+P="$(printf 'The history of computing began long before electronics. %.0s' {1..30})"
+run() { target/release/amafloat-run --model models/qwen3-0.6b --ctx 1024 --max-tokens 100 --ignore-eos --prompt "$P" "$@"; }
+
+nvidia-smi
+run                        # 1️⃣ plain BF16
+run --hz                   # 2️⃣ compressed weights
+run --hz --spec            # 3️⃣ compressed + speculative decoding
+AMAF_PREFILL=0 run --hz    # 4️⃣ the prompt token by token
+```
+
+- 🎯 **1, 2 and 3 print the same text?** That is lossless at work, and your GTX moves from 🧪 to ✅.
+- 🔁 **4 differs by a word or two?** Fine: it adds the same numbers in another order.
+- 🚨 **Nonsense, or two identical runs that disagree?** You found a real Pascal bug. We want that one most of all.
+
+**[📬 Open an issue](https://github.com/AmaLS367/AmaFloat/issues/new/choose)** with the whole output, whether it flew or crashed.
+Both move this page forward.
+
+<a id="troubleshooting"></a>
+
+## 🛠️ Troubleshooting
+
+<details>
+<summary><b>If something goes wrong</b></summary>
+
+| Message | Fix |
+| :--- | :--- |
+| `... is sm_61, this build needs sm_75+` | That is the normal build. Rebuild with `AMAF_PTX_ARCH=60` and CUDA 12. |
+| `nvcc cannot target sm_60, use a CUDA 12 toolkit` | `nvcc` comes from CUDA 13. Point `CUDA_ROOT` at a CUDA 12 toolkit. |
+| `the NVIDIA driver is older than the CUDA toolkit` | Update the driver (up to the 580 series) or take an older CUDA 12. |
+| `batched prefill off (...)` | Answers stay correct, long prompts are just slower. Please tell us: we want to know if Pascal does this. |
+| `--dflash` stops with a cuBLAS error | Same cause. `--spec` does not need it. |
+| `need ... shared bytes per block, device limit ...` | This model's MLP is too wide for the card in BF16. Try `--hz`: it packs that input into half the space. |
+| `--engine candle` fails | Expected, it needs `sm_70`. The default engine is the fast one anyway. |
+
+</details>
+
+<a id="comfyui"></a>
+
+## 🎨 ComfyUI on a GTX 10xx
+
+Pictures too: `amafloat-torch` wheels **after 0.2.0** are compiled for `sm_60`, so one wheel covers everything from Pascal up.
+PyTorch itself must still support your card, so pick its CUDA 12.6 build. Same status as above: waiting for the first report.
+
+👉 [Install the nodes](../comfyui/README.md#-install)
+
+<a id="under-the-hood"></a>
+
+## 🔬 Under the hood: what Pascal needed
+
+- 🚦 **A new traffic light.** The megakernel is one long GPU program whose blocks wait for each other after every step. Newer GPUs
+  have special instructions for that; on Pascal, memory fences and an atomic counter do the job.
+- 🧠 **Caches that do not talk to each other.** On Pascal, one core's L1 cache does not notice what another core has just written, so
+  a block could quietly read an old value and answer nonsense. The Pascal build reads such data from the shared L2. The
+  weights never change, so they keep the fast path.
+- 🧮 **Trust, but verify.** Fast prompt processing leans on a BF16 matrix product from cuBLAS. On Pascal the engine tries a tiny one
+  first and checks the answer; if it is wrong or missing, prompts go token by token.
+- 🤖 **It stays working.** CI compiles and assembles every kernel for `sm_60`, so a change for new GPUs cannot silently
+  break the build for old ones.

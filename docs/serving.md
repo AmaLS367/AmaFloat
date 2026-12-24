@@ -29,7 +29,7 @@ the `openai`, `ollama` and `anthropic` Python packages, `curl`, and others.
 
 **For source builds** (required for the CUDA megakernel, `--spec` / `--mtp`, or Metal on macOS):
 
-- **CUDA (NVIDIA):** Turing or newer (`sm_75+`: T4, RTX 20xx–50xx, A10, A100, L4, H100, ...), CUDA toolkit (12.x or 13.x) with a matching driver (`nvidia-smi`), Linux or Windows. GTX 10xx and P100: see [Pascal](#pascal).
+- **CUDA (NVIDIA):** Turing or newer (`sm_75+`: T4, RTX 20xx–50xx, A10, A100, L4, H100, ...), CUDA toolkit (12.x or 13.x) with a matching driver (`nvidia-smi`), Linux or Windows. GTX 10xx and P100: see [Older NVIDIA GPUs](older-gpus.md).
 - **Vulkan (AMD / Intel / NVIDIA):** Vulkan 1.2 driver and `glslc` (shaderc / Vulkan SDK).
 - **Metal (Apple Silicon):** macOS with Metal 3, `glslc`, and `spirv-cross` (`brew install shaderc spirv-cross`; not yet run on Apple hardware).
 - **CPU / Mock only:** no GPU toolkit required (`--no-default-features`).
@@ -58,26 +58,7 @@ This builds three binaries in `target/release/`:
 
 The CUDA toolkit is auto-detected from `CUDA_ROOT`, `CUDA_PATH`, `CUDA_HOME`, `PATH`, or standard paths (`.cargo/config.toml` only sets `CUDA_COMPUTE_CAP` and `CUDARC_CUDA_VERSION`). On Windows with CUDA 13+, build from a Visual Studio x64 Native Tools prompt (`vcvars64.bat`) with `NVCC_APPEND_FLAGS="-Xcompiler /Zc:preprocessor"` (needed by `candle-kernels`), and add `<CUDA>\bin\x64` to `PATH` if running the compiled `.exe` directly outside `cargo run`.
 
-<a id="pascal"></a>
-
-### 🧪 Pascal: GTX 1060 / 1070 / 1080, P100
-
-CUDA 13 dropped these GPUs, so they need a **CUDA 12** toolkit (12.4–12.9) and kernels built for `sm_60`:
-
-```bash
-AMAF_PTX_ARCH=60 CUDA_COMPUTE_CAP=70 CUDARC_CUDA_VERSION=12060 \
-  cargo build --release -p amafloat-cli -p amafloat-engine      # CUDA 12.6; 12080 for 12.8, ...
-```
-
-`scripts/build_colab.sh --pascal` does the same in Docker (the target machine needs the CUDA 12 libraries).
-
-- **Status:** every kernel assembles for `sm_60`, and this build gives bit-identical logits on an RTX 3050. It has
-  **not run on a Pascal GPU yet**: if you have one, please [open an issue](https://github.com/AmaLS367/AmaFloat/issues) with the result.
-- Use this build only on Pascal: on newer GPUs it is about 5 % slower (RTX 3050, Qwen3-0.6B `--hz`).
-- Batched prefill and `--dflash` need a BF16 GEMM from cuBLAS. The engine tests it at start; without it, prompts run
-  token by token and `--dflash` stops with an error.
-- `--engine candle` needs `sm_70`.
-- The Vulkan build (`pip install amafloat`) needs no toolkit and has no known obstacle on Pascal, but is untested there too.
+**GTX 10xx or P100?** They need their own build with CUDA 12: see [Older NVIDIA GPUs](older-gpus.md).
 
 The first build takes a while, mostly to compile candle's CUDA kernels. On a 2-core
 machine it takes about 25 minutes.

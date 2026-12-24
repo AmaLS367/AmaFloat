@@ -30,7 +30,8 @@ WIDTH = 1440
 # Which doc's tables hold the numbers of each dataset in benchmarks.json.
 DOCS = {"rtx3050": "model-benchmarks.md", "t4": "model-benchmarks.md",
         "qwen4": "model-benchmarks.md", "eightbit": "varbit-and-8bit.md",
-        "diffusion": "diffusion.md", "rtx5080": "community-benchmarks.md"}
+        "diffusion": "diffusion.md", "rtx5080": "community-benchmarks.md",
+        "oldgpu": "older-gpus.md"}
 OUTPUT = {}  # file name -> SVG text, filled by Chart.save
 
 
@@ -54,8 +55,8 @@ class Chart:
             f'font-weight="{700 if bold else 400}" text-anchor="{anchor}">{escape(str(value))}</text>'
         )
 
-    def panel(self, x, title, rows, limit, ticks, label_w=200, width=400, step=64, y=160):
-        """rows: [(name, [(value or None, label, is_hz), ...]), ...]"""
+    def panel(self, x, title, rows, limit, ticks, label_w=200, width=400, step=64, y=160, card=None):
+        """rows: [(name, [(value or None, label, is_hz), ...]), ...]; card: (value, name) of a dashed line."""
         self.text(x, y - 38, title, 22, bold=True)
         left = x + label_w
         bottom = y + len(rows) * step - 10
@@ -63,6 +64,10 @@ class Chart:
             tx = left + tick / limit * width
             self.parts.append(f'<line x1="{tx:.1f}" y1="{y - 12}" x2="{tx:.1f}" y2="{bottom}" stroke="{self.c["grid"]}"/>')
             self.text(tx, bottom + 24, f"{tick:,}".replace(",", " "), 17, color=self.c["muted"], anchor="middle")
+        if card:
+            tx = left + card[0] / limit * width
+            self.parts.append(f'<line x1="{tx:.1f}" y1="{y - 12}" x2="{tx:.1f}" y2="{bottom}" stroke="{self.c["text"]}" stroke-width="2" stroke-dasharray="6 5"/>')
+            self.text(tx, y - 17, card[1], 17, bold=True, anchor="middle")
         for i, (name, series) in enumerate(rows):
             yy = y + i * step
             bar_h = 20 if len(series) > 1 else 24
@@ -76,7 +81,10 @@ class Chart:
                 w = value / limit * width
                 color = self.c["hz"] if is_hz else self.c["base"]
                 self.parts.append(f'<rect x="{left}" y="{by}" width="{w:.2f}" height="{bar_h}" rx="3" fill="{color}"/>')
-                self.text(left + w + 8, by + bar_h - 4, label, 18, bold=is_hz)
+                if card:  # inside the bar, clear of the dashed line
+                    self.text(left + w - 8, by + bar_h - 4, label, 17, color="#ffffff", bold=True, anchor="end")
+                else:
+                    self.text(left + w + 8, by + bar_h - 4, label, 18, bold=is_hz)
 
     def save(self, name):
         self.parts.append("</g></svg>")
@@ -159,6 +167,16 @@ def render(theme):
                            (r["hz_tps"], f"{fmt(r['hz_tps'], 1)} ({r['delta']})", True)]) for r in r50],
             160, [0, 40, 80, 120, 160], label_w=190, width=360)
     c.save("rtx-5080-benchmarks" + sfx)
+
+    old = data["oldgpu"]
+    def opair(card):
+        return [(r["model"], [(r["bf16_vram"], fmt(r["bf16_vram"], 0), False), (r["hz_vram"], fmt(r["hz_vram"], 0), True)])
+                for r in old if r["card"] == card]
+    c = Chart(theme, "What fits on an older card · BF16 vs AmaFloat --hz",
+              "total VRAM, MiB · lower is better · gray: BF16 · teal: --hz · measured on an RTX 3050 and a T4", 400)
+    c.panel(30, "GTX 1060 3 GB", opair("3 GB"), 4000, [0, 1000, 2000, 3000, 4000], width=390, card=(3072, "3 GB"))
+    c.panel(750, "GTX 1070 / 1080 8 GB", opair("8 GB"), 10000, [0, 2500, 5000, 7500, 10000], width=390, card=(8192, "8 GB"))
+    c.save("older-gpus-vram" + sfx)
 
 
 def missing_from_docs(data):

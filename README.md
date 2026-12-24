@@ -42,6 +42,7 @@
   <a href="#vulkan-engine">Vulkan &amp; Metal</a> ·
   <a href="#mistralrs">mistral.rs</a> ·
   <a href="docs/serving.md">Server</a> ·
+  <a href="docs/older-gpus.md">Older GPUs</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#roadmap">Roadmap</a>
 </p>
@@ -87,6 +88,8 @@ Point any OpenAI client to `http://127.0.0.1:8080/v1` (the same server also hand
 > [!TIP]
 > **Want the CUDA megakernel (`--spec`, `--mtp`, maximum NVIDIA throughput)?** Build from source with `cargo build --release -p amafloat-cli -p amafloat-engine` — see [Source builds](docs/cli.md#source-builds).
 >
+> 🕰️ **GTX 1060 or another older card?** See what fits and how to run it: [Old GPU, full-precision weights](docs/older-gpus.md).
+>
 > **[CLI package guide](docs/cli.md)** · [Standalone ZIP downloads](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Server & clients guide](docs/serving.md) · [Diffusion & ComfyUI](docs/diffusion.md) · [Hidden quantization](docs/hidden-quantization.md)
 
 ---
@@ -95,7 +98,7 @@ Point any OpenAI client to `http://127.0.0.1:8080/v1` (the same server also hand
 
 | Backend | Status | Notes |
 | :--- | :--- | :--- |
-| **CUDA** (`sm_75+`) | ✅ Supported | Persistent megakernel (`amafloat-run` / `amafloat-serve`), speculative decoding (`--spec` / `--mtp` / `--dflash`; `--spec` / `--dflash` also on Vulkan), and `mistral.rs --isq amaf`. One build runs on any NVIDIA GPU from Turing up (T4, A10/A10G, A100, L4, H100, B200, RTX 20xx–50xx) via `sm_75` PTX (`sm_70` V100 untested with CUDA 12). **Pascal** (GTX 10xx, P100) has its own build: [`sm_60` with CUDA 12](docs/serving.md#pascal), 🧪 not run on such a GPU yet. |
+| **CUDA** (`sm_75+`) | ✅ Supported | Persistent megakernel (`amafloat-run` / `amafloat-serve`), speculative decoding (`--spec` / `--mtp` / `--dflash`; `--spec` / `--dflash` also on Vulkan), and `mistral.rs --isq amaf`. One build runs on any NVIDIA GPU from Turing up (T4, A10/A10G, A100, L4, H100, B200, RTX 20xx–50xx) via `sm_75` PTX (`sm_70` V100 untested with CUDA 12). **Pascal** (GTX 10xx, P100) has its own build: [`sm_60` with CUDA 12](docs/older-gpus.md), 🧪 not run on such a GPU yet. |
 | **Vulkan** (`1.2`) | ✅ Supported | Powers `pip install amafloat` & standalone ZIPs (`--backend vulkan` on AMD, Intel, NVIDIA): Llama-like, LFM3, Nanbeige, Phi-3/3.5/4-mini, Qwen3.5, Gemma 4, Muse Glimmer 1.5, Qwen4 MoE with host-visible experts; BF16, `--hz`, `--kvz`, batched prefill, snapshots ([details](#vulkan-engine)). |
 | **Metal** (`Metal 3`) | 🧪 Implemented, not run on hardware | Apple Silicon (`--backend metal`): same engine and generated MSL kernels (`ops.comp` → SPIR-V → MSL), all Vulkan models and options ([details](#metal-engine)). Verified by CPU MSL emulation and `aarch64-apple-darwin` compilation. |
 | **CPU** | ✅ Supported | `mistral.rs --cpu --dtype bf16 --isq amaf` (~46% RAM reduction over shared `HgemvLayout`), `amafloat-run --engine candle --cpu`, and `amafloat bench`. |

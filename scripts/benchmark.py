@@ -382,7 +382,7 @@ def gpu_info() -> dict | None:
 
 
 def needs_pascal_build(gpu: dict | None) -> bool:
-    """GTX 10xx / P100: the default CUDA build does not run there (docs/serving.md#pascal)."""
+    """GTX 10xx / P100: the default CUDA build does not run there (docs/older-gpus.md)."""
     try:
         return bool(gpu) and float(gpu["compute_cap"]) < 7 and "AMAF_PTX_ARCH" not in os.environ
     except (TypeError, ValueError):
@@ -1297,7 +1297,7 @@ def main() -> None:
         log("gpu suite skipped: needs an NVIDIA GPU sm_75+ (Turing or newer) with the NVIDIA driver"
             + ("; running the vulkan suite instead" if "vulkan" in suites else ""))
     if a.suite == "auto" and needs_pascal_build(sysi["gpu"]):
-        log("gpu suite skipped: this GPU needs a Pascal build (AMAF_PTX_ARCH=60 and CUDA 12, docs/serving.md#pascal)"
+        log("gpu suite skipped: this GPU needs a Pascal build (AMAF_PTX_ARCH=60 and CUDA 12, docs/older-gpus.md)"
             + ("; running the vulkan suite instead" if "vulkan" in suites else ""))
     if egpu and egpu.get("backend") == "cuda" and egpu.get("laptop") and a.cool_to is None and (suites & {"gpu"}):
         log("tip: laptop NVIDIA GPU detected; consider `--cool-to 55` to avoid thermal throttling across rounds")

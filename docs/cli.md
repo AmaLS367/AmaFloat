@@ -175,7 +175,7 @@ cargo build --release -p amafloat-cli -p amafloat-engine --no-default-features -
 target/release/amafloat doctor
 ```
 
-For the CUDA megakernel, install the CUDA toolkit and a driver that supports its version. See [CUDA build instructions](serving.md#2-build), including Windows setup and the separate build for [GTX 10xx / P100](serving.md#pascal). Build the CLI and engine with their default features.
+For the CUDA megakernel, install the CUDA toolkit and a driver that supports its version. See [CUDA build instructions](serving.md#2-build), including Windows setup and the separate build for [GTX 10xx / P100](older-gpus.md). Build the CLI and engine with their default features.
 
 ```bash
 cargo build --release -p amafloat-cli -p amafloat-engine

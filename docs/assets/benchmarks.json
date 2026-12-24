@@ -1,5 +1,5 @@
 {
-  "_comment": "Chart inputs for scripts/render_benchmarks.py. The same numbers are written out in the tables of docs/model-benchmarks.md, docs/community-benchmarks.md, docs/varbit-and-8bit.md and docs/diffusion.md; update both together (python3 scripts/render_benchmarks.py --check verifies it).",
+  "_comment": "Chart inputs for scripts/render_benchmarks.py. The same numbers are written out in the tables of docs/model-benchmarks.md, docs/community-benchmarks.md, docs/varbit-and-8bit.md, docs/diffusion.md and docs/older-gpus.md; update both together (python3 scripts/render_benchmarks.py --check verifies it).",
   "rtx3050": [
     {"model": "SmolLM2-360M",   "bf16_vram": 936,  "hz_vram": 744,  "bf16_tps": 195.5, "hz_tps": 201.9},
     {"model": "Qwen2.5-0.5B",   "bf16_vram": 1064, "hz_vram": 776,  "bf16_tps": 153.0, "hz_tps": 174.3},
@@ -38,5 +38,12 @@
     {"model": "Llama-3.1-8B",    "bf16_vram": 16171, "hz_vram": 13333, "bf16_tps": 5.3,   "hz_tps": 79.4,  "spills": true,  "delta": "×15"},
     {"model": "Qwen3-8B",        "bf16_vram": 16166, "hz_vram": 13625, "bf16_tps": 2.6,   "hz_tps": 70.6,  "spills": true,  "delta": "×27"},
     {"model": "Qwen3.5-9B",      "bf16_vram": 16280, "hz_vram": 14120, "bf16_tps": 3.0,   "hz_tps": 71.1,  "spills": true,  "delta": "×23"}
+  ],
+  "oldgpu": [
+    {"model": "Qwen3-0.6B",    "card": "3 GB", "bf16_vram": 1672, "hz_vram": 1320},
+    {"model": "Qwen3.5-0.8B",  "card": "3 GB", "bf16_vram": 1640, "hz_vram": 1192},
+    {"model": "LFM3-1.7B",     "card": "3 GB", "bf16_vram": 3496, "hz_vram": 2440},
+    {"model": "Phi-4-mini",    "card": "8 GB", "bf16_vram": 8050, "hz_vram": 5938},
+    {"model": "Phi-3.5-mini",  "card": "8 GB", "bf16_vram": 9042, "hz_vram": 6930}
   ]
 }
