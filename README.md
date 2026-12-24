@@ -393,6 +393,14 @@ amafloat.set_budget(pipe.transformer) # optional: fill free VRAM with resident B
 
 Full `diffusers` API, `save`/`load`, ComfyUI nodes, and speed-vs-budget curves: [docs/diffusion.md](docs/diffusion.md) & [comfyui/README.md](comfyui/README.md).
 
+### Install the ComfyUI nodes
+
+One command in the ComfyUI folder, nothing to compile ([Windows portable and details](comfyui/README.md#-install)):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AmaLS367/AmaFloat/master/comfyui/install.py | python3 -
+```
+
 ### Community checkpoints for ComfyUI
 
 [GavChap](https://github.com/GavChap) converted OpenMOSS-Team’s [MOSS Image Base](https://huggingface.co/anyMODE/MOSS-Image-AmaFloat/blob/main/moss_image_base_bf16.amaf.safetensors) and [MOSS Image SFT](https://huggingface.co/anyMODE/MOSS-Image-AmaFloat/blob/main/moss_image_sft_bf16.amaf.safetensors) to AmaFloat. Each checkpoint is 7.00 GB, down from 10.16 GB (31.18% smaller).

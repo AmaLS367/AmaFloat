@@ -1,0 +1,3 @@
+# Prebuilt amafloat-torch (NVIDIA GPU, driver 550+). No Rust or CUDA toolkit needed.
+amafloat-torch @ https://github.com/AmaLS367/AmaFloat/releases/download/torch-v0.2.0/amafloat_torch-0.2.0-cp39-abi3-manylinux_2_28_x86_64.whl ; sys_platform == "linux" and platform_machine == "x86_64"
+amafloat-torch @ https://github.com/AmaLS367/AmaFloat/releases/download/torch-v0.2.0/amafloat_torch-0.2.0-cp39-abi3-win_amd64.whl ; sys_platform == "win32" and platform_machine == "AMD64"

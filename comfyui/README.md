@@ -9,14 +9,55 @@ Huffman-coded on the GPU (~69 % of BF16) and are decoded right before each use.
 
 ## 📦 Install
 
+One command, run **in your ComfyUI folder**. No Rust, no CUDA toolkit, nothing to compile.
+
+**Linux** (and Windows with a manual install, inside its activated environment: `python -` instead of `python3 -`)
+
 ```bash
-# 1. the amafloat package, into ComfyUI's Python (needs nvcc, CUDA 12 or 13)
-cd AmaFloat/crates/amafloat-torch
-/path/to/ComfyUI/python -m pip install maturin && /path/to/ComfyUI/python -m maturin build --release
-/path/to/ComfyUI/python -m pip install ../../target/wheels/amafloat_torch-*.whl
-# 2. the nodes
-ln -s "$PWD/../../comfyui" /path/to/ComfyUI/custom_nodes/ComfyUI-AmaFloat
+curl -fsSL https://raw.githubusercontent.com/AmaLS367/AmaFloat/master/comfyui/install.py | python3 -
 ```
+
+**Windows portable**, in the folder with `run_nvidia_gpu.bat`:
+
+```bat
+curl.exe -fsSL https://raw.githubusercontent.com/AmaLS367/AmaFloat/master/comfyui/install.py | .\python_embeded\python.exe -
+```
+
+Restart ComfyUI: the nodes are in the **AmaFloat** category. Run the same command again to update.
+
+The installer finds ComfyUI and its Python (`.venv`, `venv`, `python_embeded` or the active
+environment), adds the prebuilt `amafloat-torch` wheel, copies the nodes to
+`custom_nodes/ComfyUI-AmaFloat` and checks on your GPU that the outputs are bit-identical. It does not
+touch ComfyUI's PyTorch.
+
+> [!IMPORTANT]
+> Needs an NVIDIA GPU with driver 550 or newer, on Windows or Linux x86-64 (glibc 2.28+).
+
+<details>
+<summary><b>If something goes wrong</b></summary>
+
+| Message | Fix |
+| :--- | :--- |
+| *ComfyUI not found* | Add `--comfyui /path/to/ComfyUI` after the final `-`. |
+| *no Python with PyTorch found* | Activate ComfyUI's environment first, or add `--python /path/to/python`. |
+| *the package install failed* on Windows | Close ComfyUI and run the command again. |
+| *the GPU check failed* | Update the NVIDIA driver. |
+| `IMPORT FAILED` in ComfyUI's log | The log line above it has the exact command to run. |
+
+</details>
+
+<details>
+<summary><b>Build from source</b></summary>
+
+Needs Rust and `nvcc` (CUDA 12 or 13):
+
+```bash
+cd AmaFloat/crates/amafloat-torch
+uvx "maturin>=1.7,<2" build --release --out dist
+python3 ../../comfyui/install.py --comfyui /path/to/ComfyUI --wheel dist/amafloat_torch-*.whl
+```
+
+</details>
 
 ## 🗂️ Nodes
 

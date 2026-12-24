@@ -80,6 +80,9 @@ jobs:
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/amafloat-torch/pyproject.toml","rb"))["project"]["version"])')
           (cd dist && sha256sum *.whl > SHA256SUMS)
+          # Notes: the version's section of CHANGELOG.md.
+          awk -v h="\`amafloat-torch\` $version " '/^##/ {on = index($0, h) > 0; next} on' CHANGELOG.md > notes.md
+          grep -q . notes.md
+          echo "Install guide for ComfyUI: [comfyui/README.md](https://github.com/AmaLS367/AmaFloat/blob/master/comfyui/README.md#-install)" >> notes.md
           gh release create "torch-v$version" dist/* --target "$GITHUB_SHA" --latest=false \
-            --title "amafloat-torch $version — PyTorch / ComfyUI wheels" \
-            --notes "Prebuilt \`amafloat-torch\` wheels for PyTorch, diffusers and the ComfyUI nodes (NVIDIA driver 550+). Install guide: [comfyui/README.md](https://github.com/AmaLS367/AmaFloat/blob/master/comfyui/README.md)."
+            --title "amafloat-torch $version — PyTorch, diffusers and ComfyUI" --notes-file notes.md

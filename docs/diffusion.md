@@ -80,14 +80,13 @@ Three nodes in [`comfyui/`](../comfyui), category **AmaFloat**:
 | 💾 **AmaFloat Save Compressed Model** | Writes `models/diffusion_models/<name>.amaf.safetensors`. |
 | 📂 **AmaFloat Load Compressed Model** | Loads that file: the BF16 weights never exist, neither in RAM nor in VRAM. |
 
+Install with one command in the ComfyUI folder (NVIDIA driver 550+, nothing to compile):
+
 ```bash
-# the amafloat package, into ComfyUI's Python
-cd AmaFloat/crates/amafloat-torch
-/path/to/ComfyUI/python -m pip install maturin && /path/to/ComfyUI/python -m maturin build --release
-/path/to/ComfyUI/python -m pip install ../../target/wheels/amafloat_torch-*.whl
-# the nodes
-ln -s "$PWD/../../comfyui" /path/to/ComfyUI/custom_nodes/ComfyUI-AmaFloat
+curl -fsSL https://raw.githubusercontent.com/AmaLS367/AmaFloat/master/comfyui/install.py | python3 -
 ```
+
+Windows portable, updates and troubleshooting: [comfyui/README.md](../comfyui/README.md#-install).
 
 The compressed weights follow ComfyUI's model management: they go to the GPU when ComfyUI loads the
 model and back to host RAM when it unloads it, e.g. to make room for the text encoder or the VAE.
