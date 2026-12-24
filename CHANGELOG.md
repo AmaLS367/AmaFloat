@@ -7,6 +7,10 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+- **`.amaf` v6, `tile_book`:** quantized weights (packed AWQ / GPTQ int4, INT8, FP8) get a Huffman table per
+  quantizer group instead of one per tensor; the group shape is found from the data. On one-layer samples, the
+  file shrinks by 11.8 % instead of 8.8 % for Qwen2.5-7B AWQ, 16.0 % instead of 15.4 % for its GPTQ-Int4 and
+  17.6 % instead of 16.7 % for Qwen3-8B FP8. Files with no such tensor keep their older format version.
 - **Pascal GPUs (GTX 10xx, P100), experimental:** the CUDA engine builds for `sm_60` with `AMAF_PTX_ARCH=60` and a
   CUDA 12 toolkit, and the `amafloat-torch` wheels target `sm_60`. Not run on a Pascal GPU yet
   ([docs](docs/older-gpus.md)).

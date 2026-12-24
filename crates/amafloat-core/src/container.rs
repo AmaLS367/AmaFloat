@@ -1,6 +1,6 @@
-//! `.amaf` container, format versions 1 to 5 (written: 3; 4 when a tensor uses the
-//! `row_int` encoding; 5 for a delta against a base model), so a file stays readable
-//! by the oldest build that can decode it.
+//! `.amaf` container, format versions 1 to 6 (written: 3; 4 when a tensor uses the
+//! `row_int` encoding; 5 for a delta against a base model; 6 when
+//! one uses `tile_book`), so a file stays readable by the oldest build that can decode it.
 //!
 //! ```text
 //! "AMAF" | version u32 | zero pad to 64
@@ -34,12 +34,17 @@ use crate::codec::{self, Bf16View};
 use crate::delta;
 use crate::rowint::{self, Codebook, Layout};
 use crate::safetensors::{SafeTensorsFile, StTensor};
+use crate::tilebook::{self, TileBookView, Tiling};
 use crate::varbit::{self, EncodedPlane, EncodedVarBit, PlaneSpec, PlaneView, VarBitView};
 
 pub const MAGIC: &[u8; 4] = b"AMAF";
 pub const TAIL: &[u8; 8] = b"AMAFTAIL";
 /// Newest format version this build reads and writes.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
+/// Version written when a tensor needs `tile_book`.
+const TILEBOOK_VERSION: u32 = 6;
+/// Version written for a delta against a base model.
+const DELTA_VERSION: u32 = 5;
 /// Version written when a tensor needs `row_int` or `f32_wide`.
 const ROWINT_VERSION: u32 = 4;
 /// Version written when no tensor needs a v4 encoding.
@@ -123,6 +128,20 @@ pub enum Payload {
         exc_idx: Section,
         exc_lo: Section,
     },
+    /// Quantized weights with a Huffman table per tile, see [`crate::tilebook`] (format v6).
+    TileBook {
+        rows: u64,
+        row_bytes: u64,
+        tile_rows: u32,
+        lane_bits: u32,
+        block_size: u32,
+        /// Code lengths, 256 bytes per table.
+        lengths: Section,
+        /// Table of every tile, one byte each once decoded.
+        ids: Box<Payload>,
+        offsets: Section,
+        stream: Section,
+    },
     /// Equal to the base model's tensor of the same name.
     Same {
         base_crc32: u32,
@@ -147,6 +166,10 @@ pub enum Payload {
 /// An F32 tensor is coded as [`Payload::F32Wide`] only if at most this share of its low
 /// halves are non-zero.
 const F32_WIDE_MAX_EXCEPTIONS: f64 = 0.01;
+
+/// [`Payload::TileBook`] is used only if it saves more than `1 / TILEBOOK_MIN_GAIN` over the
+/// other codecs, so files stay readable by older builds unless the gain is real.
+const TILEBOOK_MIN_GAIN: u64 = 400;
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct TensorEntry {
@@ -220,6 +243,7 @@ fn payload_encoding(p: &Payload) -> String {
         Payload::Raw { .. } => "raw".into(),
         Payload::Bf16HiHuff { .. } => "bf16_hi_huff".into(),
         Payload::VarBit { .. } => "var_bit".into(),
+        Payload::TileBook { .. } => "tile_book".into(),
         Payload::RowInt { layout, codebook, .. } => {
             let l = match layout {
                 Layout::Row => "row",
@@ -251,6 +275,11 @@ fn payload_sections(p: &Payload) -> Vec<Section> {
             Payload::Raw { data } => vec![*data],
             Payload::Bf16HiHuff { offsets, stream, lo, .. } => vec![*offsets, *stream, *lo],
             Payload::VarBit { planes, .. } => plane_sections(planes),
+            Payload::TileBook { lengths, ids, offsets, stream, .. } => {
+                let mut v = payload_sections(ids);
+                v.extend([*lengths, *offsets, *stream]);
+                v
+            }
             Payload::RowInt { codes, scales, exc_idx, exc_val, offsets, .. } => {
                 let mut v = plane_sections(codes);
                 v.extend([*scales, *exc_idx, *exc_val]);
@@ -415,7 +444,7 @@ fn write_bf16_payload(out: &mut Out, enc: EncodedBf16, data: &[u8], block_size: 
             let scales = out.section(bytemuck::cast_slice(&g.scales))?;
             let exc_idx = out.section(bytemuck::cast_slice(&g.exc_idx))?;
             let exc_val = out.section(bytemuck::cast_slice(&g.exc_val))?;
-            *version = ROWINT_VERSION;
+            *version = (*version).max(ROWINT_VERSION);
             let p = Payload::RowInt {
                 n: g.rows * g.cols,
                 layout: g.layout,
@@ -473,8 +502,33 @@ fn try_f32_wide(out: &mut Out, data: &[u8], shape: &[u64], block_size: u32, limi
     let (inner, _) = write_bf16_payload(out, inner, &hi, block_size, version)?;
     let exc_idx = out.section(bytemuck::cast_slice(&exc_idx))?;
     let exc_lo = out.section(bytemuck::cast_slice(&exc_lo))?;
-    *version = ROWINT_VERSION;
+    *version = (*version).max(ROWINT_VERSION);
     Ok(Some(Payload::F32Wide { n: n as u64, inner: Box::new(inner), exc_idx, exc_lo }))
+}
+
+/// Tables per tile for a matrix of quantized codes (packed int4, INT8, FP8), if that beats
+/// `limit` bytes by enough to be worth a newer format.
+fn try_tile_book(out: &mut Out, dtype: &str, data: &[u8], shape: &[u64], block_size: u32, limit: u64) -> Result<Option<Payload>> {
+    if shape.len() < 2 || !matches!(dtype, "I8" | "U8" | "F8_E4M3" | "F8_E5M2" | "I32" | "U32") {
+        return Ok(None);
+    }
+    let rows = shape[0] as usize;
+    let Some(e) = tilebook::encode(data, rows, data.len() / rows, block_size)? else { return Ok(None) };
+    let total = e.encoded_bytes() - e.ids.len() as u64 + coded_len(&e.ids, block_size)?;
+    if total >= limit - limit / TILEBOOK_MIN_GAIN {
+        return Ok(None);
+    }
+    Ok(Some(Payload::TileBook {
+        rows: e.tiling.rows as u64,
+        row_bytes: e.tiling.row_bytes as u64,
+        tile_rows: e.tiling.tile_rows as u32,
+        lane_bits: e.tiling.lane_bits as u32,
+        block_size,
+        lengths: out.section(&e.lengths)?,
+        ids: Box::new(byte_stream(out, &e.ids, block_size)?),
+        offsets: out.section(bytemuck::cast_slice(&e.offsets))?,
+        stream: out.section(bytemuck::cast_slice(&e.stream))?,
+    }))
 }
 
 pub fn compress(src: &SafeTensorsFile, dst: &Path, block_size: u32) -> Result<CompressReport> {
@@ -555,7 +609,7 @@ fn write_container(src: &SafeTensorsFile, base: Option<&dyn BaseTensors>, dst: &
     out.write(MAGIC)?;
     out.write(&BASE_VERSION.to_le_bytes())?;
     out.align()?;
-    // Raised to VERSION by the first tensor that needs it; patched into the header at the end.
+    // Raised by the first tensor that needs a newer one; patched into the header at the end.
     let mut version = BASE_VERSION;
 
     let (mut bf16_src, mut bf16_out) = (0u64, 0u64);
@@ -571,7 +625,7 @@ fn write_container(src: &SafeTensorsFile, base: Option<&dyn BaseTensors>, dst: &
             None => None,
         };
         let payload = if let Some(p) = referred {
-            version = version.max(VERSION);
+            version = version.max(DELTA_VERSION);
             was_compressed = true;
             p
         } else if t.dtype == "BF16" && !data.is_empty() {
@@ -594,7 +648,12 @@ fn write_container(src: &SafeTensorsFile, base: Option<&dyn BaseTensors>, dst: &
             }
         } else if let Some(bw) = varbit::dtype_bit_width(&t.dtype).filter(|_| !data.is_empty()) {
             let enc = varbit::encode_bytes(data, bw, block_size)?;
-            if enc.encoded_bytes() < data.len() as u64 {
+            let limit = enc.encoded_bytes().min(data.len() as u64);
+            if let Some(p) = try_tile_book(&mut out, &t.dtype, data, &t.shape, block_size, limit)? {
+                version = version.max(TILEBOOK_VERSION);
+                was_compressed = true;
+                p
+            } else if enc.encoded_bytes() < data.len() as u64 {
                 let planes = out.planes(&enc)?;
                 was_compressed = true;
                 Payload::VarBit { n: enc.n, bit_width: enc.bit_width, block_size, planes }
@@ -755,6 +814,17 @@ impl AmafFile {
                 let packed = (*n as u128 * *bit_width as u128).div_ceil(8);
                 ensure!(packed == size as u128, "element count mismatch");
             }
+            Payload::TileBook { rows, row_bytes, tile_rows, lane_bits, block_size, lengths, ids, offsets, stream } => {
+                ensure!(self.manifest.format_version >= 6, "tile_book needs format v6");
+                ensure!(rows.checked_mul(*row_bytes) == Some(size), "element count mismatch");
+                ensure!(*block_size > 0, "block_size is 0");
+                let t = tiling(*rows, *row_bytes, *tile_rows, *lane_bits)?;
+                ensure!(lengths.len % 256 == 0 && (1..=tilebook::MAX_BOOKS as u64).contains(&(lengths.len / 256)), "code table size mismatch");
+                ensure!(matches!(**ids, Payload::Raw { .. } | Payload::VarBit { .. }), "tile table encoding");
+                self.validate_payload(ids, t.tiles() as u64)?;
+                ensure!(offsets.len == (t.blocks(*block_size) as u64 + 1) * 4, "offset table size mismatch");
+                ensure!(stream.len % 4 == 0, "stream is not whole words");
+            }
             Payload::RowInt { n, layout, codebook, tile_h, rows, cols, unit_len, block_size, scales, exc_idx, exc_val, offsets, .. } => {
                 ensure!(self.manifest.format_version >= 4, "row_int needs format v4");
                 ensure!(n.checked_mul(2) == Some(size), "element count mismatch");
@@ -899,6 +969,13 @@ impl AmafFile {
                 let v = VarBitView { n: *n, bit_width: *bit_width, block_size: *block_size, planes: self.plane_views(planes)? };
                 varbit::decode_packed(&v, out)?;
             }
+            Payload::TileBook { rows, row_bytes, tile_rows, lane_bits, block_size, lengths, ids, offsets, stream } => {
+                let tiling = tiling(*rows, *row_bytes, *tile_rows, *lane_bits)?;
+                let mut id = vec![0u8; tiling.tiles()];
+                self.decode_any(ids, &mut id)?;
+                let (lengths, offsets, stream) = (self.bytes(*lengths)?, self.words(*offsets)?, self.words(*stream)?);
+                tilebook::decode(&TileBookView { tiling, block_size: *block_size, lengths, ids: &id, offsets, stream }, out)?;
+            }
             Payload::RowInt { n, layout, codebook, tile_h, rows, cols, unit_len, code_min, neg_zero, offsets, block_size, codes, scales, exc_idx, exc_val } => {
                 let v = VarBitView { n: *n, bit_width: 8, block_size: *block_size, planes: self.plane_views(codes)? };
                 let mut syms = vec![0u8; *n as usize];
@@ -999,6 +1076,13 @@ impl AmafFile {
         })?;
         Ok(self.manifest.tensors.len())
     }
+}
+
+fn tiling(rows: u64, row_bytes: u64, tile_rows: u32, lane_bits: u32) -> Result<Tiling> {
+    let u = |x: u64| usize::try_from(x).context("tile_book: size does not fit in memory");
+    let t = Tiling { rows: u(rows)?, row_bytes: u(row_bytes)?, tile_rows: tile_rows as usize, lane_bits: lane_bits as usize };
+    t.validate()?;
+    Ok(t)
 }
 
 fn rowint_shape(layout: Layout, codebook: Codebook, rows: u64, cols: u64, unit_len: u64, tile_h: Option<u64>) -> Result<rowint::Shape> {

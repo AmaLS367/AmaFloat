@@ -17,4 +17,5 @@ pub mod huffman;
 pub mod rowint;
 pub mod safetensors;
 pub mod stats;
+pub mod tilebook;
 pub mod varbit;

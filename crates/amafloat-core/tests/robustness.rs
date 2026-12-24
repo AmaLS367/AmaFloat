@@ -535,3 +535,72 @@ proptest! {
         prop_assert_eq!(rebuild(&f).unwrap(), src);
     }
 }
+
+/// AWQ-like packed int4: every group of 128 rows of a column has its own centre.
+fn sample_v6_tensors() -> Vec<(String, &'static str, Vec<u64>, Vec<u8>)> {
+    let (rows, words) = (256usize, 32usize);
+    let mut r = Rng(0x5eed);
+    let mids: Vec<f64> = (0..rows / 128 * words * 8).map(|_| 3.0 + r.below(10) as f64).collect();
+    let mut w = vec![0u32; rows * words];
+    for i in 0..rows {
+        for j in 0..words * 8 {
+            let q = (mids[i / 128 * words * 8 + j] + r.gauss()).round().clamp(0.0, 15.0) as u32;
+            w[i * words + j / 8] |= q << (4 * (j % 8));
+        }
+    }
+    vec![("a.qweight".into(), "I32", vec![rows as u64, words as u64], w.iter().flat_map(|x| x.to_le_bytes()).collect())]
+}
+
+#[test]
+fn corrupted_and_hostile_v6_files_fail_cleanly() {
+    let (amaf, src) = compress_bytes("corrupt_v6", &sample_v6_tensors(), 4096);
+    let f = AmafFile::from_bytes(&amaf).unwrap();
+    assert_eq!((f.version(), f.manifest.tensors[0].encoding().as_str()), (6, "tile_book"));
+    assert_eq!(try_decode(&amaf).unwrap().as_deref(), Some(&src[..]));
+
+    let mut r = Rng(0x0bad_cafe);
+    for i in 0..1000 {
+        let mut b = amaf.clone();
+        if i % 4 == 0 {
+            b.truncate(r.below(amaf.len()));
+        } else {
+            let p = r.below(b.len());
+            b[p] ^= 1 << r.below(8);
+        }
+        match try_decode(&b) {
+            Err(msg) => panic!("v6 iteration {i}: panic on corrupt input: {msg}"),
+            Ok(Some(out)) => assert_eq!(out, src, "v6 iteration {i}: decoded to wrong bytes"),
+            Ok(None) => {}
+        }
+    }
+
+    let (moff, mlen) = manifest_range(&amaf);
+    let json = &amaf[moff..moff + mlen];
+    let digits: Vec<usize> = (0..json.len()).filter(|&i| json[i].is_ascii_digit()).collect();
+    for i in 0..1000 {
+        let mut j = json.to_vec();
+        let p = digits[r.below(digits.len())];
+        match i % 3 {
+            0 => j[p] = b'0' + r.below(10) as u8,
+            1 => j.splice(p..p, std::iter::repeat_n(b'9', 1 + r.below(19))).for_each(drop),
+            _ => drop(j.remove(p)),
+        }
+        match try_decode(&with_manifest(&amaf, &j)) {
+            Err(msg) => panic!("v6 iteration {i}: panic on manifest edit: {msg}"),
+            // Digits of names, shapes and the like do not change the weights.
+            Ok(Some(out)) => assert!(out.ends_with(&src[src.len() - 32 * 1024..]), "v6 iteration {i}: decoded to wrong bytes"),
+            Ok(None) => {}
+        }
+    }
+
+    let v: serde_json::Value = serde_json::from_slice(json).unwrap();
+    for (key, val) in [("format_version", 5), ("lane_bits", 0), ("tile_rows", 0), ("lane_bits", 12), ("rows", 0), ("block_size", 0)] {
+        let mut e = v.clone();
+        if key == "format_version" {
+            e[key] = val.into()
+        } else {
+            e["tensors"][0][key] = val.into()
+        }
+        assert!(matches!(try_decode(&with_manifest(&amaf, e.to_string().as_bytes())), Ok(None)), "{key} = {val} accepted");
+    }
+}
