@@ -40,7 +40,7 @@ The shortcuts printed by `amafloat models` are optional. You can use a compatibl
 
 Use a directory for sharded checkpoints. A local directory needs `config.json`, `tokenizer.json` and the weights. A single `.amaf` or `.safetensors` file needs the same configuration and tokenizer beside it. Keep `tokenizer_config.json`, `chat_template.jinja` and `generation_config.json` when the model provides them.
 
-The engine supports configurations from the Llama, Mistral, Qwen2/2.5, Qwen3, Qwen3.5, Qwen4 MoE, LFM3, Gemma 4, Nanbeige and Phi-3 families, among others. See the [architecture dispatch](../crates/amafloat-engine/src/lib.rs) and [model types](../crates/amafloat-engine/src/llama.rs). Choose an instruction-tuned model for chat. The CLI needs full BF16 or AmaFloat weights. GGUF files, pre-quantized checkpoints and adapter-only repositories cannot be used directly.
+The engine supports configurations from the Llama, Mistral, Qwen2/2.5, Qwen3, Qwen3.5, SenseNova-Loop, Qwen4 MoE, LFM3, Gemma 4, Nanbeige and Phi-3 families, among others. See the [architecture dispatch](../crates/amafloat-engine/src/lib.rs) and [model types](../crates/amafloat-engine/src/llama.rs). Choose an instruction-tuned model for chat. The CLI needs full BF16 or AmaFloat weights. GGUF files, pre-quantized checkpoints and adapter-only repositories cannot be used directly.
 
 ## Downloads and offline use
 
@@ -78,7 +78,7 @@ Stages execute in order for each token. This increases model capacity and can ad
 The CUDA pipeline supports BF16 and `--hz` weights with optional `--kvz` for Llama-like models, Qwen3.5, LFM3, Muse, Gemma 4 and Qwen4 MoE.
 
 - For Gemma 4, shared KV rows cross GPU boundaries as needed. With `--kvz`, the automatic split keeps the shared layers and their KV sources on the last GPU. A manual split must do the same.
-- For looped models such as Nanbeige, count each physical layer once in `--gpu-layers`. Each pass reuses the weights and has its own KV state.
+- For looped models such as Nanbeige, count each physical layer once in `--gpu-layers`. Each pass reuses the weights and has its own KV state. SenseNova-Loop runs on one GPU only.
 - For Qwen4 MoE, `--expert-vram` and `--reserve` apply per GPU. Each stage manages its own experts and cache.
 
 Use `--spec` with the engine binaries for speculative decoding with prompt lookup. For example,
@@ -87,7 +87,7 @@ Use `--spec` with the engine binaries for speculative decoding with prompt looku
 target/release/amafloat-run --model /path/to/model --gpus 0,1 --hz --spec
 ```
 
-Qwen3.5 models with MTP weights can use `--mtp`. Compatible pre-norm Llama-like models, plus Muse Glimmer and Qwen4 (one GPU), can use `--dflash /path/to/draft` (CUDA or `--backend vulkan`; not Metal). Both draft methods use the first GPU and require `--kvz` to be off. Looped models and MTP process prompts token by token on multiple GPUs.
+Qwen3.5 and SenseNova-Loop models with MTP weights can use `--mtp`. Compatible pre-norm Llama-like models, plus Muse Glimmer and Qwen4 (one GPU), can use `--dflash /path/to/draft` (CUDA or `--backend vulkan`; not Metal). Both draft methods use the first GPU and require `--kvz` to be off. Looped models and MTP process prompts token by token on multiple GPUs.
 
 Multi-GPU execution excludes 8-bit weights, per-op profiling and `--no-mega`.
 

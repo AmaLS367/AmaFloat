@@ -1,8 +1,12 @@
 //! Qwen3.5 text model (hybrid Gated DeltaNet + gated full attention), decode-oriented.
 //! Mirrors `transformers/models/qwen3_5/modeling_qwen3_5.py`; text-only, so the
 //! multimodal RoPE reduces to plain RoPE on the first `rotary_dim` channels.
+//!
+//! SenseNova-Loop (`sensenova_loop`) is the same decoder with a range of layers run several
+//! times per token (shared weights, own caches per visit) and, inside that range, two residual
+//! streams mixed by hyper-connections (mHC, `Router`); mirrors its `modeling_sensenova_loop.py`.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use candle_core::{D, DType, Device, Module, Tensor};
 use candle_nn::{Embedding, Linear, VarBuilder, linear_no_bias};
 use serde::Deserialize;
@@ -12,9 +16,34 @@ pub struct RopeParams {
     pub rope_theta: f64,
     #[serde(default = "one")]
     pub partial_rotary_factor: f64,
+    /// `default` or `yarn` (with the fields below).
+    #[serde(default)]
+    pub rope_type: Option<String>,
+    pub factor: Option<f64>,
+    pub original_max_position_embeddings: Option<usize>,
+    pub attention_factor: Option<f64>,
+    pub beta_fast: Option<f64>,
+    pub beta_slow: Option<f64>,
 }
 fn one() -> f64 {
     1.0
+}
+
+/// Residual streams of an mHC layer: the routers support this count.
+pub const MHC_STREAMS: usize = 2;
+
+/// Manifold-constrained hyper-connections of the layers `start..end`.
+#[derive(Deserialize, Debug, Clone)]
+pub struct Mhc {
+    pub start: usize,
+    pub end: usize,
+    pub streams: usize,
+    /// Sinkhorn iterations of the stream mix.
+    pub iterations: usize,
+    #[serde(default)]
+    pub fixed_identity: bool,
+    #[serde(default = "one")]
+    pub pre_scale: f64,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -35,6 +64,11 @@ pub struct Config {
     pub linear_value_head_dim: usize,
     pub rope_parameters: RopeParams,
     pub eos_token_id: Option<u32>,
+    /// The layers in execution order (looped models visit some repeatedly).
+    #[serde(skip)]
+    pub plan: Vec<usize>,
+    #[serde(skip)]
+    pub mhc: Option<Mhc>,
 }
 
 impl Config {
@@ -43,7 +77,114 @@ impl Config {
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
         let tied = v["tie_word_embeddings"].as_bool().unwrap_or(false);
         let t = if v.get("text_config").is_some() { &v["text_config"] } else { &v };
-        Ok((serde_json::from_value(t.clone()).context("parse text_config")?, tied))
+        let mut c: Self = serde_json::from_value(t.clone()).context("parse text_config")?;
+        let n = c.num_hidden_layers;
+        ensure!(c.layer_types.len() == n, "{} layer_types for {n} layers", c.layer_types.len());
+        c.plan = (0..n).collect();
+        if v["model_type"] == "sensenova_loop" {
+            let l = &v["loop_settings"];
+            let us = |k: &str| l[k].as_u64().map(|x| x as usize).with_context(|| format!("loop_settings.{k}"));
+            let (start, end, count) = (us("start")?, us("end")?, us("eval_count")?);
+            ensure!(start < end && end <= n && count >= 1, "loop_settings: layers {start}..{end} of {n}, {count} passes");
+            ensure!(l["counts"] == serde_json::json!([count]), "only fixed-count loops are supported (counts {})", l["counts"]);
+            c.plan = (0..start).chain((0..count).flat_map(|_| start..end)).chain(end..n).collect();
+            if !v["mhc"].is_null() {
+                let m: Mhc = serde_json::from_value(v["mhc"].clone()).context("parse mhc")?;
+                ensure!(
+                    m.streams == MHC_STREAMS && !m.fixed_identity && m.pre_scale == 1.0 && m.iterations >= 1,
+                    "mHC: only {MHC_STREAMS} streams with a learned mix and pre_scale 1 are supported"
+                );
+                // The streams start and end within one pass; layer 0 reads the embedding directly.
+                let inside = |a: usize, b: usize| a <= m.start && m.start < m.end && m.end <= b;
+                ensure!(
+                    m.start > 0 && (inside(0, start) || inside(start, end) || inside(end, n)),
+                    "mHC layers {}..{} cross the loop {start}..{end}",
+                    m.start,
+                    m.end
+                );
+                c.mhc = Some(m);
+            }
+        }
+        c.rope()?;
+        Ok((c, tied))
+    }
+
+    /// Whether layer `i` is an mHC layer: (first, last) of the range.
+    pub fn mhc_at(&self, i: usize) -> Option<(bool, bool)> {
+        self.mhc.as_ref().filter(|m| (m.start..m.end).contains(&i)).map(|m| (i == m.start, i + 1 == m.end))
+    }
+
+    /// Rotary channels per head.
+    pub fn rotary_dim(&self) -> usize {
+        (self.head_dim as f64 * self.rope_parameters.partial_rotary_factor) as usize
+    }
+
+    /// RoPE inverse frequencies (`rotary_dim / 2`) and the factor on cos and sin (transformers'
+    /// `_compute_default_rope_parameters` / `_compute_yarn_parameters`).
+    pub fn rope(&self) -> Result<(Vec<f32>, f32)> {
+        let r = &self.rope_parameters;
+        let (dim, base) = (self.rotary_dim(), r.rope_theta);
+        let freqs = (0..dim / 2).map(|i| base.powf(2.0 * i as f64 / dim as f64));
+        match r.rope_type.as_deref().unwrap_or("default") {
+            "default" => Ok((freqs.map(|f| (1.0 / f) as f32).collect(), 1.0)),
+            "yarn" => {
+                let factor = r.factor.context("yarn RoPE without factor")?;
+                let orig = r.original_max_position_embeddings.context("yarn RoPE without original_max_position_embeddings")? as f64;
+                let at = |rot: f64| dim as f64 * (orig / (rot * std::f64::consts::TAU)).ln() / (2.0 * base.ln());
+                let low = at(r.beta_fast.unwrap_or(32.0)).floor().max(0.0);
+                let mut high = at(r.beta_slow.unwrap_or(1.0)).ceil().min(dim as f64 - 1.0);
+                if low == high {
+                    high += 0.001;
+                }
+                let inv = freqs.enumerate().map(|(i, f)| {
+                    let keep = 1.0 - ((i as f64 - low) / (high - low)).clamp(0.0, 1.0);
+                    ((1.0 - keep) / (factor * f) + keep / f) as f32
+                });
+                let ms = r.attention_factor.unwrap_or(if factor <= 1.0 { 1.0 } else { 0.1 * factor.ln() + 1.0 });
+                Ok((inv.collect(), ms as f32))
+            }
+            t => bail!("rope_type {t:?} is not supported (default, yarn)"),
+        }
+    }
+}
+
+/// mHC router of one block (attention or MLP) of a layer: from both residual streams, how much
+/// of each the block reads (`pre`), how much of its output each gets (`post`), and the mix of
+/// the streams (`mix`, doubly stochastic by Sinkhorn). FP32 weights `[2 S + S * S, S * hidden]`.
+struct Router {
+    w: Tensor,
+    b: Tensor,
+    iterations: usize,
+}
+
+impl Router {
+    fn new(c: &Config, m: &Mhc, vb: VarBuilder) -> Result<Self> {
+        let (s, vb) = (m.streams, vb.set_dtype(DType::F32));
+        let n = 2 * s + s * s;
+        Ok(Self { w: vb.get((n, s * c.hidden_size), "weight")?, b: vb.get(n, "bias")?, iterations: m.iterations })
+    }
+
+    /// r `[b, t, S, h]` -> (block input `[b, t, h]`, post `[b, t, S]` f32, mix `[b, t, S, S]` f32).
+    fn forward(&self, r: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
+        let (b, t, s, h) = r.dims4()?;
+        let x = rms(&r.reshape((b, t, s * h))?.to_dtype(DType::F32)?, 1e-6)?;
+        let l = x.broadcast_matmul(&self.w.t()?)?.broadcast_add(&self.b)?;
+        let pre = candle_nn::ops::sigmoid(&l.narrow(2, 0, s)?)?;
+        let post = (candle_nn::ops::sigmoid(&l.narrow(2, s, s)?)? * 2.0)?;
+        let mut m = l.narrow(2, 2 * s, s * s)?.reshape((b, t, s, s))?;
+        for _ in 0..self.iterations {
+            for d in [3, 2] {
+                m = m.broadcast_sub(&m.log_sum_exp(d)?.unsqueeze(d)?)?;
+            }
+        }
+        let x = pre.to_dtype(r.dtype())?.unsqueeze(2)?.matmul(r)?.squeeze(2)?;
+        Ok((x, post, m.exp()?))
+    }
+
+    /// The streams after a block with output `y` `[b, t, h]`.
+    fn merge(r: &Tensor, y: &Tensor, post: &Tensor, mix: &Tensor) -> Result<Tensor> {
+        let up = post.to_dtype(y.dtype())?.unsqueeze(3)?.broadcast_mul(&y.unsqueeze(2)?)?;
+        Ok((mix.to_dtype(r.dtype())?.matmul(r)? + up)?)
     }
 }
 
@@ -93,19 +234,20 @@ impl Mlp {
 pub struct Rope {
     inv_freq: Tensor,
     rotary_dim: usize,
+    /// On cos and sin (YaRN's attention factor).
+    scale: f64,
 }
 
 impl Rope {
     fn new(c: &Config, dev: &Device) -> Result<Self> {
-        let rotary_dim = (c.head_dim as f64 * c.rope_parameters.partial_rotary_factor) as usize;
-        let inv: Vec<f32> = (0..rotary_dim / 2).map(|i| 1.0 / c.rope_parameters.rope_theta.powf(2.0 * i as f64 / rotary_dim as f64) as f32).collect();
-        Ok(Self { inv_freq: Tensor::new(inv, dev)?, rotary_dim })
+        let (inv, scale) = c.rope()?;
+        Ok(Self { inv_freq: Tensor::new(inv, dev)?, rotary_dim: c.rotary_dim(), scale: scale as f64 })
     }
     /// (cos, sin), each `[t, rotary_dim / 2]`, in `dt`.
     fn cos_sin(&self, offset: usize, t: usize, dt: DType) -> Result<(Tensor, Tensor)> {
         let pos = Tensor::arange(offset as u32, (offset + t) as u32, self.inv_freq.device())?.to_dtype(DType::F32)?;
         let f = pos.unsqueeze(1)?.broadcast_mul(&self.inv_freq.unsqueeze(0)?)?;
-        Ok((f.cos()?.to_dtype(dt)?, f.sin()?.to_dtype(dt)?))
+        Ok(((f.cos()? * self.scale)?.to_dtype(dt)?, (f.sin()? * self.scale)?.to_dtype(dt)?))
     }
     /// x: `[b, h, t, head_dim]`; rotate-half RoPE on the first `rotary_dim` channels.
     fn apply(&self, x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
@@ -341,6 +483,8 @@ struct Layer {
     mlp: Mlp,
     ln1: RmsNorm,
     ln2: RmsNorm,
+    /// mHC routers of the attention and MLP blocks.
+    mhc: Option<[Router; 2]>,
 }
 
 pub struct Model {
@@ -370,7 +514,12 @@ impl Model {
                 "linear_attention" => Mixer::Delta(GatedDeltaNet::new(&cfg, l.pp("linear_attn"))?),
                 _ => Mixer::Attn(Attention::new(&cfg, l.pp("self_attn"))?),
             };
+            let mhc = match cfg.mhc.as_ref().filter(|_| cfg.mhc_at(i).is_some()) {
+                Some(m) => Some([Router::new(&cfg, m, l.pp("mhc_attn"))?, Router::new(&cfg, m, l.pp("mhc_ffn"))?]),
+                None => None,
+            };
             layers.push(Layer {
+                mhc,
                 mixer,
                 mlp: Mlp::new(&cfg, l.pp("mlp"))?,
                 ln1: RmsNorm::new(cfg.hidden_size, cfg.rms_norm_eps, l.pp("input_layernorm"))?,
@@ -389,9 +538,10 @@ impl Model {
 
     pub fn new_cache(&self) -> Cache {
         let layers = self
-            .layers
+            .cfg
+            .plan
             .iter()
-            .map(|l| match l.mixer {
+            .map(|&i| match self.layers[i].mixer {
                 Mixer::Attn(_) => LayerCache::Attn(None),
                 Mixer::Delta(_) => LayerCache::Delta(DeltaState::default()),
             })
@@ -413,17 +563,35 @@ impl Model {
     pub fn hidden(&self, ids: &Tensor, cache: &mut Cache) -> Result<Tensor> {
         let t = ids.dim(1)?;
         let mut h = self.embed.forward(ids)?;
-        for (layer, lc) in self.layers.iter().zip(cache.layers.iter_mut()) {
-            let r = h.clone();
-            let x = layer.ln1.forward(&h)?;
-            let x = match (&layer.mixer, lc) {
-                (Mixer::Attn(a), LayerCache::Attn(kv)) => a.forward(&x, &self.rope, cache.pos, kv)?,
-                (Mixer::Delta(d), LayerCache::Delta(st)) => d.forward(&x, st)?,
+        // The residual streams, between the first and last mHC layer of a pass.
+        let mut streams: Option<Tensor> = None;
+        for (&i, lc) in self.cfg.plan.iter().zip(cache.layers.iter_mut()) {
+            let layer = &self.layers[i];
+            let mut mixer = |x: &Tensor| match (&layer.mixer, &mut *lc) {
+                (Mixer::Attn(a), LayerCache::Attn(kv)) => a.forward(x, &self.rope, cache.pos, kv),
+                (Mixer::Delta(d), LayerCache::Delta(st)) => d.forward(x, st),
                 _ => unreachable!("cache layout matches layers"),
             };
-            h = (r + x)?;
-            let r = h.clone();
-            h = (r + layer.mlp.forward(&layer.ln2.forward(&h)?)?)?;
+            if let (Some([ra, rf]), Some((_, last))) = (&layer.mhc, self.cfg.mhc_at(i)) {
+                let r = match streams.take() {
+                    Some(r) => r,
+                    None => Tensor::stack(&[&h; MHC_STREAMS], 2)?,
+                };
+                let (x, post, mix) = ra.forward(&r)?;
+                let r = Router::merge(&r, &mixer(&layer.ln1.forward(&x)?)?, &post, &mix)?;
+                let (x, post, mix) = rf.forward(&r)?;
+                let r = Router::merge(&r, &layer.mlp.forward(&layer.ln2.forward(&x)?)?, &post, &mix)?;
+                if last {
+                    h = r.to_dtype(DType::F32)?.mean(2)?.to_dtype(r.dtype())?;
+                } else {
+                    streams = Some(r);
+                }
+                continue;
+            }
+            let x = mixer(&layer.ln1.forward(&h)?)?;
+            h = (h + x)?;
+            let x = layer.mlp.forward(&layer.ln2.forward(&h)?)?;
+            h = (h + x)?;
         }
         cache.pos += t;
         Ok(h)

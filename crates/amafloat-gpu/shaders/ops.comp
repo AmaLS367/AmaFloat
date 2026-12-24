@@ -69,6 +69,7 @@ spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [44
 #define OP_PLE4 14
 #define OP_FEED 15
 #define OP_NORM 16
+#define OP_MHC 17
 #define OP_ARGMAX 20
 // GEMV input / output modes (mega.cu).
 #define IN_PLAIN 0
@@ -1458,9 +1459,78 @@ void main() {
 //            i0 / 256 workgroups: x = proj [B | C | x'] (3 x i0), g = bf16(B x'); ring p0
 //            (f32 [i0][8], the last 8 g by position) and taps p1 (f32 [i0][8], i1 used);
 //            y = bf16(bf16(conv) * C); p4 = pos.
+// OP_MHC:    SenseNova-Loop hyper-connections, two residual streams R (mega.cu mhc_op): y =
+//            R [2][K], block input [K], post [2], mix [2][2] (bf16); s0 = the block's output,
+//            zeroed for the next one; x = the residual outside the mHC layers; p0 / p1 = the
+//            router's weight [8][2 K] and bias (f32); i2 bit 0: enter, else merge the previous
+//            block; bit 1: leave (x = mean of the streams); i3 Sinkhorn iterations.
 // ---------------------------------------------------------------------------
 shared float sv[WPB];
 shared int si[WPB];
+
+float lse2(float a, float b) { return max(a, b) + log(1.0 + exp(-abs(a - b))); }
+
+void mhc() {
+    const uint K = uint(op.K), t = gl_LocalInvocationIndex;
+    const uint xb = 2 * K, co = 3 * K;
+    const uint64_t rs = op.y, res = op.s[0];
+    if ((op.i2 & 1) != 0) {
+        for (uint i = t; i < K; i += NT) {
+            RBF(rs).v[i] = RBF(op.x).v[i];
+            RBF(rs).v[K + i] = RBF(op.x).v[i];
+        }
+    } else {
+        const float p0 = ldbf(rs, co), p1 = ldbf(rs, co + 1);
+        const float m00 = ldbf(rs, co + 2), m01 = ldbf(rs, co + 3), m10 = ldbf(rs, co + 4), m11 = ldbf(rs, co + 5);
+        for (uint i = t; i < K; i += NT) {
+            const float a = ldbf(rs, i), b = ldbf(rs, K + i), o = ldbf(res, i);
+            const float r0 = bfr(bfr(fma(m01, b, m00 * a)) + bfr(p0 * o));
+            const float r1 = bfr(bfr(fma(m11, b, m10 * a)) + bfr(p1 * o));
+            if ((op.i2 & 2) != 0) {
+                stbf(op.x, i, (r0 + r1) * 0.5);
+            } else {
+                stbf(rs, i, r0);
+                stbf(rs, K + i, r1);
+            }
+        }
+    }
+    if ((op.i2 & 2) != 0) return;
+    float ss = 0.0;
+    for (uint i = t; i < 2 * K; i += NT) {
+        const float f = ldbf(rs, i);
+        ss = fma(f, f, ss);
+    }
+    const float inv = inversesqrt(block_sum(ss) / float(2 * K) + 1e-6);
+    RF32 w = RF32(op.p[0]);
+    RF32 bias = RF32(op.p[1]);
+    float l[8];
+    for (uint m = 0; m < 8; m++) l[m] = 0.0;
+    for (uint i = t; i < 2 * K; i += NT) {
+        const float f = ldbf(rs, i) * inv;
+        for (uint m = 0; m < 8; m++) l[m] = fma(f, w.v[m * 2 * K + i], l[m]);
+    }
+    for (uint m = 0; m < 8; m++) l[m] = block_sum(l[m]) + bias.v[m];
+    const float a0 = bfr(sigm(l[0])), a1 = bfr(sigm(l[1]));
+    for (uint i = t; i < K; i += NT) {
+        stbf(rs, xb + i, fma(a1, ldbf(rs, K + i), a0 * ldbf(rs, i)));
+        RBF(res).v[i] = uint16_t(0);
+    }
+    if (t == 0u) {
+        float a = l[4], b = l[5], c = l[6], d = l[7];
+        for (int k = 0; k < op.i3; k++) {
+            const float r0 = lse2(a, b), r1 = lse2(c, d);
+            a -= r0; b -= r0; c -= r1; d -= r1;
+            const float c0 = lse2(a, c), c1 = lse2(b, d);
+            a -= c0; c -= c0; b -= c1; d -= c1;
+        }
+        stbf(rs, co, 2.0 * sigm(l[2]));
+        stbf(rs, co + 1, 2.0 * sigm(l[3]));
+        stbf(rs, co + 2, exp(a));
+        stbf(rs, co + 3, exp(b));
+        stbf(rs, co + 4, exp(c));
+        stbf(rs, co + 5, exp(d));
+    }
+}
 
 void main() {
     op = ROps(pc.ops).o[op_index()];
@@ -1486,6 +1556,8 @@ void main() {
             RU32(op.p[0]).v[0] = uint(bi);
             RI32(op.p[1]).v[0] += 1;
         }
+    } else if (op.ty == OP_MHC) {
+        mhc();
     } else if (op.ty == OP_FEED) {
         if (t == 0u) {
             const int p = RI32(op.p[1]).v[0] + 1;

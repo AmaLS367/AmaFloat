@@ -14,6 +14,7 @@ use crate::snapshot::StateBuf;
 pub use pipeline::Pipeline;
 use pipeline::Shard;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
@@ -147,6 +148,8 @@ struct Dims {
     qp: usize,
     /// Rotary dims (Qwen3.5: partial).
     rd: usize,
+    /// Factor on cos and sin of the gated attention's RoPE (YaRN; else 1).
+    rope_scale: f32,
     eps: f32,
     vocab: usize,
     /// Qwen3.5 DeltaNet value and key heads (each key head serves nvh / nkh value heads).
@@ -201,6 +204,8 @@ struct Kernels {
 /// A weight matrix in VRAM: BF16, Huffman BF16 (megakernel), plain 8-bit, or Huffman 8-bit.
 enum Mat {
     Bf(CudaSlice<u16>),
+    /// Of a layer a looped model visits repeatedly; `true` in its first visit.
+    Shared(Arc<Mat>, bool),
     Hz(HzMat),
     U8(U8Mat),
     Hz8(Hz8Mat),
@@ -249,19 +254,32 @@ impl Mat {
     fn bf(&self) -> Result<&CudaSlice<u16>> {
         match self {
             Mat::Bf(w) => Ok(w),
+            Mat::Shared(m, _) => m.bf(),
             Mat::Hz(_) => anyhow::bail!("compressed BF16 weights run only in the megakernel"),
             Mat::U8(_) | Mat::Hz8(_) => anyhow::bail!("8-bit matrix cannot be used as BF16"),
         }
     }
 
     fn is_u8(&self) -> bool {
-        matches!(self, Mat::U8(_) | Mat::Hz8(_))
+        match self {
+            Mat::Shared(m, _) => m.is_u8(),
+            _ => matches!(self, Mat::U8(_) | Mat::Hz8(_)),
+        }
+    }
+
+    /// The matrix itself, through `Shared`.
+    fn inner(&self) -> &Mat {
+        match self {
+            Mat::Shared(m, _) => m.inner(),
+            m => m,
+        }
     }
 
     /// Kernel argument: the BF16 data, or the HMat descriptor.
     fn ptr(&self, s: &CudaStream) -> u64 {
         match self {
             Mat::Bf(w) => w.device_ptr(s).0,
+            Mat::Shared(m, _) => m.ptr(s),
             Mat::Hz(h) => h.desc.device_ptr(s).0,
             Mat::U8(u) => u.data.device_ptr(s).0,
             Mat::Hz8(h) => h.stream.device_ptr(s).0,
@@ -271,6 +289,13 @@ impl Mat {
     fn bytes(&self) -> usize {
         match self {
             Mat::Bf(w) => w.len() * 2,
+            Mat::Shared(m, first) => {
+                if *first {
+                    m.bytes()
+                } else {
+                    0
+                }
+            }
             Mat::Hz(h) => h.bytes,
             Mat::U8(u) => u.bytes,
             Mat::Hz8(h) => h.bytes,
@@ -564,9 +589,20 @@ struct Layer {
     post2: Option<CudaSlice<f32>>,
     w_gate_up: Mat,
     w_down: Mat,
+    /// SenseNova-Loop: the hyper-connections around both blocks.
+    mhc: Option<MhcLayer>,
     /// MLP width (Gemma 4: double-wide in KV-shared layers).
     inter: usize,
     ple: Option<PleLayer>,
+}
+
+/// mHC routers of a layer: (weight, bias) of the mixer's and the MLP's, shared by its visits.
+struct MhcLayer {
+    routers: Arc<[(CudaSlice<f32>, CudaSlice<f32>); 2]>,
+    /// The first / last mHC layer of a pass: the streams start / end here.
+    first: bool,
+    last: bool,
+    iterations: i32,
 }
 
 /// A matrix of a layer that a variant can replace.
@@ -635,7 +671,7 @@ pub struct FastModel {
     prefill: Option<Prefill>,
     /// Split-K partial sums of the megakernel's GEMVs (`Op::part`).
     split_part: Option<CudaSlice<f32>>,
-    /// Decode attention split over idle blocks (attn_std_op): counters and partial results.
+    /// Decode attention split over idle blocks: counters and partial results.
     attn_part: Option<CudaSlice<f32>>,
     /// prefill_setup ran (it may have left `prefill` unset).
     pf_tried: bool,
@@ -721,6 +757,7 @@ struct Prefill {
     attn: CudaFunction,
     attn_q: CudaFunction,
     conv: Option<CudaFunction>,
+    mhc: Option<CudaFunction>,
     /// Tensor-core attention kernels (fattn.cu) and their dynamic shared memory, by `PfStep::Attn::fa`.
     fa: Vec<(CudaFunction, u32)>,
     /// Scaled q of every token and head (pf_attn_kq).
@@ -753,6 +790,8 @@ enum PfStep {
     /// One attention op per token from `at`: pf_attn writes k / v of every token, then attends.
     /// `fa`: index into `Prefill::fa` (tensor cores), else pf_attn_q with `qw` queries per warp.
     Attn { at: usize, nh: u32, nkv: u32, hd: u32, qw: u32, fa: Option<usize> },
+    /// One mHC op per token from `at`: pf_mhc, a block per token.
+    Mhc { at: usize },
     /// One LFM3 conv op per token from `at`: pf_conv, a thread per channel.
     Conv { at: usize, ch: u32 },
 }
@@ -834,7 +873,7 @@ pub(crate) const OP_GEMV: i32 = 0;
 pub(crate) const OP_DELTA: i32 = 1;
 const OP_ATTN: i32 = 2;
 const OP_ATTN_STD: i32 = 3;
-/// Most blocks one head of attn_std_op's decode attention is split over.
+/// Most blocks one head of a decode attention is split over (mega.cu attn_parts).
 const ATTN_PARTS: usize = 8;
 const OP_CONV: i32 = 4;
 const OP_ATTN_G: i32 = 6;
@@ -842,6 +881,8 @@ const OP_PLE: i32 = 7;
 /// Nanbeige loops: y = bf16(w * bf16(x * inv)) over i0 of k (p2 = w, i1 bit 0: two roundings),
 /// or with i2 = 1 a plain copy y = x; block 0 writes.
 const OP_NORM: i32 = 16;
+/// SenseNova-Loop hyper-connections around a block (mega.cu mhc_op).
+const OP_MHC: i32 = 17;
 pub(crate) const IN_PLAIN: i32 = 0;
 const IN_RMS: i32 = 1;
 const IN_SWIGLU: i32 = 2;
@@ -998,6 +1039,8 @@ struct Mega {
     /// Batched prefill kernels of the same build: pf_stage, pf_finish, pf_dequant, and
     /// (not in the sandwich builds) pf_delta, pf_delta_ring.
     pf: (CudaFunction, CudaFunction, CudaFunction, Option<(CudaFunction, CudaFunction)>, CudaFunction, CudaFunction, Option<CudaFunction>),
+    /// Batched prefill of the mHC ops (the plain builds).
+    pf_mhc: Option<CudaFunction>,
 }
 
 /// Speculative verify: one megakernel launch runs `t` tokens (the `_spec` builds: every GEMV
@@ -1085,7 +1128,8 @@ impl FastModel {
                     nkv: cfg.num_key_value_heads,
                     hd: cfg.head_dim,
                     qp: qd,
-                    rd: (cfg.head_dim as f64 * cfg.rope_parameters.partial_rotary_factor) as usize,
+                    rd: cfg.rotary_dim(),
+                    rope_scale: cfg.rope()?.1,
                     eps: cfg.rms_norm_eps as f32,
                     vocab: cfg.vocab_size,
                     nvh: cfg.linear_num_value_heads,
@@ -1137,6 +1181,7 @@ impl FastModel {
                     hd,
                     qp: nh * hd_max,
                     rd: hd,
+                    rope_scale: 1.0,
                     eps: c.rms_norm_eps as f32,
                     vocab: c.vocab_size,
                     nvh: 0,
@@ -1291,11 +1336,29 @@ impl FastModel {
             Arch::Qwen4(_) => unreachable!(),
             Arch::Qwen35 { cfg, tied } => {
                 let p = "model.language_model";
-                for i in (0..cfg.num_hidden_layers).filter(|i| shard.layers.contains(i)) {
+                // A looped model: one `Layer` per visit, with its own caches and states; the
+                // visits of a layer share its matrices.
+                let looped = cfg.plan.len() > cfg.num_hidden_layers;
+                ensure!(!(looped || cfg.mhc.is_some()) || !shard.split(), "SenseNova-Loop runs on one GPU");
+                let mut mats: HashMap<String, (Arc<Mat>, usize)> = HashMap::new();
+                let mut routers = HashMap::new();
+                let mut load_layer_mat = |names: &[String], k: usize| -> Result<(Mat, usize)> {
+                    if !looped {
+                        return load_mat(names, k, false, None);
+                    }
+                    if let Some((m, n)) = mats.get(&names[0]) {
+                        return Ok((Mat::Shared(m.clone(), false), *n));
+                    }
+                    let (m, n) = load_mat(names, k, false, None)?;
+                    let m = Arc::new(m);
+                    mats.insert(names[0].clone(), (m.clone(), n));
+                    Ok((Mat::Shared(m, true), n))
+                };
+                for (_, &i) in cfg.plan.iter().enumerate().filter(|(v, _)| shard.layers.contains(v)) {
                     let l = format!("{p}.layers.{i}");
                     let mixer = if cfg.layer_types[i] == "linear_attention" {
                         let a = format!("{l}.linear_attn");
-                        let (w_in, n_in) = load_mat(
+                        let (w_in, n_in) = load_layer_mat(
                             &[
                                 format!("{a}.in_proj_qkv.weight"),
                                 format!("{a}.in_proj_z.weight"),
@@ -1303,12 +1366,10 @@ impl FastModel {
                                 format!("{a}.in_proj_a.weight"),
                             ],
                             cfg.hidden_size,
-                            false,
-                            None,
                         )?;
                         let nv = cfg.linear_num_value_heads;
                         let conv_dim = (2 * cfg.linear_num_key_heads + nv) * 128;
-                        let (w_out, _) = load_mat(&[format!("{a}.out_proj.weight")], nv * 128, false, None)?;
+                        let (w_out, _) = load_layer_mat(&[format!("{a}.out_proj.weight")], nv * 128)?;
                         Mixer::Delta(DeltaLayer {
                             w_in,
                             w_out,
@@ -1323,13 +1384,9 @@ impl FastModel {
                         })
                     } else {
                         let a = format!("{l}.self_attn");
-                        let (w_in, n_in) = load_mat(
-                            &[format!("{a}.q_proj.weight"), format!("{a}.k_proj.weight"), format!("{a}.v_proj.weight")],
-                            cfg.hidden_size,
-                            false,
-                            None,
-                        )?;
-                        let (w_out, _) = load_mat(&[format!("{a}.o_proj.weight")], nh * hd, false, None)?;
+                        let (w_in, n_in) =
+                            load_layer_mat(&[format!("{a}.q_proj.weight"), format!("{a}.k_proj.weight"), format!("{a}.v_proj.weight")], cfg.hidden_size)?;
+                        let (w_out, _) = load_layer_mat(&[format!("{a}.o_proj.weight")], nh * hd)?;
                         Mixer::Attn(AttnLayer {
                             w_in,
                             w_out,
@@ -1340,8 +1397,26 @@ impl FastModel {
                             n_in: n_in as i32,
                         })
                     };
-                    let (w_gate_up, _) = load_mat(&[format!("{l}.mlp.gate_proj.weight"), format!("{l}.mlp.up_proj.weight")], cfg.hidden_size, false, None)?;
-                    let (w_down, _) = load_mat(&[format!("{l}.mlp.down_proj.weight")], cfg.intermediate_size, false, None)?;
+                    let (w_gate_up, _) = load_layer_mat(&[format!("{l}.mlp.gate_proj.weight"), format!("{l}.mlp.up_proj.weight")], cfg.hidden_size)?;
+                    let (w_down, _) = load_layer_mat(&[format!("{l}.mlp.down_proj.weight")], cfg.intermediate_size)?;
+                    let mhc = match (&cfg.mhc, cfg.mhc_at(i)) {
+                        (Some(m), Some((first, last))) => {
+                            let routers = match routers.entry(i) {
+                                Entry::Occupied(e) => e.into_mut(),
+                                Entry::Vacant(e) => {
+                                    let up = |n: &str, len: usize| -> Result<CudaSlice<f32>> {
+                                        let v = g(&format!("{l}.{n}"))?.f32()?;
+                                        ensure!(v.len() == len, "{l}.{n}: {} values, not {len}", v.len());
+                                        Ok(up32(&v)?)
+                                    };
+                                    let r = |n: &str| -> Result<_> { Ok((up(&format!("{n}.weight"), 16 * cfg.hidden_size)?, up(&format!("{n}.bias"), 8)?)) };
+                                    e.insert(Arc::new([r("mhc_attn")?, r("mhc_ffn")?]))
+                                }
+                            };
+                            Some(MhcLayer { routers: routers.clone(), first, last, iterations: m.iterations as i32 })
+                        }
+                        _ => None,
+                    };
                     layers.push(Layer {
                         mixer,
                         ln1: norm1(&format!("{l}.input_layernorm.weight"))?,
@@ -1352,11 +1427,10 @@ impl FastModel {
                         w_down,
                         inter: d.ip,
                         ple: None,
+                        mhc,
                     });
                 }
-                let rd = d.rd;
-                let f: Vec<f32> = (0..rd / 2).map(|i| (1.0 / cfg.rope_parameters.rope_theta.powf(2.0 * i as f64 / rd as f64)) as f32).collect();
-                inv_freq = up32(&f)?;
+                inv_freq = up32(&cfg.rope()?.0)?;
                 act_len = (nh * hd).max(cfg.linear_num_value_heads * 128);
                 embed = if shard.first() { Some(load_mat(&[format!("{p}.embed_tokens.weight")], cfg.hidden_size, true, None)?.0) } else { None };
                 lm_head = if !shard.head || *tied { None } else { Some(load_mat(&["lm_head.weight".into()], cfg.hidden_size, false, None)?.0) };
@@ -1470,6 +1544,7 @@ impl FastModel {
                         w_down,
                         inter,
                         ple: Some(ple),
+                        mhc: None,
                     });
                 }
                 inv_freq = up32(&c.inv_freq)?;
@@ -1645,6 +1720,7 @@ impl FastModel {
                         w_down,
                         inter: d.ip,
                         ple: None,
+                        mhc: None,
                     });
                 }
                 inv_freq = up32(&c.inv_freq)?;
@@ -1675,7 +1751,8 @@ impl FastModel {
             inv_freq,
             ropes,
             h: stream.alloc_zeros(d.hp)?,
-            h2: stream.alloc_zeros(d.hp)?,
+            // SenseNova-Loop: two residual streams, the block input and its coefficients (mhc_op).
+            h2: stream.alloc_zeros(if layers.iter().any(|l| l.mhc.is_some()) { 3 * d.hidden + 24 } else { d.hp })?,
             proj: stream.alloc_zeros(max_in)?,
             act: stream.alloc_zeros(act_len)?,
             tmp: stream.alloc_zeros(d.hidden.max(d.inter))?,
@@ -1719,6 +1796,7 @@ impl FastModel {
     /// `profile`, an event is recorded after each kernel: (name, weight bytes, event).
     fn enqueue(&mut self, profile: bool) -> Result<Vec<(&'static str, u64, CudaEvent)>> {
         ensure!(!self.d.llama, "Llama-like models run only in the megakernel");
+        ensure!(self.d.rope_scale == 1.0 && self.layers.iter().all(|l| l.mhc.is_none()), "SenseNova-Loop runs only in the megakernel (BF16 weights)");
         let c = self.d.clone();
         let s = &self.stream.clone();
         let mut marks = Vec::new();
@@ -1743,7 +1821,7 @@ impl FastModel {
             let launch_mat8 = |mat: &Mat, x: &CudaSlice<u16>, y_ptr: u64, n: i32, kk: i32, mode: i32| -> Result<()> {
                 let g_dim = self.sms * 2;
                 let cfg = LaunchConfig { grid_dim: (g_dim, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem(kk) };
-                match mat {
+                match mat.inner() {
                     Mat::U8(u) => {
                         s.launch_builder(&self.k.pgemv8)
                             .arg(&u.data)
@@ -1782,7 +1860,8 @@ impl FastModel {
                 Ok(())
             };
 
-            match self.embed.as_ref().unwrap() {
+            match self.embed.as_ref().unwrap().inner() {
+                Mat::Shared(..) => unreachable!("inner"),
                 Mat::Bf(w) => {
                     s.launch_builder(&self.k.embed).arg(w).arg(&self.tok).arg(&mut self.h).arg(&hidden).launch(LaunchConfig {
                         grid_dim: (4, 1, 1),
@@ -2154,7 +2233,6 @@ impl FastModel {
                     x: ab.proj,
                     y: ab.act,
                     p: [opt(&at.q_norm), opt(&at.k_norm), a!(self.ropes[at.rope]), ab.pos, kc, vc, 0],
-                    // Split keys: KVZ builds only (attn_g_op_z).
                     sp: ATTN_PARTS as i32,
                     part: self.attn_part.as_ref().map_or(0, |b| a!(b)),
                     ..Default::default()
@@ -2272,6 +2350,29 @@ impl FastModel {
                     }
                 }
                 let (w_in, _, n_in) = l.mixer.mats();
+                // SenseNova-Loop: the blocks read a mix of the residual streams (in h2) and
+                // write to tmp, which the next mhc op merges into the streams.
+                let mhc = |r: Option<usize>, flags: i32| {
+                    let m = l.mhc.as_ref().unwrap();
+                    let (w, b) = r.map_or((0, 0), |r| (a!(m.routers[r].0), a!(m.routers[r].1)));
+                    Op {
+                        ty: OP_MHC,
+                        k: hidden,
+                        i2: flags,
+                        i3: m.iterations,
+                        x: ab.h,
+                        y: ab.h2,
+                        p: [w, b, 0, 0, 0, 0, 0],
+                        s: [ab.tmp, 0, 0],
+                        ..Default::default()
+                    }
+                };
+                let res_y = if l.mhc.is_some() { ab.tmp } else { res_y };
+                let mhc_x = ab.h2 + hidden as u64 * 4;
+                if let Some(m) = &l.mhc {
+                    ops.push(mhc(Some(0), m.first as i32));
+                    labels.push("mhc");
+                }
                 let bias = if let Mixer::Std(at) = &l.mixer { opt(&at.bias) } else { 0 };
                 // in_proj: the first layer reads the embedding row (and seeds h).
                 ops.push(if gi == 0 && self.shard.first() {
@@ -2291,7 +2392,7 @@ impl FastModel {
                         ..Default::default()
                     }
                 } else {
-                    let (im, x, sv) = norm_in(post2);
+                    let (im, x, sv) = if l.mhc.is_some() { (IN_RMS, mhc_x, [0; 3]) } else { norm_in(post2) };
                     Op {
                         ty: OP_GEMV,
                         in_mode: im,
@@ -2348,7 +2449,7 @@ impl FastModel {
                             f0: eps,
                             w: d.w_out.ptr(s),
                             x: ab.act,
-                            y: ab.h,
+                            y: res_y,
                             p: [z, a!(d.norm_w), 0, 0, 0, 0, 0],
                             ..Default::default()
                         });
@@ -2363,10 +2464,10 @@ impl FastModel {
                             i2: rd,
                             f0: eps,
                             f1: 1.0 / (hd as f32).sqrt(),
+                            f2: c.rope_scale,
                             x: ab.proj,
                             y: ab.act,
                             p: [a!(at.q_w1), a!(at.k_w1), a!(self.inv_freq), ab.pos, a!(at.kc), a!(at.vc), 0],
-                            // Split keys: KVZ builds only (attn_std_op_z).
                             sp: ATTN_PARTS as i32,
                             part: self.attn_part.as_ref().map_or(0, |b| a!(b)),
                             ..Default::default()
@@ -2379,7 +2480,7 @@ impl FastModel {
                             k: nh * hd,
                             w: at.w_out.ptr(s),
                             x: ab.act,
-                            y: ab.h,
+                            y: res_y,
                             ..Default::default()
                         });
                         labels.extend(["attn", "attn.o_proj"]);
@@ -2443,7 +2544,11 @@ impl FastModel {
                         labels.extend(["conv", "conv.out_proj"]);
                     }
                 }
-                let (im, x, sv) = norm_in(opt(&l.post1));
+                if l.mhc.is_some() {
+                    ops.push(mhc(Some(1), 0));
+                    labels.push("mhc");
+                }
+                let (im, x, sv) = if l.mhc.is_some() { (IN_RMS, mhc_x, [0; 3]) } else { norm_in(opt(&l.post1)) };
                 ops.push(Op {
                     ty: OP_GEMV,
                     in_mode: im,
@@ -2472,6 +2577,10 @@ impl FastModel {
                     ..Default::default()
                 });
                 labels.extend(["mlp.gate_up", "mlp.down"]);
+                if l.mhc.as_ref().is_some_and(|m| m.last) {
+                    ops.push(mhc(None, 2));
+                    labels.push("mhc");
+                }
                 post2 = opt(&l.post2);
                 if ab.cap != 0
                     && !sw
@@ -2724,6 +2833,7 @@ impl FastModel {
                 m.load_function("pf_attn_q")?,
                 m.load_function("pf_conv").ok(),
             ),
+            pf_mhc: m.load_function("pf_mhc").ok(),
         };
         self.mega = Some(mega);
         Ok(())
@@ -2911,6 +3021,7 @@ impl FastModel {
                 i2: c.rd as i32,
                 f0: eps,
                 f1: 1.0 / (c.hd as f32).sqrt(),
+                f2: c.rope_scale,
                 x: ab.proj,
                 y: ab.act,
                 p: [a(&t.attn.q_w1), a(&t.attn.k_w1), a(&self.inv_freq), pos, t.attn.kc.device_ptr(s).0, t.attn.vc.device_ptr(s).0, 0],
@@ -3207,6 +3318,7 @@ impl FastModel {
         let per_sm = func.occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?;
         ensure!(per_sm > 0, "{name}: occupancy 0");
         let grid = self.sms * per_sm;
+        ensure!(grid as usize >= t || self.layers.iter().all(|l| l.mhc.is_none()), "{name}: {grid} blocks, mHC needs one per token");
         // Token region: activations (bf16), logits, argmax partials and counter.
         let al = |b: usize| b.div_ceil(256) * 256;
         let gl = |f: fn(&GemmaState) -> usize| self.gemma.as_ref().map_or(0, f);
@@ -3257,13 +3369,11 @@ impl FastModel {
         // BF16 _sp builds sum in split-K order inside one warp (gemv_split_t): no partials.
         let split_part = if any_split && self.hz { Some(s.alloc_zeros::<f32>(t * SPLIT_GMAX * (1 + SPLIT_CMAX * HZ_ROWS))?) } else { None };
         let part = split_part.as_ref().map_or(0, |b| b.device_ptr(&s).0);
-        // Attention split over idle blocks: as many parts as in a decode step (mega.cu ATTN_NS).
-        // Work items: heads, or with KVZ pairs of a kv head's q heads (attn_std_op_z, attn_g_op_z).
+        // Attention split over idle blocks: as many parts as in a decode step (mega.cu attn_parts).
         let dgrid = m.grid as i32;
-        let kvz = self.kvz_on;
         for tb in tables.iter_mut() {
-            for o in tb.iter_mut().filter(|o| o.part != 0 && (o.ty == OP_ATTN_STD || (kvz && (o.ty == OP_ATTN || o.ty == OP_ATTN_G)))) {
-                let n = if kvz { o.i1 * ((o.i0 / o.i1 + 1) / 2) } else { o.i0 };
+            for o in tb.iter_mut().filter(|o| o.part != 0 && matches!(o.ty, OP_ATTN | OP_ATTN_STD | OP_ATTN_G)) {
+                let n = o.i1 * ((o.i0 / o.i1 + 1) / 2);
                 o.sp_pad = o.sp.min(dgrid / n).max(1);
             }
         }
@@ -3286,7 +3396,7 @@ impl FastModel {
         let n0 = tables[0].len();
         let mut i = 0;
         while i < n0 {
-            if tables[0][i].ty == OP_GEMV {
+            if tables[0][i].ty == OP_GEMV || tables[0][i].ty == OP_MHC {
                 let o = tables[0][i];
                 flat.push(Op { ts: ts as i64, part: if o.sp > 0 { part } else { 0 }, ..o });
                 who.push(None);
@@ -3303,7 +3413,7 @@ impl FastModel {
                 // Keep captures at the end of a pass separate from the
                 // next pass's normalization when flattening across tokens.
                 let limit = if self.shard.split() { ends0[ends.len()] } else { n0 };
-                let j = (i..limit).find(|&j| tables[0][j].ty == OP_GEMV || tables[0][j].ty == OP_DELTA).unwrap_or(limit);
+                let j = (i..limit).find(|&j| matches!(tables[0][j].ty, OP_GEMV | OP_DELTA | OP_MHC)).unwrap_or(limit);
                 for (k, tb) in tables.iter().enumerate() {
                     flat.extend_from_slice(&tb[i..j]);
                     who.extend(std::iter::repeat_n(Some(k), j - i));
@@ -3759,7 +3869,7 @@ impl FastModel {
         let mut mats: HashMap<u64, Option<(usize, usize, usize, bool)>> = HashMap::new();
         let mut ok = true;
         {
-            let mut add = |m: &Mat| match m {
+            let mut add = |m: &Mat| match m.inner() {
                 Mat::Bf(w) => {
                     mats.insert(w.device_ptr(&s).0, None);
                 }
@@ -3818,11 +3928,14 @@ impl FastModel {
         let cap_row = self.cap_ids.len() * self.d.hidden;
         let per_tok = (lens.iter().sum::<usize>() + cap_row) * 2 + kmax * 2 + nmax * 4 + qmax * 4 + one.len() * std::mem::size_of::<Op>() + 8;
         let free = self._ctx.mem_get_info()?.0;
+        // The last bits of a chunk's GEMMs follow its length: with KVZ caches take the chunk the
+        // plain ones would leave room for.
+        let free_plain = free.saturating_sub(self.kvz_saved_bytes());
         // --hz decodes every matrix once per chunk: longer chunks amortize it (BF16 gains nothing).
         let t0 = if mats.values().any(|m| m.is_some()) { 1024 } else { 512 };
         let mut t: usize = std::env::var("AMAF_PREFILL_T").ok().and_then(|v| v.parse().ok()).unwrap_or(t0).max(1);
         // + cuBLAS workspace and kernels.
-        while t > 16 && t * per_tok + wmax * 2 + (64 << 20) > free / 2 {
+        while t > 16 && t * per_tok + wmax * 2 + (64 << 20) > free_plain / 2 {
             t /= 2;
         }
         ensure!(t * per_tok + wmax * 2 + (64 << 20) <= free, "not enough free VRAM");
@@ -3879,8 +3992,12 @@ impl FastModel {
                 steps.push(PfStep::Gemm { at: flat.len(), n: o.n, k: o.k, w: o.w, hz: hz.map(|(sl, _, _, sp)| (sl, sp)) });
                 flat.extend(tables.iter().map(|tb| tb[i]));
                 i += 1;
+            } else if o.ty == OP_MHC && dbg != 99 {
+                steps.push(PfStep::Mhc { at: flat.len() });
+                flat.extend(tables.iter().map(|tb| tb[i]));
+                i += 1;
             } else {
-                let j = if o.ty == OP_GEMV { i + 1 } else { (i..head).find(|&j| tables[0][j].ty == OP_GEMV).unwrap_or(head) };
+                let j = if o.ty == OP_GEMV { i + 1 } else { (i + 1..head).find(|&j| matches!(tables[0][j].ty, OP_GEMV | OP_MHC)).unwrap_or(head) };
                 steps.push(PfStep::Seq { at: flat.len(), m: j - i });
                 for tb in &tables {
                     flat.extend_from_slice(&tb[i..j]);
@@ -3985,6 +4102,7 @@ impl FastModel {
             attn,
             attn_q,
             conv,
+            mhc: m.pf_mhc.clone(),
             fa,
             q: s.alloc_zeros(t * qmax.max(1))?,
             ops: s.clone_htod(bytes)?,
@@ -4178,6 +4296,15 @@ impl FastModel {
                     }
                     tick!(7);
                 }
+                PfStep::Mhc { at } => {
+                    let ops = ops0 + at as u64 * osz;
+                    let cfg = LaunchConfig { grid_dim: (n as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                    // SAFETY: pf_mhc reads n ops at `ops`, whose buffers live in self.
+                    unsafe {
+                        s.launch_builder(pf.mhc.as_ref().unwrap()).arg(&ops).launch(cfg)?;
+                    }
+                    tick!(4);
+                }
                 PfStep::Conv { at, ch } => {
                     let ops = ops0 + at as u64 * osz;
                     let nt = n as i32;
@@ -4299,6 +4426,28 @@ impl FastModel {
             Some(k) => Ok(Some(k.counters(&self.stream)?.0 * 16)),
             None => Ok(None),
         }
+    }
+
+    /// VRAM the KVZ caches (with the overflow pool) save against plain ones.
+    fn kvz_saved_bytes(&self) -> usize {
+        let Some(k) = &self.kvz else { return 0 };
+        // kv_len: rows of up to 256 values in 1.5 hd + 8 bytes instead of 2 hd.
+        let saved = |c: &CudaSlice<u16>, hd: usize| {
+            let row = hd.min(256);
+            c.len() * 2 / (row * 3 / 2 + 8) * (row / 2 - 8)
+        };
+        let caches: usize = self
+            .layers
+            .iter()
+            .map(|l| match &l.mixer {
+                Mixer::Std(a) if a.donor.is_none() => {
+                    a.kv_loops.iter().map(|(k, v)| saved(k, a.hd) + saved(v, a.hd)).sum::<usize>() + saved(&a.kc, a.hd) + saved(&a.vc, a.hd)
+                }
+                Mixer::Attn(a) => saved(&a.kc, self.d.hd) + saved(&a.vc, self.d.hd),
+                _ => 0,
+            })
+            .sum();
+        caches.saturating_sub(k.cap * 16)
     }
 
     /// KV cache length.

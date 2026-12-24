@@ -7,6 +7,15 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+- **SenseNova-Loop** (`sensenova_loop`, SenseNova-Loop-9B; text only) on CUDA, Vulkan and Metal: looped layers with
+  shared weights, two residual streams with hyper-connections, YaRN RoPE. With `--hz`, `--kvz`, batched prefill,
+  snapshots and `serve --parallel`; speculative decoding (`--spec`, `--mtp`) on CUDA. One GPU only. On a free T4
+  the 9B runs with `--hz` in 12754 MiB (BF16 does not fit) and picks the same greedy token as the model's own code on
+  64 of 64 steps. Weights: [AmaLS367/SenseNova-Loop-9B-AmaFloat](https://huggingface.co/AmaLS367/SenseNova-Loop-9B-AmaFloat).
+- **`--kvz` on CUDA is bit-identical to the plain KV cache again.** The attention keys were split over idle GPU blocks
+  into a different number of parts with and without `--kvz`, so the last bits of the logits could differ (Qwen3.5,
+  Gemma 4 and models with many heads, such as Qwen3-0.6B). Both now use the same split, and a new test compares every
+  logit. Plain decoding on the RTX 3050: Qwen3-0.6B −3 %, Qwen3.5-0.8B +2 %, Gemma 4 E2B +1 %.
 - **`amafloat scan`:** finds compressible patterns in `.gguf`, `.safetensors` and `.amaf` models and prices them in
   bytes, with a JSON report. Each finding says whether it is only a potential saving or one with a codec behind it
   ([docs](docs/cli.md)).

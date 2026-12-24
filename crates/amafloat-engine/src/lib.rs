@@ -42,7 +42,7 @@ pub const DEFAULT_CONTEXT: usize = 4096;
 
 /// A supported model family, from its `config.json`.
 pub enum Arch {
-    /// Qwen3.5: hybrid Gated DeltaNet + gated attention.
+    /// Qwen3.5: hybrid Gated DeltaNet + gated attention; SenseNova-Loop, its looped variant.
     Qwen35 { cfg: qwen35::Config, tied: bool },
     /// Llama-like: Llama, Mistral, Qwen2/2.5, Qwen3, ...
     Llama(llama::Config),
@@ -67,10 +67,14 @@ impl Arch {
             qwen4::Config::from_file(&path).map(Arch::Qwen4)
         } else if llama::MODEL_TYPES.contains(&ty) {
             llama::Config::from_file(&path).map(Arch::Llama)
-        } else if ty.starts_with("qwen3_5") {
+        } else if ty.starts_with("qwen3_5") || ty == "sensenova_loop" {
             qwen35::Config::from_file(&path).map(|(cfg, tied)| Arch::Qwen35 { cfg, tied })
         } else {
-            anyhow::bail!("model_type {ty:?} in {} is not supported (supported: qwen3_5, qwen4_moe, {})", path.display(), llama::MODEL_TYPES.join(", "));
+            anyhow::bail!(
+                "model_type {ty:?} in {} is not supported (supported: qwen3_5, sensenova_loop, qwen4_moe, {})",
+                path.display(),
+                llama::MODEL_TYPES.join(", ")
+            );
         };
         res.with_context(|| format!("model_type {ty:?}: unsupported config in {}", path.display()))
     }

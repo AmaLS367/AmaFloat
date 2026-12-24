@@ -18,7 +18,7 @@ struct Op {
     float* part;
     // Speculative verify builds (-DSPEC): byte stride between the tokens' activation regions.
     long long ts;
-    // f2: IN_SANDWICH post-norm eps (0: f0, the pre-norm's); f3: OUT_LOGITS multiplier before
+    // f2: IN_SANDWICH post-norm eps (0: f0, the pre-norm's), OP_ATTN factor on cos / sin; f3: OUT_LOGITS multiplier before
     // the softcap (Muse Glimmer output_multiplier; 0: none).
     float f2, f3;
     // Verify builds: a GEMV whose SPEC_T staged inputs exceed shared memory keeps tokens

@@ -37,6 +37,8 @@ enum { OP_FEED = 15 };
 // Nanbeige loops (between passes over the layer stack): y = RMSNorm(x) * p2 over i0 of K
 // (i1 bit 0: transformers rounding), or with i2 = 1 a copy y = x. Block 0 only.
 enum { OP_NORM = 16 };
+// SenseNova-Loop hyper-connections (mhc_op): one block per token.
+enum { OP_MHC = 17 };
 enum { IN_PLAIN = 0, IN_RMS = 1, IN_SWIGLU = 2, IN_GATED = 3, IN_EMBED = 4, IN_SANDWICH = 5, IN_GEGLU = 6 };
 enum { OUT_BF16 = 0, OUT_RES = 1, OUT_LOGITS = 2 };
 #ifdef Q4  // Qwen4 MoE (q4.cuh)
@@ -2009,11 +2011,60 @@ __device__ void delta_op_t(const Op& op, float* sm, float* red) {
 // p3 = pos; p4 = kc; p5 = vc; i0 = nh, i1 = nkv, i2 = rotary dim; N = max context;
 // f0 = eps, f1 = scale.
 // ---------------------------------------------------------------------------
-// MODE: as attn_std_head. Z: KVZ caches (kvz.cuh).
+// Parts the keys of a decode attention op are split into: the idle blocks per pair of a kv
+// head's q heads (the KVZ builds' work items), at most op.sp. The rounding of the sums follows
+// it, so plain and KVZ caches take the same number, and so do verify builds (smaller grid:
+// sp_pad = the decode step's).
+__device__ __forceinline__ int attn_parts(const Op& op) {
+#ifdef SPEC
+    if (op.sp_pad > 0) return op.sp_pad;
+#endif
+    return op.part ? max(1, min(op.sp, (int)gridDim.x / (op.i1 * ((op.i0 / op.i1 + 1) / 2)))) : 1;
+}
+
+// Split keys (as attn_std_head): leaves part S's (max M, sum Ssum, ov: CH of the head's NT * CH
+// dims per thread) in op.part and returns true in the last part of head h to finish, with all
+// parts combined.
+template <int CH>
+__device__ __forceinline__ bool split_combine(const Op& op, int h, int S, int NS, float& M, float& Ssum, float (&ov)[CH]) {
+    constexpr int hd = NT * CH;
+    const int t = threadIdx.x;
+    unsigned* cnt = (unsigned*)op.part;
+    float* p0 = op.part + op.i0 + (size_t)h * NS * (hd + 2);
+    float* pt = p0 + S * (hd + 2);
+#pragma unroll
+    for (int c = 0; c < CH; c++) pt[2 + t + c * NT] = ov[c];
+    if (t == 0) { pt[0] = M; pt[1] = Ssum; }
+    __threadfence();
+    __syncthreads();
+    __shared__ int s_last;
+    if (t == 0) s_last = atomicAdd(cnt + h, 1u) == (unsigned)NS - 1;
+    __syncthreads();
+    if (!s_last) return false;
+    __threadfence();
+    if (t == 0) cnt[h] = 0;
+    M = -INFINITY;
+    for (int k = 0; k < NS; k++) M = fmaxf(M, __ldcg(p0 + k * (hd + 2)));
+    Ssum = 0.0f;
+#pragma unroll
+    for (int c = 0; c < CH; c++) ov[c] = 0.0f;
+    for (int k = 0; k < NS; k++) {
+        const float mk = __ldcg(p0 + k * (hd + 2));
+        if (mk == -INFINITY) continue;
+        const float e = expf(mk - M);
+        Ssum += __ldcg(p0 + k * (hd + 2) + 1) * e;
+#pragma unroll
+        for (int c = 0; c < CH; c++) ov[c] += __ldcg(p0 + k * (hd + 2) + 2 + t + c * NT) * e;
+    }
+    return true;
+}
+
+// MODE, S, NS: as attn_std_head. Z: KVZ caches (kvz.cuh).
 template <int MODE, bool Z = false>
-__device__ __forceinline__ void attn_head(const Op& op, float* sm, float* red, int h) {
+__device__ __forceinline__ void attn_head(const Op& op, float* sm, float* red, int h, int S = 0, int NS = 1) {
     const int nh = op.i0, nkv = op.i1, rd = op.i2, hd = NT, maxt = op.N, t = threadIdx.x;
-    const int lane = t & 31, w = t >> 5, pos = __ldcg((const int*)op.p[3]), T = pos + 1;
+    const int lane = t & 31, w = t >> 5, pos = __ldcg((const int*)op.p[3]);
+    const int share = (pos + 1 + NS - 1) / NS, j0 = min(pos + 1, S * share), T = min(pos + 1, j0 + share);  // keys j0 .. T - 1
     const bf16* proj = (const bf16*)op.x;
     float* qs = sm;              // 256
     float* buf = sm + 256;       // 256 (rms_rope scratch)
@@ -2029,13 +2080,13 @@ __device__ __forceinline__ void attn_head(const Op& op, float* sm, float* red, i
         if (MODE != 1) {
             float qx = ldf(proj + h * 2 * hd + t);
             gate = ldf(proj + h * 2 * hd + hd + t);
-            qs[t] = bfr(rms_rope(qx, (const float*)op.p[0], op.f0, t, hd, rd, (const float*)op.p[2], pos, buf, red));
+            qs[t] = bfr(rms_rope(qx, (const float*)op.p[0], op.f0, t, hd, rd, (const float*)op.p[2], pos, buf, red, op.f2));
             __syncthreads();
         }
-        if (MODE != 2) {
+        if (MODE != 2 && pos >= j0 && pos < T) {  // the part with key pos (all with MODE 1)
             float kx = ldf(kp + kh * hd + t);
             bf16 vx = __ldcg(kp + nkv * hd + kh * hd + t);
-            float kr = rms_rope(kx, (const float*)op.p[1], op.f0, t, hd, rd, (const float*)op.p[2], pos, buf, red);
+            float kr = rms_rope(kx, (const float*)op.p[1], op.f0, t, hd, rd, (const float*)op.p[2], pos, buf, red, op.f2);
             if (Z) {
                 const size_t row = (size_t)kh * maxt + pos;
                 kvz_store(kvz_at(kc, nkv, maxt, hd), row, f2bf(kr));
@@ -2059,11 +2110,11 @@ __device__ __forceinline__ void attn_head(const Op& op, float* sm, float* red, i
         // KVZ: the next key's raw words are loaded while this one is decoded.
         const Kvz kz = kvz_at(kc, nkv, maxt, hd), vz = kvz_at(vc, nkv, maxt, hd);
         KvzRaw rk = {}, rv = {};
-        if (Z && w < T) {
-            rk = kvz_fetch(kz, (size_t)kh * maxt + w, d0);
-            rv = kvz_fetch(vz, (size_t)kh * maxt + w, d0);
+        if (Z && j0 + w < T) {
+            rk = kvz_fetch(kz, (size_t)kh * maxt + j0 + w, d0);
+            rv = kvz_fetch(vz, (size_t)kh * maxt + j0 + w, d0);
         }
-        for (int j = w; j < T; j += WPB) {
+        for (int j = j0 + w; j < T; j += WPB) {
             uint4 kk, vv;
             if (Z) {
                 const KvzRaw ck = rk, cv = rv;
@@ -2095,14 +2146,17 @@ __device__ __forceinline__ void attn_head(const Op& op, float* sm, float* red, i
         float M = -INFINITY;
 #pragma unroll
         for (int k = 0; k < WPB; k++) M = fmaxf(M, wm[k]);
-        float S = 0.0f, ov = 0.0f;
+        float Ssum = 0.0f, ov[1] = {0.0f};
+        if (M != -INFINITY) {  // (a part can have no keys)
 #pragma unroll
-        for (int k = 0; k < WPB; k++) {
-            float e = expf(wm[k] - M);
-            S += ws[k] * e;
-            ov += wacc[k * hd + t] * e;
+            for (int k = 0; k < WPB; k++) {
+                float e = expf(wm[k] - M);
+                Ssum += ws[k] * e;
+                ov[0] += wacc[k * hd + t] * e;
+            }
         }
-        ((bf16*)op.y)[h * hd + t] = f2bf(bfr(ov / S) * bfr(sigm(gate)));
+        if (NS == 1 || split_combine<1>(op, h, S, NS, M, Ssum, ov))
+            ((bf16*)op.y)[h * hd + t] = f2bf(bfr(ov[0] / Ssum) * bfr(sigm(gate)));
         __syncthreads();
     }
 }
@@ -2113,7 +2167,8 @@ __device__ __noinline__
 __device__
 #endif
 void attn_op(const Op& op, float* sm, float* red) {
-    for (int h = blockIdx.x; h < op.i0; h += gridDim.x) attn_head<0>(op, sm, red, h);
+    const int nh = op.i0, ns = attn_parts(op);
+    for (int it = blockIdx.x; it < nh * ns; it += gridDim.x) attn_head<0>(op, sm, red, it % nh, it / nh, ns);
 }
 
 // ---------------------------------------------------------------------------
@@ -2334,7 +2389,7 @@ __device__ __forceinline__ void attn_std_pair(const Op& op, float* sm, float* re
     for (int i = 0; i < n; i++) {
         float qn;
         if (GATED) {
-            qn = bfr(rms_rope(ldf(proj + (h0 + i) * 2 * hd + t), (const float*)op.p[0], op.f0, t, hd, op.i2, (const float*)op.p[2], pos, buf, red));
+            qn = bfr(rms_rope(ldf(proj + (h0 + i) * 2 * hd + t), (const float*)op.p[0], op.f0, t, hd, op.i2, (const float*)op.p[2], pos, buf, red, op.f2));
         } else {
             const float qx = t < hd ? ldf(proj + (h0 + i) * hd + t) : 0.0f;
             qn = norm_rope(qx, (const float*)op.p[0], op.f0, t, hd, (const float*)op.p[2], pos, buf, red, op.i3);
@@ -2344,7 +2399,7 @@ __device__ __forceinline__ void attn_std_pair(const Op& op, float* sm, float* re
     if (pos >= j0 && pos < T) {  // the part with key pos (every chunk of kh writes the same row)
         const float kx = t < hd ? ldf(kp + kh * hd + t) : 0.0f;
         const bf16 vx = t < hd ? __ldcg(kp + nkv * hd + kh * hd + t) : (bf16)0;
-        const float kr = GATED ? rms_rope(kx, (const float*)op.p[1], op.f0, t, hd, op.i2, (const float*)op.p[2], pos, buf, red)
+        const float kr = GATED ? rms_rope(kx, (const float*)op.p[1], op.f0, t, hd, op.i2, (const float*)op.p[2], pos, buf, red, op.f2)
                                : norm_rope(kx, (const float*)op.p[1], op.f0, t, hd, (const float*)op.p[2], pos, buf, red, op.i3);
         const size_t row = (size_t)kh * maxt + pos;
         kvz_store(kvz_at(kc, nkv, maxt, hd), row, f2bf(kr));
@@ -2477,16 +2532,10 @@ __device__ __forceinline__ void attn_std_pair(const Op& op, float* sm, float* re
     __syncthreads();
 }
 
-// Work items of attn_std_op: (head, part), parts = idle blocks per head, at most op.sp.
-// Verify builds (smaller grid): sp_pad = the decode step's part count (same sums).
-#ifdef SPEC
-#define ATTN_NS(n) (op.sp_pad > 0 ? op.sp_pad : op.part ? max(1, min(op.sp, (int)gridDim.x / (n))) : 1)
-#else
-#define ATTN_NS(n) (op.part ? max(1, min(op.sp, (int)gridDim.x / (n))) : 1)
-#endif
+// Work items of attn_std_op: (head, part).
 #define ATTN_STD_ITEMS(F)                                                                       \
     {                                                                                           \
-        const int nh_ = op.i0, ns_ = ATTN_NS(nh_);                                              \
+        const int nh_ = op.i0, ns_ = attn_parts(op);                                            \
         for (int it = blockIdx.x; it < nh_ * ns_; it += gridDim.x) F(op, sm, red, it % nh_, it / nh_, ns_); \
     }
 
@@ -2503,7 +2552,7 @@ void attn_std_op(const Op& op, float* sm, float* red) ATTN_STD_ITEMS(attn_std_he
 // Also OP_ATTN (Qwen3.5, GATED).
 __device__ __noinline__ void attn_std_op_z(const Op& op, float* sm, float* red) {
     const int nkv = op.i1, nc = (op.i0 / nkv + 1) / 2, ng = nkv * nc;
-    const int ns = ATTN_NS(ng);
+    const int ns = attn_parts(op);
     for (int it = blockIdx.x; it < ng * ns; it += gridDim.x) {
 #ifndef SW
         if (op.type == OP_ATTN) { attn_std_pair<true>(op, sm, red, it % ng / nc, it % ng % nc, it / ng, ns); continue; }
@@ -2550,8 +2599,8 @@ template <int CH>
 __device__ __noinline__ void attn_g_op(const Op& op, float* sm, float* red) {
     constexpr int hd = NT * CH, DL = 8 * CH;  // dims per lane: a warp holds one key
     const int nh = op.i0, nkv = op.i1, maxt = op.N, t = threadIdx.x;
-    const int lane = t & 31, w = t >> 5, pos = __ldcg((const int*)op.p[3]), T = pos + 1;
-    const int j0 = op.K > 0 ? max(0, T - op.K) : 0, d0 = lane * DL;
+    const int lane = t & 31, w = t >> 5, pos = __ldcg((const int*)op.p[3]);
+    const int jw = op.K > 0 ? max(0, pos + 1 - op.K) : 0, d0 = lane * DL, NS = attn_parts(op), share = (pos + 1 - jw + NS - 1) / NS;
     const bool shared = op.i3 & 4, vnorm = op.i3 & 2;
     const bf16* proj = (const bf16*)op.x;
     float* qs = sm;            // hd
@@ -2562,15 +2611,16 @@ __device__ __noinline__ void attn_g_op(const Op& op, float* sm, float* red) {
     bf16* kc = (bf16*)op.p[4];
     bf16* vc = (bf16*)op.p[5];
     const float* inv_freq = (const float*)op.p[2];
-    for (int h = blockIdx.x; h < nh; h += gridDim.x) {
-        const int kh = h / (nh / nkv);
+    for (int it = blockIdx.x; it < nh * NS; it += gridDim.x) {
+        const int h = it % nh, S = it / nh, kh = h / (nh / nkv);
+        const int j0 = min(pos + 1, jw + S * share), T = min(pos + 1, j0 + share);  // keys j0 .. T - 1
         float q[CH];
 #pragma unroll
         for (int c = 0; c < CH; c++) q[c] = ldf(proj + h * hd + t + c * NT);
         norm_rope_g<CH>(q, (const float*)op.p[0], true, op.f0, hd, inv_freq, pos, buf, red);
 #pragma unroll
         for (int c = 0; c < CH; c++) qs[t + c * NT] = q[c];
-        if (!shared) {
+        if (!shared && pos >= j0 && pos < T) {  // the part with key pos
             const bf16* kp = proj + nh * hd;
             float k[CH], v[CH];
 #pragma unroll
@@ -2641,17 +2691,18 @@ __device__ __noinline__ void attn_g_op(const Op& op, float* sm, float* red) {
         __syncthreads();
         float M = -INFINITY;
         for (int k = 0; k < WPB; k++) M = fmaxf(M, wm[k]);
-        float S = 0.0f, ov[CH];
+        float Ssum = 0.0f, ov[CH];
 #pragma unroll
         for (int c = 0; c < CH; c++) ov[c] = 0.0f;
         for (int k = 0; k < WPB; k++) {
             const float e = wm[k] == -INFINITY ? 0.0f : expf(wm[k] - M);
-            S += ws[k] * e;
+            Ssum += ws[k] * e;
 #pragma unroll
             for (int c = 0; c < CH; c++) ov[c] += wacc[k * hd + t + c * NT] * e;
         }
+        if (NS == 1 || split_combine<CH>(op, h, S, NS, M, Ssum, ov))
 #pragma unroll
-        for (int c = 0; c < CH; c++) ((bf16*)op.y)[h * hd + t + c * NT] = f2bf(ov[c] / S);
+            for (int c = 0; c < CH; c++) ((bf16*)op.y)[h * hd + t + c * NT] = f2bf(ov[c] / Ssum);
         __syncthreads();
     }
 }
@@ -2835,7 +2886,7 @@ __device__ __forceinline__ void attn_g_pair(const Op& op, float* sm, float* red,
 template <int CH>
 __device__ __noinline__ void attn_g_op_z(const Op& op, float* sm, float* red) {
     const int nkv = op.i1, nc = (op.i0 / nkv + 1) / 2, ng = nkv * nc;
-    const int ns = ATTN_NS(ng);
+    const int ns = attn_parts(op);
     for (int it = blockIdx.x; it < ng * ns; it += gridDim.x) attn_g_pair<CH>(op, sm, red, it % ng / nc, it % ng % nc, it / ng, ns);
 }
 
@@ -2907,6 +2958,89 @@ __device__ void norm_op(const Op& op, float* red) {
         y[i] = f2bf(rw ? bfr(f * inv) * w[i] : f * inv * w[i]);
     }
 }
+
+#if !defined(SW) && !defined(Q4)
+// SenseNova-Loop mHC, two residual streams R of K values (bf16), before an attention or MLP block:
+// finish the previous block, then route the next one's input. y = R [2][K], then the block
+// input xb [K], then post [2] and mix [2][2] of the block being computed (padded to 8) and the
+// router's logits l (8 f32); s0 = the block's
+// output (zeroed here: its GEMV adds to it); x = the residual outside the mHC layers.
+//   i2 & 1: enter, R = x twice; else merge, R_s = bf16(mix_s0 R_0 + mix_s1 R_1) + bf16(post_s out).
+//   i2 & 2: leave, x = mean of the streams, and stop there.
+// Routing: l = p0 [8][2 K] (f32) RMSNorm(R) + p1 [8]; pre = sigmoid(l0..1), post = 2 sigmoid(l2..3),
+// mix = i3 Sinkhorn iterations on l4..7; xb = pre_0 R_0 + pre_1 R_1.
+__device__ __forceinline__ float lse2(float a, float b) { return fmaxf(a, b) + log1pf(expf(-fabsf(a - b))); }
+
+__device__ __noinline__ void mhc_op(const Op& op, float* red, int tk) {
+    const int K = op.K, t = threadIdx.x;
+    bf16* h = TOKP(bf16*, op.x, tk);
+    bf16* R = TOKP(bf16*, op.y, tk);
+    bf16* xb = R + 2 * K;
+    bf16* co = xb + K;
+    bf16* out = TOKP(bf16*, op.s[0], tk);
+    if (op.i2 & 1) {
+        for (int i = t; i < K; i += NT) R[i] = R[K + i] = __ldcg(h + i);
+    } else {
+        const float p0 = ldf(co), p1 = ldf(co + 1), m00 = ldf(co + 2), m01 = ldf(co + 3), m10 = ldf(co + 4), m11 = ldf(co + 5);
+        for (int i = t; i < K; i += NT) {
+            const float a = ldf(R + i), b = ldf(R + K + i), o = bf2f(__ldcg(out + i));
+            const float r0 = bfr(bfr(fmaf(m01, b, m00 * a)) + bfr(p0 * o));
+            const float r1 = bfr(bfr(fmaf(m11, b, m10 * a)) + bfr(p1 * o));
+            if (op.i2 & 2) {
+                h[i] = f2bf((r0 + r1) * 0.5f);
+            } else {
+                R[i] = f2bf(r0);
+                R[K + i] = f2bf(r1);
+            }
+        }
+    }
+    if (op.i2 & 2) return;
+    float ss = 0.0f;
+    for (int i = t; i < 2 * K; i += NT) {
+        const float f = ldf(R + i);
+        ss += f * f;
+    }
+    const float inv = rsqrtf(block_sum(ss, red) / (float)(2 * K) + 1e-6f);
+    const float* w = (const float*)op.p[0];
+    const float* bias = (const float*)op.p[1];
+    // One logit at a time, kept in memory: few live registers in mega_step.
+    float* l = (float*)(co + 8);
+    float a0 = 0.0f, a1 = 0.0f;
+    for (int m = 0; m < 8; m++) {
+        float acc = 0.0f;
+        for (int i = t; i < 2 * K; i += NT) acc = fmaf(ldf(R + i) * inv, w[(size_t)m * 2 * K + i], acc);
+        acc = block_sum(acc, red) + bias[m];
+        if (m == 0) a0 = bfr(sigm(acc));
+        if (m == 1) a1 = bfr(sigm(acc));
+        if (t == 0) l[m] = acc;
+    }
+    for (int i = t; i < K; i += NT) {
+        xb[i] = f2bf(fmaf(a1, ldf(R + K + i), a0 * ldf(R + i)));
+        out[i] = 0;
+    }
+    if (t == 0) {
+        float a = l[4], b = l[5], c = l[6], d = l[7];
+#pragma unroll 1
+        for (int k = 0; k < op.i3; k++) {
+            const float r0 = lse2(a, b), r1 = lse2(c, d);
+            a -= r0; b -= r0; c -= r1; d -= r1;
+            const float c0 = lse2(a, c), c1 = lse2(b, d);
+            a -= c0; c -= c0; b -= c1; d -= c1;
+        }
+        co[0] = f2bf(2.0f * sigm(l[2]));
+        co[1] = f2bf(2.0f * sigm(l[3]));
+        co[2] = f2bf(expf(a)); co[3] = f2bf(expf(b)); co[4] = f2bf(expf(c)); co[5] = f2bf(expf(d));
+    }
+}
+
+#ifndef SPEC
+// Prefill: block t runs ops[t] (a chunk's tokens at once).
+extern "C" __global__ void __launch_bounds__(NT) pf_mhc(const Op* ops) {
+    __shared__ float red[32];
+    mhc_op(ops[blockIdx.x], red, 0);
+}
+#endif
+#endif
 
 __device__ void conv_op(const Op& op) {
     for (int c = blockIdx.x * NT + threadIdx.x; c < op.i0; c += gridDim.x * NT) conv_chan(op, c);
@@ -3042,6 +3176,14 @@ extern "C" __global__ void __launch_bounds__(NT, SPEC_MINB) mega_step(const Op* 
             case OP_DELTA: if (op.ts) delta_op_t(op, sm, red); else delta_op(op, sm, red); break;
 #else
             case OP_DELTA: delta_op(op, sm, red); break;
+#endif
+#if !defined(SW) && !defined(Q4)
+            // Verify builds: every token in one op (op.ts), a block each.
+#ifdef SPEC
+            case OP_MHC: if (blockIdx.x < SPEC_T) mhc_op(op, red, blockIdx.x); break;
+#else
+            case OP_MHC: if (blockIdx.x == 0) mhc_op(op, red, 0); break;
+#endif
 #endif
             case OP_ATTN: if (KVZ_ON) attn_std_op_z(op, sm, red); else attn_op(op, sm, red); break;
 #endif
@@ -3576,7 +3718,7 @@ extern "C" __global__ void __launch_bounds__(NT) pf_attn_kq(const Op* ops, float
 #ifndef SW
     if (op.type == OP_ATTN) {
         const int hd = NT;
-        const float q = bfr(rms_rope(ldf(proj + h * 2 * hd + t), (const float*)op.p[0], op.f0, t, hd, op.i2, (const float*)op.p[2], pos, buf, red));
+        const float q = bfr(rms_rope(ldf(proj + h * 2 * hd + t), (const float*)op.p[0], op.f0, t, hd, op.i2, (const float*)op.p[2], pos, buf, red, op.f2));
         qbuf[((size_t)blockIdx.y * nh + h) * hd + t] = q * op.f1;
         return;
     }

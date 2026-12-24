@@ -80,7 +80,12 @@ pub fn model_dir(cfg: serde_json::Value, st: &St) -> tempfile::TempDir {
 }
 
 pub fn qwen3_like(seed: u64, model_type: &str, extra: &serde_json::Value, zero_kv: bool) -> tempfile::TempDir {
-    let (h, f, nh, nkv, hd) = (256, 512, 4, 2, 64);
+    qwen3_heads(seed, model_type, extra, zero_kv, 4, 2)
+}
+
+/// `nh` heads x 64, `nkv` KV heads.
+pub fn qwen3_heads(seed: u64, model_type: &str, extra: &serde_json::Value, zero_kv: bool, nh: usize, nkv: usize) -> tempfile::TempDir {
+    let (h, f, hd) = (256, 512, 64);
     let mut r = Rng(seed);
     let mut st = St::default();
     st.bf(&mut r, "model.embed_tokens.weight", &[VOCAB, h], 1.0, 0.0);
@@ -277,13 +282,23 @@ pub fn drafter(ids: &[usize]) -> tempfile::TempDir {
 
 /// Qwen3.5: two Gated DeltaNet layers around a gated attention layer, H 256, tied embedding.
 pub fn qwen35_like() -> tempfile::TempDir {
+    qwen35_with(9, &["linear_attention", "full_attention", "linear_attention"], None)
+}
+
+/// SenseNova-Loop: Qwen3.5 layers 1..4 of 5 run twice per token with two mHC streams, YaRN RoPE.
+pub fn sensenova_loop_like() -> tempfile::TempDir {
+    let types = ["linear_attention", "linear_attention", "full_attention", "linear_attention", "full_attention"];
+    qwen35_with(11, &types, Some((1, 4)))
+}
+
+/// `looped`: the SenseNova-Loop layer range.
+fn qwen35_with(seed: u64, types: &[&str], looped: Option<(usize, usize)>) -> tempfile::TempDir {
     let (h, f, nh, nkv, hd, nk, dk) = (256, 768, 2, 1, 256, 2, 128);
-    let mut r = Rng(9);
+    let mut r = Rng(seed);
     let mut st = St::default();
     let p = "model.language_model";
     st.bf(&mut r, &format!("{p}.embed_tokens.weight"), &[VOCAB, h], 1.0, 0.0);
     st.bf(&mut r, &format!("{p}.norm.weight"), &[h], 0.1, 1.0);
-    let types = ["linear_attention", "full_attention", "linear_attention"];
     for (i, ty) in types.iter().enumerate() {
         let l = format!("{p}.layers.{i}");
         for n in ["input_layernorm", "post_attention_layernorm"] {
@@ -313,8 +328,14 @@ pub fn qwen35_like() -> tempfile::TempDir {
         st.bf(&mut r, &format!("{l}.mlp.gate_proj.weight"), &[f, h], 1.0, 0.0);
         st.bf(&mut r, &format!("{l}.mlp.up_proj.weight"), &[f, h], 1.0, 0.0);
         st.bf(&mut r, &format!("{l}.mlp.down_proj.weight"), &[h, f], 1.0, 0.0);
+        if looped.is_some_and(|(a, b)| (a..b).contains(&i)) {
+            for n in ["mhc_attn", "mhc_ffn"] {
+                st.f32(&mut r, &format!("{l}.{n}.weight"), &[8, 2 * h], 0.05, 0.0);
+                st.f32(&mut r, &format!("{l}.{n}.bias"), &[8], 1.0, 0.0);
+            }
+        }
     }
-    let cfg = json!({
+    let mut cfg = json!({
         "model_type": "qwen3_5", "tie_word_embeddings": true,
         "text_config": {
             "hidden_size": h, "intermediate_size": f, "num_hidden_layers": types.len(), "num_attention_heads": nh,
@@ -324,6 +345,36 @@ pub fn qwen35_like() -> tempfile::TempDir {
             "rope_parameters": {"rope_type": "default", "rope_theta": 1e7, "partial_rotary_factor": 0.25},
         },
     });
+    if let Some((start, end)) = looped {
+        // The MTP head (read with --mtp only).
+        let l = "mtp.layers.0";
+        st.bf(&mut r, "mtp.fc.weight", &[h, 2 * h], 1.0, 0.0);
+        for n in ["mtp.pre_fc_norm_embedding", "mtp.pre_fc_norm_hidden", "mtp.norm", "mtp.layers.0.input_layernorm", "mtp.layers.0.post_attention_layernorm"] {
+            st.bf(&mut r, &format!("{n}.weight"), &[h], 0.1, 0.0);
+        }
+        for (n, shape) in [
+            ("self_attn.q_proj", [nh * 2 * hd, h]),
+            ("self_attn.k_proj", [nkv * hd, h]),
+            ("self_attn.v_proj", [nkv * hd, h]),
+            ("self_attn.o_proj", [h, nh * hd]),
+            ("mlp.gate_proj", [f, h]),
+            ("mlp.up_proj", [f, h]),
+            ("mlp.down_proj", [h, f]),
+        ] {
+            st.bf(&mut r, &format!("{l}.{n}.weight"), &shape, 1.0, 0.0);
+        }
+        for n in ["self_attn.q_norm", "self_attn.k_norm"] {
+            st.bf(&mut r, &format!("{l}.{n}.weight"), &[hd], 0.1, 0.0);
+        }
+        cfg["model_type"] = json!("sensenova_loop");
+        cfg["loop_settings"] = json!({"counts": [2], "eval_count": 2, "start": start, "end": end});
+        cfg["mhc"] = json!({"start": start, "end": end, "streams": 2, "iterations": 20, "fixed_identity": false, "pre_scale": 1.0});
+        cfg["text_config"]["rope_parameters"] = json!({
+            // The factor on cos and sin far from 1: without it the logits are visibly off.
+            "rope_type": "yarn", "rope_theta": 1e4, "partial_rotary_factor": 0.25, "factor": 4.0,
+            "original_max_position_embeddings": 64, "attention_factor": 2.0,
+        });
+    }
     model_dir(cfg, &st)
 }
 

@@ -120,8 +120,15 @@ same weights fit with room to spare and decode at **42.5 tok/s**.
 | **Qwen2.5-7B-Instruct** | 14525 MiB | **does not fit** | 9990 MiB | **10344 MiB** | **16.7** (16.5–16.9) | 5.6715 |
 | **Qwen3-8B** | ~15620 MiB | **does not fit** (out of memory) | 10834 MiB | **11528 MiB** | **15.4** (15.35–15.36) | 6.9200 |
 | **Qwen3.5-9B** | ~17400 MiB | **does not fit** (out of memory) | 11681 MiB | **12104 MiB** | **15.2** (one run) | 5.5244 |
+| **SenseNova-Loop-9B** ³ | ~17250 MiB | **does not fit** | 11549 MiB | **12754 MiB** | **8.3** (one run) | — |
 
 BF16 GEMV sizes marked ~ are computed from the shapes: the BF16 run stops before printing them.
+
+³ [SenseNova-Loop-9B](https://huggingface.co/AmaLS367/SenseNova-Loop-9B-AmaFloat) runs 24 of its 32 layers twice, so a token takes
+56 layer passes, and its VRAM includes a KV cache per pass (448 MiB). 250 tokens; measured on the build just before
+the `--kvz` split change in the [changelog](../CHANGELOG.md). With `--mtp` (13556 MiB) the text is the same. Against
+the model's own `transformers` code (BF16) the engine picks the same greedy token on 64 of 64 steps. `--kvz` takes
+347 MiB instead of 448 MiB, with bit-identical logits over 100 tokens.
 
 - ⏱️ **Load takes 130–150 s** on the T4 VM: the weights are re-encoded into the GEMV layout on 2 CPU cores.
   Host RAM peaks at 7–8 GB: tensors are read straight from the mapped `.safetensors`, or decoded one by
@@ -403,6 +410,7 @@ byte for byte.
 | Qwen2.5-7B-Instruct | 15.231 GB | 10.257 GB | 67.3 % | |
 | Qwen3-8B | 16.382 GB | 11.088 GB | 67.7 % | |
 | Qwen3.5-9B | 19.306 GB | 12.938 GB | 67.0 % | |
+| SenseNova-Loop-9B (12 files) | 19.319 GB | 12.915 GB | 66.9 % | |
 | Nanbeige4.3-3B (2 shards) | 8.340 GB | 5.616 GB | 67.3 % | 54.0 s ¹ |
 | Nanbeige4.3-3B-Dflash2 | 1.745 GB | 1.173 GB | 67.2 % | 10.9 s ¹ |
 | Phi-4-mini-instruct (2 shards) | 7.672 GB | 5.193 GB | 67.7 % | 31.7 s ¹ |

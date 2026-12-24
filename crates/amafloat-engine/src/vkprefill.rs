@@ -21,7 +21,7 @@
 use amafloat_gpu::device::{Buffer, Gpu, Graph, HgemvGpu, Step};
 use anyhow::{Context, Result, bail};
 
-use crate::vkfast::{OP_ATTN, OP_ATTN_G, OP_ATTN_STD, OP_CONV, OP_DELTA, OP_GEMV, OP_NORM, OP_PLE, VkOp};
+use crate::vkfast::{OP_ATTN, OP_ATTN_G, OP_ATTN_STD, OP_CONV, OP_DELTA, OP_GEMV, OP_MHC, OP_NORM, OP_PLE, VkOp};
 
 /// Most tokens of a chunk.
 pub(crate) const PF_TOKENS: usize = 256;
@@ -188,7 +188,7 @@ impl Prefill {
     pub fn new(body: Vec<BodyOp>, acts: Vec<Act>, state_src: u64, ebuf: Option<u64>, wgs: u32) -> Result<Self> {
         for b in &body {
             match b.op.ty {
-                OP_GEMV | OP_ATTN_STD | OP_ATTN | OP_ATTN_G | OP_DELTA | OP_CONV | OP_PLE4 | OP_QSA | OP_QSA_SEL | OP_QSA_ATTN | OP_NORM | OP_PLE
+                OP_GEMV | OP_ATTN_STD | OP_ATTN | OP_ATTN_G | OP_DELTA | OP_CONV | OP_PLE4 | OP_QSA | OP_QSA_SEL | OP_QSA_ATTN | OP_NORM | OP_MHC | OP_PLE
                 | OP_HCNORM | OP_MOE_UP | OP_MOE_DOWN => {}
                 t => bail!("prefill: op type {t}"),
             }
@@ -362,7 +362,9 @@ impl Prefill {
                         _ => plan.push(PStep::Seq(vec![s])),
                     }
                 }
-                OP_NORM | OP_PLE | OP_HCNORM | OP_MOE_UP | OP_MOE_DOWN => plan.push(PStep::Grid { kernel: b.kernel, spec: b.spec, idx: base, gx: b.groups }),
+                OP_NORM | OP_MHC | OP_PLE | OP_HCNORM | OP_MOE_UP | OP_MOE_DOWN => {
+                    plan.push(PStep::Grid { kernel: b.kernel, spec: b.spec, idx: base, gx: b.groups })
+                }
                 t => bail!("prefill: op type {t}"),
             }
         }

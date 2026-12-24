@@ -173,7 +173,7 @@ impl Pipeline {
         capture: &[usize],
     ) -> Result<Self> {
         let (n, tied) = match arch {
-            Arch::Qwen35 { cfg, tied } => (cfg.num_hidden_layers, *tied),
+            Arch::Qwen35 { cfg, tied } => (cfg.plan.len(), *tied),
             Arch::Llama(c) => (c.num_hidden_layers, c.tie_word_embeddings),
             Arch::Qwen4(_) => anyhow::bail!("Qwen4 uses the MoE pipeline"),
         };

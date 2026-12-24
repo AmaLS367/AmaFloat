@@ -22,7 +22,7 @@
 <p align="center">
   <a href="https://hf.co/collections/AmaLS367/amafloat"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Ready--to--run%20.amaf%20models-FFD21E?style=for-the-badge" alt="AmaFloat models on Hugging Face"></a>
   <br>
-  <sub>SmolLM2 · Qwen2.5 / 3 / 3.5 / 4 · LFM3 · Gemma 4 · Phi-3.5 / 4-mini · Nanbeige 4.3 · Muse Glimmer 1.5 — from 4 GB laptops to Qwen3.5-9B on a 16 GB T4, Qwen4-35B-A3B and Muse Glimmer 1.5 30B</sub>
+  <sub>SmolLM2 · Qwen2.5 / 3 / 3.5 / 4 · LFM3 · Gemma 4 · Phi-3.5 / 4-mini · Nanbeige 4.3 · SenseNova-Loop · Muse Glimmer 1.5 — from 4 GB laptops to Qwen3.5-9B on a 16 GB T4, Qwen4-35B-A3B and Muse Glimmer 1.5 30B</sub>
 </p>
 
 <p align="center">
@@ -99,7 +99,7 @@ Point any OpenAI client to `http://127.0.0.1:8080/v1` (the same server also hand
 | Backend | Status | Notes |
 | :--- | :--- | :--- |
 | **CUDA** (`sm_75+`) | ✅ Supported | Persistent megakernel (`amafloat-run` / `amafloat-serve`), speculative decoding (`--spec` / `--mtp` / `--dflash`; `--spec` / `--dflash` also on Vulkan), and `mistral.rs --isq amaf`. One build runs on any NVIDIA GPU from Turing up (T4, A10/A10G, A100, L4, H100, B200, RTX 20xx–50xx) via `sm_75` PTX (`sm_70` V100 untested with CUDA 12). **Pascal** (GTX 10xx, P100) has its own build: [`sm_60` with CUDA 12](docs/older-gpus.md), 🧪 not run on such a GPU yet. |
-| **Vulkan** (`1.2`) | ✅ Supported | Powers `pip install amafloat` & standalone ZIPs (`--backend vulkan` on AMD, Intel, NVIDIA): Llama-like, LFM3, Nanbeige, Phi-3/3.5/4-mini, Qwen3.5, Gemma 4, Muse Glimmer 1.5, Qwen4 MoE with host-visible experts; BF16, `--hz`, `--kvz`, batched prefill, snapshots ([details](#vulkan-engine)). |
+| **Vulkan** (`1.2`) | ✅ Supported | Powers `pip install amafloat` & standalone ZIPs (`--backend vulkan` on AMD, Intel, NVIDIA): Llama-like, LFM3, Nanbeige, Phi-3/3.5/4-mini, Qwen3.5, SenseNova-Loop, Gemma 4, Muse Glimmer 1.5, Qwen4 MoE with host-visible experts; BF16, `--hz`, `--kvz`, batched prefill, snapshots ([details](#vulkan-engine)). |
 | **Metal** (`Metal 3`) | 🧪 Implemented, not run on hardware | Apple Silicon (`--backend metal`): same engine and generated MSL kernels (`ops.comp` → SPIR-V → MSL), all Vulkan models and options ([details](#metal-engine)). Verified by CPU MSL emulation and `aarch64-apple-darwin` compilation. |
 | **CPU** | ✅ Supported | `mistral.rs --cpu --dtype bf16 --isq amaf` (~46% RAM reduction over shared `HgemvLayout`), `amafloat-run --engine candle --cpu`, and `amafloat bench`. |
 | **PyTorch / ComfyUI** | ✅ Supported | `amafloat-torch` (`crates/amafloat-torch`, `import amafloat`) + [`comfyui/`](comfyui) nodes for `diffusers` / Wan2.1 / SANA ([details](#diffusion)). |
@@ -240,6 +240,7 @@ One engine stack runs all major open-weight architectures — BF16, `--hz` (comp
 | :--- | :--- | :--- | :--- |
 | **Llama / Mistral / Qwen2 / Qwen2.5 / Qwen3 / SmolLM2 / K2 Horizon** | `llama`, `mistral`, `qwen2`, `qwen3`, `k2_horizon` | RMSNorm (incl. grouped RMSNorm), GQA, RoPE (`default` / `linear` / `llama3`), optional q/k/v bias & q/k norm, sliding window, SwiGLU, native `K % 256 ≠ 0` | **RTX 3050:** Qwen3-0.6B `124.1 → 140.6 tok/s (+13.3%, −320 MiB)`, Qwen2.5-0.5B `152.9 → 163.2 (+6.7%, −256 MiB)`, SmolLM2-360M `193.9 → 193.2 (−160 MiB)`<br>**T4 16 GB:** Qwen2.5-7B (`10344 MiB`) & Qwen3-8B (`11528 MiB`) fit losslessly |
 | **Qwen3.5** | `qwen3_5*` | Hybrid Gated DeltaNet + gated attention, optional MTP head (`--mtp`) | **RTX 3050:** `101.9 → 121.3 tok/s (+19.0%, −448 MiB)`<br>**RTX 5080:** Qwen3.5-9B `3.0 → 71.1 tok/s (×23.4)` |
+| **SenseNova-Loop** | `sensenova_loop` | Qwen3.5 layers with a range run twice per token (shared weights, own caches per pass), two residual streams mixed by hyper-connections, YaRN RoPE, optional MTP head (`--mtp`) | **T4 16 GB:** [SenseNova-Loop-9B](https://huggingface.co/AmaLS367/SenseNova-Loop-9B-AmaFloat) `8.3 tok/s` in `12754 MiB` (BF16 does not fit); same greedy token as the model's own code on 64 of 64 steps |
 | **LFM3** | `lfm3` | Gated short-conv (width ≤ 8), per-head sigmoid attention gate, partial-rotary/sliding layers, sandwich norms | **RTX 3050:** LFM3-1.7B `47.2 → 58.2 tok/s (+23.3%)`, VRAM `3496 → 2440 MiB` |
 | **Gemma 4 (dense)** | `gemma4` | GeGLU, sandwich norms, q/k/v RMSNorm, sliding (`head_dim 256`) + global (`head_dim 512`, proportional RoPE), shared KV, per-layer inputs in pinned host RAM, logit softcap | **RTX 3050 4 GB:** **Gemma-4-E2B-it** `42.5 tok/s` in `3144 MiB` (BF16 needs `4384 MiB` weights & doesn't fit)<br>**RTX 5080:** **Gemma-4-E4B-it** `83.7 → 97.8 tok/s (+16.8%)` |
 | **Phi-3 / Phi-3.5 / Phi-4-mini** | `phi3` | Fused `qkv_proj` / `gate_up_proj`, partial rotary, LongRoPE (short/long factors), `head_dim 96` | **T4:** Phi-4-mini `8050 → 5938 MiB`, Phi-3.5-mini `9042 → 6930 MiB`, bit-identical logits |
@@ -254,8 +255,8 @@ All RTX 3050, T4, and L40S numbers side by side: [docs/model-benchmarks.md](docs
 
 - **Stream layout v2 (HZ2, default) + `L2::128B` prefetch**: the CUDA megakernel decodes rows in pairs (forward + backward from the same region, each pair with its own height) and uses `L2::128B` prefetch hints on `sm_75+` (`HZ_L2B=0` disables). Compared to v1 (`AMAF_HZ2=0`), weights shrink ~2% (Qwen3-0.6B `802.5 → 785.8 MiB`, Qwen3.5-0.8B `1006.4 → 988.6 MiB`, Gemma 4 E2B `2959.3 → 2924.7 MiB`) and load ~9% faster with bit-identical logits; on T4 Qwen3-4B `--hz`, `L2::128B` cut DRAM reads `7.87 → 7.49 GB/tok` (`26.3 → 26.8 tok/s`). See [research/hz2/README.md](research/hz2/README.md).
 - **Native `K % 256 ≠ 0`** (SmolLM2 hidden 960, Qwen2.5 hidden 896): `HgemvLayout` numbers 8-value chunks consecutively and rotates lanes so no zero padding is stored (`mega_hz_anyk`). The engine estimates decode windows and picks native or zero-padded K (`AMAF_HZ_KPAD=0/1` forces it): Qwen2.5-0.5B goes native (earlier padded vs native check: `147.7 → 158.2 tok/s`, `870 → 806 MiB`; current suite: `174.3 tok/s`, `776 MiB`); SmolLM2 stays padded.
-- **Decode attention over idle blocks**: when there are fewer heads than megakernel blocks, each head's keys are split over several blocks. Qwen3-0.6B at ~3.6k context: `13.5 → 11.0 ms/token`.
-- **Not yet supported**: Gemma 4 MoE / `attention_k_eq_v` variants, `head_dim` other than 64 / 96 / 128 / 256 (plus 512 for Gemma 4 global attention), `yarn` RoPE, `hidden_size > 4096`, 8-bit weights and `--no-mega` for Llama-like models.
+- **Decode attention over idle blocks**: when there are fewer heads than megakernel blocks, each head's keys are split over several blocks, into the same number of parts with and without `--kvz` (the rounding of the sums follows it). Qwen3-0.6B at ~3.6k context: `13.5 → 11.0 ms/token`.
+- **Not yet supported**: Gemma 4 MoE / `attention_k_eq_v` variants, `head_dim` other than 64 / 96 / 128 / 256 (plus 512 for Gemma 4 global attention), `yarn` RoPE for Llama-like models, `hidden_size > 4096`, 8-bit weights and `--no-mega` for Llama-like models.
 
 </details>
 
@@ -328,6 +329,7 @@ Full placement & prefill benchmarks: [docs/model-benchmarks.md#qwen4-35b-a3b-rou
 | **Qwen3-8B** (`--hz`, T4) | `8192` | `1152 → 909 MiB` | **0.79×** | `+0.9%` (`76.79 → 77.51 ms/tok`) | `0.67 MiB` |
 | **Qwen2.5-7B** (`--hz`, T4) | `8192` | `448 → 356 MiB` | **0.80×** | `+0.4%` (`70.91 → 71.17 ms/tok`) | `0.03 MiB` |
 | **Qwen3.5-9B** (`--hz`, T4) | `8192` | `256 → 198 MiB` | **0.77×** | `+1.6%` (`75.25 → 76.42 ms/tok`) | `0.01 MiB` |
+| **SenseNova-Loop-9B** (`--hz`, T4) | `8192` | `448 → 347 MiB` | **0.77×** | — | `0 MiB` |
 | **Llama-3.2-3B** (T4) | `8192` | `896 → 705 MiB` | **0.79×** | `+2.9%` (`30.93 → 31.81 ms/tok`) | `0 MiB` |
 | **Qwen3-0.6B** (RTX 3050) | `4096` | `448 → 354 MiB` | **0.79×** | `10.66 → 12.15 ms/tok` (~3.9k ctx) | `0.28 MiB` |
 | **Gemma 4 E2B** (`--hz`, RTX 3050) | `4096` | `72 → 57 MiB` | **0.80×** | `+0.0%` (`27.18 → 27.19 ms/tok`, ~3.9k ctx) | `0.05 MiB` |

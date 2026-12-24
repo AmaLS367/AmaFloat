@@ -32,8 +32,8 @@ fn lanes_match_single_runs() {
     if let Some(m) = std::env::var_os("AMAF_LANES_MODEL") {
         return check(be, Path::new(&m), std::env::var_os("AMAF_LANES_HZ").is_some(), 1024, 200);
     }
-    let models = [qwen3_like(5, "qwen3", &serde_json::json!({}), false), muse_like(), lfm3_like(), qwen35_like()];
-    // The CPU emulator takes minutes for all four.
+    let models = [qwen3_like(5, "qwen3", &serde_json::json!({}), false), muse_like(), lfm3_like(), sensenova_loop_like(), qwen35_like()];
+    // The CPU emulator takes minutes for all of them.
     let n = if metal { 1 } else { models.len() };
     for hz in [false, true] {
         for m in models.iter().rev().take(n) {

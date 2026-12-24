@@ -13,7 +13,7 @@ use amafloat_gpu::device::{Buffer, Gpu, Graph, HgemvGpu, Step};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 
-use crate::vkfast::{OP_ARGMAX, OP_ATTN_STD, OP_DELTA, OP_GEMV, OP_NORM, VkOp};
+use crate::vkfast::{OP_ARGMAX, OP_ATTN_STD, OP_DELTA, OP_GEMV, OP_MHC, OP_NORM, VkOp};
 use crate::vkprefill::{Act, BodyOp, OP_HCNORM, OP_MOE_DOWN, OP_MOE_UP, OP_PLE4, OP_QSA, OP_QSA_ATTN, OP_QSA_SEL, row_stride};
 
 /// Tokens per verify (as the CUDA `_spec` builds).
@@ -91,7 +91,7 @@ impl Rows {
 
 /// Ops that run for every token at once.
 fn batched(ty: i32) -> bool {
-    matches!(ty, OP_GEMV | OP_NORM)
+    matches!(ty, OP_GEMV | OP_NORM | OP_MHC)
 }
 
 /// Such an op over `t` tokens (its table copies from `base`; the first `live` ones matter): one

@@ -28,9 +28,9 @@ fn lanes_match_single_runs() {
     // SAFETY: as above.
     unsafe { std::env::set_var("AMAF_HZ_SPLIT", "0") };
     let qwen3 = qwen3_like(5, "qwen3", &serde_json::json!({}), false);
-    let (muse, qwen35) = (muse_like(), qwen35_like());
+    let (muse, qwen35, looped) = (muse_like(), qwen35_like(), sensenova_loop_like());
     for hz in [false, true] {
-        for m in [&qwen3, &muse, &qwen35] {
+        for m in [&qwen3, &muse, &qwen35, &looped] {
             check(Cuda, m.path(), hz, 256, 60);
         }
     }

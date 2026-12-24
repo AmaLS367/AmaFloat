@@ -160,7 +160,7 @@ impl FastModel {
             let (at, n) = match *st {
                 PfStep::Attn { at, .. } | PfStep::Conv { at, .. } | PfStep::Delta { at, .. } => (at, pf.t),
                 PfStep::Seq { at, m } => (at, m * pf.t),
-                PfStep::Gemm { .. } => continue,
+                PfStep::Gemm { .. } | PfStep::Mhc { .. } => continue,
             };
             let ops = &mut pf.host[at..at + n];
             l.repoint(ops, l.live);

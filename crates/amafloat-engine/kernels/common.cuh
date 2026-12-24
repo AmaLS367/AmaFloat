@@ -71,9 +71,10 @@ __device__ __forceinline__ float dot8(uint4 w, const float* x) {
 
 #define DH 128
 
-// Zero-centred RMSNorm over a head (blockDim == hd) then rotate-half RoPE on the first rd dims.
+// Zero-centred RMSNorm over a head (blockDim == hd) then rotate-half RoPE on the first rd dims
+// (cos and sin times ms: YaRN's attention factor).
 __device__ float rms_rope(float x, const float* w1, float eps, int t, int hd, int rd, const float* inv_freq,
-                          int pos, float* buf, float* red) {
+                          int pos, float* buf, float* red, float ms = 1.0f) {
     float inv = rsqrtf(block_sum(x * x, red) / (float)hd + eps);
     float n = bfr(x * inv * w1[t]);
     buf[t] = n;
@@ -81,7 +82,7 @@ __device__ float rms_rope(float x, const float* w1, float eps, int t, int hd, in
     if (t < rd) {
         int half = rd / 2, f = t % half;
         float ang = (float)pos * inv_freq[f];
-        float c = bfr(cosf(ang)), s = bfr(sinf(ang));
+        float c = bfr(cosf(ang) * ms), s = bfr(sinf(ang) * ms);
         float other = t < half ? -buf[t + half] : buf[t - half];
         n = bfr(bfr(n * c) + bfr(other * s));
     }

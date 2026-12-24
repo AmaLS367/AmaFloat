@@ -14,6 +14,8 @@
 mod lanes;
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::sync::Arc;
 
 use amafloat_gpu::device::{Api, Buffer, Gpu, Graph, HgemvGpu, Step};
 use anyhow::{Context, Result, bail, ensure};
@@ -64,6 +66,8 @@ pub const OP_ATTN_G: i32 = 6;
 pub const OP_PLE: i32 = 7;
 pub const OP_FEED: i32 = 15;
 pub const OP_NORM: i32 = 16;
+/// SenseNova-Loop hyper-connections around a block (ops.comp K_MISC).
+pub const OP_MHC: i32 = 17;
 pub const OP_ARGMAX: i32 = 20;
 pub const IN_PLAIN: i32 = 0;
 pub const IN_RMS: i32 = 1;
@@ -96,29 +100,43 @@ pub enum VMat {
         desc: Buffer,
         bytes: usize,
     },
+    /// Of a layer a looped model visits repeatedly; `true` in its first visit.
+    Shared(Arc<VMat>, bool),
 }
 
 impl VMat {
     pub fn addr(&self) -> u64 {
         match self {
             VMat::Bf { buf, .. } => buf.addr,
+            VMat::Shared(m, _) => m.addr(),
             VMat::Hz { desc, .. } => desc.addr,
         }
     }
     pub fn bytes(&self) -> usize {
         match self {
             VMat::Bf { n, k, .. } => n * k * 2,
+            VMat::Shared(m, true) => m.bytes(),
+            VMat::Shared(_, false) => 0,
             VMat::Hz { bytes, .. } => *bytes,
         }
     }
     fn n(&self) -> usize {
         match self {
             VMat::Bf { n, .. } => *n,
+            VMat::Shared(m, _) => m.n(),
             VMat::Hz { g, .. } => g.n,
         }
     }
     fn hz(&self) -> bool {
-        matches!(self, VMat::Hz { .. })
+        matches!(self.inner(), VMat::Hz { .. })
+    }
+
+    /// The matrix itself, through `Shared`.
+    fn inner(&self) -> &VMat {
+        match self {
+            VMat::Shared(m, _) => m.inner(),
+            m => m,
+        }
     }
 }
 
@@ -238,6 +256,17 @@ struct Layer {
     post2: Option<Buffer>,
     w_gate_up: VMat,
     w_down: VMat,
+    mhc: Option<MhcLayer>,
+}
+
+/// SenseNova-Loop: a layer's hyper-connections, as in fast.rs.
+struct MhcLayer {
+    /// (weight, bias) of the mixer's and the MLP's router, shared by the layer's visits.
+    routers: Arc<[(Buffer, Buffer); 2]>,
+    /// The first / last mHC layer of a pass: the residual streams start / end here.
+    first: bool,
+    last: bool,
+    iterations: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -511,6 +540,7 @@ impl VkModel {
             };
             let gu_rows = if c.fused { Some(2 * d.ip) } else { Some(d.ip) };
             layers.push(Layer {
+                mhc: None,
                 mixer,
                 ln1: hnorm(&format!("{l}.{ln1}.weight"))?,
                 ln2: hnorm(&format!("{l}.{ln2}.weight"))?,
@@ -596,6 +626,7 @@ impl VkModel {
             let m = format!("{l}.mlp");
             let li = gm.layer_inter[i];
             layers.push(Layer {
+                mhc: None,
                 mixer,
                 ln1: norm_w(&format!("{l}.input_layernorm.weight"))?,
                 ln2: norm_w(&format!("{l}.pre_feedforward_layernorm.weight"))?,
@@ -656,7 +687,7 @@ impl VkModel {
         let (h, inter) = (cfg.hidden_size, cfg.intermediate_size);
         let nv = cfg.linear_num_value_heads;
         ensure!([h, inter, nh * hd, nv * 128].iter().all(|k| k % 256 == 0), "Qwen3.5: K % 256 != 0 is not supported on the GPU engine");
-        let rd = (hd as f64 * cfg.rope_parameters.partial_rotary_factor) as usize;
+        let rd = cfg.rotary_dim();
         let d = Dims {
             q35: true,
             rd,
@@ -683,12 +714,28 @@ impl VkModel {
         };
         let warps = vk.cores as usize * WG_PER_CORE * 8;
         let g = |n: &str| w.get(n).with_context(|| format!("missing tensor {n}"));
-        let load = |names: &[String], k: usize| load_mat(&vk, w, hz, warps, names, k, k, None);
+        // A looped model: one `Layer` per visit, with its own caches and states; the visits of
+        // a layer share its matrices.
+        let looped = cfg.plan.len() > cfg.num_hidden_layers;
+        let mut mats: HashMap<String, Arc<VMat>> = HashMap::new();
+        let mut routers = HashMap::new();
+        let mut load = |names: &[String], k: usize| -> Result<VMat> {
+            if let Some(m) = mats.get(&names[0]) {
+                return Ok(VMat::Shared(m.clone(), false));
+            }
+            let m = load_mat(&vk, w, hz, warps, names, k, k, None)?;
+            if !looped {
+                return Ok(m);
+            }
+            let m = Arc::new(m);
+            mats.insert(names[0].clone(), m.clone());
+            Ok(VMat::Shared(m, true))
+        };
         let up = |v: &[f32]| vk.upload(v);
         let norm1 = |n: &str| -> Result<Buffer> { up(&g(n)?.f32()?.iter().map(|x| 1.0 + x).collect::<Vec<_>>()) };
         let p = "model.language_model";
         let mut layers = Vec::new();
-        for i in 0..cfg.num_hidden_layers {
+        for &i in &cfg.plan {
             let l = format!("{p}.layers.{i}");
             let mixer = if cfg.layer_types[i] == "linear_attention" {
                 let a = format!("{l}.linear_attn");
@@ -715,7 +762,25 @@ impl VkModel {
                     vc: vk.alloc(kv_bytes(nkv, ctx, hd, kvz))?,
                 })
             };
+            let mhc = match (&cfg.mhc, cfg.mhc_at(i)) {
+                (Some(m), Some((first, last))) => {
+                    let routers = match routers.entry(i) {
+                        Entry::Occupied(e) => e.into_mut(),
+                        Entry::Vacant(e) => {
+                            let r = |n: &str| -> Result<_> {
+                                let (w, b) = (g(&format!("{l}.{n}.weight"))?.f32()?, g(&format!("{l}.{n}.bias"))?.f32()?);
+                                ensure!(w.len() == 16 * h && b.len() == 8, "{l}.{n}: unexpected shape");
+                                Ok((up(&w)?, up(&b)?))
+                            };
+                            e.insert(Arc::new([r("mhc_attn")?, r("mhc_ffn")?]))
+                        }
+                    };
+                    Some(MhcLayer { routers: routers.clone(), first, last, iterations: m.iterations as i32 })
+                }
+                _ => None,
+            };
             layers.push(Layer {
+                mhc,
                 mixer,
                 ln1: norm1(&format!("{l}.input_layernorm.weight"))?,
                 ln2: norm1(&format!("{l}.post_attention_layernorm.weight"))?,
@@ -725,10 +790,11 @@ impl VkModel {
                 w_down: load(&[format!("{l}.mlp.down_proj.weight")], inter)?,
             });
         }
-        let f: Vec<f32> = (0..rd / 2).map(|i| (1.0 / cfg.rope_parameters.rope_theta.powf(2.0 * i as f64 / rd as f64)) as f32).collect();
-        let ropes = vec![rope_table(&vk, &f, ctx)?];
-        let embed = load(&[format!("{p}.embed_tokens.weight")], h)?;
-        let lm_head = if tied { None } else { Some(load(&["lm_head.weight".into()], h)?) };
+        let (inv_freq, scale) = cfg.rope()?;
+        let ropes = vec![rope_table_scaled(&vk, &inv_freq, ctx, scale)?];
+        let load = |name: String| load_mat(&vk, w, hz, warps, &[name], h, h, None);
+        let embed = load(format!("{p}.embed_tokens.weight"))?;
+        let lm_head = if tied { None } else { Some(load("lm_head.weight".into())?) };
         let final_norm = norm1(&format!("{p}.norm.weight"))?;
         let act = (nh * hd).max(nv * 128);
         Self::finish(vk, hz, d, layers, embed, lm_head, final_norm, ropes, act)
@@ -769,6 +835,7 @@ impl VkModel {
                 + lm_head.as_ref().map_or(0, |m| m.bytes())
                 + gemma.as_ref().map_or(0, |g| g.proj.bytes() + g.ple.iter().map(|p| p.gate.bytes() + p.proj.bytes()).sum::<usize>());
         let ctx = d.ctx;
+        let mhc = layers.iter().any(|l| l.mhc.is_some());
         let mut m = Self {
             decode: None,
             prefill: None,
@@ -781,7 +848,8 @@ impl VkModel {
             _ropes: ropes,
             gemma,
             h: vk.alloc(d.hp * 2)?,
-            h2: vk.alloc(d.hp * 2)?,
+            // SenseNova-Loop: two residual streams, the block input and 6 coefficients (OP_MHC).
+            h2: vk.alloc(if mhc { 6 * d.hidden + 16 } else { d.hp * 2 })?,
             tmp: vk.alloc(d.hp * 2)?,
             proj: vk.alloc(max_in * 2)?,
             act: vk.alloc(act * 2)?,
@@ -837,7 +905,7 @@ impl VkModel {
                 }
                 OP_ATTN_STD | OP_ATTN | OP_ATTN_G => (attn, [1, 0, 0], op.i0 as u32),
                 OP_DELTA => ("op_delta", [1, 0, 0], (op.i0 * 4) as u32),
-                OP_FEED | OP_NORM | OP_ARGMAX | OP_PLE => ("op_misc", [1, 0, 0], 1),
+                OP_FEED | OP_NORM | OP_MHC | OP_ARGMAX | OP_PLE => ("op_misc", [1, 0, 0], 1),
                 OP_CONV => ("op_misc", [1, 0, 0], (op.i0 as u32).div_ceil(256)),
                 t => bail!("op type {t}"),
             };
@@ -922,6 +990,7 @@ impl VkModel {
             .chain([&self.embed])
             .chain(self.lm_head.iter())
             .chain(self.gemma.iter().flat_map(|g| std::iter::once(&g.proj).chain(g.ple.iter().flat_map(|p| [&p.gate, &p.proj]))))
+            .map(VMat::inner)
     }
 
     /// The copy of unrolled layer `gi`'s output (at `x`) into the capture row, if captured.
@@ -984,13 +1053,36 @@ impl VkModel {
                 }
             }
             let w_in = l.mixer.mats()[0];
+            // SenseNova-Loop: the blocks read a mix of the residual streams (in h2) and write to
+            // tmp, which the next mhc op merges into the streams.
+            let mhc = |r: Option<usize>, flags: i32| {
+                let m = l.mhc.as_ref().unwrap();
+                let (w, b) = r.map_or((0, 0), |r| (m.routers[r].0.addr, m.routers[r].1.addr));
+                VkOp {
+                    ty: OP_MHC,
+                    k: hidden,
+                    i2: flags,
+                    i3: m.iterations,
+                    x: self.h.addr,
+                    y: self.h2.addr,
+                    p: [w, b, 0, 0, 0, 0, 0, 0],
+                    s: [tmp, 0, 0, 0],
+                    ..Default::default()
+                }
+            };
+            let res_y = if l.mhc.is_some() { tmp } else { res_y };
+            let mhc_in = (IN_RMS, self.h2.addr + hidden as u64 * 4, [0; 4]);
+            if let Some(m) = &l.mhc {
+                ops.push(mhc(Some(0), m.first as i32));
+                labels.push("mhc");
+            }
             let bias = if let Mixer::Std(at) = &l.mixer { opt(&at.bias) } else { 0 };
             ops.push(if gi == 0 {
                 // The first in_proj reads the embedding row (and seeds h): BF16 from the matrix
                 // at row tok, Huffman from ebuf (decoded by the gather step).
                 let (x, t) = match &self.embed {
                     VMat::Bf { buf, .. } => (buf.addr, tok),
-                    VMat::Hz { .. } => (self.ebuf.addr, 0),
+                    _ => (self.ebuf.addr, 0),
                 };
                 VkOp {
                     ty: OP_GEMV,
@@ -1009,7 +1101,7 @@ impl VkModel {
                     ..Default::default()
                 }
             } else {
-                let (im, x, sv) = norm_in(post2);
+                let (im, x, sv) = if l.mhc.is_some() { mhc_in } else { norm_in(post2) };
                 VkOp {
                     ty: OP_GEMV,
                     in_mode: im,
@@ -1111,7 +1203,7 @@ impl VkModel {
                         k: d.qp as i32,
                         w: at.w_out.addr(),
                         x: self.act.addr,
-                        y: self.h.addr,
+                        y: res_y,
                         ..Default::default()
                     });
                     labels.extend(["attn", "attn.o_proj"]);
@@ -1137,7 +1229,7 @@ impl VkModel {
                         f0: d.eps,
                         w: dl.w_out.addr(),
                         x: self.act.addr,
-                        y: self.h.addr,
+                        y: res_y,
                         p: [self.proj.addr + qkv_dim * 2, dl.norm_w.addr, 0, 0, 0, 0, 0, 0],
                         ..Default::default()
                     });
@@ -1145,7 +1237,11 @@ impl VkModel {
                 }
                 Mixer::Gemma(_) => unreachable!("ops_gemma"),
             }
-            let (im, x, sv) = norm_in(l.post1.as_ref().map_or(0, |b| b.addr));
+            if l.mhc.is_some() {
+                ops.push(mhc(Some(1), 0));
+                labels.push("mhc");
+            }
+            let (im, x, sv) = if l.mhc.is_some() { mhc_in } else { norm_in(l.post1.as_ref().map_or(0, |b| b.addr)) };
             ops.push(VkOp {
                 ty: OP_GEMV,
                 in_mode: im,
@@ -1174,6 +1270,10 @@ impl VkModel {
                 ..Default::default()
             });
             labels.extend(["mlp.gate_up", "mlp.down"]);
+            if l.mhc.as_ref().is_some_and(|m| m.last) {
+                ops.push(mhc(None, 2));
+                labels.push("mhc");
+            }
             if !sw {
                 self.capture_op(gi, self.h.addr, &mut ops, &mut labels);
             }
@@ -1496,7 +1596,7 @@ impl VkModel {
         let mut labels = Vec::new();
         let (ex, et) = match &self.embed {
             VMat::Bf { buf, .. } => (buf.addr, tok),
-            VMat::Hz { .. } => (self.ebuf.addr, 0),
+            _ => (self.ebuf.addr, 0),
         };
         ops.push(VkOp {
             ty: OP_GEMV,
