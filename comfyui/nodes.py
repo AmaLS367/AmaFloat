@@ -4,10 +4,11 @@ The compressed layers are plain `torch.nn` modules whose `weight` is decoded rig
 (see `crates/amafloat-torch`). ComfyUI discovers their weight names from metadata-only state
 dict entries. Weight patches are applied to the decoded buffers instead of the compressed blobs.
 The compressed weights follow the model: they go to the GPU when ComfyUI loads the model and
-back to (pinned) host memory when it unloads it.
+back to host memory when it unloads it.
 """
 
 import functools
+import inspect
 import json
 import logging
 import os
@@ -15,6 +16,7 @@ import weakref
 
 import torch
 
+import comfy.cli_args
 import comfy.float
 import comfy.lora
 import comfy.model_detection
@@ -270,6 +272,13 @@ def _host_streaming(value):
     return "auto" if value == "auto" else value == "on"
 
 
+def _pin_args():
+    """Follow ComfyUI's --disable-pinned-memory (amafloat-torch 0.2.0 has no such option)."""
+    if getattr(comfy.cli_args.args, "disable_pinned_memory", False) and "pin_memory" in inspect.signature(amafloat.CompressedModel).parameters:
+        return {"pin_memory": False}
+    return {}
+
+
 class AmaFloatCompress:
     """Compress the BF16 weights of a diffusion model (in place, on the CPU)."""
 
@@ -293,7 +302,8 @@ class AmaFloatCompress:
         if cm is None:
             device = comfy.model_management.get_torch_device()
             try:
-                cm = amafloat.compress(dm, device=device, min_numel=min_numel, offloaded=True, host_streaming=_host_streaming(host_streaming))
+                cm = amafloat.compress(dm, device=device, min_numel=min_numel, offloaded=True,
+                                       host_streaming=_host_streaming(host_streaming), **_pin_args())
             except ValueError:
                 raise RuntimeError("AmaFloat: the model has no compressible weights (BF16, FP16, or BF16/FP16 values in F32; "
                                    "load it with weight_dtype 'default' on a GPU with BF16 support, or start ComfyUI with --bf16-unet)")
@@ -417,7 +427,7 @@ def load_compressed(path, budget_mb=0, reserve_mb=1024, host_streaming="auto"):
 
     model, patcher, load_device = _build_model(sd, path)
     cm = amafloat.load(model.diffusion_model, path, device=load_device, offloaded=True, state=False,
-                       host_streaming=_host_streaming(host_streaming))
+                       host_streaming=_host_streaming(host_streaming), **_pin_args())
     # The other tensors go through ComfyUI's own loading (dtype handling, lazy init).
     with safe_open(path, framework="pt", device="cpu") as f:
         rest = {k: f.get_tensor(k) for k in f.keys() if not k.startswith(_OUR_PREFIXES)}

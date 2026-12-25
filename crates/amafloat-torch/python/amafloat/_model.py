@@ -1,6 +1,8 @@
 import json
 import os
 import struct
+import warnings
+import weakref
 
 import torch
 from torch import nn
@@ -25,8 +27,16 @@ EXC_IDX_PREFIX = "amaf_exc_idx::"
 EXC_VAL_PREFIX = "amaf_exc_val::"
 
 
+def _unregister(buf):
+    torch.cuda.synchronize()  # no copy may still read it
+    torch.cuda.cudart().cudaHostUnregister(buf.data_ptr())
+
+
 class _Entry:
-    __slots__ = ("name", "module", "shape", "stride", "n", "rows", "slices", "offsets", "blob", "unit", "idx", "pos", "dense", "keep", "dtype", "src", "exc_idx", "exc_val", "tied", "pin", "grid")
+    __slots__ = ("name", "module", "shape", "stride", "n", "rows", "slices", "offsets", "blob", "unit", "idx", "pos", "dense", "keep", "dtype", "src", "exc_idx", "exc_val", "tied", "pin", "grid", "host")
+
+    def __init__(self):
+        self.host = None  # CPU tensor mapped from the file, kept while `blob` is on the GPU
 
     def mods(self):
         """The module and the modules that share (tie) its weight."""
@@ -193,7 +203,7 @@ class CompressedModel:
     cost no decode time. Weights with the least compute per weight byte (measured on the
     first forward pass) become resident first, since their decode is the hardest to hide."""
 
-    def __init__(self, root, entries, device, slots=2, prefetch=True, unit_elems=UNIT_ELEMS, block=64, side_grid=None, budget=None, offloaded=False, pin_large=True, host_streaming=False):
+    def __init__(self, root, entries, device, slots=2, prefetch=True, unit_elems=UNIT_ELEMS, block=64, side_grid=None, budget=None, offloaded=False, pin_large=True, host_streaming=False, pin_memory=True):
         assert slots >= 2
         self.block, self.nslots, self.unit_elems = block, slots, unit_elems
         properties = torch.cuda.get_device_properties(device)
@@ -205,6 +215,8 @@ class CompressedModel:
             compressed = sum(e.blob.numel() + e.exc_bytes() for e in entries)
             host_streaming = compressed + slots * self._slot_bytes(entries) + (1 << 30) > properties.total_memory
         self.host_streaming = bool(host_streaming)
+        self.pin_memory = pin_memory  # only used by host streaming
+        self.host_buf = None
         self.side = torch.cuda.Stream(self.device, priority=int(os.environ.get("AMAF_SIDE_PRIO", "0")))
         for e in entries:
             e.dense, e.keep, e.pin = None, False, False
@@ -422,20 +434,41 @@ class CompressedModel:
             e.set_weight(torch.empty(e.shape, dtype=e.dtype, device="meta"))
 
     def offload(self):
-        """Free all VRAM held for the weights: compressed blobs go to pinned host memory.
-        The module cannot run until `onload()`."""
+        """Free all VRAM held for the weights. Blobs loaded from a file go back to its mapping
+        (memory the OS can reclaim), others to ordinary host memory; only host streaming pins
+        them. The module cannot run until `onload()`."""
         if self.on_gpu:
             self._release()
         for e in self.entries:
             e.dense = None
             if e.blob.device.type != "cpu":
-                e.blob = e.blob.to("cpu")
+                e.blob = e.host if e.host is not None else e.blob.to("cpu")
             if e.exc_idx is not None and e.exc_idx.device.type != "cpu":
                 e.exc_idx, e.exc_val = e.exc_idx.cpu(), e.exc_val.cpu()
-            if not e.blob.is_pinned() and torch.cuda.is_available():
-                e.blob = e.blob.pin_memory()
             e.set_weight(torch.empty(e.shape, dtype=e.dtype, device="meta"))
+        if self.host_streaming and self.pin_memory and self.host_buf is None:
+            self._pin_host()
         self.on_gpu = False
+
+    def _pin_host(self):
+        """Move the blobs into one page-locked buffer, for fast copies while streaming.
+        Not `Tensor.pin_memory()`: PyTorch rounds every block up to a power of two and never
+        gives freed blocks back."""
+        offsets, size = [], 0
+        for e in self.entries:
+            offsets.append(size)
+            size += (e.blob.numel() + 255) // 256 * 256
+        buf = torch.empty(size, dtype=torch.uint8)
+        for e, o in zip(self.entries, offsets):
+            view = buf[o : o + e.blob.numel()]
+            view.copy_(e.blob)
+            e.blob, e.host = view, None
+        self.host_buf = buf
+        err = int(torch.cuda.cudart().cudaHostRegister(buf.data_ptr(), size, 0))
+        if err:
+            warnings.warn(f"AmaFloat: could not pin {size / 2**20:.0f} MiB of host memory (CUDA error {err}); streaming will be slower")
+            return
+        weakref.finalize(self, _unregister, buf).atexit = False
 
     def onload(self):
         """Put the weights back on the GPU (compressed, plus resident decoded copies within the
@@ -456,7 +489,7 @@ class CompressedModel:
                     if not self.host_streaming and e.exc_idx is not None and e.exc_idx.device != self.device:
                         e.exc_idx, e.exc_val = e.exc_idx.to(self.device), e.exc_val.to(self.device)
                     self._decode_one(e, e.dense, cs)
-                    e.blob = keep_cpu if keep_cpu.device.type == "cpu" else blob.to("cpu")
+                    e.blob = keep_cpu if keep_cpu.device.type == "cpu" else e.host if e.host is not None else blob.to("cpu")
             elif not self.host_streaming and e.blob.device.type == "cpu":
                 e.blob = e.blob.to(self.device, non_blocking=True)
             if not self.host_streaming and e.exc_idx is not None and e.exc_idx.device.type == "cpu":
@@ -719,7 +752,14 @@ def save(module, path):
             sd[EXC_IDX_PREFIX + e.name] = e.exc_idx
             sd[EXC_VAL_PREFIX + e.name] = e.exc_val
         meta[e.name] = e.meta()
-    save_file(sd, str(path), metadata={META_KEY: json.dumps(meta)})
+    # Not in place: the weights may be mapped from the very file that is being replaced.
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        save_file(sd, tmp, metadata={META_KEY: json.dumps(meta)})
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
 
 def load(module, path, device="cuda", offloaded=False, state=True, **kw):
@@ -748,6 +788,8 @@ def load(module, path, device="cuda", offloaded=False, state=True, **kw):
         e.grid = md.get("grid")
         e.dtype = SRC_DTYPE[e.src]
         e.blob = blobs[name] if offloaded or kw.get("host_streaming") else blobs[name].to(device)
+        if e.blob is blobs[name] and e.blob.device.type == "cpu":
+            e.host = e.blob
         e.exc_idx = e.exc_val = None
         if name in exc:
             idx, val = exc[name]

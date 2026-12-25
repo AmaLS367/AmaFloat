@@ -180,7 +180,8 @@ identical with every value.
 
 **Model larger than your VRAM?** Leave `host_streaming` on `auto`. When the compressed model does not fit, its
 layers are streamed from RAM on every step. It is slower, as everything crosses the PCIe bus, but it runs.
-`on` forces this mode and `off` keeps the weights in VRAM.
+`on` forces this mode and `off` keeps the weights in VRAM. This mode pins the compressed weights in RAM, unless
+ComfyUI runs with `--disable-pinned-memory` (less RAM, slower streaming).
 
 ComfyUI still manages the memory: the compressed weights leave the GPU when it needs room for the
 text encoder or the VAE.

@@ -62,7 +62,7 @@ amafloat.load(model, "transformer.amaf.safetensors")
 | `compress(module, min_numel=65536, exclude=(), offloaded=False, dtypes=(bf16, f16, f32), grid=True, pin_large=True, budget=None)` | Compresses the `weight` of every submodule with at least `min_numel` values (`Linear`, `Conv1d/2d/3d`, `Embedding`, ...): BF16, FP16, and F32 weights holding BF16/FP16 values (≤1% exceptions, decoded straight to F32). Tied weights share one entry, `grid` packs pre-quantized weights (`int`/`FP8`/`FP4` codes + scales, see [hidden-quantization.md](hidden-quantization.md)), and `pin_large` keeps the largest weights decoded when streaming them would cost more VRAM than they save. |
 | `set_budget(module, nbytes=None, reserve=1 << 30)` | Keeps layers decoded within a VRAM budget, see [below](#vram-budget). |
 | `save(module, path)` / `load(module, path)` | One `.safetensors` file with the compressed weights and everything else. |
-| `cm.offload()` / `cm.onload()` | Moves the compressed weights to pinned host RAM and back; `offload()` frees all their VRAM. |
+| `cm.offload()` / `cm.onload()` | Moves the compressed weights to host RAM and back; `offload()` frees all their VRAM. Weights loaded from a file with `offloaded=True` go back to the file's mapping, which the OS can reclaim. |
 | `cm.set_dtype(torch.float16)` | Decodes straight into FP16, exactly as `weight.to(torch.float16)` would round it, for pipelines that compute in FP16. Also takes a function of the module, for a dtype per layer. |
 
 `cm` is the `CompressedModel` that `compress` / `load` return (also `module._amafloat`). Inference only:

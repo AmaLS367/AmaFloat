@@ -1,6 +1,7 @@
 """Bit-exactness of amafloat.compress / save / load against the BF16 module (needs CUDA)."""
 import copy
 import functools
+import gc
 import os
 import shutil
 import subprocess
@@ -362,6 +363,88 @@ def test_host_streaming():
     cm.onload()
     for a, b in zip(want, run(m, x)):
         assert torch.equal(a, b)
+
+
+def test_offload_does_not_pin(tmp_path):
+    """Weights from a file return to its mapping, others to ordinary memory; saving over the
+    mapped file is safe."""
+    ref = model(3).cuda()
+    x = torch.randn(2, 4, 16, 16, device="cuda", dtype=torch.bfloat16)
+    want = run(ref, x)
+    m = copy.deepcopy(ref).cpu()
+    cm = amafloat.compress(m, min_numel=1024, offloaded=True)
+    cm.onload()
+    cm.offload()
+    assert not any(e.blob.is_pinned() for e in cm.entries)
+    path = tmp_path / "m.amaf.safetensors"
+    amafloat.save(m, path)
+
+    m = copy.deepcopy(ref).cpu()
+    cm = amafloat.load(m, path, offloaded=True)
+    ptrs = [e.blob.data_ptr() for e in cm.entries]
+    m.cuda()
+    for budget in [0, 10**9]:
+        cm.onload()
+        cm.set_budget(budget)
+        for a, b in zip(want, run(m, x)):
+            assert torch.equal(a, b)
+        cm.offload()
+        assert [e.blob.data_ptr() for e in cm.entries] == ptrs
+        assert not any(e.blob.is_pinned() for e in cm.entries)
+    amafloat.save(m, path)
+    assert [p.name for p in tmp_path.iterdir()] == [path.name]
+    cm.onload()
+    for a, b in zip(want, run(m, x)):
+        assert torch.equal(a, b)
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/smaps"), reason="needs /proc")
+@pytest.mark.parametrize("streaming", [False, True])
+def test_file_mapping_stays_clean(tmp_path, streaming):
+    """Uploading mapped weights must not turn their pages into private copies."""
+    path = tmp_path / "m.amaf.safetensors"
+    m = model(3)
+    amafloat.compress(m, min_numel=1024)
+    amafloat.save(m, path)
+    m = model(3)
+    cm = amafloat.load(m, path, offloaded=not streaming, host_streaming=streaming, pin_memory=False, pin_large=False)
+    m.cuda()
+    cm.onload()
+    run(m, torch.randn(2, 4, 16, 16, device="cuda", dtype=torch.bfloat16))
+    ours, dirty = False, []
+    with open("/proc/self/smaps") as f:
+        for line in f:
+            if "-" in line.split()[0]:
+                ours = str(path) in line
+            elif ours and line.startswith("Anonymous:"):
+                dirty.append(int(line.split()[1]))
+    assert dirty and sum(dirty) == 0
+
+
+@pytest.mark.parametrize("pin", [True, False])
+def test_host_streaming_pins_one_buffer(tmp_path, pin):
+    ref = quantized_model().cuda()
+    x = torch.randn(2, 8, 256, device="cuda", dtype=torch.bfloat16)
+    want = run(ref, x)
+    m = copy.deepcopy(ref).cpu()
+    amafloat.compress(m, min_numel=1024)
+    path = tmp_path / "m.amaf.safetensors"
+    amafloat.save(m, path)
+    m = copy.deepcopy(ref).cpu()
+    cm = amafloat.load(m, path, host_streaming=True, pin_memory=pin)
+    m.cuda()
+    assert all(e.blob.is_pinned() == pin for e in cm.entries)
+    assert len({e.blob.untyped_storage().data_ptr() for e in cm.entries}) == 1 or not pin
+    for a, b in zip(want, run(m, x)):
+        assert torch.equal(a, b)
+    amafloat.save(m, path)
+    blob = cm.entries[0].blob
+    cm.remove()
+    for a, b in zip(want, run(m, x)):
+        assert torch.equal(a, b)
+    del cm, m
+    gc.collect()
+    assert not blob.is_pinned()  # unregistered with the model
 
 
 def test_grid_weights_decode_exactly(tmp_path):
