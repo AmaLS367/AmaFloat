@@ -386,6 +386,7 @@ impl VkModel {
             Arch::Qwen35 { cfg, tied } => Self::new_q35(vk, cfg, *tied, hz, kvz, ctx, w),
             Arch::Llama(c) => bail!("--backend {}: {} is not supported yet", api.name(), c.model_type),
             Arch::Qwen4(_) => bail!("--backend {}: qwen4_moe is not supported yet", api.name()),
+            Arch::Dory(_) => bail!("--backend {}: dory2 is not supported yet", api.name()),
         }
     }
 

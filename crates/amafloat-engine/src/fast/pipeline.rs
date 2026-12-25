@@ -176,6 +176,7 @@ impl Pipeline {
             Arch::Qwen35 { cfg, tied } => (cfg.plan.len(), *tied),
             Arch::Llama(c) => (c.num_hidden_layers, c.tie_word_embeddings),
             Arch::Qwen4(_) => anyhow::bail!("Qwen4 uses the MoE pipeline"),
+            Arch::Dory(_) => anyhow::bail!("dory2 runs on one GPU"),
         };
         let tied = tied || w.contains_key("mtp.fc.weight");
         let mut shards = plan(n, devices, counts, tied)?;

@@ -7,6 +7,12 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+- **NVIDIA Dory 2.0** (`dory2`, Nemotron-Labs-Dory2.0-4B) on CUDA: a hybrid model that runs 24 of its 52 layers up to
+  four times per token (`AMAF_LOOPS=1..4`, default from the config). With `--hz` and batched prefill, both bit-identical
+  to BF16 on the 4B. On a free T4 `--hz` takes 6066 MiB instead of 8242 MiB and decodes at 10.7 instead of
+  13.9 tok/s. One GPU; not yet with `--kvz`, `--mtp`, `--spec`, `--dflash`, `--offload`, `serve --parallel`, Vulkan
+  or Metal. Weights:
+  [AmaLS367/NVIDIA-Nemotron-Labs-Dory2.0-4B-AmaFloat](https://huggingface.co/AmaLS367/NVIDIA-Nemotron-Labs-Dory2.0-4B-AmaFloat).
 - **Dense models larger than VRAM (CUDA):** `--offload [N]` keeps the last layers in host RAM, by default as many as do
   not fit. `--offload-mode` picks who computes with them: the GPU over PCIe (`pcie`), or the CPU on BF16 (`cpu`) or
   Huffman-coded weights (`cpu-hz`) ([docs](docs/cli.md#models-larger-than-vram)).

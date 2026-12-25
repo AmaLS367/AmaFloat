@@ -89,6 +89,7 @@ hf download AmaLS367/Qwen3.5-0.8B-AmaFloat --local-dir models/Qwen3.5-0.8B-AmaFl
 - `AmaLS367/Qwen3-8B-AmaFloat`
 - `AmaLS367/Qwen3.5-9B-AmaFloat`
 - `AmaLS367/SenseNova-Loop-9B-AmaFloat` (needs a build from `master` until the release after 0.2.0)
+- `AmaLS367/NVIDIA-Nemotron-Labs-Dory2.0-4B-AmaFloat` (CUDA; needs a build from `master` until the release after 0.2.0)
 - `AmaLS367/Qwen4-35B-A3B-AmaFloat` (MoE, 76 GB: experts that do not fit in VRAM run from host RAM)
 
 With `--hz` the weights take about 2/3 of their BF16 size, roughly 1.35 GB of VRAM per
@@ -636,7 +637,7 @@ msg = client.messages.create(model="x", max_tokens=512,
   steps: a long prompt slows the other requests down but does not stop them. A request that
   is alone runs at full speed, with `--spec` too. The price is VRAM: `n` KV caches of `--ctx`
   tokens each (plus the DeltaNet and convolution states of Qwen3.5 and LFM3). CUDA megakernel
-  on one GPU, or `--backend vulkan`: every model but Qwen4; not with `--kvz`, `--mtp`,
+  on one GPU, or `--backend vulkan`: every model but Qwen4 and Dory 2.0; not with `--kvz`, `--mtp`,
   `--dflash` or `--gpus`. It also works on Metal, but without a gain there yet: its kernels
   read the weights once per request.
 

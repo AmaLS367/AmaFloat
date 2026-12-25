@@ -21,6 +21,7 @@ fn main() {
         "kernels/mega.cu",
         "kernels/hgemv.cu",
         "kernels/q4.cuh",
+        "kernels/dory.cuh",
         "kernels/kvz.cuh",
         "kernels/dflash.cu",
     ] {
@@ -79,6 +80,9 @@ fn main() {
         // _q4: Qwen4 MoE (hyper-connections, routed experts, QSA attention).
         ("mega_q4", "mega", "-DQ4 -DSPLIT"),
         ("mega_hz_q4", "mega", "-DHZ -DQ4"),
+        // _dory: Dory 2.0 (Gated DeltaProduct, passes modulated by loop conditioning).
+        ("mega_dory", "mega", "-DDORY -DSPLIT"),
+        ("mega_hz2_dory", "mega", "-DHZ -DHZ2 -DDORY"),
         // _spec: speculative verify, every GEMV over SPEC_T tokens (fast.rs `Spec`).
         ("mega_spec", "mega", "-DSPEC=4"),
         ("mega_hz_spec", "mega", "-DHZ -DSPEC=4"),
@@ -118,10 +122,10 @@ fn main() {
         ("fattn", "fattn", ""),
     ];
     // _kvz: the same megakernel builds with KVZ caches (lossless compressed KV, kvz.cuh);
-    // several sequences at once do not take them.
+    // several sequences at once and Dory do not take them.
     let kvz: Vec<(String, &str, String)> = builds
         .iter()
-        .filter(|b| b.1 == "mega" && !b.0.ends_with("_spec2"))
+        .filter(|b| b.1 == "mega" && !b.0.ends_with("_spec2") && !b.0.ends_with("_dory"))
         .map(|&(name, src, defs)| (format!("{name}_kvz"), src, format!("{defs} -DKVZ")))
         .collect();
     let builds: Vec<(String, &str, String)> = builds.iter().map(|&(n, s, d)| (n.to_string(), s, d.to_string())).chain(kvz).collect();

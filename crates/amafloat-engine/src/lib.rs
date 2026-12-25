@@ -8,6 +8,7 @@ pub mod chat;
 pub mod dflash;
 #[cfg(any(feature = "cuda", feature = "gpu"))]
 pub mod dflash_config;
+pub mod dory;
 #[cfg(feature = "cuda")]
 pub mod fast;
 #[cfg(feature = "cuda")]
@@ -49,6 +50,8 @@ pub enum Arch {
     Llama(llama::Config),
     /// Qwen4 MoE: hyper-connections, Gated DeltaNet + QSA attention, routed experts, PLE.
     Qwen4(qwen4::Config),
+    /// Dory 2.0: looped Gated DeltaProduct + attention, modulated per pass.
+    Dory(dory::Config),
 }
 
 impl Arch {
@@ -70,9 +73,11 @@ impl Arch {
             llama::Config::from_file(&path).map(Arch::Llama)
         } else if ty.starts_with("qwen3_5") || ty == "sensenova_loop" {
             qwen35::Config::from_file(&path).map(|(cfg, tied)| Arch::Qwen35 { cfg, tied })
+        } else if ty == "dory2" {
+            dory::Config::from_file(&path).map(Arch::Dory)
         } else {
             anyhow::bail!(
-                "model_type {ty:?} in {} is not supported (supported: qwen3_5, sensenova_loop, qwen4_moe, {})",
+                "model_type {ty:?} in {} is not supported (supported: qwen3_5, sensenova_loop, qwen4_moe, dory2, {})",
                 path.display(),
                 llama::MODEL_TYPES.join(", ")
             );
@@ -85,7 +90,7 @@ impl Arch {
         match self {
             Arch::Qwen35 { .. } | Arch::Qwen4(_) => "model.language_model.",
             Arch::Llama(c) if matches!(c.family, llama::Family::Gemma4 | llama::Family::Muse) => "model.language_model.",
-            Arch::Llama(_) => "",
+            Arch::Llama(_) | Arch::Dory(_) => "",
         }
     }
 }

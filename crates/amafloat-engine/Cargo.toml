@@ -69,6 +69,10 @@ path = "src/bin/qwen4-check.rs"
 required-features = ["cuda"]
 
 [[bin]]
+name = "dory-check"
+path = "src/bin/dory-check.rs"
+
+[[bin]]
 name = "vk-check"
 path = "src/bin/vk-check.rs"
 required-features = ["gpu"]

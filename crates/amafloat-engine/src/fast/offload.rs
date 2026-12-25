@@ -149,7 +149,7 @@ impl Placer {
         let nl = match arch {
             Arch::Qwen35 { cfg, .. } => cfg.num_hidden_layers,
             Arch::Llama(c) => c.num_hidden_layers,
-            Arch::Qwen4(_) => 0,
+            Arch::Qwen4(_) | Arch::Dory(_) => 0,
         };
         let mut p = Self { opt, vram: vec![0; nl], host: vec![0; nl], fixed: vec![0; nl], tail: 0, start: None };
         let Some(o) = opt else { return Ok(p) };

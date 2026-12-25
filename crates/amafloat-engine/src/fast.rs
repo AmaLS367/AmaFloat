@@ -7,6 +7,7 @@
 //! reads the token and position from device memory, so consecutive steps chain on
 //! the GPU without host work in between.
 
+pub mod dory;
 mod lanes;
 mod offload;
 pub(crate) mod pipeline;
@@ -1198,6 +1199,7 @@ impl FastModel {
         ensure!(!kvz || matches!(arch, Arch::Llama(_) | Arch::Qwen35 { .. }), "--kvz: not for this model yet");
         let mut d = match arch {
             Arch::Qwen4(_) => anyhow::bail!("qwen4 runs in fast_q4::Q4Fast"),
+            Arch::Dory(_) => anyhow::bail!("dory2 runs in fast::dory::DoryFast"),
             Arch::Qwen35 { cfg, .. } => {
                 ensure!(cfg.linear_key_head_dim == 128 && cfg.linear_value_head_dim == 128, "delta kernel assumes 128-dim heads");
                 ensure!(cfg.linear_num_value_heads % cfg.linear_num_key_heads == 0, "value heads not a multiple of key heads");
@@ -1346,7 +1348,7 @@ impl FastModel {
         // Set for each layer in turn; what is loaded after the layers goes to VRAM.
         let place = std::cell::Cell::new(None);
         let mut placer = offload::Placer::new(off, arch, w, hz, |i| match arch {
-            Arch::Qwen4(_) => 0,
+            Arch::Qwen4(_) | Arch::Dory(_) => 0,
             Arch::Qwen35 { cfg, .. } if cfg.layer_types[i] == "linear_attention" => d.nvh * 128 * 128 * 4 + (2 * d.nkh + d.nvh) * 128 * 7 * 4,
             Arch::Qwen35 { .. } => kv_len(d.nkv, MAX_CONTEXT, d.hd, kvz) * 4,
             Arch::Llama(c) => match (&c.layers.get(i), &c.gemma) {
@@ -1432,7 +1434,7 @@ impl FastModel {
         let mut gemma = None;
         let mut mtp = None;
         match arch {
-            Arch::Qwen4(_) => unreachable!(),
+            Arch::Qwen4(_) | Arch::Dory(_) => unreachable!(),
             Arch::Qwen35 { cfg, tied } => {
                 let p = "model.language_model";
                 // A looped model: one `Layer` per visit, with its own caches and states; the

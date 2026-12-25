@@ -20,7 +20,7 @@ use crate::snapshot::Snapshot;
 use crate::vkfast::VkModel;
 #[cfg(feature = "gpu")]
 use crate::vkq4::VkQ4;
-use crate::{Arch, llama, loader, qwen4, qwen35};
+use crate::{Arch, dory, llama, loader, qwen4, qwen35};
 
 #[derive(Clone, Copy, ValueEnum, PartialEq)]
 pub enum Engine {
@@ -174,6 +174,8 @@ pub enum Runner {
     Q4(Box<Q4Fast>),
     #[cfg(feature = "cuda")]
     Q4Pipeline(crate::fast_q4::Q4Pipeline),
+    #[cfg(feature = "cuda")]
+    Dory(Box<crate::fast::dory::DoryFast>),
     Candle {
         model: CandleModel,
         dev: Device,
@@ -191,6 +193,7 @@ pub enum CandleModel {
     Llama(llama::Model, llama::Cache),
     /// CPU reference (not candle): one token at a time.
     Qwen4(Box<qwen4::Model>, qwen4::Cache),
+    Dory(Box<dory::Model>, dory::Cache),
 }
 
 /// A loaded model with its tokenizer.
@@ -323,6 +326,7 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         Arch::Qwen35 { .. } => "qwen3_5".to_string(),
         Arch::Llama(c) => c.model_type.clone(),
         Arch::Qwen4(_) => "qwen4_moe".to_string(),
+        Arch::Dory(_) => "dory2".to_string(),
     };
     let runner = match a.engine {
         #[cfg(feature = "gpu")]
@@ -460,6 +464,25 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
             }
         }
         #[cfg(feature = "cuda")]
+        Engine::Fast if matches!(arch, Arch::Dory(_)) => {
+            let Arch::Dory(cfg) = &arch else { unreachable!() };
+            anyhow::ensure!(
+                !a.no_mega && !a.kvz && !a.mtp && a.dflash.is_none() && a.gpus.is_empty() && variants.is_empty() && offload.is_none(),
+                "dory2: not with --no-mega, --kvz, --mtp, --dflash, --gpus, --offload or --variant yet"
+            );
+            let m = crate::fast::dory::DoryFast::new(cfg, a.hz, a.ctx.unwrap_or(crate::DEFAULT_CONTEXT), &loader::load_raw(&weights, prefix)?)?;
+            let (grid, nops) = m.mega_info();
+            let mib = |b: usize| b as f64 / (1 << 20) as f64;
+            status!("GEMV weights in VRAM: {:.1} MiB", mib(m.weight_bytes()));
+            status!(
+                "dory2 megakernel: {grid} blocks, {nops} ops, {} loops, context {}, caches {:.1} MiB",
+                cfg.n_recurrent_loops,
+                m.context(),
+                mib(m.cache_bytes())
+            );
+            Runner::Dory(Box::new(m))
+        }
+        #[cfg(feature = "cuda")]
         Engine::Fast => {
             let mut w = loader::load_raw(&weights, prefix)?;
             if a.mtp {
@@ -567,6 +590,11 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                     let c = m.new_cache();
                     CandleModel::Llama(m, c)
                 }
+                Arch::Dory(cfg) => {
+                    let m = dory::load(cfg.clone(), &weights, &dev)?;
+                    let c = m.new_cache();
+                    CandleModel::Dory(Box::new(m), c)
+                }
             };
             Runner::Candle { model, dev, last: None }
         }
@@ -597,12 +625,15 @@ impl Runner {
             #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.reset(),
             #[cfg(feature = "cuda")]
+            Runner::Dory(m) => m.reset(),
+            #[cfg(feature = "cuda")]
             Runner::Q4Pipeline(m) => m.reset(),
             Runner::Candle { model, .. } => {
                 match model {
                     CandleModel::Qwen35(m, c) => *c = m.new_cache(),
                     CandleModel::Llama(m, c) => *c = m.new_cache(),
                     CandleModel::Qwen4(m, c) => *c = m.new_cache(),
+                    CandleModel::Dory(m, c) => *c = m.new_cache(),
                 }
                 Ok(())
             }
@@ -627,6 +658,8 @@ impl Runner {
             #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.feed(ids),
             #[cfg(feature = "cuda")]
+            Runner::Dory(m) => m.feed(ids),
+            #[cfg(feature = "cuda")]
             Runner::Q4Pipeline(m) => m.feed(ids),
             Runner::Mock(m) => m.feed(ids),
             #[cfg(feature = "gpu")]
@@ -638,6 +671,7 @@ impl Runner {
                 let l = match model {
                     CandleModel::Qwen35(m, c) => m.forward(&x, c, false)?,
                     CandleModel::Llama(m, c) => m.forward(&x, c)?,
+                    CandleModel::Dory(m, c) => m.forward(&x.squeeze(0)?, c, false)?,
                     CandleModel::Qwen4(m, c) => {
                         let mut l = Vec::new();
                         for &t in ids {
@@ -661,6 +695,8 @@ impl Runner {
             Runner::Fast(m) => m.step(None),
             #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.step(None),
+            #[cfg(feature = "cuda")]
+            Runner::Dory(m) => m.step(None),
             #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.step(),
             #[cfg(feature = "gpu")]
@@ -841,6 +877,8 @@ impl Runner {
             #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.logits(),
             #[cfg(feature = "cuda")]
+            Runner::Dory(m) => m.logits(),
+            #[cfg(feature = "cuda")]
             Runner::Q4Pipeline(m) => m.logits(),
             Runner::Candle { last, .. } => Ok(last.as_ref().context("no step yet")?.flatten_all()?.to_vec1::<f32>()?),
             Runner::Mock(m) => Ok(m.logits()),
@@ -859,6 +897,8 @@ impl Runner {
             Runner::Pipeline(m) => m.synchronize(),
             #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.synchronize(),
+            #[cfg(feature = "cuda")]
+            Runner::Dory(m) => m.synchronize(),
             #[cfg(feature = "cuda")]
             Runner::Q4Pipeline(m) => m.synchronize(),
             Runner::Candle { dev, .. } => Ok(dev.synchronize()?),
@@ -946,6 +986,8 @@ impl Runner {
         match self {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => Some(m.weight_bytes()),
+            #[cfg(feature = "cuda")]
+            Runner::Dory(m) => Some(m.weight_bytes()),
             #[cfg(feature = "gpu")]
             Runner::Vk(m) => Some(m.weight_bytes()),
             _ => None,
@@ -961,6 +1003,8 @@ impl Runner {
             Runner::Pipeline(m) => m.context(),
             #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.context(),
+            #[cfg(feature = "cuda")]
+            Runner::Dory(m) => m.context(),
             #[cfg(feature = "cuda")]
             Runner::Q4Pipeline(m) => m.context(),
             Runner::Candle { .. } => usize::MAX,

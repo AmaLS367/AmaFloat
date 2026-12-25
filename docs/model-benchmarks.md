@@ -3,7 +3,7 @@
 The standalone megakernel (`amafloat-run`) runs every model below in three ways, from the same weights.
 These are measured results for these models and GPUs, not a general speedup claim.
 
-[RTX 3050](#rtx-3050) · [Speculative &amp; MTP](#speculative-decoding) · [Gemma 4 in 4 GB](#gemma-4-e2b-in-4-gb) · [T4](#t4) · [Nanbeige4.3-3B](#nanbeige43-3b-looped-layers) · [Phi-4-mini / Phi-3.5-mini](#phi-4-mini-and-phi-35-mini) · [Qwen4-35B-A3B](#qwen4-35b-a3b-routed-experts-in-host-ram) · [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b-full-precision-in-48-gb) · [Size on disk](#size-on-disk) · [Quality](#quality) · [Methodology](#methodology) · [Reproduce](#reproduce)
+[RTX 3050](#rtx-3050) · [Speculative &amp; MTP](#speculative-decoding) · [Gemma 4 in 4 GB](#gemma-4-e2b-in-4-gb) · [T4](#t4) · [Nanbeige4.3-3B](#nanbeige43-3b-looped-layers) · [Phi-4-mini / Phi-3.5-mini](#phi-4-mini-and-phi-35-mini) · [Qwen4-35B-A3B](#qwen4-35b-a3b-routed-experts-in-host-ram) · [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b-full-precision-in-48-gb) · [Dory 2.0 4B](#dory-20-4b-four-loops-on-a-t4) · [Size on disk](#size-on-disk) · [Quality](#quality) · [Methodology](#methodology) · [Reproduce](#reproduce)
 
 ## ⚙️ Three ways to run the same weights
 
@@ -392,6 +392,42 @@ prompt, 400 tokens, 3 rounds, variants interleaved.
 
 📥 Ready to download: [AmaLS367/Muse-Glimmer-1.5-30B-AmaFloat](https://huggingface.co/AmaLS367/Muse-Glimmer-1.5-30B-AmaFloat).
 
+<a id="dory-20-4b-four-loops-on-a-t4"></a>
+
+## 🐟 Dory 2.0 4B: four loops on a T4
+
+NVIDIA Nemotron-Labs-Dory2.0-4B (`dory2`): 52 single-block layers of hidden 3072, of which the middle 24 run up to
+four times per token with shared weights. At 4 loops that is 124 block passes: 56 Gated DeltaProduct, 53 ReLU² MLP and
+15 attention ones. Each pass has its own recurrent state or KV cache and its own modulation.
+
+Tesla T4 16 GB (free Colab), driver 580.82, clocks set to 1590 MHz; batch 1, greedy, one chat prompt, 177 tokens (the
+model stops by itself), 5 runs per variant, interleaved, from the original `.safetensors`.
+
+| Variant | VRAM (in use) | Matrices | Load | Decode, tok/s (median, range) | vs BF16 | Logits vs BF16 |
+| :--- | ---: | ---: | ---: | :--- | ---: | :--- |
+| BF16 | 8242 MiB | 7666 MiB | 15–16 s | **13.9** (13.86–14.28) | — | — |
+| `--hz` | **6066 MiB** | 5267 MiB | 35–37 s | 10.7 (10.57–11.85) | −23 % | identical |
+
+| Loops (`AMAF_LOOPS`, `--hz`, one run) | 1 | 2 | 3 | 4 (default) |
+| :--- | ---: | ---: | ---: | ---: |
+| Decode, tok/s | 24.7 | 16.5 | 13.3 | 10.7 |
+
+### 📖 Reading the numbers
+
+- 💾 **`--hz` saves 2176 MiB, not time.** On the T4 it is 23 % slower than BF16, so use it when memory is short: a
+  smaller card, or another model on the same GPU. BF16 fits a 16 GB card as it is.
+- 🔁 **Fewer loops are faster.** The model is trained for 1 to 4 loops, and NVIDIA recommends two as a starting point:
+  `AMAF_LOOPS=2`. Its [model card](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16) compares the
+  quality; we measured only the speed.
+- 📥 **Batched prefill:** a prompt of 1956 tokens takes 16.1 s with `--hz` (15.8 s in BF16) instead of 172 s token by
+  token, ×10.7.
+- ✅ **Checked against llama.cpp** (the open Dory pull request, BF16 GGUF, CPU) on the 4B at 4 loops: the same next token
+  at 39 of 41 positions, mean KL 8.8e-4. The engine keeps activations in BF16 and llama.cpp rounds other values, so the
+  last digits differ.
+- 🧱 CUDA on one GPU only. Not yet: `--kvz`, speculative decoding, `--offload`, `serve --parallel`, Vulkan, Metal.
+
+📥 Ready to download: [AmaLS367/NVIDIA-Nemotron-Labs-Dory2.0-4B-AmaFloat](https://huggingface.co/AmaLS367/NVIDIA-Nemotron-Labs-Dory2.0-4B-AmaFloat).
+
 <a id="size-on-disk"></a>
 
 ## 📦 Size on disk
@@ -411,6 +447,7 @@ byte for byte.
 | Qwen3-8B | 16.382 GB | 11.088 GB | 67.7 % | |
 | Qwen3.5-9B | 19.306 GB | 12.938 GB | 67.0 % | |
 | SenseNova-Loop-9B (12 files) | 19.319 GB | 12.915 GB | 66.9 % | |
+| Dory2.0-4B (2 shards) | 8.232 GB | 5.548 GB | 67.4 % | |
 | Nanbeige4.3-3B (2 shards) | 8.340 GB | 5.616 GB | 67.3 % | 54.0 s ¹ |
 | Nanbeige4.3-3B-Dflash2 | 1.745 GB | 1.173 GB | 67.2 % | 10.9 s ¹ |
 | Phi-4-mini-instruct (2 shards) | 7.672 GB | 5.193 GB | 67.7 % | 31.7 s ¹ |

@@ -45,6 +45,13 @@ enum { OUT_BF16 = 0, OUT_RES = 1, OUT_LOGITS = 2 };
 enum { OP_HCNORM = 8, OP_MOE_UP = 9, OP_MOE_DOWN = 10, OP_QSA = 11, OP_QSA_SEL = 12, OP_QSA_ATTN = 13, OP_PLE4 = 14 };
 enum { IN_HCMIX = 7, IN_HCUP = 8 };
 #endif
+#ifdef DORY  // Dory 2.0 (dory.cuh)
+enum { OP_GDP = 8, OP_SEAM = 9, OP_EMBED = 10 };
+enum { IN_RELU2 = 7 };
+#define IS_RELU2(IN) ((IN) == IN_RELU2)
+#else
+#define IS_RELU2(IN) false
+#endif
 
 #define SPLIT_GMAX 4096
 #define SPLIT_CMAX 64
@@ -85,7 +92,7 @@ __shared__ unsigned long long* s_trace;
 #elif defined(SWIGLU_PK)
 #define PACKED(IN) ((IN) == IN_GEGLU || (IN) == IN_SWIGLU)
 #else
-#define PACKED(IN) ((IN) == IN_GEGLU)
+#define PACKED(IN) ((IN) == IN_GEGLU || IS_RELU2(IN))
 #endif
 // Staged input chunk c (8 values): f32, or packed bf16 if PACKED (see stage_x).
 template <bool PK>
@@ -581,7 +588,7 @@ __device__ void stage_x(const Op& op, float* xs, float* red, int tk = 0) {
         return;
     }
 #endif
-    if (IN == IN_PLAIN || IN == IN_SWIGLU || IN == IN_GEGLU) {
+    if (IN == IN_PLAIN || IN == IN_SWIGLU || IN == IN_GEGLU || IS_RELU2(IN)) {
         // No reduction: any K, NT * XCH chunks at a time, each chunk's loads issued together.
         for (int c0 = 0; c0 < kc; c0 += NT * XCH) {
             uint4 a[XCH], b[XCH];
@@ -600,7 +607,15 @@ __device__ void stage_x(const Op& op, float* xs, float* red, int tk = 0) {
                     float f[8], u[8];
                     unpack8(a[j], f);
                     if (IN == IN_SWIGLU || IN == IN_GEGLU) unpack8(b[j], u);
-                    if constexpr (PACKED(IN) && IN == IN_PLAIN) {  // verify builds
+#ifdef DORY
+                    if (IN == IN_PLAIN && op.p[2])  // the loop adapter's gate
+#pragma unroll
+                        for (int e = 0; e < 8; e++) f[e] = bfr(f[e] * ((const float*)op.p[2])[c * 8 + e]);
+                    if (IS_RELU2(IN))
+#pragma unroll
+                        for (int e = 0; e < 8; e++) f[e] = f[e] > 0.0f ? bfr(f[e] * f[e]) : 0.0f;
+#endif
+                    if constexpr (PACKED(IN) && (IN == IN_PLAIN || IS_RELU2(IN))) {  // verify builds, Dory
                         put8<true>(xs, c, f);
                     } else if constexpr (PACKED(IN)) {  // bf16-exact values, kept packed: half the smem
                         unsigned pk[4];
@@ -797,6 +812,13 @@ __device__ void stage_x(const Op& op, float* xs, float* red, int tk = 0) {
                 float v[8];
 #pragma unroll
                 for (int e = 0; e < 8; e++) v[e] = rw ? bfr(bfr(f[e] * iv) * w1[c * 8 + e]) : bfr(f[e] * iv * w1[c * 8 + e]);
+#ifdef DORY
+                if (op.s[1]) {  // the pass's shift; the row also goes to s2 (the adapter adds to it)
+#pragma unroll
+                    for (int e = 0; e < 8; e++) v[e] = bfr(f[e] * iv * w1[c * 8 + e] + ((const float*)op.s[1])[c * 8 + e]);
+                    if (ALL || blockIdx.x == 0) put8<true>((float*)op.s[2], c, v);
+                }
+#endif
                 put8<PACKED(IN)>(xs, c, v);
             }
         }
@@ -851,6 +873,9 @@ __device__ __forceinline__ void store_row(const Op& op, int row, float a, float&
             const float* bias = (const float*)op.p[6];
             y[row] = f2bf(bias ? a + __ldg(bias + row) : a);
         }
+#ifdef DORY
+        else if (op.p[6]) y[row] = f2bf(ldf(y + row) + a * __ldg((const float*)op.p[6] + row));
+#endif
         else y[row] = f2bf(ldf(y + row) + bfr(a));
     }
 }
@@ -3073,6 +3098,9 @@ __device__ void argmax_op(const Op& op) {
 #ifdef Q4
 #include "q4.cuh"
 #endif
+#ifdef DORY
+#include "dory.cuh"
+#endif
 
 // times (optional): block 0 stores the global timer at start and after each op's barrier.
 #ifndef SPEC_MINB
@@ -3119,6 +3147,17 @@ extern "C" __global__ void __launch_bounds__(NT, SPEC_MINB) mega_step(const Op* 
         case IN_HCMIX * 4 + OUT_BF16: F<IN_HCMIX, OUT_BF16>(op, sm, red, cnts + i); break;               \
         case IN_GATED * 4 + OUT_BF16: F<IN_GATED, OUT_BF16>(op, sm, red, cnts + i); break;               \
         case IN_HCMIX * 4 + OUT_LOGITS: F<IN_HCMIX, OUT_LOGITS>(op, sm, red, cnts + i); break;           \
+        default: __trap();                                                                                \
+    }
+#elif defined(DORY)
+#define GEMV_CASES(F)                                                                                         \
+    switch (op.in_mode * 4 + op.out_mode) {                                                               \
+        case IN_RMS * 4 + OUT_BF16: F<IN_RMS, OUT_BF16>(op, sm, red, cnts + i); break;                   \
+        case IN_PLAIN * 4 + OUT_BF16: F<IN_PLAIN, OUT_BF16>(op, sm, red, cnts + i); break;               \
+        case IN_PLAIN * 4 + OUT_RES: F<IN_PLAIN, OUT_RES>(op, sm, red, cnts + i); break;                 \
+        case IN_RMS * 4 + OUT_RES: F<IN_RMS, OUT_RES>(op, sm, red, cnts + i); break;                     \
+        case IN_RELU2 * 4 + OUT_RES: F<IN_RELU2, OUT_RES>(op, sm, red, cnts + i); break;                 \
+        case IN_RMS * 4 + OUT_LOGITS: F<IN_RMS, OUT_LOGITS>(op, sm, red, cnts + i); break;               \
         default: __trap();                                                                                \
     }
 #else
@@ -3171,6 +3210,10 @@ extern "C" __global__ void __launch_bounds__(NT, SPEC_MINB) mega_step(const Op* 
                 }
                 break;
             case OP_PLE: ple_op(op, red); break;
+#elif defined(DORY)
+            case OP_GDP: gdp_op(op, sm); break;
+            case OP_SEAM: if (blockIdx.x == 0) seam_op(op, red); break;
+            case OP_EMBED: if (blockIdx.x == 0) embed_op(op, sm); break;
 #else
 #ifdef SPEC
             case OP_DELTA: if (op.ts) delta_op_t(op, sm, red); else delta_op(op, sm, red); break;
@@ -3246,6 +3289,10 @@ extern "C" __global__ void __launch_bounds__(NT) pf_stage(const Op* ops, bf16* X
         case IN_GATED: pf_stage1<IN_GATED>(op, sm, red, x); break;
         case IN_HCUP: pf_stage1<IN_HCUP>(op, sm, red, x); break;
         case IN_HCMIX: pf_stage1<IN_HCMIX>(op, sm, red, x); break;
+#elif defined(DORY)
+        case IN_RMS: pf_stage1<IN_RMS>(op, sm, red, x); break;
+        case IN_PLAIN: pf_stage1<IN_PLAIN>(op, sm, red, x); break;
+        case IN_RELU2: pf_stage1<IN_RELU2>(op, sm, red, x); break;
 #elif defined(SW)
         case IN_EMBED: pf_stage1<IN_EMBED>(op, sm, red, x); break;
         case IN_SANDWICH: pf_stage1<IN_SANDWICH>(op, sm, red, x); break;
@@ -3275,7 +3322,12 @@ extern "C" __global__ void pf_finish(const Op* ops, const float* Y, int ldy) {
         const float* bias = (const float*)op.p[6];
         y[n] = f2bf(bias ? a + bias[n] : a);
     } else if (op.out_mode == OUT_RES) {
+#ifdef DORY
+        const float* gate = (const float*)op.p[6];
+        y[n] = f2bf(ldf(y + n) + (gate ? a * gate[n] : bfr(a)));
+#else
         y[n] = f2bf(ldf(y + n) + bfr(a));
+#endif
     } else {
         __trap();
     }
