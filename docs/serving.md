@@ -171,6 +171,7 @@ prefill and decode speed.
 | `--reasoning-format <fmt>` | `deepseek` | `deepseek`: thinking goes to `reasoning_content`; `none`: it stays in `content` |
 | `--cache-slots <n>` | 8 | Earlier conversations kept in host RAM ([Conversation cache](#conversation-cache)); 0 turns it off |
 | `--cache-ram <MiB>` | 4096 | Host RAM for those conversations |
+| `--cachez` | off | Compress them without loss to about ⅔ of the RAM ([Conversation cache](#conversation-cache)) |
 | `--offload [N]` | off | Dense models, CUDA: the last N layers in host RAM; without a number, as many as do not fit in VRAM ([details](cli.md#models-larger-than-vram)) |
 | `--offload-mode <mode>` | `pcie` | `pcie`: the GPU reads them over PCIe; `cpu` / `cpu-hz`: the CPU computes on BF16 / compressed weights |
 | `--expert-vram <MiB>` | free VRAM | Qwen4 only: VRAM for the routed experts; the rest stay in host RAM |
@@ -679,7 +680,12 @@ msg = client.messages.create(model="x", max_tokens=512,
   again. For Qwen3.5 and LFM3, whose state cannot go back, the server also saves the state
   at the end of each conversation before the assistant's turn: the next turn, a
   regenerated answer and `n` all start from there, although Qwen3.5's template rewrites
-  earlier assistant turns. Not with Qwen4 or `--kvz`.
+  earlier assistant turns. Not with Qwen4, Dory 2.0 or `--kvz`.
+- **Compressed conversation cache (`--cachez`).** The saved states take about ⅔ of the RAM, so
+  the same `--cache-ram` holds 1.5 times the conversations, and a restored one continues bit
+  for bit. Decoding speed does not change; saving and restoring take CPU time instead
+  (0.1–0.4 s per switch for chats of 1k–3k tokens on a 6-core laptop). `/metrics` shows the RAM in use as `amafloat_cache_bytes` and what it would be
+  without `--cachez` as `amafloat_cache_raw_bytes`. Numbers: [README](../README.md#cachez).
 - **Prompt speed.** The prompt is processed in batches of up to 512 tokens (1024 with `--hz`)
   as GEMMs, many times faster than decode.
   The last bits of a prompt's results depend on how it is cut into batches: on the free VRAM

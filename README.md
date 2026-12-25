@@ -346,6 +346,35 @@ Full placement & prefill benchmarks: [docs/model-benchmarks.md#qwen4-35b-a3b-rou
 
 ---
 
+<a id="cachez"></a>
+
+## 💬 Compressed Conversation Cache (`--cachez`)
+
+`amafloat-serve` keeps earlier chats in host RAM, so coming back to one skips its prefill. `--cachez` stores them **bit-exactly in about ⅔ of the space**: `--cache-ram` holds 1.5× as many chats, and a restored chat continues with the same tokens and logits. It compresses KV rows and recurrent states (Gated DeltaNet, short convolutions) on every engine with a conversation cache: CUDA, Vulkan and Metal.
+
+| RTX 3050 Laptop, i5-11400H | Cached chat | RAM per chat (plain → `--cachez`) | Ratio | Decode | Extra time to switch chats |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **Qwen3.5-0.8B** (DeltaNet + attention) | `1.1k tokens` | `32.0 → 21.6 MiB` | **0.67×** | `84.3 → 84.2 tok/s` | `+0.14 s` |
+| | `3.2k tokens` | `56.7 → 37.9 MiB` | **0.67×** | `82.6 → 82.6 tok/s` | `+0.18 s` |
+| **Qwen3-0.6B** (attention only) | `1.3k tokens` | `137 → 90 MiB` | **0.66×** | `97.4 → 97.6 tok/s` | `+0.35 s` |
+| | `3.4k tokens` | `375 → 246 MiB` | **0.66×** | `83.4 → 83.4 tok/s` | `+0.33 s` |
+
+- **What compresses:** KV rows to **0.65×**, Gated DeltaNet states (18 MiB per Qwen3.5-0.8B chat, however short) to **0.73–0.74×**.
+- **What it costs:** nothing while decoding; the CPU work happens when a chat is saved or restored. Models with recurrent states (Qwen3.5, LFM3) save a checkpoint on every turn, which adds about 0.1 s to each Qwen3.5-0.8B turn.
+- **Checked:** SHA-256 of every state after save → compress → restore, and all logits of a 200-token greedy run on Qwen3.5-0.8B with ten evictions in the middle, in BF16 and `--hz`.
+
+<details>
+<summary><strong>How <code>--cachez</code> works</strong></summary>
+
+- **KV rows:** the exponent relative to its channel's mean, the sign relative to the channel's usual one and the top mantissa bit are rANS-coded; the context is the shape of the channel's distribution. The other six mantissa bits look random and are stored as they are.
+- **DeltaNet states:** a state is a decaying sum of outer products, and in some layers it is close to low rank. Each 128 × 128 matrix is stored either as quantized low-rank factors plus the exact integer distance to every value, or as exponents predicted from row and column scales, whichever is smaller.
+- **Safety:** every piece carries a CRC-32. If one does not match, the server drops that entry and runs the prompt again.
+- **Not in VRAM:** the live states stay raw. A fixed-size format would save about 2 MiB of a 1.5 GB model, and the kernel updates the state in place, so a value that did not fit could not be recovered.
+
+</details>
+
+---
+
 <a id="variants"></a>
 
 ## 🧬 Model Variants (`--base`, `--variant`)
@@ -594,7 +623,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - [x] CPU/RAM layer offloading for dense models (`--offload`): over PCIe, bit-identical, or on the CPU; CUDA megakernel
 - [x] Batched prefill (cuBLAS GEMM + `sm_80+` FlashAttention-2-style tensor-core kernel)
 - [x] Lossless compressed KV cache (`--kvz`) across CUDA, Vulkan, and Metal
-- [x] OpenAI / Ollama / Anthropic server (`amafloat-serve`): streaming, tool calls, structured output (`llguidance`), logprobs, `n`, conversation cache
+- [x] OpenAI / Ollama / Anthropic server (`amafloat-serve`): streaming, tool calls, structured output (`llguidance`), logprobs, `n`, conversation cache (`--cachez`: losslessly compressed)
 - [x] `mistral.rs` integration (`--isq amaf` on CUDA & CPU)
 - [x] Vulkan backend (`amafloat-run` / `amafloat-serve --backend vulkan` + `amafloat-gpu` kernels): batched prefill (×4.7–×8.9), `--kvz`, snapshots, Qwen4 MoE
 - [x] Metal backend (`--backend metal`): MSL 3.0 kernels & engine verified in CPU emulation and `aarch64-apple-darwin` build
