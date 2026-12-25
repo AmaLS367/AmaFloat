@@ -1,0 +1,27 @@
+name: Publish amafloat-torch to PyPI
+# The wheels of the GitHub release torch-v<version> (torch.yml with `publish`). ComfyUI's registry flags
+# nodes whose requirements link to wheels directly, so they install amafloat-torch from PyPI.
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Fetch the wheels from the matching GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/amafloat-torch/pyproject.toml","rb"))["project"]["version"])')
+          gh release download "torch-v$version" -p "amafloat_torch-$version-*.whl" -p SHA256SUMS -D artifacts
+          cd artifacts
+          sha256sum -c SHA256SUMS
+          mkdir ../dist
+          mv *.whl ../dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

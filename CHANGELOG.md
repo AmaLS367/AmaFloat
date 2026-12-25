@@ -27,15 +27,19 @@ Benchmark numbers come from the commits that introduced them; current results li
 - **Pascal GPUs (GTX 10xx, P100), experimental:** the CUDA engine builds for `sm_60` with `AMAF_PTX_ARCH=60` and a
   CUDA 12 toolkit, and the `amafloat-torch` wheels target `sm_60`. Not run on a Pascal GPU yet
   ([docs](docs/older-gpus.md)).
-- **Much less RAM in ComfyUI and after `offload()`:** compressed weights are no longer copied into pinned memory,
-  where PyTorch rounded every block up to a power of two and never gave it back. Weights loaded from a file stay
-  mapped, so the OS can reclaim their memory. Only `host_streaming` still pins, in one buffer of the exact size, and
-  `--disable-pinned-memory` (`pin_memory=False` in Python) turns that off. Thanks to the Reddit user who found it.
-- `amafloat.save` replaces the target file only once the new one is complete.
 - ComfyUI nodes 0.2.3: a new prompt no longer fails with *VRAM grow failed* when the text encoder does not fit
   beside the compressed model. The weights move to RAM after sampling when another model needs the space.
 - ComfyUI nodes 0.2.2: `budget_mb` = 0 typed in the interface stays 0 (it became -1, all free VRAM); *Save Compressed
   Model* writes to `models/diffusion_models` instead of `models/unet`.
+
+### 🎨 `amafloat-torch` 0.2.1 — Much less RAM in ComfyUI
+- **Compressed weights are no longer copied into pinned memory**, where PyTorch rounded every block up to a power of
+  two and never gave it back. Weights loaded from a file with `offloaded=True`, as the ComfyUI loader does, stay
+  mapped, so the OS can reclaim their memory. Thanks to the Reddit user who found it.
+- **`host_streaming`** still pins its weights, now in one buffer of the exact size. `pin_memory=False` turns that off.
+- `save` replaces the target file only once the new one is complete.
+- Reads `.amaf` v6 files.
+- **Pascal GPUs (GTX 10xx), experimental:** the wheels target `sm_60`. Not run on a Pascal GPU yet.
 
 ## [0.2.0] - 2026-12-24
 
