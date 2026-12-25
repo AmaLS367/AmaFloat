@@ -39,7 +39,7 @@ touch ComfyUI's PyTorch.
 
 > [!IMPORTANT]
 > Needs an NVIDIA GPU with driver 550 or newer, on Windows or Linux x86-64 (glibc 2.28+).
-> GTX 10xx: from the release after 0.2.0, with a PyTorch build that still supports Pascal (CUDA 12.6); not tested on one yet.
+> GTX 10xx: with a PyTorch build that still supports Pascal (CUDA 12.6); not tested on one yet.
 
 <details>
 <summary><b>If something goes wrong</b></summary>

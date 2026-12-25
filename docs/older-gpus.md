@@ -230,7 +230,7 @@ Both move this page forward.
 
 ## 🎨 ComfyUI on a GTX 10xx
 
-Pictures too: `amafloat-torch` wheels **after 0.2.0** are compiled for `sm_60`, so one wheel covers everything from Pascal up.
+Pictures too: `amafloat-torch` wheels **from 0.2.1** are compiled for `sm_60`, so one wheel covers everything from Pascal up.
 PyTorch itself must still support your card, so pick its CUDA 12.6 build. Same status as above: waiting for the first report.
 
 👉 [Install the nodes](../comfyui/README.md#-install)
