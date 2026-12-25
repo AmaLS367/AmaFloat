@@ -680,7 +680,7 @@ msg = client.messages.create(model="x", max_tokens=512,
   again. For Qwen3.5 and LFM3, whose state cannot go back, the server also saves the state
   at the end of each conversation before the assistant's turn: the next turn, a
   regenerated answer and `n` all start from there, although Qwen3.5's template rewrites
-  earlier assistant turns. Not with Qwen4, Dory 2.0 or `--kvz`.
+  earlier assistant turns. Works with `--kvz`; not with Qwen4 or Dory 2.0.
 - **Compressed conversation cache (`--cachez`).** The saved states take about ⅔ of the RAM, so
   the same `--cache-ram` holds 1.5 times the conversations, and a restored one continues bit
   for bit. Decoding speed does not change; saving and restoring take CPU time instead

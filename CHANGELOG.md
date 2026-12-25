@@ -7,6 +7,9 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+- **The conversation cache works with `--kvz`** on CUDA, Vulkan and Metal: switching back to an earlier chat no longer
+  processes its prompt again, and on CUDA attention-only models can now reuse any shared prefix with `--kvz`. Saved states
+  are byte-identical to those of the plain KV cache. Rows dropped by a rewind no longer pile up in the overflow pool.
 - **`amafloat-serve --cachez`:** the conversation cache compressed without loss to about 2/3 of its RAM: KV rows to 0.65x,
   Gated DeltaNet states to 0.73-0.74x. Restored chats continue with the same tokens and logits, checked by SHA-256 and over a
   200-token run on Qwen3.5-0.8B. Decoding speed is unchanged. New metric `amafloat_cache_raw_bytes`

@@ -361,7 +361,8 @@ Full placement & prefill benchmarks: [docs/model-benchmarks.md#qwen4-35b-a3b-rou
 
 - **What compresses:** KV rows to **0.65×**, Gated DeltaNet states (18 MiB per Qwen3.5-0.8B chat, however short) to **0.73–0.74×**.
 - **What it costs:** nothing while decoding; the CPU work happens when a chat is saved or restored. Models with recurrent states (Qwen3.5, LFM3) save a checkpoint on every turn, which adds about 0.1 s to each Qwen3.5-0.8B turn.
-- **Checked:** SHA-256 of every state after save → compress → restore, and all logits of a 200-token greedy run on Qwen3.5-0.8B with ten evictions in the middle, in BF16 and `--hz`.
+- **With `--kvz`:** both work together, so the live chat takes less VRAM and the saved ones less RAM. `--kvz` rows are saved as plain rows and encoded again on restore. On Qwen3.5-0.8B, coming back to a chat of 1.1k–3.2k tokens takes 0.26–0.33 s with both.
+- **Checked:** SHA-256 of every state after save → compress → restore, and all logits of a 200-token greedy run on Qwen3.5-0.8B with ten evictions in the middle, in BF16 and `--hz`, with and without `--kvz`.
 
 <details>
 <summary><strong>How <code>--cachez</code> works</strong></summary>
@@ -472,7 +473,7 @@ target/release/vk-check --model models/qwen3-0.6b --chat --both   # compare agai
 
 - **Execution model**: every op of a token is one compute dispatch (`shaders/ops.comp`, reading an op table via buffer device addresses), recorded once into a command buffer with barriers between dispatches. On the RTX 3050 the CUDA megakernel remains faster (`127/147` vs `112/116` on Qwen3-0.6B, BF16/`--hz`) because dispatch barriers idle the GPU between ops.
 - **Batched prefill**: prompts run in chunks up to 256 tokens (`AMAF_VK_PF_SECS`, `AMAF_VK_PF_MB`, lazy buffer growth starting at 16 tokens with automatic fallback, 16-entry LRU graph cache, `AMAF_VK_PREFILL=0` disables). On Intel UHD (TGL) prefill speeds up `10 → 28 tok/s` (534 tokens).
-- **`--kvz` & snapshots**: bit-identical KVZ (`Gemma 4 E2B` at `--ctx 2048`: KV `36 → 27.6 MiB`; `Qwen3-0.6B` at 300 tokens: 109 KB overflow). Snapshots work on all models except Qwen4 and `--kvz`.
+- **`--kvz` & snapshots**: bit-identical KVZ (`Gemma 4 E2B` at `--ctx 2048`: KV `36 → 27.6 MiB`; `Qwen3-0.6B` at 300 tokens: 109 KB overflow). Snapshots work on all models except Qwen4, with `--kvz` too.
 - **Requirements**: Vulkan 1.2 with buffer device address, scalar block layout, 16-bit storage, `shaderInt64`, and subgroup size 32 (wave64 runs as two 32-lane clusters). `glslc` needed to build (`GLSLC=path`). `lavapipe` is unsupported; not yet run on AMD hardware. Intel UHD (TGL) runs correctly (`0.2 tok/s` on Gemma 4 E2B).
 - **Validation**: `AMAF_REQUIRE_VULKAN=1` / `scripts/check.sh --vulkan` (mirrored in `.github/workflows/vulkan-hw.yml`).
 
