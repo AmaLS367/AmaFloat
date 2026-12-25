@@ -1,28 +1,160 @@
 //! Model state saved to host memory: the fast engine's KV cache and recurrent state, or
 //! the mock engine's tokens. Not tied to CUDA, so the server builds without it.
 
-/// A model state in host memory (`FastModel::save`, `VkModel::save`).
+use std::borrow::Cow;
+
+use amafloat_core::statez::{Reader, Rows, StateZ};
+use anyhow::Result;
+
+/// A model state in host memory (`FastModel::save`, `VkModel::save`), as it was on the GPU or
+/// compressed without loss (`compress`).
 #[cfg_attr(not(any(feature = "cuda", feature = "gpu")), allow(dead_code))]
 pub struct Snapshot {
     pub(crate) pos: usize,
-    pub(crate) kv: Vec<Vec<u16>>,
+    pub(crate) kv: Vec<KvRows>,
     pub(crate) state: Vec<StateBuf>,
     /// The mock engine's whole state.
     pub(crate) tokens: Vec<u32>,
+    /// After `compress`: what `kv` and `state` held.
+    packed: Option<Packed>,
+}
+
+/// KV cache rows: heads of `pos` rows of `hd` values, one after the other.
+pub(crate) struct KvRows {
+    pub(crate) hd: usize,
+    pub(crate) data: Vec<u16>,
+}
+
+struct Packed {
+    z: StateZ,
+    /// KV buffers: the first bf16 buffers of `z`.
+    kv: usize,
+    /// Where each state is in `z`: a bf16 buffer or an f32 one.
+    state: Vec<Place>,
+    raw: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Place {
+    Bf16(usize),
+    F32(usize),
 }
 
 impl Snapshot {
+    #[cfg_attr(not(any(feature = "cuda", feature = "gpu")), allow(dead_code))]
+    pub(crate) fn new(pos: usize, kv: Vec<KvRows>, state: Vec<StateBuf>) -> Self {
+        Snapshot { pos, kv, state, tokens: Vec::new(), packed: None }
+    }
+
+    /// Host memory it takes.
     pub fn bytes(&self) -> usize {
-        self.kv.iter().map(|v| v.len() * 2).sum::<usize>() + self.state.iter().map(StateBuf::bytes).sum::<usize>() + self.tokens.len() * 4
+        self.plain_bytes() + self.packed.as_ref().map_or(0, |p| p.z.bytes())
+    }
+
+    /// `bytes` without `compress`.
+    pub fn raw_bytes(&self) -> usize {
+        self.plain_bytes() + self.packed.as_ref().map_or(0, |p| p.raw)
+    }
+
+    fn plain_bytes(&self) -> usize {
+        self.kv.iter().map(|v| v.data.len() * 2).sum::<usize>() + self.state.iter().map(StateBuf::bytes).sum::<usize>() + self.tokens.len() * 4
+    }
+
+    /// Compress the KV rows and the recurrent states, bit-exactly (`--cachez`), if that makes
+    /// them smaller.
+    pub fn compress(&mut self) {
+        if self.packed.is_some() || (self.kv.is_empty() && self.state.is_empty()) {
+            return;
+        }
+        let raw = self.plain_bytes() - self.tokens.len() * 4;
+        let mut rows: Vec<Rows> = self.kv.iter().map(|k| Rows { data: &k.data, rows: self.pos, channels: k.hd }).collect();
+        let (mut full, mut state) = (Vec::new(), Vec::new());
+        for s in &self.state {
+            match s {
+                // Conv rings: a few slots per channel, no long rows to learn a channel from.
+                StateBuf::Bf16(v) => {
+                    state.push(Place::Bf16(rows.len()));
+                    let channels = if v.len().is_multiple_of(4) { 4 } else { 1 };
+                    rows.push(Rows { data: v, rows: v.len() / channels, channels });
+                }
+                StateBuf::F32(v) => {
+                    state.push(Place::F32(full.len()));
+                    full.push(&v[..]);
+                }
+            }
+        }
+        let z = StateZ::compress(&rows, &full);
+        if z.bytes() >= raw {
+            return; // a tiny state: smaller than the tables
+        }
+        self.packed = Some(Packed { z, kv: self.kv.len(), state, raw });
+        self.kv = Vec::new();
+        self.state = Vec::new();
+    }
+
+    /// Reads the buffers, compressed or not.
+    #[cfg_attr(not(any(feature = "cuda", feature = "gpu")), allow(dead_code))]
+    pub(crate) fn reader(&self) -> SnapReader<'_> {
+        SnapReader { s: self, z: self.packed.as_ref().map(|p| (p, p.z.reader())) }
+    }
+
+    /// The uncompressed bytes of the state, one buffer after the other (for tests).
+    #[doc(hidden)]
+    pub fn for_each_buffer(&self, mut f: impl FnMut(&[u8])) -> Result<()> {
+        let r = self.reader();
+        let (kv, state) = r.len();
+        (0..kv).try_for_each(|i| r.kv(i).map(|b| f(bytemuck::cast_slice(&b))))?;
+        (0..state).try_for_each(|i| r.state(i).map(|b| f(bytemuck::cast_slice(&b))))?;
+        f(bytemuck::cast_slice(&self.tokens));
+        Ok(())
     }
 
     pub(crate) fn of_tokens(tokens: Vec<u32>) -> Self {
-        Snapshot { pos: tokens.len(), kv: Vec::new(), state: Vec::new(), tokens }
+        Snapshot { pos: tokens.len(), kv: Vec::new(), state: Vec::new(), tokens, packed: None }
     }
 
     pub(crate) fn tokens(&self) -> &[u32] {
         &self.tokens
     }
+}
+
+pub(crate) struct SnapReader<'a> {
+    s: &'a Snapshot,
+    z: Option<(&'a Packed, Reader<'a>)>,
+}
+
+#[allow(dead_code)] // each engine uses a part
+impl<'a> SnapReader<'a> {
+    pub(crate) fn pos(&self) -> usize {
+        self.s.pos
+    }
+
+    /// The number of KV buffers and of states.
+    pub(crate) fn len(&self) -> (usize, usize) {
+        self.z.as_ref().map_or((self.s.kv.len(), self.s.state.len()), |(p, _)| (p.kv, p.state.len()))
+    }
+
+    pub(crate) fn kv(&self, i: usize) -> Result<Cow<'a, [u16]>> {
+        Ok(match &self.z {
+            Some((_, r)) => r.kv(i)?.into(),
+            None => self.s.kv[i].data.as_slice().into(),
+        })
+    }
+
+    pub(crate) fn state(&self, i: usize) -> Result<Cow<'a, [f32]>> {
+        Ok(match &self.z {
+            Some((p, r)) => match p.state[i] {
+                Place::Bf16(k) => widen(&r.kv(k)?).into(),
+                Place::F32(k) => r.state(k)?.into(),
+            },
+            None => self.s.state[i].unpack(),
+        })
+    }
+}
+
+/// bf16 values as f32.
+fn widen(v: &[u16]) -> Vec<f32> {
+    v.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect()
 }
 
 /// A recurrent-state buffer. Buffers whose values are all bfloat16 (conv rings hold bf16
@@ -39,10 +171,10 @@ impl StateBuf {
         if v.iter().all(|x| x.to_bits() & 0xFFFF == 0) { StateBuf::Bf16(v.iter().map(|x| (x.to_bits() >> 16) as u16).collect()) } else { StateBuf::F32(v) }
     }
 
-    pub(crate) fn unpack(&self) -> std::borrow::Cow<'_, [f32]> {
+    pub(crate) fn unpack(&self) -> Cow<'_, [f32]> {
         match self {
             StateBuf::F32(v) => v.as_slice().into(),
-            StateBuf::Bf16(v) => v.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect::<Vec<_>>().into(),
+            StateBuf::Bf16(v) => widen(v).into(),
         }
     }
 
@@ -56,7 +188,7 @@ impl StateBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::StateBuf;
+    use super::*;
 
     #[test]
     fn state_buf_round_trip() {
@@ -68,5 +200,36 @@ mod tests {
         let p = StateBuf::pack(full.clone());
         assert!(matches!(p, StateBuf::F32(_)));
         assert_eq!(&*p.unpack(), &full[..]);
+    }
+
+    #[test]
+    fn compressed_round_trip() {
+        let kv = |h: u16| (0..2 * 9 * 64u32).map(|i| (i.wrapping_mul(2654435761) >> 18) as u16 ^ h).collect::<Vec<_>>();
+        let ring: Vec<f32> = (0..240).map(|i| f32::from_bits((0x3f80 + i * 7) << 16)).collect();
+        let state: Vec<f32> = (0..128 * 128 * 2).map(|i| (i as f32 * 0.37).sin() * 1e-3).collect();
+        let new = || {
+            Snapshot::new(
+                9,
+                vec![KvRows { hd: 64, data: kv(0) }, KvRows { hd: 64, data: kv(5) }],
+                vec![StateBuf::pack(ring.clone()), StateBuf::pack(state.clone())],
+            )
+        };
+        let (plain, mut z) = (new(), new());
+        z.compress();
+        z.compress(); // again: nothing to do
+        assert!(z.kv.is_empty() && z.raw_bytes() == plain.bytes() && z.bytes() != plain.bytes());
+        for s in [&plain, &z] {
+            let r = s.reader();
+            assert_eq!((r.pos(), r.len()), (9, (2, 2)));
+            assert!(*r.kv(0).unwrap() == kv(0) && *r.kv(1).unwrap() == kv(5));
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert!(bits(&r.state(0).unwrap()) == bits(&ring) && bits(&r.state(1).unwrap()) == bits(&state));
+        }
+        let mut t = Snapshot::of_tokens(vec![1, 2]);
+        t.compress();
+        assert_eq!((t.tokens(), t.bytes()), (&[1, 2][..], 8));
+        let mut tiny = Snapshot::new(1, vec![KvRows { hd: 64, data: kv(0)[..64].to_vec() }], Vec::new());
+        tiny.compress();
+        assert_eq!((tiny.bytes(), tiny.kv.len()), (128, 1), "kept as it is");
     }
 }

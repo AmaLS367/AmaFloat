@@ -109,6 +109,7 @@ pub struct Metrics {
     pub queued: AtomicI64,
     pub slots: AtomicU64,
     pub slot_bytes: AtomicU64,
+    pub slot_raw_bytes: AtomicU64,
 }
 
 /// A saved conversation state.
@@ -179,6 +180,8 @@ pub struct Worker {
     pub think: Option<(u32, u32)>,
     pub max_slots: usize,
     pub slot_ram: usize,
+    /// Compress the saved conversations (lossless, `--cachez`).
+    pub cachez: bool,
     pub metrics: Arc<Metrics>,
     /// Speculative decoding of greedy requests (prompt-lookup drafts, `--spec`).
     pub spec: bool,
@@ -211,6 +214,7 @@ impl Worker {
             think,
             max_slots,
             slot_ram,
+            cachez: false,
             metrics,
             spec: false,
             fed: Vec::new(),
@@ -400,7 +404,10 @@ impl Worker {
             s.used = Instant::now();
             return Ok(());
         }
-        let snap = self.r.save()?;
+        let mut snap = self.r.save()?;
+        if self.cachez {
+            snap.compress();
+        }
         let b = snap.bytes();
         if b > self.slot_ram {
             return Ok(());
@@ -410,9 +417,15 @@ impl Worker {
             self.slots.swap_remove(old);
         }
         self.slots.push(Slot { tokens: self.fed.clone(), variant: self.variant, snap, used: Instant::now() });
-        self.metrics.slots.store(self.slots.len() as u64, Ordering::Relaxed);
-        self.metrics.slot_bytes.store(self.slots.iter().map(|s| s.snap.bytes() as u64).sum(), Ordering::Relaxed);
+        self.count_slots();
         Ok(())
+    }
+
+    fn count_slots(&self) {
+        let sum = |f: fn(&Snapshot) -> usize| self.slots.iter().map(|s| f(&s.snap) as u64).sum();
+        self.metrics.slots.store(self.slots.len() as u64, Ordering::Relaxed);
+        self.metrics.slot_bytes.store(sum(Snapshot::bytes), Ordering::Relaxed);
+        self.metrics.slot_raw_bytes.store(sum(Snapshot::raw_bytes), Ordering::Relaxed);
     }
 
     /// Bring the model to the longest reusable prefix of `prompt`; returns its length.
@@ -428,9 +441,18 @@ impl Worker {
                 self.stash(false)?;
             }
             // The stash may have evicted entries: find the slot again.
-            if let Some(s) = self.slots.iter_mut().find(|s| s.variant == v && Self::usable(&s.tokens, prompt, rw) == n) {
+            if let Some(k) = self.slots.iter().position(|s| s.variant == v && Self::usable(&s.tokens, prompt, rw) == n) {
+                let s = &mut self.slots[k];
                 s.used = Instant::now();
-                self.r.restore(&s.snap)?;
+                if let Err(e) = self.r.restore(&s.snap) {
+                    // The model's state may be half replaced: drop the entry, run the prompt anew.
+                    eprintln!("saved conversation dropped: {e:#}");
+                    self.slots.swap_remove(k);
+                    self.count_slots();
+                    self.fed.clear();
+                    self.r.reset()?;
+                    return Ok(0);
+                }
                 self.fed = s.tokens.clone();
                 if n < self.fed.len() {
                     self.r.rewind(n)?;

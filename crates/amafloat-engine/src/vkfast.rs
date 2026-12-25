@@ -24,7 +24,7 @@ use bytemuck::{Pod, Zeroable};
 use crate::Arch;
 use crate::llama::{Family, LayerKind};
 use crate::loader::RawTensor;
-use crate::snapshot::{Snapshot, StateBuf};
+use crate::snapshot::{KvRows, Snapshot, StateBuf};
 use crate::vkdflash::{DflashConfig, VkDflash};
 use crate::vkprefill::row_stride;
 use crate::vkprefill::{Act, BodyOp, Prefill};
@@ -1824,13 +1824,13 @@ impl VkModel {
         let mut kv = Vec::new();
         for (b, nkv, hd) in self.kv_bufs() {
             let ranges: Vec<_> = (0..nkv).map(|h| (h * ctx * hd * 2, p * hd * 2)).collect();
-            kv.push(bytemuck::pod_collect_to_vec::<u8, u16>(&self.vk.read_ranges(b, &ranges)?));
+            kv.push(KvRows { hd, data: bytemuck::pod_collect_to_vec::<u8, u16>(&self.vk.read_ranges(b, &ranges)?) });
         }
         let mut state = Vec::new();
         for b in self.state_bufs() {
             state.push(StateBuf::pack(self.vk.read::<f32>(b, b.size as usize / 4)?));
         }
-        Ok(Snapshot { pos: p, kv, state, tokens: Vec::new() })
+        Ok(Snapshot::new(p, kv, state))
     }
 
     /// Load a state saved by `save` on this model.
@@ -1839,13 +1839,14 @@ impl VkModel {
         let ctx = self.d.ctx;
         let kvb = self.kv_bufs();
         let stb = self.state_bufs();
-        ensure!(s.kv.len() == kvb.len() && s.state.len() == stb.len() && s.pos <= ctx, "snapshot of another model");
-        for ((b, nkv, hd), rows) in kvb.into_iter().zip(&s.kv) {
+        let r = s.reader();
+        ensure!(r.len() == (kvb.len(), stb.len()) && s.pos <= ctx, "snapshot of another model");
+        for (i, (b, nkv, hd)) in kvb.into_iter().enumerate() {
             let ranges: Vec<_> = (0..nkv).map(|h| (h * ctx * hd * 2, s.pos * hd * 2)).collect();
-            self.vk.write_ranges(b, &ranges, bytemuck::cast_slice(rows))?;
+            self.vk.write_ranges(b, &ranges, bytemuck::cast_slice(&r.kv(i)?))?;
         }
-        for (b, v) in stb.into_iter().zip(&s.state) {
-            self.vk.write(b, &v.unpack())?;
+        for (i, b) in stb.into_iter().enumerate() {
+            self.vk.write(b, &r.state(i)?)?;
         }
         self.host_pos = s.pos;
         // The snapshot has no draft context: no drafts until the next reset.

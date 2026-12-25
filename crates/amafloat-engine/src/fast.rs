@@ -12,7 +12,7 @@ mod lanes;
 mod offload;
 pub(crate) mod pipeline;
 pub use crate::snapshot::Snapshot;
-use crate::snapshot::StateBuf;
+use crate::snapshot::{KvRows, SnapReader, StateBuf};
 pub use pipeline::Pipeline;
 use pipeline::Shard;
 use std::collections::HashMap;
@@ -3849,7 +3849,7 @@ impl FastModel {
                     let a = h * rows * hd;
                     let mut buf = vec![0u16; p * hd];
                     stream.memcpy_dtoh(&c.slice(a..a + p * hd), &mut buf)?;
-                    kv.push(buf);
+                    kv.push(KvRows { hd, data: buf });
                 }
             }
         }
@@ -3858,16 +3858,16 @@ impl FastModel {
             st.push(stream.clone_dtoh(&*s)?);
         }
         stream.synchronize()?;
-        Ok(Snapshot { pos: p, kv, state: st.into_iter().map(StateBuf::pack).collect(), tokens: Vec::new() })
+        Ok(Snapshot::new(p, kv, st.into_iter().map(StateBuf::pack).collect()))
     }
 
     /// Load a state saved by `save` on this model.
     pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
         ensure!(self.can_snapshot(), "snapshots need the megakernel without --kvz");
-        self.restore_parts(s, &mut 0, &mut 0)
+        self.restore_parts(&s.reader(), &mut 0, &mut 0)
     }
 
-    fn restore_parts(&mut self, s: &Snapshot, kv: &mut usize, state: &mut usize) -> Result<()> {
+    fn restore_parts(&mut self, s: &SnapReader, kv: &mut usize, state: &mut usize) -> Result<()> {
         let stream = self.stream.clone();
         let mut i = *kv;
         for (k, vv, rows, hd) in self.kv_views() {
@@ -3875,25 +3875,24 @@ impl FastModel {
             for c in [k, vv] {
                 for h in 0..nkv {
                     let a = h * rows * hd;
-                    stream.memcpy_htod(&s.kv[i], &mut c.slice_mut(a..a + s.pos * hd))?;
+                    stream.memcpy_htod(&*s.kv(i)?, &mut c.slice_mut(a..a + s.pos() * hd))?;
                     i += 1;
                 }
             }
         }
         *kv = i;
         for d in self.state_views() {
-            let h = &s.state[*state];
+            stream.memcpy_htod(&*s.state(*state)?, d)?;
             *state += 1;
-            stream.memcpy_htod(&*h.unpack(), d)?;
         }
-        stream.memcpy_htod(&[s.pos as i32], &mut self.pos)?;
-        self.host_pos = s.pos;
+        stream.memcpy_htod(&[s.pos() as i32], &mut self.pos)?;
+        self.host_pos = s.pos();
         stream.synchronize()?;
         if let Some(d) = self.dflash.as_mut() {
             // The snapshot has no draft context: no drafts until the next reset.
             d.truncate(0);
-            if s.pos > 0 && std::env::var_os("AMAF_SPEC_DBG").is_some() {
-                eprintln!("dflash: state restored at {}: no drafts until the next reset", s.pos);
+            if s.pos() > 0 && std::env::var_os("AMAF_SPEC_DBG").is_some() {
+                eprintln!("dflash: state restored at {}: no drafts until the next reset", s.pos());
             }
         }
         Ok(())

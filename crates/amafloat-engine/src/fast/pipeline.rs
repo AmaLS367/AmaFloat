@@ -638,7 +638,8 @@ impl Pipeline {
     pub(crate) fn restore(&mut self, s: &Snapshot) -> Result<()> {
         ensure!(self.can_snapshot() && s.pos <= self.context(), "cannot restore snapshot");
         let (mut kv, mut state) = (0, 0);
-        self.stages.iter_mut().try_for_each(|m| m.restore_parts(s, &mut kv, &mut state))?;
+        let r = s.reader();
+        self.stages.iter_mut().try_for_each(|m| m.restore_parts(&r, &mut kv, &mut state))?;
         for i in 1..self.stages.len() {
             let (before, after) = self.stages.split_at_mut(i);
             if after[0].gemma.is_some() {

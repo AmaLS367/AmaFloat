@@ -380,16 +380,21 @@ fn snapshot_on(be: Backend, dir: &Path) {
     r.reset().unwrap();
     r.feed(&prompt).unwrap();
     r.feed(&toks[..4]).unwrap();
-    let snap = r.save().unwrap();
-    r.reset().unwrap();
-    r.feed(b"Something else entirely".map(|b| b as u32).as_slice()).unwrap();
-    r.restore(&snap).unwrap();
-    let mut got = Vec::new();
-    for &t in &toks[4..11] {
-        r.feed(&[t]).unwrap();
-        got.push(r.logits().unwrap());
+    let mut snap = r.save().unwrap();
+    for z in [false, true] {
+        if z {
+            snap.compress();
+        }
+        r.reset().unwrap();
+        r.feed(b"Something else entirely".map(|b| b as u32).as_slice()).unwrap();
+        r.restore(&snap).unwrap();
+        let mut got = Vec::new();
+        for &t in &toks[4..11] {
+            r.feed(&[t]).unwrap();
+            got.push(r.logits().unwrap());
+        }
+        assert!(got == want[5..12], "logits after restore differ, compressed {z}");
     }
-    assert!(got == want[5..12], "logits after restore differ");
     if r.can_rewind() {
         r.rewind(prompt.len() + 4).unwrap();
         r.feed(&toks[4..6]).unwrap();
@@ -400,6 +405,11 @@ fn snapshot_on(be: Backend, dir: &Path) {
 #[test]
 fn snapshots_qwen3() {
     snapshot_roundtrip(qwen3().path());
+}
+
+#[test]
+fn snapshots_qwen35() {
+    snapshot_roundtrip(qwen35_like().path());
 }
 
 #[test]
