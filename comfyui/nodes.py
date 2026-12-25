@@ -31,6 +31,11 @@ import amafloat
 from amafloat._amaf import DTYPES
 from amafloat._model import BLOB_PREFIX, EXC_IDX_PREFIX, EXC_VAL_PREFIX, FORMATS, META_KEY, SRC_DTYPE
 
+try:
+    from . import lora
+except ImportError:  # amafloat-torch without multi-LoRA support
+    lora = None
+
 CB_KEY = "amafloat"
 SUFFIX = ".amaf.safetensors"
 AMAF_SUFFIX = ".amaf"
@@ -244,6 +249,8 @@ def _make_weight_transform(selected, dynamic):
         if patch is None:
             return
         key, patches = patch
+        if callable(patches):  # with LoRAs of the AmaFloat LoRA node, decoded by now
+            patches = patches()
         if entry.src == "i8":
             # As ComfyUI: patch the dequantized weight and quantize it again, with new scales.
             wrap = entry.wrap
@@ -324,10 +331,23 @@ def _install(patcher, cm, budget_mb, reserve_mb):
         if device_to is not None and comfy.model_management.is_device_cpu(device_to):
             return
         selected = _compressed_patches(mp, cm)
+        by_entry, beside = lora.plan(mp, cm, selected) if lora else ({}, {})
         patch_id = (mp.patches_uuid, mp.is_dynamic()) if selected else None
-        if patch_id != active_patches:
+        if lora:
+            parked = lora.parked(mp, cm)
+            factors = {id(f): f.merge for fs in by_entry.values() for f in fs}, {id(f) for f in parked}
+            if patch_id != active_patches or factors != getattr(cm, "_comfy_factors", ({}, set())):
+                change = {}
+                if patch_id != active_patches:
+                    _drop_patched_scales(cm)
+                    change = dict(transform=_make_weight_transform(selected, mp.is_dynamic()), stale={e.name for e in cm.entries})
+                cm.set_factors(by_entry, (), parked, **change)
+                cm._comfy_factors = factors
+            lora.link(cm, beside)
+        elif patch_id != active_patches:
             _drop_patched_scales(cm)
             cm.set_weight_transform(_make_weight_transform(selected, mp.is_dynamic()))
+        if patch_id != active_patches:
             active_patches = patch_id
             if selected:
                 logging.info("AmaFloat: applying weight patches to %d compressed layers", len(selected))
@@ -361,6 +381,10 @@ def _install(patcher, cm, budget_mb, reserve_mb):
             cm.offload()
         _drop_patched_scales(cm)
         cm.set_weight_transform(None)
+        if lora:
+            lora.link(cm, {})
+            cm.set_factors({})
+            cm._comfy_factors = ({}, set())
         active_patches = None
         active_patcher = None
 
@@ -484,7 +508,7 @@ class AmaFloatSave:
         dm = model.model.diffusion_model
         if getattr(dm, "_amafloat", None) is None:
             raise RuntimeError("AmaFloat Save: the model is not compressed (use AmaFloat Compress first)")
-        if model.patches or model.injections.get("bypass_lora"):
+        if model.patches or model.injections.get("bypass_lora") or (lora and lora.active(model)):
             raise RuntimeError("AmaFloat Save stores the base weights. Remove the LoRA before saving, or merge it before compression.")
         name = filename if filename.endswith(SUFFIX) else filename + SUFFIX
         # ComfyUI lists the old models/unet first.
@@ -645,3 +669,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "AmaFloatSave": "AmaFloat Save Compressed Model",
     "AmaFloatLoader": "AmaFloat Load Compressed Model",
 }
+if lora:
+    NODE_CLASS_MAPPINGS["AmaFloatLora"] = lora.AmaFloatLora
+    NODE_DISPLAY_NAME_MAPPINGS["AmaFloatLora"] = "AmaFloat LoRA"
