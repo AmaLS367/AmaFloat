@@ -7,6 +7,11 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+- **Several LoRAs on a compressed diffusion model:** `amafloat.load_lora` / `set_loras` / `unload_lora` in Python and the
+  **AmaFloat LoRA** node in ComfyUI. LoRAs are stored compressed without loss (BF16 ones at 71-78 % of their size), an
+  inactive one takes no VRAM, and plain LoRAs run beside the layers instead of being merged on every decode. DoRA, LoHa,
+  LoKr and weight differences are supported. On SANA 600M at 1024 px (RTX 3050), one rank 32 LoRA adds 7 % to a step
+  and three add 10 % ([docs](docs/diffusion.md#lora)).
 - **NVIDIA Dory 2.0** (`dory2`, Nemotron-Labs-Dory2.0-4B) on CUDA: a hybrid model that runs 24 of its 52 layers up to
   four times per token (`AMAF_LOOPS=1..4`, default from the config). With `--hz` and batched prefill, both bit-identical
   to BF16 on the 4B. On a free T4 `--hz` takes 6066 MiB instead of 8242 MiB and decodes at 10.7 instead of

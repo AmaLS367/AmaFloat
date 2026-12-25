@@ -188,13 +188,30 @@ text encoder or the VAE.
 
 ## 🎨 LoRA
 
-Load LoRAs **after** the AmaFloat node:
+Load LoRAs **after** the AmaFloat node. Chain several to combine them:
 
 ```text
-AmaFloat Compress Model  →  Load LoRA (Model Only)  →  KSampler
+AmaFloat Compress Model  →  AmaFloat LoRA  →  AmaFloat LoRA  →  KSampler
 ```
 
-- The LoRA is applied to each layer as it is decoded. The compressed weights do not change, so you can switch LoRAs
+**AmaFloat LoRA** (needs `amafloat-torch` newer than 0.2.1) keeps the LoRA compressed as well:
+
+| Setting | Default | What it does |
+| :--- | :--- | :--- |
+| `strength` | `1.0` | As in *Load LoRA*. |
+| `keep` | `ram` | Where the LoRA waits while it is not in use. `vram`: switching back needs no upload. |
+| `precision` | `exact` | `bf16` rounds FP16 and F32 LoRAs to take less memory. |
+
+- An unused LoRA takes no VRAM. Those used recently stay compressed in RAM, up to 2 GiB per model.
+- A plain LoRA runs beside its layer instead of being merged into it on every step. With a rank 128 LoRA on Wan2.1
+  1.3B, a small test ran in 1.05 s instead of 1.29 s. The LoRA is then in VRAM: 313 MB, or 251 MB with `bf16`.
+- The picture can differ slightly from *Load LoRA*, which rounds the merged weights. DoRA, LoHa and LoKr give exactly
+  the same picture.
+- It does not change the text encoder. If the LoRA has a part for it, use *Load LoRA* for that.
+
+ComfyUI's own **Load LoRA (Model Only)** works too, and both can be mixed:
+
+- It is applied to each layer as it is decoded. The compressed weights do not change, so you can switch LoRAs
   freely.
 - Save the compressed model **before** adding a LoRA: *AmaFloat Save Compressed Model* stores only the base
   weights and refuses a model with a LoRA on it.

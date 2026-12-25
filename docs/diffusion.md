@@ -10,7 +10,7 @@ DiTs, UNets and video models need no per-architecture code.
   <img src="assets/diffusion-benchmarks-light.svg" alt="RTX 3050 4 GB: denoiser weights in VRAM and peak VRAM while generating, BF16 vs AmaFloat, for SANA 600M in diffusers and Wan2.1 1.3B in ComfyUI" width="900">
 </picture>
 
-**Part 1 · Use it:** [diffusers](#diffusers) · [ComfyUI](#comfyui) · [VRAM budget](#vram-budget)
+**Part 1 · Use it:** [diffusers](#diffusers) · [ComfyUI](#comfyui) · [VRAM budget](#vram-budget) · [LoRA](#lora)
 
 **Part 2 · Results:** [SANA 600M](#sana-600m) · [Wan2.1 1.3B in ComfyUI](#wan21-13b-in-comfyui) · [Speed vs. VRAM budget](#speed-vs-vram-budget)
 
@@ -72,7 +72,7 @@ run under `torch.no_grad()`.
 
 ## 🧩 ComfyUI
 
-Three nodes in [`comfyui/`](../comfyui), category **AmaFloat**. The
+Nodes in [`comfyui/`](../comfyui), category **AmaFloat**. The
 **[illustrated guide](../comfyui/README.md)** covers installation, workflows, settings and LoRA.
 
 <img src="assets/comfyui/compress.webp" alt="A ComfyUI workflow with the AmaFloat Compress Model node between Load Checkpoint and KSampler" width="900">
@@ -82,6 +82,7 @@ Three nodes in [`comfyui/`](../comfyui), category **AmaFloat**. The
 | 🗜️ **AmaFloat Compress Model** | `MODEL` → `MODEL`. Put it right after *Load Diffusion Model* (BF16 checkpoint, `weight_dtype` default). Encodes on the CPU in a few seconds. |
 | 💾 **AmaFloat Save Compressed Model** | Writes `models/diffusion_models/<name>.amaf.safetensors`. |
 | 📂 **AmaFloat Load Compressed Model** | Loads that file: the BF16 weights never exist, neither in RAM nor in VRAM. |
+| 🎨 **AmaFloat LoRA** | Applies a LoRA that stays compressed too. Chain several to combine them, see [LoRA](#lora). |
 
 Install with one command in the ComfyUI folder (NVIDIA driver 550+, nothing to compile):
 
@@ -116,6 +117,50 @@ free after the first sampling step, minus `reserve_mb`.
 - ⚡ With the whole budget the model runs at BF16 speed with BF16 memory. On the 4 GB card, SANA's full
   pipeline with `set_budget()` makes all 285 layers resident: 7.28 s per image vs 7.24 s for BF16, within
   run-to-run noise.
+
+<a id="lora"></a>
+
+## 🎨 LoRA
+
+Load as many LoRAs as you like on one compressed model and choose the active ones for each image:
+
+```python
+amafloat.load_lora(pipe.transformer, "style.safetensors", "style", pipeline=pipe)
+amafloat.load_lora(pipe.transformer, "lcm.safetensors", "lcm", pipeline=pipe)
+amafloat.set_loras(pipe.transformer, {"style": 0.8, "lcm": 1.0})   # both at once
+amafloat.set_loras(pipe.transformer, {"style": 0.5})               # one of them, weaker
+amafloat.set_loras(pipe.transformer, {})                           # the base model, bit for bit
+amafloat.loras(pipe.transformer)                                   # strength, layers, RAM and VRAM of each
+amafloat.unload_lora(pipe.transformer, "lcm")
+```
+
+- 💾 **LoRAs are compressed too**, without loss. An inactive one waits in RAM and takes no VRAM. An active one is in VRAM,
+  still compressed, and is decoded together with its layers. `keep="vram"` keeps an inactive one on the GPU.
+- ➕ **A plain LoRA runs beside its layer** (`Wx + s·B(Ax)`): the base weights are not touched.
+- 🔀 **DoRA, LoHa, LoKr and weight differences** are merged into each weight after it is decoded.
+- 🔑 `pipeline=` lets diffusers translate the key names of other trainers. PEFT is not needed. Keys that match nothing
+  are reported, not skipped silently.
+- ✂️ `dtype=torch.bfloat16` rounds an FP16 or F32 LoRA first. That is lossy, but takes less memory.
+
+| Six public LoRAs | Format | Compressed size |
+| :--- | :--- | ---: |
+| Z-Image (two styles), FLUX.1 realism | BF16 | 71 % |
+| Wan2.1 14B distillation, rank 4 | BF16 | 78 % |
+| LCM SD 1.5, SDXL cereal box | FP16 | 86-87 % |
+
+Measured on the first 40 MB of each file (FLUX.1: all of it).
+
+SANA 600M, 1024 px, RTX 3050, a rank 32 LoRA on all 224 attention projections (31.5 MiB in the file, 22.8 MiB in RAM):
+
+| Active LoRAs | Step | VRAM |
+| :--- | ---: | ---: |
+| 0 | 365 ms | |
+| 1 | 393 ms (+7 %) | +23 MiB |
+| 3 | 407 ms (+10 %) | +69 MiB |
+
+- The first LoRA costs the most: all active ones are added in a single pass over the layer's output.
+- Changing the active set takes about 20 ms, changing only strengths does not rebuild anything.
+- One set of LoRAs applies to the whole batch.
 
 ---
 
@@ -292,7 +337,7 @@ What was tried on the 3050:
 - 🧩 **ComfyUI's legacy patcher** (`--disable-dynamic-vram`) converts BF16 checkpoints to FP16 at load
   on GPUs where it computes in FP16: start it with `--bf16-unet` then. The default dynamic VRAM mode
   needs nothing.
-- 🩹 **LoRA in ComfyUI:** apply ordinary LoRAs after the compression or compressed-model loader node.
+- 🩹 **ComfyUI's own LoRA loaders:** apply them after the compression or compressed-model loader node.
   ComfyUI's patch calculator runs on individual decoded weights, including fused QKV slices. The
   experimental bypass loader supports adapters targeting complete weight matrices. Shape-changing
   and tied-weight patches need additional support; saving compressed checkpoints stores the base weights.
@@ -324,3 +369,9 @@ Methodology:
   GPU loses ~5 % over 12 steps as it heats up, so Wan's step times come from 12 consecutive steps from
   a cooled GPU, in the same sequence for both.
 - SANA's checkpoint is the fp16 variant loaded as BF16: the BF16 pipeline is the reference.
+
+LoRAs ([`scripts/bench_lora.py`](../scripts/bench_lora.py)):
+
+```bash
+python scripts/bench_lora.py models/sana-600m-1024/transformer
+```
