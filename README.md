@@ -399,6 +399,8 @@ amafloat.set_budget(pipe.transformer) # optional: fill free VRAM with resident B
 
 Full `diffusers` API, `save`/`load`, ComfyUI nodes, and speed-vs-budget curves: [docs/diffusion.md](docs/diffusion.md) & [comfyui/README.md](comfyui/README.md).
 
+<sub>🎨 Several LoRAs at once, stored losslessly compressed, with no VRAM for the inactive ones: <a href="docs/diffusion.md#lora">Multi-LoRA</a> (on <code>master</code>, not in a release yet).</sub>
+
 ### Install the ComfyUI nodes
 
 One command in the ComfyUI folder, nothing to compile ([Windows portable](comfyui/README.md#-install), [illustrated guide](comfyui/README.md)):
