@@ -52,8 +52,33 @@ class Branch:
         return y
 
 
+def _add_linear(x, out, branches):
+    """`add_branches` for whole-matrix branches of a Linear layer: all of them in two matrix
+    products, the second one accumulating into `out`. Memory traffic, not arithmetic, is what a
+    low-rank branch costs, and this way the output is passed over once."""
+    dt = x.dtype
+    s = [b.scale * strength for b, strength in branches]
+    down = [b.down.view.to(dt) for b, _ in branches]
+    up = [b.up.view.to(dt) for b, _ in branches]
+    h = F.linear(x.reshape(-1, x.shape[-1]), down[0] if len(down) == 1 else torch.cat(down))
+    if any(v != s[0] for v in s):
+        h = h * torch.cat([h.new_full((d.shape[0],), v) for d, v in zip(down, s)])
+        s = [1.0]
+    flat = out.reshape(-1, out.shape[-1])
+    up = (up[0] if len(up) == 1 else torch.cat(up, 1)).t()
+    if torch.is_grad_enabled() or not flat.is_contiguous():
+        return torch.addmm(flat, h, up, alpha=s[0]).view(out.shape)
+    return flat.addmm_(h, up, alpha=s[0]).view(out.shape)  # a Linear layer's output is its own
+
+
 def add_branches(m, x, out, branches):
     """The layer's output `out` plus the branches [(Branch, strength)] for its input `x`."""
+    if not _is_conv(m) and x.dtype == out.dtype:
+        whole = [(b, s) for b, s in branches if b.down is not None and b.out_slice is None and b.in_slice is None]
+        if whole:
+            out = _add_linear(x, out, whole)
+            done = {id(b) for b, _ in whole}
+            branches = [(Branch(bias=b.bias, scale=b.scale) if id(b) in done else b, s) for b, s in branches if id(b) not in done or b.bias is not None]
     for b, strength in branches:
         y = b(m, x).to(out.dtype)
         if b.out_slice is None:
@@ -108,7 +133,7 @@ _ENDINGS = {
     ".lora_B.bias": "up_bias", ".lora_B.default.bias": "up_bias", ".lora_mid.weight": "mid",
     ".lora_magnitude_vector": "dora", ".lora_magnitude_vector.weight": "dora", ".lora_magnitude_vector.default.weight": "dora", ".dora_scale": "dora",
     ".alpha": "alpha", ".lora_A.weight.alpha": "alpha", ".lora_down.weight.alpha": "alpha", ".lora.down.weight.alpha": "alpha",
-    ".lora_linear_layer.down.weight.alpha": "alpha",
+    ".lora_linear_layer.down.weight.alpha": "alpha", "_lora.down.weight.alpha": "alpha",
     ".diff": "diff", ".diff_b": "bias", ".w_norm": "diff", ".b_norm": "bias",
     **{"." + k: k for k in ("hada_w1_a", "hada_w1_b", "hada_w2_a", "hada_w2_b", "hada_t1", "hada_t2", "lokr_w1", "lokr_w1_a", "lokr_w1_b",
                             "lokr_w2", "lokr_w2_a", "lokr_w2_b", "lokr_t2")},
@@ -121,9 +146,10 @@ _KINDS = (("loha", {"hada_w1_a", "hada_w1_b", "hada_w2_a", "hada_w2_b"}), ("lora
 
 def _module_name(base, modules, flat):
     """The submodule a LoRA key refers to: by name, without a known prefix, or with `_` for `.`."""
+    base = base.replace(".processor.", ".")  # older diffusers: attn1.processor.to_q_lora
     for _ in range(3):
         if base in modules:
-            return base
+            return base + ".0" if base.endswith(".to_out") and base + ".0" in modules else base
         if base in flat:
             return flat[base]
         prefix = next((p for p in _PREFIXES if base.startswith(p)), None)
@@ -152,11 +178,9 @@ def _parse(sd, modules):
 
 def _convert(pipeline, sd, module):
     """Keys of other trainers in diffusers names, by the pipeline's own converter."""
-    import inspect
-
-    fn = pipeline.lora_state_dict
-    kw = {"unet_config": module.config} if "unet_config" in inspect.signature(fn).parameters and hasattr(module, "config") else {}
-    out = fn(dict(sd), **kw)
+    config = getattr(module, "config", None)
+    kw = {"unet_config": config} if hasattr(config, "down_block_types") else {}  # SDXL needs it
+    out = pipeline.lora_state_dict(dict(sd), **kw)
     if isinstance(out, tuple):
         out, alphas = out[0], out[1] or {}
         out = {**out, **{k: torch.as_tensor(float(v)) for k, v in alphas.items()}}
@@ -454,6 +478,8 @@ def load_lora(module, source, name, pipeline=None, keep="ram", dtype=None):
         converted = _parse(_convert(pipeline, sd, module), modules)
         if len(converted[0]) > len(found):
             found, unknown, text = converted
+            # diffusers leaves these out without a word: usually, but not always, they are zero.
+            unknown = unknown + [k for k, t in sd.items() if k.endswith((".diff", ".diff_b")) and "norm" in k and t.any()]
     if not found:
         hint = "" if pipeline is not None else " If it was made for this model, pass pipeline= so that its keys can be converted."
         raise ValueError(f"no key of the LoRA matches the model, e.g. {(unknown or text)[:3]}.{hint}")

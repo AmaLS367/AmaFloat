@@ -1,5 +1,6 @@
 """LoRAs on compressed models (needs CUDA)."""
 import copy
+import gc
 
 import pytest
 import torch
@@ -238,6 +239,7 @@ def test_memory_and_strength_changes():
     x = torch.randn(4, 2048, device="cuda", dtype=torch.bfloat16)
     run(big, x)
     layers = {"0": (2048, 2048), "1": (2048, 2048)}
+    gc.collect()  # models of earlier tests
     before = torch.cuda.memory_allocated()
     amafloat.load_lora(big, lora_file(1, rank=64, layers=layers), "a")
     raw = 4 * 64 * 2048 * 2
@@ -368,6 +370,25 @@ def test_real_key_sets_convert_without_peft():
           "diffusion_model.blocks.0.self_attn.q.diff_b": torch.ones(256)}
     with pytest.raises(ValueError, match="pipeline="):
         amafloat.load_lora(root, sd, "a")
+    amafloat.load_lora(root, sd | {"diffusion_model.blocks.0.norm3.diff": torch.zeros(256)}, "zero", pipeline=diffusers.WanPipeline)
+    with pytest.warns(UserWarning, match="norm3.diff"):  # dropped by the converter
+        amafloat.load_lora(root, sd | {"diffusion_model.blocks.0.norm3.diff": torch.ones(256)}, "norm", pipeline=diffusers.WanPipeline)
     amafloat.load_lora(root, sd, "a", pipeline=diffusers.WanPipeline)
     layer = root._amafloat.loras.loaded["a"].layers["blocks.0.attn1.to_q"]
     assert layer.plain and layer.branches[0].bias is not None
+
+
+def test_old_attention_processor_keys():
+    root = nn.Module()
+    root.attn1 = nn.Module()
+    root.attn1.to_q, root.attn1.to_out = nn.Linear(256, 256), nn.ModuleList([nn.Linear(256, 256), nn.Dropout(0.0)])
+    root.to(torch.bfloat16)
+    amafloat.compress(root, min_numel=1024)
+    sd = {}
+    for n in ("to_q", "to_out"):
+        down, up = factors((256, 256), 4)
+        k = f"unet.attn1.processor.{n}_lora."
+        sd |= {k + "down.weight": down, k + "up.weight": up, k + "down.weight.alpha": torch.tensor(2.0)}
+    amafloat.load_lora(root, sd, "a")
+    layers = root._amafloat.loras.loaded["a"].layers
+    assert set(layers) == {"attn1.to_q", "attn1.to_out.0"} and all(l.scale == 0.5 for l in layers.values())
