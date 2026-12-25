@@ -194,7 +194,8 @@ fn main() -> Result<()> {
     type Ready = (Tokenizer, String, usize, Option<Arc<Grammars>>, u64, Vec<String>);
     let (job_tx, job_rx) = std_mpsc::channel::<Job>();
     let (ready_tx, ready_rx) = std_mpsc::channel::<Result<Ready>>();
-    let engine = a.engine;
+    let mut engine = a.engine;
+    engine.offload.lanes = a.parallel as usize;
     let model_dir = engine.model.clone();
     let worker_dir = model_dir.clone();
     let wm = metrics.clone();

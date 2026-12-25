@@ -26,6 +26,7 @@ fn load(be: Backend, model: &Path, hz: bool, ctx: usize) -> Runner {
         kv_host: false,
         mtp: false,
         dflash: None,
+        offload: Default::default(),
     };
     runtime::load(&a).unwrap().runner
 }

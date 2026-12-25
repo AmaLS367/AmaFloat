@@ -300,6 +300,7 @@ fn engine_args(model: &Path, hz: bool, ctx: usize, dflash: bool) -> runtime::Eng
         kv_host: false,
         mtp: false,
         dflash: dflash.then(|| fixture().join("draft")),
+        offload: Default::default(),
     }
 }
 

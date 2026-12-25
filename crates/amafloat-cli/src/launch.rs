@@ -20,6 +20,16 @@ pub struct Options {
     /// Layer counts in device order, e.g. 10,18.
     #[arg(long, requires = "gpus")]
     gpu_layers: Option<String>,
+    /// Keep the last N layers in host RAM; without a number, as many as do not fit in VRAM (CUDA builds).
+    #[arg(long, value_name = "N", num_args = 0..=1, default_missing_value = "auto", value_parser = layers)]
+    offload: Option<String>,
+    /// Who computes with the offloaded layers: the GPU over PCIe, or the CPU on BF16 or compressed weights.
+    #[arg(long, value_parser = ["pcie", "cpu", "cpu-hz"], requires = "offload")]
+    offload_mode: Option<String>,
+}
+
+fn layers(v: &str) -> Result<String, String> {
+    if v == "auto" || v.parse::<usize>().is_ok() { Ok(v.to_owned()) } else { Err("a number of layers or auto (put the model before --offload)".into()) }
 }
 
 pub enum Mode {
@@ -104,13 +114,23 @@ pub fn start(options: Options, mode: Mode) -> Result<()> {
     if let Some(counts) = options.gpu_layers {
         cmd.args(["--gpu-layers", &counts]);
     };
+    let offload = options.offload.is_some();
+    if let Some(n) = options.offload {
+        cmd.args(["--offload", &n]);
+    }
+    if let Some(m) = options.offload_mode {
+        cmd.args(["--offload-mode", &m]);
+    }
     let estimate = model.as_ref().map_or(0, |m| m.weights_mib);
     let ctx = options.ctx.unwrap_or_else(|| context(device.free_mib, estimate));
     let dir = if let Some(m) = model {
         if let Some(free) = device.free_mib
             && free < estimate
+            && !offload
         {
-            eprintln!("Estimated compressed weights: {estimate} MiB, available: {free} MiB. The model may not fit.");
+            eprintln!(
+                "Estimated compressed weights: {estimate} MiB, available: {free} MiB. The model may not fit; CUDA builds can keep layers in host RAM (--offload)."
+            );
         }
         if matches!(mode, Mode::Serve) {
             cmd.arg("--alias").arg(&options.model);

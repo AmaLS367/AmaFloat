@@ -100,6 +100,38 @@ AMAF_PREFILL=0 cargo test --release -p amafloat-engine --lib split_ -- \
 
 For Qwen4 MoE, set `AMAF_TEST_MODEL` to the absolute path of a small BF16 checkpoint and run `cargo test --release -p amafloat-engine --lib split_qwen4 -- --ignored --nocapture` with `AMAF_PREFILL=0`. The reference model must fit on one GPU with expert offload.
 
+## Models larger than VRAM
+
+`--offload` keeps the last layers of a dense model in host RAM. It needs a CUDA build, like `--gpus`.
+
+```bash
+target/release/amafloat run ./models/my-model --offload
+target/release/amafloat run ./models/my-model --offload 12 --offload-mode cpu
+```
+
+Without a number, the engine measures free VRAM while it loads and offloads the layers that do not fit. With a number, it offloads that many. KV caches, norms, the embedding and the output head stay in VRAM. The flags also work with `serve`, `benchmark`, `amafloat-run` and `amafloat-serve`.
+
+| `--offload-mode` | Who computes with the offloaded layers | Host RAM | Output |
+| --- | --- | --- | --- |
+| `pcie` (default) | The GPU, reading the weights over PCIe | Compressed with `--hz` | Bit-identical to the model in VRAM |
+| `cpu` | The CPU, on BF16 weights | Full BF16 size | Same weights, sums in another order |
+| `cpu-hz` | The CPU, on Huffman-coded weights | About 70 % of BF16 | Same weights, sums in another order |
+
+Measured on an RTX 3050 Laptop (PCIe 4.0 x8) with an i5-11400H and dual-channel DDR4-3200:
+
+| Model | In VRAM | `pcie` | `cpu` | `cpu-hz` |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3-0.6B `--hz`, all 28 layers offloaded | 142 tok/s | 17.2 tok/s | 29–32 tok/s | 9.0 tok/s |
+| LFM3-1.7B BF16, `--ctx 4096`, layers chosen by `--offload` | not measured | 20.0 tok/s | 32.6 tok/s | not measured |
+
+Speed depends on the bytes read per token. `pcie` is limited by the PCIe link, `cpu` by the RAM bandwidth. `cpu-hz` takes as much RAM as `pcie --hz` and was slower here, so it is only worth trying on a slow PCIe link with a fast CPU. Close other CPU-heavy programs for `cpu` and `cpu-hz`.
+
+- Batched prompts always run on the GPU. Each offloaded matrix is copied to VRAM once per chunk.
+- The prompt chunk length follows the weight format and free VRAM, and can change the last bits of the logits. Set `AMAF_PREFILL_T` to the same value in both runs for a bitwise comparison.
+- `--spec`, `--mtp`, `--dflash` and `--parallel` need `pcie`. They read the offloaded weights once for several tokens.
+- Loading stops with an error if the offloaded layers would leave less than 1 GiB of host RAM free (Linux).
+- Not available with `--gpus`, `--variant`, 8-bit weights or SenseNova-Loop. Qwen4 MoE offloads its experts instead (`--expert-vram`, `--expert-cache`).
+
 ## Start a local API server
 
 Exit the terminal chat first to free GPU memory. Start the server and leave the terminal open.

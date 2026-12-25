@@ -8,6 +8,7 @@
 //! the GPU without host work in between.
 
 mod lanes;
+mod offload;
 pub(crate) mod pipeline;
 pub use crate::snapshot::Snapshot;
 use crate::snapshot::StateBuf;
@@ -27,6 +28,7 @@ use cudarc::nvrtc::Ptx;
 use crate::Arch;
 use crate::llama::{Family, LayerKind};
 use crate::loader::RawTensor;
+use crate::offload::{Offload, OffloadMode};
 use cudarc::driver::sys as cu;
 
 /// Compute capability the embedded PTX targets (build.rs); the driver JITs it for newer GPUs.
@@ -209,13 +211,19 @@ enum Mat {
     Hz(HzMat),
     U8(U8Mat),
     Hz8(Hz8Mat),
+    /// BF16 in host RAM, read over PCIe (`--offload`).
+    Host(offload::HostMat),
+    /// In host RAM, multiplied by the CPU (`--offload-mode cpu | cpu-hz`).
+    Cpu(Arc<offload::CpuMat>),
 }
 
 /// Device copy of an `HgemvLayout`; `desc` is `struct HMat` of mega.cu.
 struct HzMat {
-    _stream: CudaSlice<u32>,
+    _stream: Option<CudaSlice<u32>>,
     _off: CudaSlice<u32>,
-    _lo: CudaSlice<u8>,
+    _lo: Option<CudaSlice<u8>>,
+    /// `--offload`: the stream and the low bytes, in mapped host memory.
+    _pin: Option<Pinned>,
     _lut: CudaSlice<u16>,
     _goff: Option<CudaSlice<u16>>,
     /// Slices (v2: `off` has 2 entries per slice).
@@ -256,6 +264,7 @@ impl Mat {
             Mat::Bf(w) => Ok(w),
             Mat::Shared(m, _) => m.bf(),
             Mat::Hz(_) => anyhow::bail!("compressed BF16 weights run only in the megakernel"),
+            Mat::Host(_) | Mat::Cpu(_) => anyhow::bail!("offloaded layers run only in the megakernel"),
             Mat::U8(_) | Mat::Hz8(_) => anyhow::bail!("8-bit matrix cannot be used as BF16"),
         }
     }
@@ -283,6 +292,8 @@ impl Mat {
             Mat::Hz(h) => h.desc.device_ptr(s).0,
             Mat::U8(u) => u.data.device_ptr(s).0,
             Mat::Hz8(h) => h.stream.device_ptr(s).0,
+            Mat::Host(h) => h.pin.dev,
+            Mat::Cpu(c) => c.id(),
         }
     }
 
@@ -299,6 +310,8 @@ impl Mat {
             Mat::Hz(h) => h.bytes,
             Mat::U8(u) => u.bytes,
             Mat::Hz8(h) => h.bytes,
+            Mat::Host(h) => h.n * h.k * 2,
+            Mat::Cpu(c) => c.bytes(),
         }
     }
 }
@@ -312,6 +325,8 @@ struct MatLayout {
     nw: usize,
     gps: usize,
     split: usize,
+    /// Where the matrices go (None: VRAM).
+    host: Option<OffloadMode>,
 }
 
 impl MatLayout {
@@ -324,8 +339,12 @@ impl MatLayout {
     /// A BF16 matrix (row-major, K = kd) as uploaded: BF16, or Huffman-coded under --hz
     /// (`rows`: with row offsets for embedding lookups).
     fn upload(self, stream: &Arc<CudaStream>, v: Vec<u16>, kd: usize, rows: bool) -> Result<(Mat, usize)> {
-        let Self { hz, hz2, compact, nw, split, .. } = self;
+        let Self { hz, hz2, compact, nw, split, host, .. } = self;
         let n = v.len() / kd;
+        let host = host.filter(|_| !rows && !offload::keep_in_vram(v.len()));
+        if let Some(mode) = host.filter(|&m| !hz || m != OffloadMode::Pcie) {
+            return Ok((offload::host_mat(v, kd, mode)?, n));
+        }
         if !hz {
             return Ok((Mat::Bf(stream.clone_htod(&v)?), n));
         }
@@ -352,7 +371,8 @@ impl MatLayout {
             } else {
                 go
             };
-            (stream.clone_htod(&l.stream)?, stream.clone_htod(&meta)?, stream.clone_htod(&l.lo)?, stream.clone_htod(&l.lut_u16_rev())?, go)
+            let lut = stream.clone_htod(&l.lut_u16_rev())?;
+            (l.stream, stream.clone_htod(&meta)?, l.lo, lut, go)
         } else {
             use amafloat_core::hgemv;
             let (l, go) = if sp > 0 {
@@ -360,13 +380,21 @@ impl MatLayout {
             } else {
                 hgemv::encode_with_offsets(&v, n, kd, HZ_ROWS, slices, HZ_LB, every)?
             };
-            (stream.clone_htod(&l.stream)?, stream.clone_htod(&l.slice_off)?, stream.clone_htod(&l.lo)?, stream.clone_htod(&l.lut)?, go)
+            (l.stream, stream.clone_htod(&l.slice_off)?, l.lo, stream.clone_htod(&l.lut)?, go)
         };
         let goff = if rows { Some(stream.clone_htod(&go)?) } else { None };
+        let words: &[u8] = bytemuck::cast_slice(&st);
+        let (st_d, lo_d, pin) = if host.is_some() {
+            let at = words.len().next_multiple_of(256);
+            let pin = Pinned::from_parts(&[(0, words), (at, &lo)])?;
+            (None, None, Some((pin, at as u64)))
+        } else {
+            (Some(stream.clone_htod(&st)?), Some(stream.clone_htod(&lo)?), None)
+        };
         let desc = [
-            st.device_ptr(stream).0,
+            pin.as_ref().map_or_else(|| st_d.as_ref().unwrap().device_ptr(stream).0, |(p, _)| p.dev),
             off.device_ptr(stream).0,
-            lo.device_ptr(stream).0,
+            pin.as_ref().map_or_else(|| lo_d.as_ref().unwrap().device_ptr(stream).0, |(p, at)| p.dev + at),
             lut.device_ptr(stream).0,
             slices as u64 | (n as u64) << 32,
             goff.as_ref().map_or(0, |g| g.device_ptr(stream).0),
@@ -374,7 +402,20 @@ impl MatLayout {
         // Count device payload including guard words, packed metadata and descriptor.
         let bytes = (st.len() + off.len()) * 4 + lo.len() + (lut.len() + go.len()) * 2 + std::mem::size_of_val(&desc);
         Ok((
-            Mat::Hz(HzMat { bytes, desc: stream.clone_htod(&desc)?, _stream: st, _off: off, _lo: lo, _lut: lut, _goff: goff, slices, n, k: kd, split: sp > 0 }),
+            Mat::Hz(HzMat {
+                bytes,
+                desc: stream.clone_htod(&desc)?,
+                _stream: st_d,
+                _off: off,
+                _lo: lo_d,
+                _pin: pin.map(|p| p.0),
+                _lut: lut,
+                _goff: goff,
+                slices,
+                n,
+                k: kd,
+                split: sp > 0,
+            }),
             n,
         ))
     }
@@ -450,15 +491,28 @@ pub(crate) struct Pinned {
     pub(crate) dev: u64,
 }
 
+// SAFETY: an owned allocation, written only through `&mut self`; the driver frees it on any thread.
+unsafe impl Send for Pinned {}
+// SAFETY: as above.
+unsafe impl Sync for Pinned {}
+
 impl Pinned {
     /// A copy of `b`.
     pub(crate) fn from_bytes(b: &[u8]) -> Result<Self> {
+        Self::from_parts(&[(0, b)])
+    }
+
+    /// Copies of byte ranges at ascending offsets, the last one ending the buffer.
+    fn from_parts(parts: &[(usize, &[u8])]) -> Result<Self> {
+        let len = parts.iter().map(|(at, b)| at + b.len()).max().unwrap_or(0);
         let mut host = std::ptr::null_mut();
         // SAFETY: plain driver calls; the context is current (bound by the caller).
-        unsafe { cu::cuMemHostAlloc(&mut host, b.len().max(1), cu::CU_MEMHOSTALLOC_DEVICEMAP).result()? };
+        unsafe { cu::cuMemHostAlloc(&mut host, len.max(1), cu::CU_MEMHOSTALLOC_DEVICEMAP).result()? };
         let mut me = Self { host, dev: 0 };
-        // SAFETY: host points to b.len() writable bytes we own.
-        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), host as *mut u8, b.len()) };
+        for (at, b) in parts {
+            // SAFETY: host points to len >= at + b.len() writable bytes we own.
+            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), (host as *mut u8).add(*at), b.len()) };
+        }
         let mut dev = 0;
         // SAFETY: host was allocated with DEVICEMAP.
         unsafe { cu::cuMemHostGetDevicePointer_v2(&mut dev, host, 0).result()? };
@@ -668,6 +722,8 @@ pub struct FastModel {
     pos: CudaSlice<i32>,
     graph: Option<CudaGraph>,
     mega: Option<Mega>,
+    /// Layers on the CPU: the tables cut around their GEMVs.
+    cpu_plan: Option<offload::CpuPlan>,
     prefill: Option<Prefill>,
     /// Split-K partial sums of the megakernel's GEMVs (`Op::part`).
     split_part: Option<CudaSlice<f32>>,
@@ -779,9 +835,33 @@ struct Prefill {
     w: CudaSlice<u16>,
 }
 
+/// Where a prefill GEMM's matrix comes from.
+#[derive(Clone)]
+enum PfMat {
+    /// BF16 in VRAM.
+    Vram,
+    /// Huffman (slices, rows, K, split): decoded to `Prefill::w`.
+    Hz(usize, usize, usize, bool),
+    /// BF16 in page-locked host memory (address, rows, K): copied to `Prefill::w`.
+    Host(usize, usize, usize),
+    /// The CPU's: copied, or decoded there and copied.
+    Cpu(Arc<offload::CpuMat>),
+}
+
+impl PfMat {
+    /// Rows and K of a matrix that goes through `Prefill::w`.
+    fn shape(&self) -> Option<(usize, usize)> {
+        match self {
+            PfMat::Vram => None,
+            PfMat::Hz(_, n, k, _) | PfMat::Host(_, n, k) => Some((*n, *k)),
+            PfMat::Cpu(c) => Some((c.n, c.k)),
+        }
+    }
+}
+
 enum PfStep {
-    /// Ops `[at, at + t)` = one GEMV per token; W = BF16 data or (HMat, rows, split).
-    Gemm { at: usize, n: i32, k: i32, w: u64, hz: Option<(usize, bool)> },
+    /// Ops `[at, at + t)` = one GEMV per token; `w`: BF16 data or HMat in VRAM.
+    Gemm { at: usize, n: i32, k: i32, w: u64, src: PfMat },
     /// `m` consecutive non-GEMV ops per token, token-major from `at`: one mega_step launch.
     Seq { at: usize, m: usize },
     /// One DeltaNet op per token from `at`: pf_delta over `items` (value heads x 4), then
@@ -1106,10 +1186,15 @@ impl FastModel {
     /// `ctx`: KV cache length of Llama-like models (default `DEFAULT_CONTEXT`).
     /// `kvz`: lossless compressed KV caches (kvz.cuh; Llama-like models, Gemma 4, Qwen3.5; megakernel only).
     pub fn new(arch: &Arch, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
-        Self::new_shard(arch, hz, kvz, ctx, w, Shard::default())
+        Self::new_shard(arch, hz, kvz, ctx, w, Shard::default(), None)
     }
 
-    fn new_shard(arch: &Arch, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>, shard: Shard) -> Result<Self> {
+    /// `new` with the last layers in host RAM.
+    pub fn new_offload(arch: &Arch, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>, o: Option<Offload>) -> Result<Self> {
+        Self::new_shard(arch, hz, kvz, ctx, w, Shard::default(), o)
+    }
+
+    fn new_shard(arch: &Arch, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>, shard: Shard, off: Option<Offload>) -> Result<Self> {
         ensure!(!kvz || matches!(arch, Arch::Llama(_) | Arch::Qwen35 { .. }), "--kvz: not for this model yet");
         let mut d = match arch {
             Arch::Qwen4(_) => anyhow::bail!("qwen4 runs in fast_q4::Q4Fast"),
@@ -1256,13 +1341,27 @@ impl FastModel {
         };
         // Load one or more row-concatenated matrices (BF16 or 8-bit FP8/INT8). Each BF16
         // part is zero-padded to `part_rows` rows if given.
-        let slices_for = |n: usize, k: usize| MatLayout { hz, hz2, compact, nw, gps, split }.slices_for(n, k);
-        let lay = MatLayout { hz, hz2, compact, nw, gps, split };
-        let from_bf16 = |v: Vec<u16>, kd: usize, rows: bool| lay.upload(&stream, v, kd, rows);
+        let slices_for = |n: usize, k: usize| MatLayout { hz, hz2, compact, nw, gps, split, host: None }.slices_for(n, k);
+        let lay = MatLayout { hz, hz2, compact, nw, gps, split, host: None };
+        // Set for each layer in turn; what is loaded after the layers goes to VRAM.
+        let place = std::cell::Cell::new(None);
+        let mut placer = offload::Placer::new(off, arch, w, hz, |i| match arch {
+            Arch::Qwen4(_) => 0,
+            Arch::Qwen35 { cfg, .. } if cfg.layer_types[i] == "linear_attention" => d.nvh * 128 * 128 * 4 + (2 * d.nkh + d.nvh) * 128 * 7 * 4,
+            Arch::Qwen35 { .. } => kv_len(d.nkv, MAX_CONTEXT, d.hd, kvz) * 4,
+            Arch::Llama(c) => match (&c.layers.get(i), &c.gemma) {
+                (Some(LayerKind::Conv), _) => 0,
+                (_, Some(g)) if g.kv_donor[i].is_some() => 0,
+                (_, Some(g)) => kv_len(d.nkv, d.ctx, g.layer_hd[i], kvz) * 4,
+                _ => kv_len(d.nkv, d.ctx, d.hd, kvz) * 4 * d.loops,
+            },
+        })?;
+        let from_bf16 = |v: Vec<u16>, kd: usize, rows: bool| MatLayout { host: place.get(), ..lay }.upload(&stream, v, kd, rows);
         // BF16 matrices, columns zero-padded from k_dim to kd.
         let load_mat_k = |names: &[String], k_dim: usize, kd: usize, rows: bool, part_rows: Option<usize>| -> Result<(Mat, usize)> {
             let first = g(&names[0])?;
             if let Some(dt) = u8_dtype(&first.dtype) {
+                ensure!(off.is_none(), "--offload: BF16 weights only");
                 ensure!(part_rows.is_none() && (!hz || k_dim.is_multiple_of(256)), "8-bit Huffman weights need K % 256 == 0");
                 let mut raw = Vec::new();
                 let mut scales = Vec::new();
@@ -1340,6 +1439,7 @@ impl FastModel {
                 // visits of a layer share its matrices.
                 let looped = cfg.plan.len() > cfg.num_hidden_layers;
                 ensure!(!(looped || cfg.mhc.is_some()) || !shard.split(), "SenseNova-Loop runs on one GPU");
+                ensure!(off.is_none() || !(looped || cfg.mhc.is_some()), "--offload: not for SenseNova-Loop yet");
                 let mut mats: HashMap<String, (Arc<Mat>, usize)> = HashMap::new();
                 let mut routers = HashMap::new();
                 let mut load_layer_mat = |names: &[String], k: usize| -> Result<(Mat, usize)> {
@@ -1355,6 +1455,7 @@ impl FastModel {
                     Ok((Mat::Shared(m, true), n))
                 };
                 for (_, &i) in cfg.plan.iter().enumerate().filter(|(v, _)| shard.layers.contains(v)) {
+                    place.set(placer.at(i, &ctx)?);
                     let l = format!("{p}.layers.{i}");
                     let mixer = if cfg.layer_types[i] == "linear_attention" {
                         let a = format!("{l}.linear_attn");
@@ -1430,6 +1531,7 @@ impl FastModel {
                         mhc,
                     });
                 }
+                place.set(None);
                 inv_freq = up32(&cfg.rope()?.0)?;
                 act_len = (nh * hd).max(cfg.linear_num_value_heads * 128);
                 embed = if shard.first() { Some(load_mat(&[format!("{p}.embed_tokens.weight")], cfg.hidden_size, true, None)?.0) } else { None };
@@ -1489,6 +1591,7 @@ impl FastModel {
                     boundary_scale = g(&format!("{l}.layer_scalar"))?.f32()?[0];
                 }
                 for (i, kind) in c.layers.iter().enumerate().filter(|(i, _)| shard.layers.contains(i)) {
+                    place.set(placer.at(i, &ctx)?);
                     let l = format!("{p}.layers.{i}");
                     let a = format!("{l}.self_attn");
                     let LayerKind::Attn { window, rope } = *kind else { anyhow::bail!("Gemma 4: layer {i} is not attention") };
@@ -1527,6 +1630,8 @@ impl FastModel {
                     let m = format!("{l}.mlp");
                     let (w_gate_up, _) = load_mat_k(&[format!("{m}.gate_proj.weight"), format!("{m}.up_proj.weight")], d.hidden, hp, false, None)?;
                     let (w_down, _) = load_mat_k(&[format!("{m}.down_proj.weight")], inter, inter, false, None)?;
+                    // Small, and not among the matrices the CPU can take over (`cpu_mats`).
+                    place.set(None);
                     let ple = PleLayer {
                         gate: load_mat_k(&[format!("{l}.per_layer_input_gate.weight")], d.hidden, hp, false, None)?.0,
                         proj: load_mat_k(&[format!("{l}.per_layer_projection.weight")], gm.ple_dim, gm.ple_dim, false, None)?.0,
@@ -1547,6 +1652,7 @@ impl FastModel {
                         mhc: None,
                     });
                 }
+                place.set(None);
                 inv_freq = up32(&c.inv_freq)?;
                 for r in &c.ropes {
                     ropes.push(up32(r)?);
@@ -1630,6 +1736,7 @@ impl FastModel {
                     boundary_norm = Some(hnorm(&format!("{pre}.layers.{previous}.{p2}.weight"))?);
                 }
                 for (i, kind) in c.layers.iter().enumerate().filter(|(i, _)| shard.layers.contains(i)) {
+                    place.set(placer.at(i, &ctx)?);
                     let l = format!("{pre}.layers.{i}");
                     let a = format!("{l}.self_attn");
                     let mixer = match *kind {
@@ -1723,6 +1830,7 @@ impl FastModel {
                         mhc: None,
                     });
                 }
+                place.set(None);
                 inv_freq = up32(&c.inv_freq)?;
                 for i in 0..c.ropes.len() {
                     ropes.push(up32(&c.kernel_rope(i, hd))?);
@@ -1768,6 +1876,7 @@ impl FastModel {
             _ctx: ctx,
             graph: None,
             mega: None,
+            cpu_plan: None,
             prefill: None,
             split_part: None,
             attn_part: None,
@@ -1901,6 +2010,7 @@ impl FastModel {
                         .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 })?;
                 }
                 Mat::Hz(_) => anyhow::bail!("compressed BF16 weights run only in the megakernel"),
+                Mat::Host(_) | Mat::Cpu(_) => anyhow::bail!("offloaded layers run only in the megakernel"),
             }
             mark("embed", 0)?;
 
@@ -2836,7 +2946,7 @@ impl FastModel {
             pf_mhc: m.load_function("pf_mhc").ok(),
         };
         self.mega = Some(mega);
-        Ok(())
+        self.plan_cpu()
     }
 
     /// One megakernel step with per-op timing: (label, calls, total ms) by time, and the step total.
@@ -2872,6 +2982,7 @@ impl FastModel {
     /// `base`: the maps the model was built from. Returns the variant's number.
     pub fn add_variant(&mut self, base: &HashMap<String, RawTensor>, changed: &HashMap<String, RawTensor>) -> Result<usize> {
         ensure!(self.lfm3, "weight variants: LFM3 only for now");
+        ensure!(self.offloaded().is_none(), "weight variants: not with --offload");
         ensure!(!self.kvz_on && !self.shard.split() && self.lanes.is_none(), "weight variants: one GPU, no --kvz, no --parallel");
         ensure!(self.variant.is_none(), "add variants while the base is active");
         let mut used = std::collections::HashSet::new();
@@ -3182,6 +3293,9 @@ impl FastModel {
 
     /// `pre`: the prefill table (no lm_head; the next prompt token comes from `feed`).
     fn launch_mega_table(&mut self, pre: bool) -> Result<()> {
+        if self.cpu_plan.is_some() {
+            return self.run_cpu_table(pre);
+        }
         let m = self.mega.as_mut().unwrap();
         let cfg = LaunchConfig { grid_dim: (m.grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: m.smem };
         let nops = if pre { m.pre_nops } else { m.nops };
@@ -3230,6 +3344,7 @@ impl FastModel {
     /// The verify build of `want` tokens: `_spec` (`SPEC_T`), or `_spec2` (2, for `batch_step`:
     /// no KVZ and no global staging).
     fn spec_build(&mut self, want: usize) -> Result<Spec> {
+        ensure!(!self.on_cpu(), "the CPU computes some layers (--offload-mode)");
         ensure!(
             self.layers.iter().all(|l| matches!(l.mixer, Mixer::Std(_) | Mixer::Attn(_) | Mixer::Delta(_) | Mixer::Conv(_))),
             "needs attention, DeltaNet or conv layers"
@@ -3865,17 +3980,23 @@ impl FastModel {
     fn prefill_setup(&mut self) -> Result<()> {
         let s = self.stream.clone();
         check_bf16_gemm(&self._ctx, &s)?;
-        // GEMV weights: BF16 (None) or Huffman (slices, rows, K, split).
-        let mut mats: HashMap<u64, Option<(usize, usize, usize, bool)>> = HashMap::new();
+        // GEMV weights by table address.
+        let mut mats: HashMap<u64, PfMat> = HashMap::new();
         let mut ok = true;
         {
             let mut add = |m: &Mat| match m.inner() {
                 Mat::Bf(w) => {
-                    mats.insert(w.device_ptr(&s).0, None);
+                    mats.insert(w.device_ptr(&s).0, PfMat::Vram);
                 }
                 Mat::Hz(h) => {
                     let sl = h.slices;
-                    mats.insert(h.desc.device_ptr(&s).0, Some((sl, h.n, h.k, h.split)));
+                    mats.insert(h.desc.device_ptr(&s).0, PfMat::Hz(sl, h.n, h.k, h.split));
+                }
+                Mat::Host(h) => {
+                    mats.insert(h.pin.dev, PfMat::Host(h.pin.host_ptr() as usize, h.n, h.k));
+                }
+                Mat::Cpu(c) => {
+                    mats.insert(c.id(), PfMat::Cpu(c.clone()));
                 }
                 _ => ok = false,
             };
@@ -3918,7 +4039,7 @@ impl FastModel {
         let one = self.mega_ops(&Acts::default(), 0, 0, 0).0;
         let gemms = || one.iter().filter(|o| o.ty == OP_GEMV && o.out_mode != OUT_LOGITS);
         let (kmax, nmax) = (gemms().map(|o| o.k as usize).max().unwrap_or(0), gemms().map(|o| o.n as usize).max().unwrap_or(0));
-        let wmax = gemms().filter_map(|o| mats.get(&o.w).copied().flatten()).map(|(_, r, k, _)| r * k).max().unwrap_or(0);
+        let wmax = gemms().filter_map(|o| mats.get(&o.w)?.shape()).map(|(r, k)| r * k).max().unwrap_or(0);
         let qmax = one
             .iter()
             .filter(|o| o.ty == OP_ATTN || o.ty == OP_ATTN_STD || o.ty == OP_ATTN_G)
@@ -3932,7 +4053,7 @@ impl FastModel {
         // plain ones would leave room for.
         let free_plain = free.saturating_sub(self.kvz_saved_bytes());
         // --hz decodes every matrix once per chunk: longer chunks amortize it (BF16 gains nothing).
-        let t0 = if mats.values().any(|m| m.is_some()) { 1024 } else { 512 };
+        let t0 = if mats.values().any(|m| m.shape().is_some()) { 1024 } else { 512 };
         let mut t: usize = std::env::var("AMAF_PREFILL_T").ok().and_then(|v| v.parse().ok()).unwrap_or(t0).max(1);
         // + cuBLAS workspace and kernels.
         while t > 16 && t * per_tok + wmax * 2 + (64 << 20) > free_plain / 2 {
@@ -3985,11 +4106,11 @@ impl FastModel {
             let o = tables[0][i];
             let dbg: i32 = std::env::var("AMAF_PF_DBG").ok().and_then(|v| v.parse().ok()).unwrap_or(-1);
             if o.ty == OP_GEMV && !(dbg == 99 || dbg == o.in_mode) {
-                let Some(&hz) = mats.get(&o.w) else { anyhow::bail!("prefill: op {i} has an unknown matrix") };
-                if let Some((_, rows, k, _)) = hz {
+                let Some(src) = mats.get(&o.w).cloned() else { anyhow::bail!("prefill: op {i} has an unknown matrix") };
+                if let Some((rows, k)) = src.shape() {
                     ensure!(k == o.k as usize && rows >= o.n as usize, "prefill: op {i} shape");
                 }
-                steps.push(PfStep::Gemm { at: flat.len(), n: o.n, k: o.k, w: o.w, hz: hz.map(|(sl, _, _, sp)| (sl, sp)) });
+                steps.push(PfStep::Gemm { at: flat.len(), n: o.n, k: o.k, w: o.w, src });
                 flat.extend(tables.iter().map(|tb| tb[i]));
                 i += 1;
             } else if o.ty == OP_MHC && dbg != 99 {
@@ -4206,7 +4327,7 @@ impl FastModel {
         }
         for st in &pf.steps {
             match *st {
-                PfStep::Gemm { at, n: rows, k, w, hz } => {
+                PfStep::Gemm { at, n: rows, k, w, ref src } => {
                     let ops = ops0 + at as u64 * osz;
                     let x = pf.x.device_ptr(&s).0;
                     let y = pf.y.device_ptr(&s).0;
@@ -4215,9 +4336,19 @@ impl FastModel {
                         s.launch_builder(&pf.stage).arg(&ops).arg(&x).launch(cfg)?;
                     }
                     tick!(0);
-                    let wd = match hz {
-                        None => w,
-                        Some((sl, split)) => {
+                    let wd = match *src {
+                        PfMat::Vram => w,
+                        PfMat::Host(host, n, k) => {
+                            offload::copy_pinned(&s, host as *const _, &mut pf.w, n * k)?;
+                            tick!(1);
+                            pf.w.device_ptr(&s).0
+                        }
+                        PfMat::Cpu(ref c) => {
+                            c.upload(&s, &mut pf.w)?;
+                            tick!(1);
+                            pf.w.device_ptr(&s).0
+                        }
+                        PfMat::Hz(sl, _, _, split) => {
                             let wb = pf.w.device_ptr(&s).0;
                             let sp = split as i32;
                             let thr = (sl * 32 * HZ_ROWS) as u32;

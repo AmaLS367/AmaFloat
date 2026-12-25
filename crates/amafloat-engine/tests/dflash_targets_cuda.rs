@@ -32,6 +32,7 @@ fn args(model: &Path, hz: bool) -> EngineArgs {
         kv_host: false,
         mtp: false,
         dflash: None,
+        offload: Default::default(),
     }
 }
 

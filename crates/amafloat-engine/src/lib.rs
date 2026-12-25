@@ -16,6 +16,7 @@ pub mod grammar;
 pub mod llama;
 pub mod loader;
 pub mod mock;
+pub mod offload;
 pub mod qwen35;
 pub mod qwen4;
 pub mod runtime;

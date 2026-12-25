@@ -34,6 +34,7 @@ fn diff(name: &str, dir: &Path, hz: bool, steps: usize, vocab: u32) -> usize {
             kv_host: false,
             mtp: false,
             dflash: None,
+            offload: Default::default(),
         };
         let mut r = runtime::load(&args).unwrap().runner;
         let prompt: Vec<u32> = (0..40).map(|i| (i * 37 + 11) % vocab).collect();

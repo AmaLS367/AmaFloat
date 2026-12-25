@@ -566,7 +566,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 ### Next Up
 
 - [ ] `amafloat-serve --parallel`: batching for Qwen4, and multi-token GEMVs on Metal
-- [ ] CPU/RAM layer offloading for dense models
+- [ ] Vulkan: `--offload` for dense models
 - [ ] Metal: run and tune on Apple Silicon hardware
 - [ ] Vulkan: cooperative-matrix GEMM & prefill attention kernel; run and tune on AMD (Strix Halo)
 - [ ] Vulkan / Metal backends in `mistral.rs`
@@ -578,7 +578,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - [ ] Fewer instructions per decoded weight & cross-weight correlation modeling beyond per-weight entropy
 
 <details>
-<summary><strong>Shipped milestones (27 completed)</strong></summary>
+<summary><strong>Shipped milestones (28 completed)</strong></summary>
 
 - [x] Codec & container: `.safetensors` ↔ `.amaf` v3/v4 (per-tensor CRC-32, `1..=64` arbitrary bit widths, 8-bit `FP8`/`INT8` GEMV, hidden quantization `rowint` / `f32_wide`), CPU reference (`amafloat-core`)
 - [x] `amafloat` CLI on PyPI (`pip install amafloat`) + standalone GitHub Release ZIPs with `run`, `serve`, `benchmark`, `pull`, `doctor`, and codec tools
@@ -588,6 +588,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - [x] Speculative decoding (`--spec` prompt lookup across all megakernel models), Qwen3.5 MTP head (`--mtp`) & DFlash 2 draft models (`--dflash`, ×1.24–×1.90 on Nanbeige4.3-3B), byte-identical output
 - [x] Concurrent request batching in `amafloat-serve` (`--parallel`, up to 4 requests per step, bit-identical logits; CUDA and Vulkan, every model but Qwen4)
 - [x] Multi-GPU layer splitting (`--gpus 0,1`, uneven splits with `--gpu-layers`) in the CUDA megakernel, `serve` and `benchmark`
+- [x] CPU/RAM layer offloading for dense models (`--offload`): over PCIe, bit-identical, or on the CPU; CUDA megakernel
 - [x] Batched prefill (cuBLAS GEMM + `sm_80+` FlashAttention-2-style tensor-core kernel)
 - [x] Lossless compressed KV cache (`--kvz`) across CUDA, Vulkan, and Metal
 - [x] OpenAI / Ollama / Anthropic server (`amafloat-serve`): streaming, tool calls, structured output (`llguidance`), logprobs, `n`, conversation cache

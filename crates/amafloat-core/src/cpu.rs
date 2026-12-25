@@ -251,6 +251,50 @@ fn gemv16(h: &HgemvLayout, x: &[f32], y: &mut [f32], kind: W16) {
     });
 }
 
+#[inline(always)]
+fn dot_bf16<const FMA: bool>(w: &[u16], x: &[f32]) -> f32 {
+    let mut acc = [0f32; 16];
+    let ((wc, wr), (xc, xr)) = (w.as_chunks::<16>(), x.as_chunks::<16>());
+    for (w, x) in wc.iter().zip(xc) {
+        for j in 0..16 {
+            acc[j] = fmadd::<FMA>(hgemv::bf16_to_f32(w[j]), x[j], acc[j]);
+        }
+    }
+    for (j, (&w, &x)) in wr.iter().zip(xr).enumerate() {
+        acc[j] = fmadd::<FMA>(hgemv::bf16_to_f32(w), x, acc[j]);
+    }
+    acc.iter().sum()
+}
+
+#[inline(always)]
+fn rows_bf16<const FMA: bool>(w: &[u16], k: usize, x: &[f32], y: &mut [f32]) {
+    for (w, v) in w.chunks_exact(k).zip(y) {
+        *v = dot_bf16::<FMA>(w, x);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn rows_bf16_avx2(w: &[u16], k: usize, x: &[f32], y: &mut [f32]) {
+    rows_bf16::<true>(w, k, x, y)
+}
+
+/// `y[n] = W * x[k]` on plain row-major BF16: rows split over threads, 16 accumulators per
+/// row (AVX2 + FMA picked at run time on x86-64, NEON FMA on ARM64).
+pub fn gemv_bf16(w: &[u16], k: usize, x: &[f32], y: &mut [f32]) {
+    const CHUNK: usize = 16;
+    assert!(x.len() == k && w.len() == k * y.len(), "gemv_bf16: shape mismatch");
+    y.par_chunks_mut(CHUNK).enumerate().for_each(|(c, ys)| {
+        let w = &w[c * CHUNK * k..(c * CHUNK + ys.len()) * k];
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: the features were detected above.
+            return unsafe { rows_bf16_avx2(w, k, x, ys) };
+        }
+        rows_bf16::<{ cfg!(target_arch = "aarch64") }>(w, k, x, ys)
+    });
+}
+
 /// Matrix-vector product `y[n] = W * x[k]` decoding compressed weights on the fly.
 pub fn gemv(h: &HgemvLayout, x: &[f32], y: &mut [f32]) {
     gemv16(h, x, y, W16::Bf16)

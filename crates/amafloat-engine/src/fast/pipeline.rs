@@ -199,7 +199,7 @@ impl Pipeline {
         let mut stages = Vec::new();
         for shard in shards {
             let d = shard.device;
-            let mut m = FastModel::new_shard(arch, hz, kvz, ctx, w, shard).with_context(|| format!("loading CUDA {d}"))?;
+            let mut m = FastModel::new_shard(arch, hz, kvz, ctx, w, shard, None).with_context(|| format!("loading CUDA {d}"))?;
             if !capture.is_empty() {
                 m.enable_capture(capture)?;
             }
@@ -612,51 +612,7 @@ mod tests {
     #[test]
     #[ignore = "CUDA synthetic model"]
     fn split_gemma() -> Result<()> {
-        use common::*;
-        let (mut st, mut r) = (St::default(), Rng(42));
-        let p = "model.language_model";
-        let (h, f, n) = (256, 512, 5);
-        st.bf(&mut r, &format!("{p}.embed_tokens.weight"), &[VOCAB, h], 1., 0.);
-        st.bf(&mut r, &format!("{p}.embed_tokens_per_layer.weight"), &[VOCAB, n * h], 1., 0.);
-        st.bf(&mut r, &format!("{p}.per_layer_model_projection.weight"), &[n * h, h], 1., 0.);
-        for key in ["norm", "per_layer_projection_norm"] {
-            st.bf(&mut r, &format!("{p}.{key}.weight"), &[h], 0.1, 1.);
-        }
-        for i in 0..n {
-            let l = format!("{p}.layers.{i}");
-            let hd = if i % 2 == 0 { 256 } else { 512 };
-            for name in ["input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm", "post_per_layer_input_norm"]
-            {
-                st.bf(&mut r, &format!("{l}.{name}.weight"), &[h], 0.1, 1.);
-            }
-            st.bf(&mut r, &format!("{l}.layer_scalar"), &[1], 0.1, 1.);
-            for name in ["q", "k", "v"] {
-                if name != "q" && i >= 3 {
-                    continue;
-                }
-                st.bf(&mut r, &format!("{l}.self_attn.{name}_proj.weight"), &[hd, h], 1., 0.);
-                if name != "v" {
-                    st.bf(&mut r, &format!("{l}.self_attn.{name}_norm.weight"), &[hd], 0.1, 1.);
-                }
-            }
-            st.bf(&mut r, &format!("{l}.self_attn.o_proj.weight"), &[h, hd], 1., 0.);
-            let ff = if i >= 3 { 2 * f } else { f };
-            for name in ["gate", "up"] {
-                st.bf(&mut r, &format!("{l}.mlp.{name}_proj.weight"), &[ff, h], 1., 0.);
-            }
-            st.bf(&mut r, &format!("{l}.mlp.down_proj.weight"), &[h, ff], 1., 0.);
-            for name in ["per_layer_input_gate", "per_layer_projection"] {
-                st.bf(&mut r, &format!("{l}.{name}.weight"), &[h, h], 1., 0.);
-            }
-        }
-        let cfg = serde_json::json!({"model_type":"gemma4","text_config":{
-            "model_type":"gemma4_text","hidden_activation":"gelu_pytorch_tanh","hidden_size":h,"intermediate_size":f,
-            "num_attention_heads":1,"num_key_value_heads":1,"head_dim":256,"global_head_dim":512,"num_hidden_layers":n,
-            "num_kv_shared_layers":2,"use_double_wide_mlp":true,"vocab_size":VOCAB,"sliding_window":8,
-            "layer_types":["sliding_attention","full_attention","sliding_attention","full_attention","sliding_attention"],
-            "rope_parameters":{"sliding_attention":{"rope_theta":10000.0},"full_attention":{"rope_theta":100000.0}},
-            "hidden_size_per_layer_input":256,"final_logit_softcapping":30.0}});
-        let dir = model_dir(cfg, &st);
+        let dir = common::gemma4_like();
         compare(dir.path().to_owned())
     }
 

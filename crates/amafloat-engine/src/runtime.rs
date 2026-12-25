@@ -105,6 +105,8 @@ pub struct EngineArgs {
     /// Number of consecutive layers per CUDA device (default: even).
     #[arg(long, value_delimiter = ',', requires = "gpus")]
     pub gpu_layers: Vec<usize>,
+    #[command(flatten)]
+    pub offload: crate::offload::OffloadArgs,
     /// Fast engine: use the per-op CUDA graph instead of the persistent megakernel.
     #[arg(long)]
     pub no_mega: bool,
@@ -284,12 +286,26 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         anyhow::ensure!(!(a.mtp || a.dflash.is_some()) || !a.kvz, "draft models do not support --kvz");
         validate_gpus(&a.gpus)?;
     }
+    #[cfg_attr(not(feature = "cuda"), allow(unused_variables, unused_mut))]
+    let mut offload = a.offload.parse()?;
+    if let Some(o) = &offload {
+        anyhow::ensure!(fast && backend == Backend::Cuda && !a.no_mega, "--offload needs the fast CUDA megakernel");
+        anyhow::ensure!(a.gpus.is_empty() && a.variants.is_empty(), "--offload: not with --gpus or --variant");
+        anyhow::ensure!(
+            o.mode == crate::offload::OffloadMode::Pcie || (!a.mtp && a.dflash.is_none() && o.lanes <= 1),
+            "--offload-mode cpu / cpu-hz: not with --mtp, --dflash or --parallel (use pcie)"
+        );
+    }
     let variants = parse_variants(&a.variants)?;
     if !variants.is_empty() {
         anyhow::ensure!(fast && backend == Backend::Cuda && !a.no_mega, "--variant needs the fast CUDA megakernel");
         anyhow::ensure!(!a.kvz && !a.mtp && a.dflash.is_none() && a.gpus.is_empty(), "--variant: not with --kvz, --mtp, --dflash or --gpus");
     }
     let mut arch = Arch::from_dir(&a.model)?;
+    anyhow::ensure!(
+        offload.is_none() || !matches!(arch, Arch::Qwen4(_)),
+        "--offload: dense models only; Qwen4 offloads its experts (--expert-vram, --expert-cache)"
+    );
     if let Arch::Llama(c) = &mut arch {
         // Phi-3 longrope: short or long factors for this KV cache length.
         c.set_ctx(a.ctx.unwrap_or(crate::DEFAULT_CONTEXT));
@@ -467,11 +483,21 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
             let mut runner = if !a.gpus.is_empty() {
                 Runner::Pipeline(crate::fast::Pipeline::new(&arch, a.hz, a.kvz, a.ctx, &w, &a.gpus, &a.gpu_layers, capture)?)
             } else {
-                let mut m = FastModel::new(&arch, a.hz, a.kvz, a.ctx, &w)?;
+                if let Some(o) = &mut offload {
+                    o.extra = dflash.as_ref().map_or(0, Draft::bytes);
+                }
+                let mut m = FastModel::new_offload(&arch, a.hz, a.kvz, a.ctx, &w, offload)?;
                 if !capture.is_empty() {
                     m.enable_capture(capture)?;
                 }
-                status!("GEMV weights in VRAM: {:.1} MiB", m.weight_bytes() as f64 / (1 << 20) as f64);
+                let host = m.offloaded();
+                let mib = |b: usize| b as f64 / (1 << 20) as f64;
+                status!("GEMV weights in VRAM: {:.1} MiB", mib(m.weight_bytes() - host.map_or(0, |h| h.1)));
+                if let (Some(o), Some((first, bytes))) = (offload, host) {
+                    status!("offload ({:?}): layers {first}.. in host RAM, {:.1} MiB", o.mode, mib(bytes));
+                } else if offload.is_some() {
+                    status!("offload: every layer fits in VRAM");
+                }
                 anyhow::ensure!(!a.kvz || (!a.no_mega && !m.is_u8()), "--kvz needs the megakernel (BF16 or --hz weights)");
                 if !a.no_mega && !m.is_u8() {
                     // AMAF_MEGA_PTX: load an alternative megakernel build (A/B benchmarks).
@@ -1042,6 +1068,7 @@ mod tests {
             kv_host: false,
             mtp: false,
             dflash: None,
+            offload: Default::default(),
         }
     }
 

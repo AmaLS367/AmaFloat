@@ -9,7 +9,6 @@ use amafloat_core::cpu;
 use amafloat_core::hgemv::{self, HgemvLayout};
 use amafloat_core::safetensors::{SafeTensorsFile, find_files};
 use anyhow::{Result, ensure};
-use rayon::prelude::*;
 
 /// Rows per group and code length limit used by `--isq amaf`.
 const ROWS: usize = 4;
@@ -36,46 +35,6 @@ fn pick(name: &str, dtype: &str, shape: &[u64], has_lm_head: bool) -> Option<boo
         return None;
     }
     Some(shape[0].is_multiple_of(ROWS as u64) && shape[1].is_multiple_of(256))
-}
-
-#[inline(always)]
-fn dot<const FMA: bool>(w: &[u16], x: &[f32]) -> f32 {
-    let mut acc = [0f32; 16];
-    for (wc, xc) in w.as_chunks::<16>().0.iter().zip(x.as_chunks::<16>().0) {
-        for j in 0..16 {
-            let a = f32::from_bits((wc[j] as u32) << 16);
-            acc[j] = if FMA { a.mul_add(xc[j], acc[j]) } else { acc[j] + a * xc[j] };
-        }
-    }
-    acc.iter().sum()
-}
-
-#[inline(always)]
-fn rows<const FMA: bool>(w: &[u16], k: usize, x: &[f32], y: &mut [f32]) {
-    for (i, v) in y.iter_mut().enumerate() {
-        *v = dot::<FMA>(&w[i * k..(i + 1) * k], x);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn rows_avx2(w: &[u16], k: usize, x: &[f32], y: &mut [f32]) {
-    rows::<true>(w, k, x, y)
-}
-
-/// Plain BF16 GEMV baseline: rows split over threads, 16 accumulators per row
-/// (vectorized; AVX2 + FMA picked at run time on x86-64, NEON FMA on ARM64).
-fn gemv_bf16(w: &[u16], k: usize, x: &[f32], y: &mut [f32]) {
-    const CHUNK: usize = 16;
-    y.par_chunks_mut(CHUNK).enumerate().for_each(|(c, ys)| {
-        let w = &w[c * CHUNK * k..(c * CHUNK + ys.len()) * k];
-        #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-            // SAFETY: the features were detected above.
-            return unsafe { rows_avx2(w, k, x, ys) };
-        }
-        rows::<{ cfg!(target_arch = "aarch64") }>(w, k, x, ys)
-    });
 }
 
 fn median(v: &mut [f64]) -> f64 {
@@ -147,7 +106,7 @@ pub fn run(model: &Path, iters: usize, threads: Option<usize>) -> Result<()> {
     let pass_bf16 = |y: &mut [Vec<f32>]| {
         let t = Instant::now();
         for ((m, x), y) in mats.iter().zip(&xs).zip(y.iter_mut()) {
-            gemv_bf16(&m.w, m.k, x, y);
+            cpu::gemv_bf16(&m.w, m.k, x, y);
         }
         t.elapsed().as_secs_f64()
     };

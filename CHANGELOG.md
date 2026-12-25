@@ -7,6 +7,9 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+- **Dense models larger than VRAM (CUDA):** `--offload [N]` keeps the last layers in host RAM, by default as many as do
+  not fit. `--offload-mode` picks who computes with them: the GPU over PCIe (`pcie`), or the CPU on BF16 (`cpu`) or
+  Huffman-coded weights (`cpu-hz`) ([docs](docs/cli.md#models-larger-than-vram)).
 - **SenseNova-Loop** (`sensenova_loop`, SenseNova-Loop-9B; text only) on CUDA, Vulkan and Metal: looped layers with
   shared weights, two residual streams with hyper-connections, YaRN RoPE. With `--hz`, `--kvz`, batched prefill,
   snapshots and `serve --parallel`; speculative decoding (`--spec`, `--mtp`) on CUDA. One GPU only. On a free T4
