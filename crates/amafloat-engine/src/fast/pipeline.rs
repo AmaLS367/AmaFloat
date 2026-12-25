@@ -10,11 +10,14 @@ pub(crate) struct Shard {
     pub layers: Range<usize>,
     pub head: bool,
     pub return_head: bool,
+    /// SenseNova-Loop: where each run of consecutive visits ends among this
+    /// shard's visits. A run is one launch, between two transfers.
+    pub runs: Vec<usize>,
 }
 
 impl Default for Shard {
     fn default() -> Self {
-        Self { total: 0, device: 0, layers: 0..usize::MAX, head: true, return_head: false }
+        Self { total: 0, device: 0, layers: 0..usize::MAX, head: true, return_head: false, runs: Vec::new() }
     }
 }
 
@@ -40,11 +43,28 @@ pub(crate) fn plan(n: usize, devices: &[usize], counts: &[usize], tied: bool) ->
         .enumerate()
         .map(|(i, &device)| {
             let end = start + counts.get(i).copied().unwrap_or(n / k + usize::from(i < n % k));
-            let s = Shard { total: n, device, layers: start..end, head: if tied { i == 0 } else { i + 1 == k }, return_head: tied && i == 0 };
+            let s = Shard { total: n, device, layers: start..end, head: if tied { i == 0 } else { i + 1 == k }, return_head: tied && i == 0, runs: Vec::new() };
             start = end;
             s
         })
         .collect())
+}
+
+/// The stages in the order a token visits them, for a model whose layers run in
+/// the order `visits`; fills in the runs of every shard.
+fn schedule(visits: &[usize], shards: &mut [Shard]) -> Vec<usize> {
+    let mut order: Vec<usize> = Vec::new();
+    for i in visits {
+        let s = shards.iter().position(|s| s.layers.contains(i)).unwrap();
+        let runs = &mut shards[s].runs;
+        if order.last() == Some(&s) {
+            *runs.last_mut().unwrap() += 1;
+        } else {
+            runs.push(runs.last().map_or(1, |n| n + 1));
+            order.push(s);
+        }
+    }
+    order
 }
 
 /// A producer and its consumer use separate streams with automatic event
@@ -156,6 +176,10 @@ impl FastModel {
 /// Ordered CUDA stages of one model, driven by one inference thread.
 pub struct Pipeline {
     stages: Vec<FastModel>,
+    /// The stages in the order a token visits them (looped models: several times).
+    order: Vec<usize>,
+    /// Several launches per stage and token, one per visit in `order`.
+    phased: bool,
     head: usize,
     host: bool,
     batch: Option<usize>,
@@ -173,7 +197,7 @@ impl Pipeline {
         capture: &[usize],
     ) -> Result<Self> {
         let (n, tied) = match arch {
-            Arch::Qwen35 { cfg, tied } => (cfg.plan.len(), *tied),
+            Arch::Qwen35 { cfg, tied } => (cfg.num_hidden_layers, *tied),
             Arch::Llama(c) => (c.num_hidden_layers, c.tie_word_embeddings),
             Arch::Qwen4(_) => anyhow::bail!("Qwen4 uses the MoE pipeline"),
             Arch::Dory(_) => anyhow::bail!("dory2 runs on one GPU"),
@@ -197,6 +221,14 @@ impl Pipeline {
             ensure!(shards.last().unwrap().layers.start <= first, "Gemma --kvz needs layers {first}..{n} on the last GPU");
         }
         ensure!(!w.values().any(|t| matches!(t.dtype.as_str(), "F8_E4M3" | "F8_E5M2" | "I8" | "U8")), "--gpus needs BF16 or AmaFloat weights");
+        let (order, phased) = match arch {
+            Arch::Qwen35 { cfg, .. } if cfg.mhc.is_some() || cfg.plan.len() > n => {
+                ensure!(capture.is_empty(), "SenseNova-Loop: layer captures on one GPU only");
+                (schedule(&cfg.plan, &mut shards), true)
+            }
+            Arch::Llama(c) if c.loops > 1 => ((0..c.loops).flat_map(|_| 0..devices.len()).collect(), true),
+            _ => ((0..devices.len()).collect(), false),
+        };
         let mut stages = Vec::new();
         for shard in shards {
             let d = shard.device;
@@ -216,7 +248,7 @@ impl Pipeline {
             );
             stages.push(m);
         }
-        Ok(Self { stages, head: if tied { 0 } else { devices.len() - 1 }, host: std::env::var_os("AMAF_GPU_HOST_COPY").is_some(), batch: None })
+        Ok(Self { stages, order, phased, head: if tied { 0 } else { devices.len() - 1 }, host: std::env::var_os("AMAF_GPU_HOST_COPY").is_some(), batch: None })
     }
 
     fn transfer(&mut self, from: usize, to: usize, rows: Option<usize>) -> Result<()> {
@@ -260,6 +292,32 @@ impl Pipeline {
             copy(&a.h, &mut b.h, a.d.hp, b.d.hp)?;
         }
         Ok(())
+    }
+
+    /// Whether run `run` of a stage ends between two mHC layers. The next stage then
+    /// needs the residual streams and the last block's output, not yet merged into them.
+    fn cuts_mhc(&self, stage: usize, run: usize) -> bool {
+        let m = &self.stages[stage];
+        let end = m.shard.runs.get(run).copied().unwrap_or(m.layers.len());
+        m.layers[end - 1].mhc.as_ref().is_some_and(|x| !x.last)
+    }
+
+    /// The launches of a token: (previous stage and its run, stage, run).
+    fn launches(&self) -> Vec<(Option<(usize, usize)>, usize, usize)> {
+        let mut done = vec![0; self.stages.len()];
+        let mut prev = None;
+        let mut out = Vec::with_capacity(self.order.len());
+        for &i in &self.order {
+            out.push((prev, i, done[i]));
+            prev = Some((i, done[i]));
+            done[i] += 1;
+        }
+        out
+    }
+
+    /// The table of the head stage after its last run: the lm_head.
+    fn head_phase(&self) -> usize {
+        self.order.iter().filter(|&&i| i == self.head).count()
     }
 
     fn gemma_inputs(&mut self, i: usize, mode: Mode) -> Result<()> {
@@ -353,8 +411,8 @@ impl Pipeline {
 
     fn run_token(&mut self, token: u32, next: Option<u32>) -> Result<()> {
         let logits = next.is_none();
-        if self.stages[0].d.loops > 1 {
-            return self.loop_token(token, logits);
+        if self.phased {
+            return self.loop_token(token, next);
         }
         let first = &mut self.stages[0];
         first.stream.memcpy_htod(&[token], &mut first.tok)?;
@@ -388,28 +446,41 @@ impl Pipeline {
         Ok(())
     }
 
-    fn loop_token(&mut self, token: u32, logits: bool) -> Result<()> {
-        let loops = self.stages[0].d.loops;
-        let last = self.stages.len() - 1;
+    fn loop_token(&mut self, token: u32, next: Option<u32>) -> Result<()> {
+        let logits = next.is_none();
+        let last = *self.order.last().unwrap();
         let m = &mut self.stages[0];
         m.stream.memcpy_htod(&[token], &mut m.tok)?;
-        for pass in 0..loops {
-            for i in 0..=last {
-                if i > 0 || pass > 0 {
-                    self.transfer(if i == 0 { last } else { i - 1 }, i, None)?;
+        for (prev, i, run) in self.launches() {
+            if let Some((from, r)) = prev {
+                if self.cuts_mhc(from, r) {
+                    let [a, b] = self.stages.get_disjoint_mut([from, i]).unwrap();
+                    transfer(self.host, &a.h2, 0, &mut b.h2, 0, a.h2.len())?;
+                    transfer(self.host, &a.tmp, 0, &mut b.tmp, 0, a.d.hidden)?;
+                } else {
+                    self.transfer(from, i, None)?;
                 }
-                let m = &mut self.stages[i];
-                if let Some(k) = &mut m.kvz {
-                    k.reserve(&m.stream, k.step)?;
-                }
-                m.launch_pass(pass)?;
             }
+            let m = &mut self.stages[i];
+            if let Some(k) = &mut m.kvz {
+                k.reserve(&m.stream, k.step)?;
+            }
+            m.launch_pass(run)?;
         }
-        if logits {
-            if self.head == 0 {
-                self.transfer(last, 0, None)?;
+        let head = self.head_phase();
+        if logits || self.has_mtp() {
+            if self.head != last {
+                self.transfer(last, self.head, None)?;
             }
-            self.stages[self.head].launch_pass(loops)?;
+            let m = &mut self.stages[self.head];
+            if let Some(t) = next {
+                // The MTP entry of a prompt token: its table follows the lm_head's.
+                m.stream.memcpy_htod(&[t], &mut m.tok)?;
+                m.launch_pass(head + 1)?;
+            } else {
+                m.launch_pass(head)?;
+                m.mtp_after_step();
+            }
         }
         for (i, m) in self.stages.iter_mut().enumerate() {
             m.host_pos += 1;
@@ -435,8 +506,12 @@ impl Pipeline {
         t
     }
 
-    fn verify_transfer(&mut self, from: usize, to: usize) -> Result<()> {
+    fn verify_transfer(&mut self, from: usize, to: usize, mhc: bool) -> Result<()> {
         let [a, b] = self.stages.get_disjoint_mut([from, to]).unwrap();
+        if mhc {
+            copy_spec(self.host, a, b, 1, 1, 0, a.h2.len())?;
+            return copy_spec(self.host, a, b, 2, 2, 0, a.d.hidden);
+        }
         let slot = if a.gemma.is_some() { usize::from(a.shard.layers.end % 2 == 0) } else { usize::from(a.d.sandwich) };
         let target = if a.gemma.is_some() && to == 0 { 0 } else { slot };
         copy_spec(self.host, a, b, slot, target, 0, a.d.hidden)?;
@@ -457,22 +532,20 @@ impl Pipeline {
         for m in &mut self.stages {
             m.prepare_verify(&ids)?;
         }
-        let loops = self.stages[0].d.loops;
-        let last = self.stages.len() - 1;
-        for pass in 0..loops {
-            for i in 0..=last {
-                if i > 0 || pass > 0 {
-                    self.verify_transfer(if i == 0 { last } else { i - 1 }, i)?;
-                }
-                self.gemma_inputs(i, Mode::Verify(t))?;
-                self.stages[i].launch_verify(Some(pass))?;
+        for (prev, i, run) in self.launches() {
+            if let Some((from, r)) = prev {
+                self.verify_transfer(from, i, self.cuts_mhc(from, r))?;
             }
+            self.gemma_inputs(i, Mode::Verify(t))?;
+            self.stages[i].launch_verify(Some(run))?;
         }
-        if self.head == 0 {
-            self.verify_transfer(last, 0)?;
+        let last = *self.order.last().unwrap();
+        if self.head != last {
+            self.verify_transfer(last, self.head, false)?;
         }
+        let phase = self.head_phase();
         let head = &mut self.stages[self.head];
-        head.launch_verify(Some(loops))?;
+        head.launch_verify(Some(phase))?;
         let mut out = head.stream.clone_dtoh(&head.spec.as_ref().unwrap().tok)?;
         let accepted = 1 + drafts.iter().take(t - 1).zip(&out).take_while(|(a, b)| a == b).count();
         out.truncate(accepted);
@@ -497,7 +570,7 @@ impl Pipeline {
     pub(crate) fn feed(&mut self, ids: &[u32]) -> Result<u32> {
         let (&last, prompt) = ids.split_last().context("empty chunk")?;
         ensure!(ids.len() <= self.context() - self.stages[0].host_pos, "context limit {} reached", self.context());
-        if !self.has_mtp() && self.stages[0].d.loops == 1 && ids.len() > 2 && self.batch.is_none() && std::env::var("AMAF_PREFILL").map_or(true, |v| v != "0") {
+        if !self.has_mtp() && !self.phased && ids.len() > 2 && self.batch.is_none() && std::env::var("AMAF_PREFILL").map_or(true, |v| v != "0") {
             self.batch = Some(self.setup_batch().unwrap_or_else(|e| {
                 crate::runtime::note!("multi-GPU batched prefill off ({e:#})");
                 for m in &mut self.stages {
@@ -591,6 +664,17 @@ mod tests {
             assert!(plan(11, &[0, 1], c, false).is_err());
         }
         assert!(plan(1, &[0, 1], &[], true).is_err());
+        // Layers 1..4 of 5 run twice.
+        let visits = [0, 1, 2, 3, 1, 2, 3, 4];
+        for (counts, order, runs) in [
+            (&[3, 2][..], &[0, 1, 0, 1][..], &[&[3, 5][..], &[1, 3]][..]),
+            (&[1, 3, 1], &[0, 1, 2], &[&[1], &[6], &[1]]),
+            (&[2, 1, 2], &[0, 1, 2, 0, 1, 2], &[&[2, 3], &[1, 2], &[1, 3]]),
+        ] {
+            let mut p = plan(5, &[0, 1, 2][..counts.len()], counts, true).unwrap();
+            assert_eq!(schedule(&visits, &mut p), order);
+            assert_eq!(p.iter().map(|s| &s.runs[..]).collect::<Vec<_>>(), runs);
+        }
         assert!(crate::runtime::validate_gpus(&[1, 1]).is_err());
     }
 
@@ -600,24 +684,36 @@ mod tests {
     #[ignore = "requires CUDA and AMAF_TEST_MODEL pointing to a BF16 model"]
     fn split_logits() -> Result<()> {
         let path = std::path::PathBuf::from(std::env::var("AMAF_TEST_MODEL")?);
-        compare(path)
+        compare(path, None)
     }
 
     #[test]
     #[ignore = "CUDA synthetic model"]
     fn split_loops() -> Result<()> {
         let dir = common::qwen3_like(3, "nanbeige", &serde_json::json!({"num_loops":3}), false);
-        compare(dir.path().to_owned())
+        compare(dir.path().to_owned(), None)
+    }
+
+    #[test]
+    #[ignore = "CUDA synthetic model"]
+    fn split_sensenova_loop() -> Result<()> {
+        let dir = common::sensenova_loop_like();
+        // Cuts inside the looped mHC layers, around them, and both.
+        for counts in [&[3, 2][..], &[1, 3, 1], &[2, 1, 2]] {
+            compare(dir.path().to_owned(), Some(counts))?;
+        }
+        Ok(())
     }
 
     #[test]
     #[ignore = "CUDA synthetic model"]
     fn split_gemma() -> Result<()> {
         let dir = common::gemma4_like();
-        compare(dir.path().to_owned())
+        compare(dir.path().to_owned(), None)
     }
 
-    fn compare(path: std::path::PathBuf) -> Result<()> {
+    /// `layers`: the split to test, by default one that suits the model.
+    fn compare(path: std::path::PathBuf, layers: Option<&[usize]>) -> Result<()> {
         let arch = Arch::from_dir(&path)?;
         let files = amafloat_core::safetensors::find_files(&path)?;
         let mut w = crate::loader::load_raw(&files, arch.prefix())?;
@@ -625,6 +721,11 @@ mod tests {
             w.extend(crate::loader::load_raw(&files, "mtp.")?);
         }
         let (devices, counts) = match &arch {
+            _ if layers.is_some() => {
+                let l = layers.unwrap();
+                let many = CudaContext::device_count()? as usize >= l.len();
+                ((0..l.len()).map(|i| if many { i } else { 0 }).collect(), l.to_vec())
+            }
             _ if CudaContext::device_count()? >= 2 => (vec![0, 1], vec![]),
             Arch::Qwen35 { cfg, .. } if cfg.num_hidden_layers > 3 => (vec![0, 0, 0], vec![1, cfg.num_hidden_layers - 2, 1]),
             _ => (vec![0, 0], vec![]),
@@ -651,7 +752,7 @@ mod tests {
             m.enable_mega(None)?;
             bytes = m.weight_bytes();
             // Match the token-wise prefill used for looped stacks and MTP.
-            if m.d.loops > 1 || m.has_mtp() {
+            if m.d.loops > 1 || m.has_mtp() || m.layers.iter().any(|l| l.mhc.is_some()) {
                 m.pf_tried = true;
             }
             let mut tok = m.feed(&prompt)?;

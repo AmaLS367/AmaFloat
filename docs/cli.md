@@ -78,7 +78,7 @@ Stages execute in order for each token. This increases model capacity and can ad
 The CUDA pipeline supports BF16 and `--hz` weights with optional `--kvz` for Llama-like models, Qwen3.5, LFM3, Muse, Gemma 4 and Qwen4 MoE.
 
 - For Gemma 4, shared KV rows cross GPU boundaries as needed. With `--kvz`, the automatic split keeps the shared layers and their KV sources on the last GPU. A manual split must do the same.
-- For looped models such as Nanbeige, count each physical layer once in `--gpu-layers`. Each pass reuses the weights and has its own KV state. SenseNova-Loop and Dory 2.0 run on one GPU only.
+- For looped models such as Nanbeige and SenseNova-Loop, count each physical layer once in `--gpu-layers`. Each pass reuses the weights and has its own KV state. Dory 2.0 runs on one GPU only.
 - For Qwen4 MoE, `--expert-vram` and `--reserve` apply per GPU. Each stage manages its own experts and cache.
 
 Use `--spec` with the engine binaries for speculative decoding with prompt lookup. For example,

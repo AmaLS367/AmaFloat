@@ -1440,7 +1440,6 @@ impl FastModel {
                 // A looped model: one `Layer` per visit, with its own caches and states; the
                 // visits of a layer share its matrices.
                 let looped = cfg.plan.len() > cfg.num_hidden_layers;
-                ensure!(!(looped || cfg.mhc.is_some()) || !shard.split(), "SenseNova-Loop runs on one GPU");
                 ensure!(off.is_none() || !(looped || cfg.mhc.is_some()), "--offload: not for SenseNova-Loop yet");
                 let mut mats: HashMap<String, (Arc<Mat>, usize)> = HashMap::new();
                 let mut routers = HashMap::new();
@@ -1456,7 +1455,7 @@ impl FastModel {
                     mats.insert(names[0].clone(), (m.clone(), n));
                     Ok((Mat::Shared(m, true), n))
                 };
-                for (_, &i) in cfg.plan.iter().enumerate().filter(|(v, _)| shard.layers.contains(v)) {
+                for &i in cfg.plan.iter().filter(|i| shard.layers.contains(i)) {
                     place.set(placer.at(i, &ctx)?);
                     let l = format!("{p}.layers.{i}");
                     let mixer = if cfg.layer_types[i] == "linear_attention" {
@@ -2703,7 +2702,7 @@ impl FastModel {
                     ops.push(Op { ty: OP_NORM, k: hidden, i2: 1, x: ab.h, y: ab.cap + (j * c.hidden * 2) as u64, ..Default::default() });
                     labels.push("capture");
                 }
-                if li + 1 == nl {
+                if li + 1 == nl || self.shard.runs.contains(&(gi + 1)) {
                     ends.push(ops.len());
                 }
             }
@@ -2885,7 +2884,7 @@ impl FastModel {
         // A tied head on the first GPU runs separately after the residual returns.
         // End both tables with a NOP so the grid clears the previous GEMV counter
         // before switching tables. Only the head advances this shard's position.
-        let mut passes = if self.shard.split() && c.loops > 1 { pipeline::phases(s, &ops, &ends)? } else { Vec::new() };
+        let mut passes = if self.shard.split() && (c.loops > 1 || !self.shard.runs.is_empty()) { pipeline::phases(s, &ops, &ends)? } else { Vec::new() };
         let nop = Op { ty: 5, ..Default::default() };
         let separate;
         let ops = if self.shard.return_head {

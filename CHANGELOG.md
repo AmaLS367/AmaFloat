@@ -18,7 +18,7 @@ Benchmark numbers come from the commits that introduced them; current results li
   Huffman-coded weights (`cpu-hz`) ([docs](docs/cli.md#models-larger-than-vram)).
 - **SenseNova-Loop** (`sensenova_loop`, SenseNova-Loop-9B; text only) on CUDA, Vulkan and Metal: looped layers with
   shared weights, two residual streams with hyper-connections, YaRN RoPE. With `--hz`, `--kvz`, batched prefill,
-  snapshots and `serve --parallel`; speculative decoding (`--spec`, `--mtp`) on CUDA. One GPU only. On a free T4
+  snapshots and `serve --parallel`; speculative decoding (`--spec`, `--mtp`) and layer splitting over several GPUs (`--gpus`) on CUDA. On a free T4
   the 9B runs with `--hz` in 12754 MiB (BF16 does not fit) and picks the same greedy token as the model's own code on
   64 of 64 steps. Weights: [AmaLS367/SenseNova-Loop-9B-AmaFloat](https://huggingface.co/AmaLS367/SenseNova-Loop-9B-AmaFloat).
 - **`--kvz` on CUDA is bit-identical to the plain KV cache again.** The attention keys were split over idle GPU blocks
