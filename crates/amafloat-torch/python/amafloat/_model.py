@@ -87,6 +87,50 @@ class _Entry:
         return {"shape": list(self.shape), "stride": list(self.stride), "n": self.n, "rows": self.rows, "slices": self.slices, "offsets": list(self.offsets), "src": self.src, "tied": [n for n, _ in self.tied], "grid": self.grid}
 
 
+class _Factor(_Entry):
+    """A tensor of a LoRA. While the LoRA is active it is decoded together with the layer it
+    belongs to (`CompressedModel.set_factors`); its compressed copy always stays in host memory."""
+
+    __slots__ = ("raw", "view", "slot_view", "merge")
+    MIN_NUMEL = 4096
+
+    def __init__(self, t, merge=False):
+        super().__init__()
+        t = t.detach().cpu().contiguous()
+        self.name, self.module, self.tied, self.dense, self.keep, self.pin = "", None, [], None, False, False
+        self.view = self.slot_view = None  # decoded: for the running layer / for the unit being decoded
+        self.merge = merge  # read by the weight transform only, not by a forward hook
+        ok = t.numel() >= self.MIN_NUMEL and t.dtype in (torch.bfloat16, torch.float16, torch.float32) and _encode(self, t, 0, "cpu", grid=False)
+        if ok and self.blob.numel() + self.exc_bytes() < t.numel() * t.element_size():
+            self.host, self.raw = self.blob, None
+        else:  # small, or genuine F32: kept as it is
+            self.host, self.raw, self.blob, self.exc_idx, self.exc_val = None, t.clone(), None, None, None
+
+    def set_weight(self, w):
+        self.view = w
+
+    def mods(self):
+        return []
+
+    def streams(self):
+        """Whether it is decoded with its unit (else it stays decoded while active)."""
+        return self.raw is None and self.dense is None
+
+    def deactivate(self):
+        self.blob, self.dense, self.view, self.slot_view = self.host, None, None, None
+
+    def ram_bytes(self):
+        return self.raw.numel() * self.raw.element_size() if self.raw is not None else self.host.numel() + self.exc_bytes()
+
+    def vram_bytes(self):
+        n = self.blob.numel() if self.blob is not None and self.blob.device.type != "cpu" else 0
+        if self.dense is not None:
+            n += self.dense.numel() * self.dense.element_size()
+        if self.raw is not None and self.view is not None:
+            n += self.view.numel() * self.view.element_size()
+        return n
+
+
 def _weight(m, dtypes):
     w = m._parameters.get("weight") if hasattr(m, "_parameters") else None
     # Tensor subclasses (quantized weights that report a float dtype) are not plain values.
@@ -223,9 +267,11 @@ class CompressedModel:
         self.side_grid = sms * int(os.environ.get("AMAF_SIDE_PER_SM", "0")) if side_grid is None else side_grid
         self.root, self.entries, self.device, self.prefetch = root, entries, torch.device(device), prefetch
         self.weight_transform = None
+        self.factors, self.loose, self.parked = {}, [], []  # LoRA tensors, see `set_factors`
+        self.loras = None  # the LoRAs of `load_lora`
         if host_streaming == "auto":
             compressed = sum(e.blob.numel() + e.exc_bytes() for e in entries)
-            host_streaming = compressed + slots * self._slot_bytes(entries) + (1 << 30) > properties.total_memory
+            host_streaming = compressed + slots * self._slot_bytes([e.nbytes() for e in entries]) + (1 << 30) > properties.total_memory
         self.host_streaming = bool(host_streaming)
         self.pin_memory = pin_memory  # only used by host streaming
         self.host_buf = None
@@ -250,12 +296,11 @@ class CompressedModel:
 
     # --- layout ---------------------------------------------------------------------------
 
-    def _slot_bytes(self, streamed):
-        """Bytes of one scratch slot for these streamed entries (as `_build` sizes it)."""
-        if not streamed:
+    def _slot_bytes(self, sizes):
+        """Bytes of one scratch slot for streamed weights of these sizes (as `_build` sizes it)."""
+        if not sizes:
             return 0
-        total = sum(e.nbytes() for e in streamed)
-        return min(max(2 * self.unit_elems, max(e.nbytes() for e in streamed)), max(max(e.nbytes() for e in streamed), total // 8))
+        return min(max(2 * self.unit_elems, max(sizes)), max(max(sizes), sum(sizes) // 8))
 
     def _pin_large(self):
         """Keep the largest weights decoded (*pinned*) when streaming them costs more VRAM
@@ -265,7 +310,7 @@ class CompressedModel:
         best, best_k = None, 0
         for k in range(len(by_size) + 1):
             pinned, streamed = by_size[:k], by_size[k:]
-            v = sum(e.nbytes() for e in pinned) + sum(e.blob.numel() + e.exc_bytes() for e in streamed) + self.nslots * self._slot_bytes(streamed)
+            v = sum(e.nbytes() for e in pinned) + sum(e.blob.numel() + e.exc_bytes() for e in streamed) + self.nslots * self._slot_bytes([e.nbytes() for e in streamed])
             if best is None or v < best:
                 best, best_k = v, k
         for e in by_size[:best_k]:
@@ -282,15 +327,18 @@ class CompressedModel:
         # is a byte offset (a multiple of 512, so every dtype view is aligned).
         # Small models: units of at most 1/8 of the streamed bytes (but at least the largest
         # weight), so the two scratch slots do not outweigh what compression saves.
-        unit_bytes = self._slot_bytes(streamed)
+        # The LoRA tensors of a layer are decoded in the unit of the layer.
+        groups = [[e] + [f for f in self.factors.get(e.name, ()) if f.streams()] for e in streamed]
+        unit_bytes = self._slot_bytes([sum(e.nbytes() for e in g) for g in groups])
         self.units, cur, size = [], [], 0
-        for e in streamed:
-            if cur and size + e.nbytes() > unit_bytes:
+        for g in groups:
+            if cur and size + sum(e.nbytes() for e in g) > unit_bytes:
                 self.units.append(cur)
                 cur, size = [], 0
-            e.unit, e.idx, e.pos = len(self.units), len(cur), size
-            cur.append(e)
-            size += e.nbytes()
+            for e in g:
+                e.unit, e.idx, e.pos = len(self.units), len(cur), size
+                cur.append(e)
+                size += e.nbytes()
         if cur:
             self.units.append(cur)
         self.scratch, self.staging, self.table = [], [], None  # free the old slots before allocating new ones
@@ -363,6 +411,10 @@ class CompressedModel:
                 e.set_weight(self.views[e.unit][0][e.idx])
                 for m in e.mods():
                     self.hooks.append(m.register_forward_pre_hook(self._pre_hook(e, m)))
+        for u, views in zip(self.units, self.views):
+            for e, v in zip(u, views[0]):
+                if isinstance(e, _Factor):
+                    e.set_weight(v)
         torch.cuda.synchronize(self.device)
 
     def _blocks(self, e):
@@ -394,7 +446,7 @@ class CompressedModel:
             idx, val = e.exc_for(out.dtype)
             with torch.cuda.stream(stream):
                 out.view(torch.int32 if out.dtype == torch.float32 else torch.int16).index_copy_(0, idx.to(self.device), val.to(self.device))
-        if self.weight_transform is not None:
+        if self.weight_transform is not None and not isinstance(e, _Factor):
             with torch.cuda.stream(stream):
                 self.weight_transform(e, out.as_strided(e.shape, e.stride))
         stream.synchronize()  # keeps `d` alive until the kernel has run
@@ -440,6 +492,53 @@ class CompressedModel:
             self.on_gpu = False
             self.onload()
 
+    # --- LoRA tensors ---------------------------------------------------------------------
+
+    def set_factors(self, by_entry, loose=(), parked=(), **change):
+        """Choose the active LoRA tensors (`_Factor`). `by_entry` maps the name of a compressed
+        weight to the tensors decoded together with it, `loose` ones belong to layers that are
+        not compressed and stay decoded, `parked` ones are inactive but keep their compressed
+        copy in VRAM. `transform=` also changes the weight transform; `stale=` then names the
+        weights it gives other values than before."""
+        was_on_gpu = self.on_gpu
+        if was_on_gpu:
+            self._release()
+            self.on_gpu = False
+        old = self._all_factors()
+        self.factors, self.loose, self.parked = dict(by_entry), list(loose), list(parked)
+        active = {id(f) for f in self._all_factors()} - {id(f) for f in self.parked}
+        for f in old:
+            if id(f) not in active:
+                f.deactivate()
+        if "transform" in change:
+            self.weight_transform = change["transform"]
+            for e in self.entries:
+                if e.name in change["stale"]:
+                    e.dense = None
+        if was_on_gpu:
+            self.onload()
+
+    def _all_factors(self):
+        return [f for fs in self.factors.values() for f in fs] + self.loose + self.parked
+
+    def _load_factors(self, fs, stream, decode):
+        """Bring active LoRA tensors to the GPU, decoded (`decode`) or compressed."""
+        for f in fs:
+            if f.raw is not None:
+                if f.view is None:
+                    f.view = f.slot_view = f.raw.to(self.device)
+            elif decode:
+                if f.dense is None:
+                    f.blob = f.host.to(self.device)
+                    f.dense = torch.empty(f.padded(), dtype=f.dtype, device=self.device)
+                    self._decode_one(f, f.dense, stream)
+                    f.blob = f.host
+                f.view = f.slot_view = f.dense.as_strided(f.shape, f.stride, 0)
+            else:
+                f.dense = None
+                if not self.host_streaming and f.blob.device.type == "cpu":
+                    f.blob = f.host.to(self.device, non_blocking=True)
+
     def _cost(self, e):
         """Extra VRAM of keeping `e` resident: its decoded copy minus the compressed blob."""
         return e.nbytes() if self.host_streaming else e.nbytes() - e.blob.numel()
@@ -483,6 +582,9 @@ class CompressedModel:
         self.hooks, self.units, self.scratch, self.staging, self.views, self.fixups, self.table = [], [], [], [], [], [], None
         for e in self.entries:  # drop the views, so the memory behind them can be freed
             e.set_weight(torch.empty(e.shape, dtype=e.dtype, device="meta"))
+        for f in self._all_factors():
+            if f.streams():
+                f.view = f.slot_view = None
 
     def offload(self):
         """Free all VRAM held for the weights. Blobs loaded from a file go back to its mapping
@@ -497,6 +599,8 @@ class CompressedModel:
             if e.exc_idx is not None and e.exc_idx.device.type != "cpu":
                 e.exc_idx, e.exc_val = e.exc_idx.cpu(), e.exc_val.cpu()
             e.set_weight(torch.empty(e.shape, dtype=e.dtype, device="meta"))
+        for f in self._all_factors():
+            f.deactivate()
         if self.host_streaming and self.pin_memory and self.host_buf is None:
             self._pin_host()
         self.on_gpu = False
@@ -531,7 +635,17 @@ class CompressedModel:
             if e.dense is not None and not e.keep:
                 e.dense = None
         torch.cuda.empty_cache()  # the freed blocks rarely match the new sizes
+        self._load_factors(self.loose, cs, True)
+        self._load_factors(self.parked, cs, False)
         for e in self.entries:
+            factors = self.factors.get(e.name, ())
+            # A resident weight is patched once, so the tensors for that are not needed afterwards.
+            merged = [f for f in factors if f.merge]
+            if e.keep and e.dense is None:
+                self._load_factors(merged, cs, True)
+            elif not e.keep:
+                self._load_factors(merged, cs, False)
+            self._load_factors([f for f in factors if not f.merge], cs, e.keep)
             if e.keep:
                 if e.dense is None:
                     blob = e.blob.to(self.device, non_blocking=True)
@@ -541,6 +655,8 @@ class CompressedModel:
                         e.exc_idx, e.exc_val = e.exc_idx.to(self.device), e.exc_val.to(self.device)
                     self._decode_one(e, e.dense, cs)
                     e.blob = keep_cpu if keep_cpu.device.type == "cpu" else e.host if e.host is not None else blob.to("cpu")
+                for f in merged:
+                    f.deactivate()
             elif not self.host_streaming and e.blob.device.type == "cpu":
                 e.blob = e.blob.to(self.device, non_blocking=True)
             if not self.host_streaming and e.exc_idx is not None and e.exc_idx.device.type == "cpu":
@@ -596,9 +712,14 @@ class CompressedModel:
                 for flat, idx, val in fix:
                     flat.index_copy_(0, idx.to(self.device, non_blocking=True), val.to(self.device, non_blocking=True))
         if self.weight_transform is not None:
+            pairs = list(zip(self.units[u], self.views[u][slot]))
+            for f, view in pairs:
+                if isinstance(f, _Factor):
+                    f.slot_view = view
             with torch.cuda.stream(stream):
-                for e, view in zip(self.units[u], self.views[u][slot]):
-                    self.weight_transform(e, view)
+                for e, view in pairs:
+                    if not isinstance(e, _Factor):
+                        self.weight_transform(e, view)
 
     def _set_views(self, u, slot):
         for e, v in zip(self.units[u], self.views[u][slot]):
@@ -685,12 +806,16 @@ class CompressedModel:
             "resident_bytes": sum(e.nbytes() for e in res),
             "vram_bytes": sum(e.blob.numel() for e in self.entries if e.blob.device.type != "cpu")
             + sum(e.exc_bytes() for e in self.entries if e.exc_idx is not None and e.exc_idx.device.type != "cpu")
+            + sum(f.vram_bytes() for f in self._all_factors())
             + sum(e.nbytes() for e in res) + sum(t.numel() for t in self.scratch + self.staging),
         }
 
     def remove(self):
         """Decode every weight back into a regular parameter of its original dtype and drop
-        the hooks."""
+        the hooks. Active LoRAs are dropped."""
+        if self.loras is not None:
+            self.loras.apply({})
+        self.set_factors({})
         self.set_weight_transform(None)
         self.set_dtype(torch.bfloat16)
         if not self.on_gpu:
