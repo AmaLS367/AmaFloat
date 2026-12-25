@@ -6,6 +6,7 @@
 //! `ceil(G / gps)` slices (`G = N / 4` row groups). See `kernels/flat.cu`.
 
 pub mod gguf;
+pub mod queue;
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -118,9 +119,9 @@ fn check(r: sys::CUresult, what: &str) -> Result<()> {
     Ok(())
 }
 
-fn function(nt: usize) -> Result<sys::CUfunction> {
+fn function(nt: usize, bytes: bool) -> Result<sys::CUfunction> {
     ensure!(BLOCK_SIZES.contains(&nt), "block size must be 64, 128 or 256");
-    kernel(&format!("flat_decode_{nt}"))
+    kernel(&format!("{}_decode_{nt}", if bytes { "byte" } else { "flat" }))
 }
 
 fn kernel(name: &str) -> Result<sys::CUfunction> {
@@ -299,12 +300,13 @@ pub fn desc(base: u64, e_off: [usize; 4], out: u64, slices: usize, groups: usize
 
 /// Launch `flat_decode_<nt>` over `nd` device descriptors at `descs` covering `blocks`
 /// blocks of `nt` threads, on `stream` (a `CUstream`, 0 = legacy default stream), with a grid
-/// of at most `grid` blocks (0 = `blocks`) that loops over the rest. Asynchronous.
-pub fn launch(descs: u64, nd: usize, blocks: usize, nt: usize, grid: usize, stream: u64) -> Result<()> {
+/// of at most `grid` blocks (0 = `blocks`) that loops over the rest. `bytes`: 8-bit tensors
+/// ([`queue`]), decoded by `byte_decode_<nt>`. Asynchronous.
+pub fn launch(descs: u64, nd: usize, blocks: usize, nt: usize, grid: usize, stream: u64, bytes: bool) -> Result<()> {
     if nd == 0 || blocks == 0 {
         return Ok(());
     }
-    let f = function(nt)?;
+    let f = function(nt, bytes)?;
     let mut p_descs = descs;
     let mut p_nd = nd as i32;
     let mut p_blocks = blocks as i32;
@@ -313,7 +315,7 @@ pub fn launch(descs: u64, nd: usize, blocks: usize, nt: usize, grid: usize, stre
     unsafe {
         check(
             sys::cuLaunchKernel(f, grid as u32, 1, 1, nt as u32, 1, 1, 0, stream as sys::CUstream, params.as_mut_ptr(), std::ptr::null_mut()),
-            "cuLaunchKernel flat_decode",
+            "cuLaunchKernel decode",
         )
     }
 }
@@ -368,11 +370,31 @@ mod py {
         PyBytes::new(py, &d).unbind()
     }
 
-    /// launch(descs, nd, blocks, nt, grid, stream): decode `nd` tensors (device descriptors) on
-    /// `stream` with at most `grid` blocks (0 = one per virtual block).
+    /// launch(descs, nd, blocks, nt, grid, stream, bytes=False): decode `nd` tensors (device
+    /// descriptors) on `stream` with at most `grid` blocks (0 = one per virtual block).
+    /// `bytes`: the tensors come from `encode_bytes`.
     #[pyfunction]
-    fn launch(descs: u64, nd: usize, blocks: usize, nt: usize, grid: usize, stream: u64) -> PyResult<()> {
-        super::launch(descs, nd, blocks, nt, grid, stream).map_err(err)
+    #[pyo3(signature = (descs, nd, blocks, nt, grid, stream, bytes=false))]
+    fn launch(descs: u64, nd: usize, blocks: usize, nt: usize, grid: usize, stream: u64, bytes: bool) -> PyResult<()> {
+        super::launch(descs, nd, blocks, nt, grid, stream, bytes).map_err(err)
+    }
+
+    /// encode_bytes(ptr, n, runs=0) -> (blob: bytes, runs, warps, (off_lut, off_off, off_stream))
+    /// `ptr`: address of `n` contiguous 8-bit values in host memory; `runs` per warp.
+    #[pyfunction]
+    #[pyo3(signature = (ptr, n, runs=0))]
+    fn encode_bytes(py: Python<'_>, ptr: usize, n: usize, runs: usize) -> PyResult<(Py<PyBytes>, usize, usize, (usize, usize, usize))> {
+        let w: &[u8] = unsafe { std::slice::from_raw_parts(ptr as *const u8, n) };
+        let e = py.detach(|| super::queue::encode(w, runs)).map_err(err)?;
+        let blob = PyBytes::new(py, &e.blob).unbind();
+        Ok((blob, e.runs, e.warps, (e.off_lut, e.off_off, e.off_stream)))
+    }
+
+    /// decode_bytes_cpu(blob, n, runs, warps, offsets) -> bytes
+    #[pyfunction]
+    fn decode_bytes_cpu(py: Python<'_>, blob: &[u8], n: usize, runs: usize, warps: usize, offsets: (usize, usize, usize)) -> PyResult<Py<PyBytes>> {
+        let v = super::queue::decode_cpu(blob, n, runs, warps, [offsets.0, offsets.1, offsets.2]).map_err(err)?;
+        Ok(PyBytes::new(py, &v).unbind())
     }
 
     /// grid_encode(ptr, shape) -> None | dict: a BF16 tensor (`ptr`: host address of its
@@ -457,6 +479,8 @@ mod py {
         m.add_function(wrap_pyfunction!(decode_cpu, m)?)?;
         m.add_function(wrap_pyfunction!(desc, m)?)?;
         m.add_function(wrap_pyfunction!(launch, m)?)?;
+        m.add_function(wrap_pyfunction!(encode_bytes, m)?)?;
+        m.add_function(wrap_pyfunction!(decode_bytes_cpu, m)?)?;
         m.add("K", super::K)?;
         m.add("HR", super::HR)?;
         m.add("GPS", super::GPS)?;

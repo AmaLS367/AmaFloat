@@ -34,12 +34,17 @@ struct Desc {
 // Small blocks (NT = 64) fit beside the GEMM blocks of a concurrent kernel on the same SM.
 template <int NT>
 __device__ __forceinline__ void decode_block(const Desc& d, int vb, const unsigned short* lut);
+template <int NT>
+__device__ __forceinline__ void decode_bytes(const Desc& d, int vb, const unsigned short* lut);
+
+#define BYTE_LB 12  // code length limit of the 8-bit tensors (queue.rs LB)
 
 // A grid smaller than `blocks` loops over the virtual blocks (a few blocks per SM decode in the
-// background beside other kernels).
-template <int NT>
+// background beside other kernels). BYTES: 8-bit tensors (queue.rs), else BF16 / FP16.
+template <int NT, bool BYTES>
 __device__ __forceinline__ void flat_decode(const Desc* __restrict__ descs, int nd, int blocks) {
-    __shared__ unsigned short lut[256];
+    constexpr int LN = BYTES ? 1 << BYTE_LB : 256;
+    __shared__ unsigned short lut[LN];
     __shared__ int s_i;
     int cur = -1;
     for (int vb = blockIdx.x; vb < blocks; vb += gridDim.x) {
@@ -56,11 +61,12 @@ __device__ __forceinline__ void flat_decode(const Desc* __restrict__ descs, int 
         const int i = s_i;
         const Desc& d = descs[i];
         if (i != cur) {
-            for (int j = threadIdx.x; j < 256; j += NT) lut[j] = d.lut[j];
+            for (int j = threadIdx.x; j < LN; j += NT) lut[j] = d.lut[j];
             __syncthreads();
             cur = i;
         }
-        decode_block<NT>(d, vb, lut);
+        if (BYTES) decode_bytes<NT>(d, vb, lut);
+        else decode_block<NT>(d, vb, lut);
     }
 }
 
@@ -130,9 +136,51 @@ __device__ __forceinline__ void decode_block(const Desc& d, int vb, const unsign
     }
 }
 
-extern "C" __global__ void __launch_bounds__(64) flat_decode_64(const Desc* __restrict__ d, int nd, int blocks) { flat_decode<64>(d, nd, blocks); }
-extern "C" __global__ void __launch_bounds__(128) flat_decode_128(const Desc* __restrict__ d, int nd, int blocks) { flat_decode<128>(d, nd, blocks); }
-extern "C" __global__ void __launch_bounds__(256) flat_decode_256(const Desc* __restrict__ d, int nd, int blocks) { flat_decode<256>(d, nd, blocks); }
+extern "C" __global__ void __launch_bounds__(64) flat_decode_64(const Desc* __restrict__ d, int nd, int blocks) { flat_decode<64, false>(d, nd, blocks); }
+extern "C" __global__ void __launch_bounds__(128) flat_decode_128(const Desc* __restrict__ d, int nd, int blocks) { flat_decode<128, false>(d, nd, blocks); }
+extern "C" __global__ void __launch_bounds__(256) flat_decode_256(const Desc* __restrict__ d, int nd, int blocks) { flat_decode<256, false>(d, nd, blocks); }
+
+// 8-bit tensors (queue.rs): S = warps, G = runs of 256 bytes, `off` = first word of every warp's
+// queue. The 32 lanes of a warp take words from one queue: before every 2 symbols, those with
+// fewer than 2 * BYTE_LB valid bits take the next words, in lane order.
+template <int NT>
+__device__ __forceinline__ void decode_bytes(const Desc& d, int vb, const unsigned short* lut) {
+    const int w = ((vb - d.block0) * NT + threadIdx.x) / 32, lane = threadIdx.x % 32;
+    if (w >= d.S) return;
+    const unsigned* p = d.stream + d.off[w];
+    const unsigned below = (1u << lane) - 1;
+    const long long r0 = (long long)w * d.G / d.S, r1 = (long long)(w + 1) * d.G / d.S;
+    unsigned hi = 0, lo = 0;  // hi:lo holds cnt valid bits, left-aligned, zeros below them
+    int cnt = 0;
+    unsigned char* o = (unsigned char*)d.out + r0 * 256 + lane * 8;
+    for (long long r = r0; r < r1; r++, o += 256) {
+        unsigned v[8];
+#pragma unroll
+        for (int e = 0; e < 8; e += 2) {
+            const bool need = cnt < 2 * BYTE_LB;
+            const unsigned m = __ballot_sync(0xffffffffu, need);
+            if (need) {
+                const unsigned x = __ldg(p + __popc(m & below));
+                hi |= x >> cnt;
+                lo = cnt ? x << (32 - cnt) : 0u;
+                cnt += 32;
+            }
+            p += __popc(m);
+            const unsigned a = lut[hi >> (32 - BYTE_LB)], la = a & 0xff;
+            const unsigned b = lut[(hi << la) >> (32 - BYTE_LB)], used = la + (b & 0xff);
+            v[e] = a >> 8;
+            v[e + 1] = b >> 8;
+            hi = __funnelshift_l(lo, hi, used);
+            lo <<= used;
+            cnt -= used;
+        }
+        *(uint2*)o = make_uint2(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24, v[4] | v[5] << 8 | v[6] << 16 | v[7] << 24);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(64) byte_decode_64(const Desc* __restrict__ d, int nd, int blocks) { flat_decode<64, true>(d, nd, blocks); }
+extern "C" __global__ void __launch_bounds__(128) byte_decode_128(const Desc* __restrict__ d, int nd, int blocks) { flat_decode<128, true>(d, nd, blocks); }
+extern "C" __global__ void __launch_bounds__(256) byte_decode_256(const Desc* __restrict__ d, int nd, int blocks) { flat_decode<256, true>(d, nd, blocks); }
 
 // Grid weights (amafloat-core rowint): value = bf16_rne(v(sym) * scale[unit]), where v(sym) is
 // sym + base (integer codebook; base = code_min or offset[unit]) or table[sym] (FP8 / FP4).

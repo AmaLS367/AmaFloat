@@ -13,12 +13,15 @@ from . import _amafloat as _C
 # size of a scratch slot) unless a single weight is larger.
 UNIT_ELEMS = 1 << 24
 # What a compressed weight was: its 16-bit symbols are BF16 or FP16 values; "f32_*" weights
-# are F32 tensors whose values are (all but a few exceptions) BF16 or FP16 values.
-SRC_DTYPE = {"bf16": torch.bfloat16, "f16": torch.float16, "f32_bf16": torch.float32, "f32_f16": torch.float32}
+# are F32 tensors whose values are (all but a few exceptions) BF16 or FP16 values. "i8" weights
+# are int8 codes of an already quantized layer (`compress_from`), decoded into int8.
+SRC_DTYPE = {"i8": torch.int8, "bf16": torch.bfloat16, "f16": torch.float16, "f32_bf16": torch.float32, "f32_f16": torch.float32}
 # Output formats of the decode kernel per (source, output dtype). BF16 weights can be decoded
 # straight into FP16 (rounded to nearest even, exactly like `tensor.to(torch.float16)`); F32
 # weights are decoded into F32, so the model computes in its own precision.
-FORMATS = {("bf16", torch.bfloat16): 0, ("bf16", torch.float16): 1, ("f16", torch.float16): 0, ("f32_bf16", torch.float32): 2, ("f32_f16", torch.float32): 3}
+FORMATS = {("bf16", torch.bfloat16): 0, ("bf16", torch.float16): 1, ("f16", torch.float16): 0, ("f32_bf16", torch.float32): 2, ("f32_f16", torch.float32): 3, ("i8", torch.int8): 0}
+# Threads per block of the int8 decoder (its code table is 16 times that of the BF16 one).
+BYTE_BLOCK = 128
 # An F32 weight is compressed only if at most this share of its values are exceptions.
 MAX_EXCEPTIONS = 0.01
 META_KEY = "amafloat"
@@ -33,16 +36,19 @@ def _unregister(buf):
 
 
 class _Entry:
-    __slots__ = ("name", "module", "shape", "stride", "n", "rows", "slices", "offsets", "blob", "unit", "idx", "pos", "dense", "keep", "dtype", "src", "exc_idx", "exc_val", "tied", "pin", "grid", "host")
+    __slots__ = ("name", "module", "shape", "stride", "n", "rows", "slices", "offsets", "blob", "unit", "idx", "pos", "dense", "keep", "dtype", "src", "exc_idx", "exc_val", "tied", "pin", "grid", "host", "wrap")
 
     def __init__(self):
         self.host = None  # CPU tensor mapped from the file, kept while `blob` is on the GPU
+        self.wrap = None  # optional: makes the module's `weight` from the decoded tensor (`set_wrap`)
 
     def mods(self):
         """The module and the modules that share (tie) its weight."""
         return [self.module] + [m for _, m in self.tied]
 
     def set_weight(self, w):
+        if self.wrap is not None:
+            w = self.wrap(w)
         for m in self.mods():
             m.__dict__["weight"] = w
 
@@ -83,7 +89,8 @@ class _Entry:
 
 def _weight(m, dtypes):
     w = m._parameters.get("weight") if hasattr(m, "_parameters") else None
-    return w if isinstance(w, torch.Tensor) and w.dtype in dtypes else None
+    # Tensor subclasses (quantized weights that report a float dtype) are not plain values.
+    return w if type(w) in (torch.Tensor, nn.Parameter) and w.dtype in dtypes else None
 
 
 def _narrow_f32(flat):
@@ -156,12 +163,17 @@ def _encode(e, w, gps, device, grid=True):
         if idx.numel():
             e.exc_idx, e.exc_val = idx.to(device), val.to(device)
     else:
-        e.src = "bf16" if w.dtype == torch.bfloat16 else "f16"
+        e.src = {torch.bfloat16: "bf16", torch.float16: "f16", torch.int8: "i8"}[w.dtype]
     e.dtype = SRC_DTYPE[e.src]
     e.stride = tuple(w.stride())
     e.shape, e.n = tuple(w.shape), w.numel()
-    blob, e.rows, e.slices, e.offsets = _C.encode(flat.data_ptr(), flat.numel(), gps)
     e.grid = None
+    if e.src == "i8":
+        # rows = runs of 256 weights, slices = decoder warps
+        blob, e.rows, e.slices, e.offsets = _C.encode_bytes(flat.data_ptr(), flat.numel(), gps)
+        e.blob = torch.frombuffer(bytearray(blob), dtype=torch.uint8).to(device)
+        return True
+    blob, e.rows, e.slices, e.offsets = _C.encode(flat.data_ptr(), flat.numel(), gps)
     # Pre-quantized BF16 weights (codes times shared scales): a grid is smaller than the
     # Huffman blob and decodes much faster. Row-major layouts only (the fit is per row).
     g = _C.grid_encode(flat.data_ptr(), list(e.shape)) if grid and e.src in ("bf16", "f32_bf16") and w.is_contiguous() and w.dim() >= 2 else None
@@ -306,6 +318,7 @@ class CompressedModel:
             args, views, fixups = [], [], []
             for s in range(slots):
                 start, block0, nd, grids = len(table), 0, 0, []
+                byte_table, byte_blocks = bytearray(), 0  # int8 weights: a kernel (launch) of their own
                 out = self.scratch[s].data_ptr()
                 for entry_index, e in enumerate(u):
                     blob_ptr = e.blob.data_ptr()
@@ -314,10 +327,16 @@ class CompressedModel:
                     if e.grid is not None:
                         grids.append((e, out + e.pos, blob_ptr))
                         continue
-                    table += _C.desc(blob_ptr, tuple(e.offsets), out + e.pos, e.slices, e.rows // _C.HR, block0, e.fmt())
+                    if e.src == "i8":
+                        byte_table += self._desc(e, blob_ptr, out + e.pos, byte_blocks, e.fmt())
+                        byte_blocks += self._blocks(e)
+                        continue
+                    table += self._desc(e, blob_ptr, out + e.pos, block0, e.fmt())
                     block0 += self._blocks(e)
                     nd += 1
-                args.append((start, nd, block0, grids))
+                byte_start = len(table)
+                table += byte_table
+                args.append((start, nd, block0, grids, byte_start, len(byte_table) // _C.DESC_BYTES, byte_blocks))
                 region = [self.scratch[s][e.pos : e.pos + e.nbytes()] for e in u]
                 views.append([r.view(e.dtype).as_strided(e.shape, e.stride) for r, e in zip(region, u)])
                 fixups.append([(r.view(torch.int32 if e.dtype == torch.float32 else torch.int16), *e.exc_for(e.dtype)) for r, e in zip(region, u) if e.exc_idx is not None])
@@ -327,7 +346,7 @@ class CompressedModel:
         if table:
             self.table = torch.frombuffer(table, dtype=torch.uint8).to(self.device)
             base = self.table.data_ptr()
-            self.launch_args = [[(base + o, nd, b, g) for (o, nd, b, g) in a] for a in self.launch_args]
+            self.launch_args = [[(base + o, nd, b, g, base + bo, bnd, bb) for (o, nd, b, g, bo, bnd, bb) in a] for a in self.launch_args]
         # Schedule state.
         self.resident = [None] * slots  # unit held by each slot
         self.ready = [torch.cuda.Event() for _ in range(slots)]  # decode done (side stream)
@@ -347,7 +366,16 @@ class CompressedModel:
         torch.cuda.synchronize(self.device)
 
     def _blocks(self, e):
+        if e.src == "i8":
+            return (e.slices * 32 + BYTE_BLOCK - 1) // BYTE_BLOCK
         return (e.slices * 32 * _C.HR + self.block - 1) // self.block
+
+    @staticmethod
+    def _desc(e, blob_ptr, out, block0, fmt):
+        if e.src == "i8":
+            lut, off, stream = e.offsets
+            return _C.desc(blob_ptr, (lut, off, stream, 0), out, e.slices, e.rows, block0, fmt)
+        return _C.desc(blob_ptr, tuple(e.offsets), out, e.slices, e.rows // _C.HR, block0, fmt)
 
     def _grid_launch(self, e, out, stream, dtype=None, blob_ptr=None):
         g = e.grid
@@ -359,9 +387,9 @@ class CompressedModel:
         if e.grid is not None:
             self._grid_launch(e, out.data_ptr(), stream, out.dtype)
         else:
-            d = _C.desc(e.blob.data_ptr(), tuple(e.offsets), out.data_ptr(), e.slices, e.rows // _C.HR, 0, FORMATS[(e.src, out.dtype)])
+            d = self._desc(e, e.blob.data_ptr(), out.data_ptr(), 0, FORMATS[(e.src, out.dtype)])
             d = torch.frombuffer(bytearray(d), dtype=torch.uint8).to(self.device)
-            _C.launch(d.data_ptr(), 1, self._blocks(e), self.block, 0, stream.cuda_stream)
+            _C.launch(d.data_ptr(), 1, self._blocks(e), BYTE_BLOCK if e.src == "i8" else self.block, 0, stream.cuda_stream, e.src == "i8")
         if e.exc_idx is not None:
             idx, val = e.exc_for(out.dtype)
             with torch.cuda.stream(stream):
@@ -370,6 +398,29 @@ class CompressedModel:
             with torch.cuda.stream(stream):
                 self.weight_transform(e, out.as_strided(e.shape, e.stride))
         stream.synchronize()  # keeps `d` alive until the kernel has run
+
+    def set_wrap(self, name, wrap):
+        """Give the module of entry `name` `wrap(decoded)` as its `weight` instead of the decoded
+        tensor itself, e.g. a quantized tensor object around int8 codes. `wrap` also gets meta
+        tensors (while the weights are offloaded) and must not copy the data."""
+        e = next(e for e in self.entries if e.name == name)
+        e.wrap = wrap
+        if not self.on_gpu:
+            e.set_weight(torch.empty(e.shape, dtype=e.dtype, device="meta"))
+        elif e.dense is not None:
+            e.set_weight(e.dense.as_strided(e.shape, e.stride, 0))
+        else:
+            slot = self.active_slot if self.active == e.unit else 0
+            e.set_weight(self.views[e.unit][slot][e.idx])
+
+    def activate(self, name_or_entry):
+        """Make sure an entry's weight is decoded, for code that reads `module.weight` without
+        calling the module (forward pre-hooks do this for calls)."""
+        e = name_or_entry
+        if not isinstance(e, _Entry):
+            e = next(x for x in self.entries if x.name == name_or_entry)
+        if self.on_gpu and e.dense is None:
+            self._activate(e.unit)
 
     def set_weight_transform(self, transform):
         """Apply an optional in-place transform to each decoded weight before use.
@@ -528,13 +579,15 @@ class CompressedModel:
     # --- schedule -------------------------------------------------------------------------
 
     def _launch(self, u, slot, stream, grid=0):
-        p, nd, blocks, grids = self.launch_args[u][slot]
+        p, nd, blocks, grids, byte_p, byte_nd, byte_blocks = self.launch_args[u][slot]
         if self.host_streaming:
             with torch.cuda.stream(stream):
                 for e, offset in zip(self.units[u], self.staging_offsets[u]):
                     self.staging[slot][offset : offset + e.blob.numel()].copy_(e.blob, non_blocking=True)
         if nd:
             _C.launch(p, nd, blocks, self.block, grid, stream.cuda_stream)
+        if byte_nd:
+            _C.launch(byte_p, byte_nd, byte_blocks, BYTE_BLOCK, grid, stream.cuda_stream, True)
         for e, out, blob_ptr in grids:
             self._grid_launch(e, out, stream, blob_ptr=blob_ptr)
         fix = self.fixups[u][slot]
@@ -653,7 +706,7 @@ class CompressedModel:
             else:
                 self._launch(e.unit, 0, cs)
                 w = self.views[e.unit][0][e.idx].clone()
-            p = nn.Parameter(w, requires_grad=False)
+            p = nn.Parameter(w if e.wrap is None else e.wrap(w), requires_grad=False)
             for m in e.mods():
                 m.__dict__.pop("weight", None)
                 m.weight = p
@@ -685,7 +738,8 @@ def compress(module, device="cuda", min_numel=1 << 16, exclude=(), gps=0, offloa
 
 def compress_from(module, sources, device="cuda", gps=0, offloaded=False, grid=True, **kw):
     """`compress` for weights that are not in `module` yet (e.g. it was built without them):
-    `sources` maps a submodule name to a function returning its weight in host memory. The
+    `sources` maps a submodule name to a function returning its weight in host memory (BF16,
+    FP16, F32, or the int8 codes of a quantized layer, see `CompressedModel.set_wrap`). The
     weights are fetched and encoded one at a time, so they are never all held uncompressed.
     A name whose F32 weight cannot be compressed is left out of the result's `entries`;
     load it into the module as usual."""
