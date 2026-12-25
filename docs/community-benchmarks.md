@@ -25,13 +25,14 @@ JSON attached. Curated maintainer runs: [model-benchmarks.md](model-benchmarks.m
 
 - **4B–7B models in VRAM (RTX 5080 16 GB):** `--hz` speeds up decode by **+16.8% to +27.2%** (`Qwen3-4B` +21.0%, `Gemma 4 E4B` +16.8%, `Mistral-7B-v0.2` +27.2%) while saving **2.0–3.7 GiB** VRAM.
 - **8B–9B models on 16 GB cards:** BF16 weights + KV cache spill into host RAM on Windows WDDM (`2.6–5.3 tok/s`); `--hz` keeps everything in VRAM for **70.6–79.4 tok/s** (**×15.0 to ×27.1** faster).
+- **19 GB model on 16 GB:** `SenseNova-Loop-9B` in BF16 does not load (out of memory); `--hz` runs it at **41.4 tok/s** ([#11](#11-nvidia-geforce-rtx-5080)).
 - **Tiny 0.6B models & CPUs:** on `Qwen3-0.6B`, fixed kernel / Huffman overhead dominates on fast or low-ALU GPUs (`+15.9%` on RTX 3050 ref, `+2.0%` on RTX 4080 Laptop, `−8.3%` on RTX 5080, `−34.8%` on RTX 2050). On CPU GEMV, AmaFloat trades speed (`−79% to −84%`) for `~31%` RAM savings. Every run verified bit-identical `.amaf` compression (`67.0–67.7%` of BF16 size).
 
 <a id="gpu-results"></a>
 
 ## 💻 GPU decode (BF16 vs `--hz`)
 
-Compare rows only within the same model and GPU. `×N` marks runs where BF16 spills to host RAM on Windows WDDM while `--hz` stays inside VRAM.
+Compare rows only within the same model and GPU. `×N` marks runs where BF16 spills to host RAM on Windows WDDM while `--hz` stays inside VRAM; `OOM` marks runs where BF16 does not load at all.
 
 | GPU | Model | BF16 tok/s | `--hz` tok/s | Speedup | VRAM Δ | Logits | Run |
 | :--- | :--- | ---: | ---: | ---: | ---: | :--- | :--- |
@@ -42,6 +43,7 @@ Compare rows only within the same model and GPU. `×N` marks runs where BF16 spi
 | RTX 5080 16G | Llama-3.1-8B-Instruct | 5.3 *(spills)* | **79.4** | **×15.0** | −2838 MiB | `\|diff\|` ≤ 0.109 | [#9](#9-nvidia-geforce-rtx-5080) · [#20](https://github.com/AmaLS367/AmaFloat/issues/20) |
 | RTX 5080 16G | Qwen3-8B | 2.6 *(spills)* | **70.6** | **×27.1** | −2541 MiB | `\|diff\|` ≤ 0.188 | [#8](#8-nvidia-geforce-rtx-5080) · [#19](https://github.com/AmaLS367/AmaFloat/issues/19) |
 | RTX 5080 16G | Qwen3.5-9B | 3.0 *(spills)* | **71.1** | **×23.4** | −2160 MiB | `\|diff\|` ≤ 0.125 | [#4](#4-nvidia-geforce-rtx-5080) · [#15](https://github.com/AmaLS367/AmaFloat/issues/15) |
+| RTX 5080 16G | SenseNova-Loop-9B | OOM | **41.4** | — | — | — | [#11](#11-nvidia-geforce-rtx-5080) · [#36](https://github.com/AmaLS367/AmaFloat/issues/36) |
 | RTX 4080M 12G | Qwen3-0.6B | 267.1 | **272.4** | +2.0% | −256 MiB | identical | [#10](#10-nvidia-geforce-rtx-4080-laptop-gpu) · [#21](https://github.com/AmaLS367/AmaFloat/issues/21) |
 | RTX 2050 4G | Qwen3-0.6B | 43.9 | 28.6 | −34.8% | −320 MiB | identical | [#2](#2-nvidia-geforce-rtx-2050) · [#4](https://github.com/AmaLS367/AmaFloat/issues/4) |
 
@@ -49,7 +51,7 @@ Compare rows only within the same model and GPU. `×N` marks runs where BF16 spi
 
 ## 🧮 CPU GEMV & 🗜️ Codec
 
-All 10 submissions passed bit-identical `.amaf` verification (`66.98–67.68%` of BF16 size; see individual submissions for per-model codec speeds). Note that `amafloat bench` compares against a vectorized AVX2+FMA / NEON BF16 GEMV kernel (memory-bound), whereas end-to-end `mistral.rs --cpu` matches BF16 decode speed while cutting steady-state RAM by ~46% ([README](../README.md#cpu-benchmarks)).
+All 11 submissions passed bit-identical `.amaf` verification (`66.85–67.68%` of BF16 size; see individual submissions for per-model codec speeds). Note that `amafloat bench` compares against a vectorized AVX2+FMA / NEON BF16 GEMV kernel (memory-bound), whereas end-to-end `mistral.rs --cpu` matches BF16 decode speed while cutting steady-state RAM by ~46% ([README](../README.md#cpu-benchmarks)).
 
 | CPU | Model | BF16 | AmaFloat | Δ | Codec (comp / verify) | Run |
 | :--- | :--- | ---: | ---: | ---: | :--- | :--- |
@@ -257,6 +259,29 @@ Same `-dirty` `loader.rs` fix as [#12](https://github.com/AmaLS367/AmaFloat/issu
 | `.safetensors` → `.amaf` | Ratio | Compress | Verify (decode) | Bit-identical |
 | :--- | ---: | ---: | ---: | :--- |
 | 16060.6 → 10762.1 MB | 67.01 % | 0.83 GB/s | 0.866 GB/s | yes |
+
+</details>
+
+<a id="11-nvidia-geforce-rtx-5080"></a>
+<details>
+<summary><b>#11 · SenseNova-Loop-9B</b> — BF16 out of memory, <code>--hz</code> <b>41.4 tok/s</b> · <code>44d8fd8399bc</code> · #36</summary>
+
+**Submitted by:** @watchowski in [#36](https://github.com/AmaLS367/AmaFloat/issues/36) · **Date:** 2026-12-25 · **AmaFloat:** `44d8fd8399bc` · **Model:** SenseNova-Loop-9B
+
+#### 💻 GPU: decode, BF16 vs `--hz`
+
+400 tokens × 3 interleaved rounds.
+
+| Variant | Decode, tok/s | VRAM | GEMV weights | Load | Prefill | Logits vs BF16 |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| safetensors → BF16 | **failed**: out of memory (does not fit) | | | | | |
+| `.amaf` → `--hz` | 41.4 (41.2–41.4) | 14332 MiB (whole GPU) | 11577.5 MiB | 24.67 s | 49.3 tok/s | — |
+
+#### 🗜️ Codec
+
+| `.safetensors` → `.amaf` | Ratio | Compress | Verify (decode) | Bit-identical |
+| :--- | ---: | ---: | ---: | :--- |
+| 19318.9 → 12915.1 MB | 66.85 % | 0.486 GB/s | 0.698 GB/s | yes |
 
 </details>
 

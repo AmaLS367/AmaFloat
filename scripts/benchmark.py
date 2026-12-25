@@ -1087,15 +1087,18 @@ def doc_section(res: dict, number: int, issue: int | None = None, by: str | None
     who = (f"{by} in {source}" if by else source) if issue else "maintainer (*ref*, not a development machine)"
 
     g, c, k = s.get("gpu") or s.get("vulkan", {}), s.get("cpu", {}), s.get("codec", {})
-    if g and "error" not in g and "bf16" in g.get("variants", {}) and "hz" in g.get("variants", {}):
-        bf, hz = g["variants"]["bf16"], g["variants"]["hz"]
+    v = {} if "error" in g else g.get("variants", {})
+    both = "tok_s" in v.get("bf16", {}) and "tok_s" in v.get("hz", {})
+    hz_only = bool(v.get("bf16", {}).get("oom")) and "tok_s" in v.get("hz", {})  # BF16 does not fit, --hz does
+    if both or hz_only:
+        bf, hz = v["bf16"], v["hz"]
         gpu_tag = gpu["name"].replace("NVIDIA GeForce ", "").replace(" Laptop GPU", "M") if gpu else _short_gpu(g.get("device", "Vulkan"))
         if gpu and gpu.get("vram_mib"):
             gpu_tag = f"{gpu_tag} {round(gpu['vram_mib'] / 1024)}G"
         spd = _pct(g["speedup_pct"]).replace(" %", "%") if "speedup_pct" in g else "—"
         vram_d = _vram_delta(g) or "—"
         logits = _cell(hz.get("logits_vs_bf16", "—"))
-        row = f"| {_cell(gpu_tag)} | {_cell(model)} | {bf['tok_s']['mean']:.1f} | **{hz['tok_s']['mean']:.1f}** | {spd} | {vram_d} | {logits} | {run_link} |"
+        row = f"| {_cell(gpu_tag)} | {_cell(model)} | {f"{bf['tok_s']['mean']:.1f}" if both else 'OOM'} | **{hz['tok_s']['mean']:.1f}** | {spd} | {vram_d} | {logits} | {run_link} |"
     elif c and "error" not in c:
         codec = "failed" if "error" in k else (f"{k['compress_gbps']} / {k['verify_gbps']} GB/s" if k else "—")
         row = (f"| {_cell(cpu)} ({sysi['logical_cpus']}T) | {_cell(model)} | {c['bf16_pass_ms']:.1f} ms ({c['bf16_gbps']} GB/s) | "
@@ -1104,8 +1107,10 @@ def doc_section(res: dict, number: int, issue: int | None = None, by: str | None
         row = f"| {_cell(gpu['name'] if gpu else cpu)} | {_cell(model)} | failed / partial | — | — | — | — | {run_link} |"
 
     summary_parts = [f"<b>#{number} · {_cell(model)}</b>"]
-    if g and "error" not in g and "bf16" in g.get("variants", {}) and "hz" in g.get("variants", {}):
-        bf, hz = g["variants"]["bf16"], g["variants"]["hz"]
+    if hz_only:
+        summary_parts.append(f"— BF16 out of memory, <code>--hz</code> <b>{v['hz']['tok_s']['mean']:.1f} tok/s</b>")
+    elif both:
+        bf, hz = v["bf16"], v["hz"]
         spd = _pct(g["speedup_pct"]).replace(" %", "%") if "speedup_pct" in g else ""
         vram_d = _vram_delta(g)
         summary_parts.append(f"— {bf['tok_s']['mean']:.1f} → <b>{hz['tok_s']['mean']:.1f} tok/s</b>"
