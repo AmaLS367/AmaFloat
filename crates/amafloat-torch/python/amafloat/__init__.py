@@ -10,11 +10,14 @@ weights are bit-identical to the originals, so outputs are identical to the BF16
     pipe.to("cuda")
     amafloat.set_budget(pipe.transformer)      # optional: spend free VRAM on BF16 copies
     amafloat.save(pipe.transformer, "transformer.amaf.safetensors")   # optional
+    amafloat.load_lora(pipe.transformer, "style.safetensors", "style", pipeline=pipe)
+    amafloat.set_loras(pipe.transformer, {"style": 0.8})              # any number at once
 
 Inference only: decoded weights are overwritten as soon as later layers need the buffer.
 """
 
 from ._amaf import AmafFile
+from ._lora import load_lora, loras, set_loras, unload_lora
 from ._model import CompressedModel, compress, compress_from, load, save, set_budget, stats
 
-__all__ = ["AmafFile", "CompressedModel", "compress", "compress_from", "load", "save", "set_budget", "stats"]
+__all__ = ["AmafFile", "CompressedModel", "compress", "compress_from", "load", "load_lora", "loras", "save", "set_budget", "set_loras", "stats", "unload_lora"]

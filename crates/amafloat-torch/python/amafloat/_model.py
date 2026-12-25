@@ -924,6 +924,8 @@ def save(module, path):
     wname = lambda n: n + ("." if n else "") + "weight"
     names = {wname(n) for e in cm.entries for n in [e.name] + [t for t, _ in e.tied]}
     sd = {k: v.detach().contiguous() for k, v in module.state_dict().items() if k not in names}
+    if cm.loras is not None:
+        sd.update(cm.loras.originals())  # parameters that an active LoRA has changed
     meta = {}
     for e in cm.entries:
         sd[BLOB_PREFIX + e.name] = e.blob
