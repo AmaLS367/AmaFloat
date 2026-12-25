@@ -19,6 +19,7 @@ pub mod lohi;
 pub mod rowint;
 pub mod safetensors;
 pub mod shared_dict;
+pub mod statez;
 pub mod stats;
 pub mod tilebook;
 pub mod varbit;
