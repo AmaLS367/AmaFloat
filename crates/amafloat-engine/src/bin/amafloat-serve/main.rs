@@ -89,7 +89,7 @@ struct Args {
     #[arg(long, value_enum, default_value_t = ReasoningFormat::Deepseek)]
     reasoning_format: ReasoningFormat,
     /// Earlier conversations kept in host RAM, to switch between chats without a new
-    /// prefill (0: off). Not with Qwen4 or --kvz.
+    /// prefill (0: off). Not with Qwen4 or Dory 2.0.
     #[arg(long, default_value_t = 8)]
     cache_slots: usize,
     /// Host RAM for those conversations, in MiB.

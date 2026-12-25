@@ -22,6 +22,7 @@ use anyhow::{Context, Result, bail, ensure};
 use bytemuck::{Pod, Zeroable};
 
 use crate::Arch;
+use crate::kvz::{self, Layout};
 use crate::llama::{Family, LayerKind};
 use crate::loader::RawTensor;
 use crate::snapshot::{KvRows, Snapshot, StateBuf};
@@ -1580,7 +1581,14 @@ impl VkModel {
             d.truncate(p);
         }
         let b = self.vk.read::<u32>(&self.state, 1)?;
-        self.vk.write_at(&self.state, 0, &[b[0], p as u32])
+        self.vk.write_at(&self.state, 0, &[b[0], p as u32])?;
+        if let Some(k) = &self.kvz
+            && k.stale(&self.vk)?
+        {
+            let s = self.save()?;
+            self.restore(&s)?;
+        }
+        Ok(())
     }
 
     /// Gemma 4 (fast.rs mega_ops): sandwich norms (the residual ping-pongs between h and h2,
@@ -1812,17 +1820,29 @@ impl VkModel {
         v
     }
 
-    /// Whether `save` / `restore` work (not on KVZ caches).
+    /// Whether `save` / `restore` work.
     pub fn can_snapshot(&self) -> bool {
-        self.kvz.is_none()
+        true
     }
 
     /// The state after the tokens fed so far (KV rows up to the position, recurrent state).
     pub fn save(&mut self) -> Result<Snapshot> {
-        ensure!(self.can_snapshot(), "snapshots are not supported with --kvz");
         let (p, ctx) = (self.host_pos, self.d.ctx);
         let mut kv = Vec::new();
+        let pool = self.kvz.as_ref().map(|k| k.rows(&self.vk)).transpose()?;
         for (b, nkv, hd) in self.kv_bufs() {
+            if let Some(pool) = &pool {
+                // KVZ: saved as plain rows.
+                let l = Layout { heads: nkv, ctx, hd };
+                let ranges: Vec<_> = (0..nkv).flat_map(|h| l.ranges(h, p)).collect();
+                let planes = self.vk.read_ranges(b, &ranges)?;
+                let mut data = Vec::with_capacity(nkv * p * hd);
+                for head in planes.chunks((planes.len() / nkv).max(1)) {
+                    data.extend(l.decode(head, pool)?);
+                }
+                kv.push(KvRows { hd, data });
+                continue;
+            }
             let ranges: Vec<_> = (0..nkv).map(|h| (h * ctx * hd * 2, p * hd * 2)).collect();
             kv.push(KvRows { hd, data: bytemuck::pod_collect_to_vec::<u8, u16>(&self.vk.read_ranges(b, &ranges)?) });
         }
@@ -1835,18 +1855,28 @@ impl VkModel {
 
     /// Load a state saved by `save` on this model.
     pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
-        ensure!(self.can_snapshot(), "snapshots are not supported with --kvz");
         let ctx = self.d.ctx;
         let kvb = self.kv_bufs();
         let stb = self.state_bufs();
         let r = s.reader();
         ensure!(r.len() == (kvb.len(), stb.len()) && s.pos <= ctx, "snapshot of another model");
+        let mut pool = self.kvz.is_some().then(Vec::new);
         for (i, (b, nkv, hd)) in kvb.into_iter().enumerate() {
+            if let Some(pool) = &mut pool {
+                let l = Layout { heads: nkv, ctx, hd };
+                let ranges: Vec<_> = (0..nkv).flat_map(|h| l.ranges(h, s.pos)).collect();
+                let planes: Vec<u16> = r.kv(i)?.chunks((s.pos * hd).max(1)).flat_map(|head| l.encode(head, pool)).collect();
+                self.vk.write_ranges(b, &ranges, bytemuck::cast_slice(&planes))?;
+                continue;
+            }
             let ranges: Vec<_> = (0..nkv).map(|h| (h * ctx * hd * 2, s.pos * hd * 2)).collect();
             self.vk.write_ranges(b, &ranges, bytemuck::cast_slice(&r.kv(i)?))?;
         }
         for (i, b) in stb.into_iter().enumerate() {
             self.vk.write(b, &r.state(i)?)?;
+        }
+        if let (Some(k), Some(rows)) = (self.kvz.as_mut(), &pool) {
+            k.replace(&self.vk, rows)?;
         }
         self.host_pos = s.pos;
         // The snapshot has no draft context: no drafts until the next reset.
@@ -1914,13 +1944,15 @@ pub(crate) struct VkKvz {
     used: usize,
     /// Most units one token step can allocate.
     step: usize,
+    /// Units in use after the last reset or restore, when none were stale.
+    live: usize,
 }
 
 impl VkKvz {
     pub(crate) fn new(vk: &Gpu, step: usize) -> Result<Self> {
         // AMAF_KVZ_POOL: initial capacity in 16-byte units (tests of the regrow path).
         let cap = std::env::var("AMAF_KVZ_POOL").ok().and_then(|v| v.parse().ok()).unwrap_or(step * 16).max(1);
-        let k = VkKvz { ctl: vk.alloc(24)?, pool: vk.alloc(cap * 16)?, cap, used: 0, step };
+        let k = VkKvz { ctl: vk.alloc(24)?, pool: vk.alloc(cap * 16)?, cap, used: 0, step, live: 0 };
         k.write_ctl(vk, 0)?;
         Ok(k)
     }
@@ -1961,7 +1993,37 @@ impl VkKvz {
 
     pub(crate) fn reset(&mut self, vk: &Gpu) -> Result<()> {
         self.used = 0;
+        self.live = 0;
         self.write_ctl(vk, 0)
+    }
+
+    /// The rows in use.
+    fn rows(&self, vk: &Gpu) -> Result<Vec<u16>> {
+        let n = self.overflow_bytes(vk)? / 2;
+        if n == 0 { Ok(Vec::new()) } else { vk.read::<u16>(&self.pool, n) }
+    }
+
+    /// Replace the pool's rows.
+    fn replace(&mut self, vk: &Gpu, rows: &[u16]) -> Result<()> {
+        let cnt = rows.len() / kvz::UNIT;
+        if cnt > self.cap {
+            let cap = cnt + self.step * 16;
+            ensure!(cap <= u32::MAX as usize, "KVZ overflow pool past 64 GiB");
+            self.pool = vk.alloc(cap * 16)?;
+            self.cap = cap;
+        }
+        if cnt > 0 {
+            vk.write(&self.pool, rows)?;
+        }
+        self.used = cnt;
+        self.live = cnt;
+        self.write_ctl(vk, cnt as u32)
+    }
+
+    /// Rewinds leave the rows they drop in the pool: more stale rows than others?
+    fn stale(&self, vk: &Gpu) -> Result<bool> {
+        let limit = 2 * self.live + self.step * 16;
+        Ok(self.used > limit && self.counters(vk)?.0 > limit)
     }
 
     pub(crate) fn overflow_bytes(&self, vk: &Gpu) -> Result<usize> {

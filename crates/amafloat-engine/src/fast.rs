@@ -11,6 +11,7 @@ pub mod dory;
 mod lanes;
 mod offload;
 pub(crate) mod pipeline;
+use crate::kvz::{self, Layout};
 pub use crate::snapshot::Snapshot;
 use crate::snapshot::{KvRows, SnapReader, StateBuf};
 pub use pipeline::Pipeline;
@@ -995,6 +996,8 @@ pub(crate) struct KvzPool {
     pub(crate) mods: Vec<Arc<CudaModule>>,
     /// Most units one decode step can allocate (a prefill token: fewer).
     pub(crate) step: usize,
+    /// Units in use after the last reset or restore, when none were stale.
+    live: usize,
 }
 
 impl KvzPool {
@@ -1002,7 +1005,7 @@ impl KvzPool {
     pub(crate) fn new(s: &Arc<CudaStream>, step: usize, cap: usize) -> Result<Self> {
         // AMAF_KVZ_POOL: initial capacity in 16-byte units (tests of the regrow paths).
         let cap = std::env::var("AMAF_KVZ_POOL").ok().and_then(|v| v.parse().ok()).unwrap_or(cap);
-        Ok(KvzPool { pool: s.alloc_zeros::<u8>(cap * 16)?, cap, used: 0, mods: Vec::new(), step })
+        Ok(KvzPool { pool: s.alloc_zeros::<u8>(cap * 16)?, cap, used: 0, mods: Vec::new(), step, live: 0 })
     }
 
     // get_global uses the current CUDA context before the stream copy binds it.
@@ -1087,7 +1090,38 @@ impl KvzPool {
             s.memcpy_htod(&[0u8; 4], &mut m.get_global("g_kvz_err", s)?)?;
         }
         self.used = 0;
+        self.live = 0;
         Ok(())
+    }
+
+    /// The rows in use.
+    fn read(&self, s: &Arc<CudaStream>) -> Result<Vec<u16>> {
+        let (cnt, err) = self.counters(s)?;
+        ensure!(err == 0, "KVZ overflow pool exhausted (a bug: the host reserves ahead)");
+        let mut b = vec![0u16; cnt * kvz::UNIT];
+        if cnt > 0 {
+            s.memcpy_dtoh(&self.pool.slice(..cnt * 16), bytemuck::cast_slice_mut(&mut b))?;
+        }
+        Ok(b)
+    }
+
+    /// Replace the pool's rows.
+    fn write(&mut self, s: &Arc<CudaStream>, rows: &[u16]) -> Result<()> {
+        let cnt = rows.len() / kvz::UNIT;
+        self.grow(s, cnt + self.step * 16, 0)?;
+        if cnt > 0 {
+            s.memcpy_htod(bytemuck::cast_slice::<u16, u8>(rows), &mut self.pool.slice_mut(..cnt * 16))?;
+        }
+        self.set_counters(s, cnt)?;
+        self.used = cnt;
+        self.live = cnt;
+        Ok(())
+    }
+
+    /// Rewinds leave the rows they drop in the pool: more stale rows than others?
+    fn stale(&self, s: &Arc<CudaStream>) -> Result<bool> {
+        let limit = 2 * self.live + self.step * 16;
+        Ok(self.used > limit && self.counters(s)?.0 > limit)
     }
 }
 
@@ -3772,9 +3806,9 @@ impl FastModel {
         Ok(s.clone_dtoh(&t.ctok.slice(0..n))?)
     }
 
-    /// Whether `save` / `restore` work: the megakernel with plain (not KVZ) KV caches.
+    /// Whether `save` / `restore` work: they need the megakernel.
     pub fn can_snapshot(&self) -> bool {
-        self.mega.is_some() && self.kvz.is_none() && !self.kvz_on
+        self.mega.is_some()
     }
 
     /// Whether `rewind` works: snapshots work and every layer is attention (the KV cache
@@ -3792,6 +3826,12 @@ impl FastModel {
         if let Some(d) = self.dflash.as_mut() {
             d.truncate(p);
         }
+        if let Some(k) = &self.kvz
+            && k.stale(&self.stream)?
+        {
+            let s = self.save()?;
+            self.restore(&s)?;
+        }
         Ok(())
     }
 
@@ -3800,24 +3840,31 @@ impl FastModel {
         self.host_pos
     }
 
-    /// The KV caches as (K, V, rows per head, head_dim), Gemma's shared layers left out.
-    fn kv_views(&mut self) -> Vec<(&mut CudaSlice<u16>, &mut CudaSlice<u16>, usize, usize)> {
+    /// The KV caches (K, V), Gemma's shared layers left out.
+    fn kv_views(&mut self) -> Vec<(&mut CudaSlice<u16>, &mut CudaSlice<u16>, Layout)> {
+        let kvz = self.kvz_on;
+        let at = |k: &CudaSlice<u16>, ctx: usize, hd: usize| Layout { heads: k.len() / kv_len(1, ctx, hd, kvz), ctx, hd };
         let (ctx, hd) = (self.d.ctx, self.d.hd);
         let mut v = Vec::new();
         for l in &mut self.layers {
             match &mut l.mixer {
                 Mixer::Std(a) if a.donor.is_none() => {
-                    v.push((&mut a.kc, &mut a.vc, ctx, a.hd));
+                    let l = at(&a.kc, ctx, a.hd);
+                    v.push((&mut a.kc, &mut a.vc, l));
                     for (k, vv) in &mut a.kv_loops {
-                        v.push((k, vv, ctx, a.hd));
+                        v.push((k, vv, l));
                     }
                 }
-                Mixer::Attn(a) => v.push((&mut a.kc, &mut a.vc, MAX_CONTEXT, hd)),
+                Mixer::Attn(a) => {
+                    let l = at(&a.kc, MAX_CONTEXT, hd);
+                    v.push((&mut a.kc, &mut a.vc, l));
+                }
                 _ => {}
             }
         }
         if let Some(t) = &mut self.mtp {
-            v.push((&mut t.attn.kc, &mut t.attn.vc, MAX_CONTEXT, hd));
+            let l = at(&t.attn.kc, MAX_CONTEXT, hd);
+            v.push((&mut t.attn.kc, &mut t.attn.vc, l));
         }
         v
     }
@@ -3838,15 +3885,32 @@ impl FastModel {
 
     /// Copy the state (KV rows up to the position, recurrent states) to host memory.
     pub fn save(&mut self) -> Result<Snapshot> {
-        ensure!(self.can_snapshot(), "snapshots need the megakernel without --kvz");
+        ensure!(self.can_snapshot(), "snapshots need the megakernel");
         let p = self.host_pos;
         let stream = self.stream.clone();
         let mut kv = Vec::new();
-        for (k, vv, rows, hd) in self.kv_views() {
-            let nkv = k.len() / (rows * hd);
+        let pool = self.kvz.as_ref().map(|k| k.read(&stream)).transpose()?;
+        for (k, vv, l) in self.kv_views() {
+            let hd = l.hd;
             for c in [&*k, &*vv] {
-                for h in 0..nkv {
-                    let a = h * rows * hd;
+                for h in 0..l.heads {
+                    if let Some(pool) = &pool {
+                        // KVZ: saved as plain rows.
+                        let r = l.ranges(h, p);
+                        let mut buf = vec![0u16; r.iter().map(|r| r.1 / 2).sum()];
+                        let mut rest = &mut buf[..];
+                        for (at, n) in r {
+                            let (a, b) = rest.split_at_mut(n / 2);
+                            rest = b;
+                            if n > 0 {
+                                stream.memcpy_dtoh(&c.slice(at / 2..(at + n) / 2), a)?;
+                            }
+                        }
+                        stream.synchronize()?;
+                        kv.push(KvRows { hd, data: l.decode(bytemuck::cast_slice(&buf), pool)? });
+                        continue;
+                    }
+                    let a = h * l.ctx * hd;
                     let mut buf = vec![0u16; p * hd];
                     stream.memcpy_dtoh(&c.slice(a..a + p * hd), &mut buf)?;
                     kv.push(KvRows { hd, data: buf });
@@ -3863,24 +3927,43 @@ impl FastModel {
 
     /// Load a state saved by `save` on this model.
     pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
-        ensure!(self.can_snapshot(), "snapshots need the megakernel without --kvz");
+        ensure!(self.can_snapshot(), "snapshots need the megakernel");
         self.restore_parts(&s.reader(), &mut 0, &mut 0)
     }
 
     fn restore_parts(&mut self, s: &SnapReader, kv: &mut usize, state: &mut usize) -> Result<()> {
         let stream = self.stream.clone();
         let mut i = *kv;
-        for (k, vv, rows, hd) in self.kv_views() {
-            let nkv = k.len() / (rows * hd);
+        let mut pool = self.kvz.is_some().then(Vec::new);
+        for (k, vv, l) in self.kv_views() {
+            let hd = l.hd;
             for c in [k, vv] {
-                for h in 0..nkv {
-                    let a = h * rows * hd;
+                for h in 0..l.heads {
+                    if let Some(pool) = &mut pool {
+                        let planes = l.encode(&s.kv(i)?, pool);
+                        let mut rest = &planes[..];
+                        for (at, n) in l.ranges(h, s.pos()) {
+                            let (a, b) = rest.split_at(n / 2);
+                            rest = b;
+                            if n > 0 {
+                                stream.memcpy_htod(a, &mut c.slice_mut(at / 2..(at + n) / 2))?;
+                            }
+                        }
+                        // The copies read `planes`.
+                        stream.synchronize()?;
+                        i += 1;
+                        continue;
+                    }
+                    let a = h * l.ctx * hd;
                     stream.memcpy_htod(&*s.kv(i)?, &mut c.slice_mut(a..a + s.pos() * hd))?;
                     i += 1;
                 }
             }
         }
         *kv = i;
+        if let (Some(k), Some(rows)) = (self.kvz.as_mut(), &pool) {
+            k.write(&stream, rows)?;
+        }
         for d in self.state_views() {
             stream.memcpy_htod(&*s.state(*state)?, d)?;
             *state += 1;

@@ -358,12 +358,14 @@ fn muse_glimmer_4_layers() {
 /// save / restore (and rewind where it works) give the logits of an uninterrupted run.
 fn snapshot_roundtrip(dir: &Path) {
     if have_vulkan() {
-        snapshot_on(backend(), dir);
+        for kvz in [false, true] {
+            snapshot_on(backend(), dir, kvz);
+        }
     }
 }
 
-fn snapshot_on(be: Backend, dir: &Path) {
-    let mut r = runtime::load(&EngineArgs { backend: Some(be), ..args(dir, Engine::Fast, false) }).unwrap().runner;
+fn snapshot_on(be: Backend, dir: &Path, kvz: bool) {
+    let mut r = runtime::load(&EngineArgs { backend: Some(be), kvz, ..args(dir, Engine::Fast, false) }).unwrap().runner;
     assert!(r.can_snapshot());
     let (toks, mut want) = greedy(&mut r, 12);
     let prompt: Vec<u32> = PROMPT.iter().map(|&b| b as u32).collect();
@@ -393,7 +395,7 @@ fn snapshot_on(be: Backend, dir: &Path) {
             r.feed(&[t]).unwrap();
             got.push(r.logits().unwrap());
         }
-        assert!(got == want[5..12], "logits after restore differ, compressed {z}");
+        assert!(got == want[5..12], "logits after restore differ, compressed {z}, KVZ {kvz}");
     }
     if r.can_rewind() {
         r.rewind(prompt.len() + 4).unwrap();
@@ -427,7 +429,50 @@ fn snapshots_sensenova_loop() {
     let d = sensenova_loop_like();
     snapshot_roundtrip(d.path());
     #[cfg(feature = "cuda")]
-    snapshot_on(Backend::Cuda, d.path());
+    for kvz in [false, true] {
+        snapshot_on(Backend::Cuda, d.path(), kvz);
+    }
+}
+
+/// KVZ rows in the overflow pool are saved too, and rewinds do not fill it with stale rows.
+#[test]
+fn snapshots_kvz_pool() {
+    let d = qwen3_zero_kv();
+    snapshot_roundtrip(d.path());
+    if have_vulkan() {
+        kvz_rewinds(backend(), d.path());
+    }
+    #[cfg(feature = "cuda")]
+    if cudarc::driver::CudaContext::new(0).is_ok() {
+        snapshot_on(Backend::Cuda, d.path(), true);
+        kvz_rewinds(Backend::Cuda, d.path());
+    }
+}
+
+fn kvz_rewinds(be: Backend, dir: &Path) {
+    let mut r = runtime::load(&EngineArgs { backend: Some(be), kvz: true, ..args(dir, Engine::Fast, false) }).unwrap().runner;
+    let prompt: Vec<u32> = PROMPT.iter().map(|&b| b as u32).collect();
+    r.feed(&prompt).unwrap();
+    let (mut want, mut most) = (None, 0);
+    for _ in 0..12 {
+        for t in 0..40 {
+            r.feed(&[65 + t]).unwrap();
+        }
+        let l = r.logits().unwrap();
+        assert!(*want.get_or_insert(l.clone()) == l, "logits after a rewind differ");
+        r.rewind(prompt.len()).unwrap();
+        let pool = match &r {
+            #[cfg(feature = "cuda")]
+            Runner::Fast(m) => m.kvz_overflow_bytes(),
+            Runner::Vk(m) => m.kvz_overflow_bytes(),
+            _ => unreachable!(),
+        };
+        most = most.max(pool.unwrap().unwrap());
+    }
+    // 12 x 40 tokens of raw K rows (at least 2 layers x 2 KV heads x 128 bytes each) without
+    // the compaction; its threshold is 16 steps of the worst case (2 layers x 4 heads x K, V).
+    eprintln!("KVZ pool after rewinds: at most {most} bytes");
+    assert!(most > 0 && most < 12 * 40 * 2 * 2 * 128, "stale rows pile up: {most}");
 }
 
 fn prefill_batched() -> bool {
@@ -446,7 +491,6 @@ fn kvz_same(dir: &Path, expect_pool: bool) {
     let mut pr = runtime::load(&args_kvz(dir, false)).unwrap().runner;
     let (pt, pl) = greedy(&mut pr, 64);
     let mut zr = runtime::load(&args_kvz(dir, true)).unwrap().runner;
-    assert!(!zr.can_snapshot());
     // Twice: the pool starts over after reset.
     for _ in 0..2 {
         let (zt, zl) = greedy(&mut zr, 64);

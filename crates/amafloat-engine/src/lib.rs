@@ -14,6 +14,8 @@ pub mod fast;
 #[cfg(feature = "cuda")]
 pub mod fast_q4;
 pub mod grammar;
+#[cfg(any(feature = "cuda", feature = "gpu"))]
+mod kvz;
 pub mod llama;
 pub mod loader;
 pub mod mock;

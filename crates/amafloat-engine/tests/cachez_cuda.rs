@@ -1,5 +1,6 @@
 //! `--cachez` on CUDA: a chat whose state was saved, compressed and restored goes on exactly like
-//! one that never left the GPU: the same tokens, logits and state (SHA-256).
+//! one that never left the GPU: the same tokens, logits and state (SHA-256). With `--kvz` too,
+//! whose saved states are those of the plain KV cache.
 //! AMAF_CACHEZ_MODEL=<dir> (AMAF_CACHEZ_HZ=1): a real model, 200 tokens. Skipped (passes)
 //! without a CUDA device.
 #![cfg(feature = "cuda")]
@@ -14,7 +15,7 @@ use amafloat_engine::runtime::{self, Backend, Engine, EngineArgs, Runner};
 use amafloat_engine::snapshot::Snapshot;
 use sha2::{Digest, Sha256};
 
-fn load(dir: &Path, hz: bool) -> Runner {
+fn load(dir: &Path, hz: bool, kvz: bool) -> Runner {
     let args = EngineArgs {
         model: dir.to_path_buf(),
         weights: Vec::new(),
@@ -26,7 +27,7 @@ fn load(dir: &Path, hz: bool) -> Runner {
         variants: vec![],
         no_mega: false,
         hz,
-        kvz: false,
+        kvz,
         ctx: Some(1024),
         cpu: false,
         expert_vram: None,
@@ -52,14 +53,15 @@ fn argmax(l: &[f32]) -> u32 {
 
 /// `steps` greedy tokens with their logits. `every` > 0: before every so many steps the chat
 /// is saved, compressed, pushed out by another one and restored.
-fn chat(r: &mut Runner, prompt: &[u32], steps: usize, every: usize) -> (Vec<u32>, Vec<Vec<f32>>) {
+fn chat(r: &mut Runner, prompt: &[u32], steps: usize, every: usize) -> (Vec<u32>, Vec<Vec<f32>>, Vec<[u8; 32]>) {
     r.reset().unwrap();
     r.feed(prompt).unwrap();
-    let (mut toks, mut out) = (Vec::new(), vec![r.logits().unwrap()]);
+    let (mut toks, mut out, mut states) = (Vec::new(), vec![r.logits().unwrap()], Vec::new());
     for i in 0..steps {
         if every > 0 && i % every == 0 {
             let mut s = r.save().unwrap();
             let digest = sha256(&s);
+            states.push(digest);
             let raw = s.bytes();
             let t = Instant::now();
             s.compress();
@@ -80,17 +82,22 @@ fn chat(r: &mut Runner, prompt: &[u32], steps: usize, every: usize) -> (Vec<u32>
         toks.push(t);
         out.push(r.logits().unwrap());
     }
-    (toks, out)
+    (toks, out, states)
 }
 
 fn check(name: &str, dir: &Path, hz: bool, prompt: &[u32], steps: usize, every: usize) {
-    eprintln!("{name}, hz {hz}");
-    let mut r = load(dir, hz);
-    let (toks, want) = chat(&mut r, prompt, steps, 0);
-    let (got_toks, got) = chat(&mut r, prompt, steps, every);
-    assert_eq!(toks, got_toks, "{name}: tokens differ");
     let bits = |l: &Vec<Vec<f32>>| l.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>();
-    assert!(bits(&want) == bits(&got), "{name}: logits differ");
+    let mut want = None;
+    for kvz in [false, true] {
+        eprintln!("{name}, hz {hz}, kvz {kvz}");
+        let mut r = load(dir, hz, kvz);
+        let (toks, logits, _) = chat(&mut r, prompt, steps, 0);
+        let (toks0, logits0, states0) = want.get_or_insert_with(|| (toks.clone(), bits(&logits), None));
+        assert!(*toks0 == toks && *logits0 == bits(&logits), "{name}, kvz {kvz}: an uninterrupted chat differs");
+        let (toks, logits, states) = chat(&mut r, prompt, steps, every);
+        assert!(*toks0 == toks && *logits0 == bits(&logits), "{name}, kvz {kvz}: a restored chat differs");
+        assert!(*states0.get_or_insert(states.clone()) == states, "{name}: KVZ state differs from the plain one");
+    }
 }
 
 #[test]
@@ -110,7 +117,12 @@ fn restored_chat_is_bit_identical() {
         return;
     }
     let prompt: Vec<u32> = (0..40).map(|i| (i * 37 + 11) % 256).collect();
-    let models = [("qwen3", qwen3_heads(5, "qwen3", &serde_json::json!({}), false, 16, 8)), ("lfm3", lfm3_like()), ("qwen35", qwen35_like())];
+    let models = [
+        ("qwen3", qwen3_heads(5, "qwen3", &serde_json::json!({}), false, 16, 8)),
+        ("lfm3", lfm3_like()),
+        ("qwen35", qwen35_like()),
+        ("kvz pool", qwen3_like(5, "qwen3", &serde_json::json!({}), true)),
+    ];
     for (name, d) in &models {
         for hz in [false, true] {
             check(name, d.path(), hz, &prompt, 40, 8);
