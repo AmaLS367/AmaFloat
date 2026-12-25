@@ -12,7 +12,7 @@
 //!     Quantized factors predict every value; the exact integer distance to it is stored.
 //!
 //! The predictions are plain f64 additions and multiplications in a fixed order, so decoding
-//! repeats them exactly. Each buffer carries the CRC-32 of its bytes, checked when it is read.
+//! repeats them exactly. Every piece carries the CRC-32 of its bytes, checked when it is read.
 
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
@@ -79,11 +79,7 @@ impl StateZ {
             .zip(blocks)
             .map(|(s, b)| StBuf {
                 len: s.len(),
-                crc: crc32fast::hash(bytemuck::cast_slice(s)),
-                blocks: b
-                    .into_par_iter()
-                    .map(|b| StBlock { low_rank: b.low_rank, words: encode(&b.sym, |i| b.ctx[i] as usize, &st_tab), bits: b.bits })
-                    .collect(),
+                blocks: b.into_par_iter().map(|b| StBlock { crc: b.crc, low_rank: b.low_rank, words: encode(&b.sym, &b.ctx, &st_tab), bits: b.bits }).collect(),
             })
             .collect();
         StateZ { kv, kv_freq, st, st_freq }
@@ -131,8 +127,11 @@ impl Reader<'_> {
             parts.push((c, a));
             rest = r;
         }
-        parts.into_par_iter().for_each(|(c, out)| c.decode(&b.models[c.head], &self.kv, out));
-        ensure!(crc32fast::hash(bytemuck::cast_slice(&out)) == b.crc, "compressed state: checksum mismatch in bf16 buffer {i}");
+        let good = parts.into_par_iter().all(|(c, out)| {
+            c.decode(&b.models[c.head], &self.kv, out);
+            crc32fast::hash(bytemuck::cast_slice(out)) == c.crc
+        });
+        ensure!(good, "compressed state: checksum mismatch in bf16 buffer {i}");
         Ok(out)
     }
 
@@ -140,8 +139,11 @@ impl Reader<'_> {
     pub fn state(&self, i: usize) -> Result<Vec<f32>> {
         let b = &self.z.st[i];
         let mut out = vec![0f32; b.len];
-        out.par_chunks_mut(N * N).zip(&b.blocks).for_each(|(out, b)| b.decode(&self.st, out));
-        ensure!(crc32fast::hash(bytemuck::cast_slice(&out)) == b.crc, "compressed state: checksum mismatch in f32 buffer {i}");
+        let good = out.par_chunks_mut(N * N).zip(&b.blocks).all(|(out, b)| {
+            b.decode(&self.st, out);
+            crc32fast::hash(bytemuck::cast_slice(out)) == b.crc
+        });
+        ensure!(good, "compressed state: checksum mismatch in f32 buffer {i}");
         Ok(out)
     }
 }
@@ -188,7 +190,7 @@ impl Freqs {
 
     fn dec(&self) -> DecTable {
         let mut t = vec![0; self.0.len() << PB];
-        for (f, t) in self.0.iter().zip(t.chunks_exact_mut(1 << PB)) {
+        for (f, t) in self.0.iter().zip(t.as_chunks_mut::<{ 1 << PB }>().0) {
             let slots = f.iter().enumerate().flat_map(|(s, &f)| (0..f as u32).map(move |k| s as u32 | (f as u32 - 1) << 8 | k << 19));
             t.iter_mut().zip(slots).for_each(|(t, v)| *t = v);
         }
@@ -228,17 +230,19 @@ fn normalize(n: &[u32; 256]) -> [u32; 256] {
     f
 }
 
-fn encode(sym: &[u8], ctx: impl Fn(usize) -> usize, t: &EncTable) -> Box<[u16]> {
+/// `ctx`: the context of every symbol.
+fn encode(sym: &[u8], ctx: &[u8], t: &EncTable) -> Box<[u16]> {
     let mut x = [LOW; LANES];
     let mut out = Vec::with_capacity(sym.len() / 3 + 8);
-    for i in (0..sym.len()).rev() {
-        let (f, start) = t[ctx(i)][sym[i] as usize];
+    for (i, (&s, &c)) in sym.iter().zip(ctx).enumerate().rev() {
+        let (f, start) = t[c as usize][s as usize];
         let (f, x) = (f as u32, &mut x[i % LANES]);
         if *x as u64 >= (f as u64) << (32 - PB) {
             out.push(*x as u16);
             *x >>= 16;
         }
-        *x = ((*x / f) << PB) + *x % f + start as u32;
+        let q = *x / f;
+        *x = (q << PB) + (*x - q * f) + start as u32;
     }
     for x in x.iter().rev() {
         out.push(*x as u16);
@@ -267,7 +271,7 @@ impl<'a> Decoder<'a> {
         let e = self.dec[(ctx << PB) + (*x & ((1 << PB) - 1)) as usize];
         *x = ((e >> 8 & 0x7ff) + 1) * (*x >> PB) + (e >> 19);
         if *x < LOW {
-            *x = *x << 16 | *self.words.next().unwrap_or(&0) as u32;
+            *x = (*x << 16) | *self.words.next().unwrap_or(&0) as u32;
         }
         e as u8
     }
@@ -329,7 +333,7 @@ impl BitReader<'_> {
 /// Channel shapes: 4 fractions of the mean exponent, 4 sign biases, 4 spreads.
 const KV_CTX: usize = 64;
 /// Values coded together (one task).
-const CHUNK: usize = 1 << 16;
+const CHUNK: usize = 1 << 14;
 /// Exponent code of the channel's mean; `ESC`: the exponent does not fit, stored apart.
 const MID: i32 = 30;
 const ESC: u8 = 63;
@@ -389,7 +393,6 @@ fn channels(head: &[u16], ch: usize) -> Vec<Chan> {
 
 struct KvBuf {
     len: usize,
-    crc: u32,
     /// Per head.
     models: Vec<Vec<Chan>>,
     chunks: Vec<KvChunk>,
@@ -399,6 +402,7 @@ struct KvBuf {
 struct KvChunk {
     head: usize,
     len: usize,
+    crc: u32,
     words: Box<[u16]>,
     /// The low 6 mantissa bits, 4 values in 3 bytes.
     low: Box<[u8]>,
@@ -411,7 +415,7 @@ impl KvBuf {
         let step = (CHUNK / b.channels).max(1) * b.channels;
         let parts: Vec<(usize, &[u16])> = b.heads().enumerate().flat_map(|(h, d)| d.chunks(step).map(move |c| (h, c))).collect();
         let chunks = parts.into_par_iter().map(|(h, d)| KvChunk::new(h, d, &models[h], t)).collect();
-        KvBuf { len: b.data.len(), crc: crc32fast::hash(bytemuck::cast_slice(b.data)), models, chunks }
+        KvBuf { len: b.data.len(), models, chunks }
     }
 
     fn bytes(&self) -> usize {
@@ -439,8 +443,8 @@ impl KvChunk {
             low.extend_from_slice(&w.to_le_bytes()[..3]);
         }
         let ctx: Vec<u8> = m.iter().map(|c| c.ctx).collect();
-        let words = encode(&sym, |i| ctx[i % ctx.len()] as usize, t);
-        KvChunk { head, len: d.len(), words, low: low.into(), esc: esc.into() }
+        let words = encode(&sym, &ctx.repeat(d.len() / m.len()), t);
+        KvChunk { head, len: d.len(), crc: crc32fast::hash(bytemuck::cast_slice(d)), words, low: low.into(), esc: esc.into() }
     }
 
     fn decode(&self, m: &[Chan], t: &DecTable, out: &mut [u16]) {
@@ -451,11 +455,12 @@ impl KvChunk {
             for (v, c) in r.iter_mut().zip(m) {
                 let s = d.next(i, c.ctx as usize);
                 let e = if s >> 2 == ESC { *esc.next().unwrap_or(&0) as u16 } else { ((s >> 2) as i32 + c.base as i32 - MID) as u16 & 0xff };
-                *v = ((s >> 1 & 1) ^ c.sign) as u16 * 0x8000 | e << 7 | ((s & 1) as u16) << 6;
+                let sign = (s >> 1 & 1) ^ c.sign;
+                *v = (sign as u16) << 15 | e << 7 | ((s & 1) as u16) << 6;
                 i += 1;
             }
         }
-        for (q, l) in out.chunks_mut(4).zip(self.low.chunks_exact(3)) {
+        for (q, l) in out.chunks_mut(4).zip(self.low.as_chunks::<3>().0) {
             let w = u32::from_le_bytes([l[0], l[1], l[2], 0]);
             for (k, v) in q.iter_mut().enumerate() {
                 *v |= (w >> (6 * k)) as u16 & 63;
@@ -480,11 +485,11 @@ const PATIENCE: usize = 8;
 
 struct StBuf {
     len: usize,
-    crc: u32,
     blocks: Vec<StBlock>,
 }
 
 struct StBlock {
+    crc: u32,
     low_rank: bool,
     words: Box<[u16]>,
     bits: Box<[u64]>,
@@ -492,6 +497,7 @@ struct StBlock {
 
 /// A block before the entropy coding.
 struct Block {
+    crc: u32,
     low_rank: bool,
     ctx: Vec<u8>,
     sym: Vec<u8>,
@@ -586,7 +592,7 @@ impl Block {
                 w.put(t.to_bits() & 0x7f_ffff, 23);
             }
         }
-        Block { low_rank: false, ctx, sym, bits: w.finish() }
+        Block { crc: crc32fast::hash(bytemuck::cast_slice(x)), low_rank: false, ctx, sym, bits: w.finish() }
     }
 
     /// None: not a finite matrix, or nothing to gain.
@@ -595,7 +601,7 @@ impl Block {
             return None;
         }
         let a: Vec<f64> = x.iter().map(|&v| v as f64).collect();
-        let energy = |e: &[f64]| e.chunks_exact(N).map(|r| dot(r, r)).sum::<f64>();
+        let energy = |e: &[f64]| e.as_chunks::<N>().0.iter().map(|r| dot(r, r)).sum::<f64>();
         let total = energy(&a);
         if total == 0.0 {
             return None;
@@ -638,7 +644,7 @@ impl Block {
             let qq = q.iter().map(|v| v * v).sum::<f64>();
             let mut r = [0f64; N];
             if qq > 0.0 {
-                for (row, q) in e.chunks_exact(N).zip(&q) {
+                for (row, q) in e.as_chunks::<N>().0.iter().zip(&q) {
                     for (r, e) in r.iter_mut().zip(row) {
                         *r += e * q / qq;
                     }
@@ -665,7 +671,7 @@ impl Block {
                 w.put((m - (1 << (class - 1))) as u32, class - 1);
             }
         }
-        Some(Block { low_rank: true, ctx, sym, bits: w.finish() })
+        Some(Block { crc: crc32fast::hash(bytemuck::cast_slice(x)), low_rank: true, ctx, sym, bits: w.finish() })
     }
 }
 
@@ -745,12 +751,12 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 /// About the largest singular direction of `e`: q (unit), r = q^T e. None: `e` is 0.
 fn term(e: &[f64]) -> Option<([f64; N], [f64; N])> {
     // The largest row, then two rounds of the power method.
-    let size: Vec<f64> = e.chunks_exact(N).map(|r| dot(r, r)).collect();
+    let size: Vec<f64> = e.as_chunks::<N>().0.iter().map(|r| dot(r, r)).collect();
     let big = (0..N).max_by(|&a, &b| size[a].total_cmp(&size[b]))?;
     let mut r: [f64; N] = e[big * N..][..N].try_into().unwrap();
     let mut q = [0f64; N];
     for _ in 0..2 {
-        for (q, row) in q.iter_mut().zip(e.chunks_exact(N)) {
+        for (q, row) in q.iter_mut().zip(e.as_chunks::<N>().0) {
             *q = dot(row, &r);
         }
         let n = dot(&q, &q).sqrt();
@@ -759,7 +765,7 @@ fn term(e: &[f64]) -> Option<([f64; N], [f64; N])> {
         }
         q.iter_mut().for_each(|v| *v /= n);
         r = [0f64; N];
-        for (row, q) in e.chunks_exact(N).zip(&q) {
+        for (row, q) in e.as_chunks::<N>().0.iter().zip(&q) {
             for (r, e) in r.iter_mut().zip(row) {
                 *r += e * q;
             }
@@ -769,7 +775,7 @@ fn term(e: &[f64]) -> Option<([f64; N], [f64; N])> {
 }
 
 fn add(p: &mut [f64], q: &[f64; N], r: &[f64; N]) {
-    for (row, q) in p.chunks_exact_mut(N).zip(q) {
+    for (row, q) in p.as_chunks_mut::<N>().0.iter_mut().zip(q) {
         for (p, r) in row.iter_mut().zip(r) {
             *p += q * r;
         }
@@ -777,7 +783,7 @@ fn add(p: &mut [f64], q: &[f64; N], r: &[f64; N]) {
 }
 
 fn sub(e: &mut [f64], q: &[f64; N], r: &[f64; N]) {
-    for (row, q) in e.chunks_exact_mut(N).zip(q) {
+    for (row, q) in e.as_chunks_mut::<N>().0.iter_mut().zip(q) {
         for (e, r) in row.iter_mut().zip(r) {
             *e -= q * r;
         }
@@ -864,7 +870,7 @@ mod tests {
             }
             let n = k.iter().map(|v| v * v).sum::<f32>().sqrt();
             let v: Vec<f32> = (0..N).map(|_| r.normal()).collect();
-            for (row, k) in s.chunks_exact_mut(N).zip(k) {
+            for (row, k) in s.as_chunks_mut::<N>().0.iter_mut().zip(k) {
                 for (s, v) in row.iter_mut().zip(&v) {
                     *s = *s * 0.98 + k / n * v * 0.3;
                 }
