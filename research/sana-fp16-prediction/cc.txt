@@ -1,0 +1,7 @@
+fp16 9.attn2.to_k no prediction 13.503 | own 13.217 (gain 0.286; 2nd half of rows 0.397; best row 0.75; unexplained energy 0.71) | all 13.090 (gain 0.413; 2nd half of rows 0.488; best row 0.80; unexplained energy 0.61)
+fp16 24.attn2.to_k no prediction 13.478 | own 12.218 (gain 1.260; 2nd half of rows 1.303; best row 2.18; unexplained energy 0.27) | all 12.223 (gain 1.255; 2nd half of rows 1.285; best row 2.09; unexplained energy 0.26)
+fp16 9.attn2.to_out.0 no prediction 13.517 | own 13.435 (gain 0.081; 2nd half of rows 0.108; best row 0.20; unexplained energy 0.90) | all 13.464 (gain 0.053; 2nd half of rows 0.077; best row 0.17; unexplained energy 0.93)
+fp16 24.attn2.to_out.0 no prediction 13.514 | own 13.163 (gain 0.351; 2nd half of rows 0.477; best row 0.58; unexplained energy 0.65) | all 13.216 (gain 0.298; 2nd half of rows 0.411; best row 0.52; unexplained energy 0.70)
+fp16 9.attn1.to_out.0 no prediction 13.529 | own 13.470 (gain 0.059; 2nd half of rows 0.089; best row 0.22; unexplained energy 0.92) | all 13.492 (gain 0.037; 2nd half of rows 0.068; best row 0.19; unexplained energy 0.95)
+fp16 24.attn1.to_out.0 no prediction 13.509 | own 13.354 (gain 0.155; 2nd half of rows 0.228; best row 0.37; unexplained energy 0.82) | all 13.386 (gain 0.123; 2nd half of rows 0.185; best row 0.31; unexplained energy 0.85)
+fp16 6.attn2.to_q no prediction 13.504 | own 12.905 (gain 0.600; 2nd half of rows 0.757; best row 1.10; unexplained energy 0.49) | all 12.844 (gain 0.660; 2nd half of rows 0.767; best row 1.19; unexplained energy 0.45)

@@ -1,0 +1,1 @@
+block 20: static exponent table 13.594 | row x column scale 13.517 | gain on top: global 0.096 +neuron 0.098 +blocks 0.127 all 0.129 +expmap 0.129 | |cos| to own conv_point column 0.030, to gate 0.092 (noise 0.024)

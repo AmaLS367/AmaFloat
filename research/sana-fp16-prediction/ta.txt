@@ -1,0 +1,5 @@
+fp16 9.ff.conv_point~ no prediction 13.523 | own 13.474 (gain 0.049; 2nd half of rows 0.029; best row 0.44; unexplained energy 0.94) | all 13.440 (gain 0.083; 2nd half of rows 0.051; best row 0.47; unexplained energy 0.90)
+fp16 24.ff.conv_point~ no prediction 13.527 | own 13.466 (gain 0.061; 2nd half of rows 0.079; best row 0.20; unexplained energy 0.92) | all 13.417 (gain 0.111; 2nd half of rows 0.120; best row 0.25; unexplained energy 0.86)
+fp16 0.ff.conv_point~ no prediction 13.521 | own 13.444 (gain 0.077; 2nd half of rows 0.115; best row 0.24; unexplained energy 0.90) | all 13.426 (gain 0.095; 2nd half of rows 0.131; best row 0.26; unexplained energy 0.88)
+fp16 9.attn2.to_out.0~ no prediction 13.503 | own 13.414 (gain 0.089; 2nd half of rows 0.141; best row 0.33; unexplained energy 0.89) | all 13.346 (gain 0.157; 2nd half of rows 0.190; best row 0.37; unexplained energy 0.82)
+fp16 24.attn2.to_out.0~ no prediction 13.501 | own 13.192 (gain 0.310; 2nd half of rows 0.411; best row 0.82; unexplained energy 0.69) | all 13.189 (gain 0.312; 2nd half of rows 0.397; best row 0.78; unexplained energy 0.68)

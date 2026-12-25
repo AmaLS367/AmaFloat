@@ -1,0 +1,3 @@
+0.attn1.to_q (1152, 1152) cost 13.485 | gain: global 1.464 head 1.468 near 1.467 region 1.464 all 1.468 | sign bit costs 0.399 | best model {'near': 5, 'head': 8, 'global': 17}
+0.attn1.to_q! (1152, 1152) cost 13.525 | gain: global -0.021 head -0.021 near -0.021 region -0.009 all -0.009 | sign bit costs 1.005 | best model {'global': 4, 'head': 1, 'region': 25}
+14.attn1.to_q (1152, 1152) cost 13.507 | gain: global 0.095 head 0.109 near 0.105 region 0.095 all 0.109 | sign bit costs 0.930 | best model {'global': 18, 'head': 9, 'near': 3}

@@ -1,0 +1,90 @@
+2.attn1.to_q (1152, 1152) cost 13.506 | gain: global 0.151 head 0.158 all 0.158 | sign bit costs 0.907 | best model {'global': 8, 'head': 8}
+2.attn1.to_k (1152, 1152) cost 13.507 | gain: global 0.239 head 0.252 all 0.252 | sign bit costs 0.849 | best model {'global': 6, 'head': 10}
+2.attn2.to_q (1152, 1152) cost 13.478 | gain: global 1.536 head 1.717 all 1.717 | sign bit costs 0.323 | best model {'head': 16}
+2.attn2.to_k (1152, 1152) cost 13.491 | gain: global 1.025 head 1.272 all 1.272 | sign bit costs 0.437 | best model {'head': 16}
+2.attn1.to_v (1152, 1152) cost 13.513 | gain: global 0.295 head 0.319 all 0.319 | sign bit costs 0.824 | best model {'global': 3, 'head': 13}
+2.attn2.to_v (1152, 1152) cost 13.495 | gain: global 0.254 head 0.313 all 0.313 | sign bit costs 0.815 | best model {'global': 4, 'head': 12}
+2.attn1.to_out.0 (1152, 1152) cost 13.523 | gain: global 0.123 head 0.123 all 0.123 | sign bit costs 0.924 | best model {'global': 16}
+2.attn2.to_out.0 (1152, 1152) cost 13.477 | gain: global 0.188 head 0.188 all 0.188 | sign bit costs 0.892 | best model {'global': 16}
+2.ff.conv_inverted (5760, 1152) cost 13.503 | gain: global 0.145 head 0.145 all 0.145 | sign bit costs 0.915 | best model {'global': 16}
+2.ff.conv_point (2880, 1152) cost 13.525 | gain: global 0.086 head 0.086 all 0.086 | sign bit costs 0.947 | best model {'global': 16}
+5.attn1.to_q (1152, 1152) cost 13.499 | gain: global 0.149 head 0.155 all 0.155 | sign bit costs 0.907 | best model {'global': 11, 'head': 5}
+5.attn1.to_k (1152, 1152) cost 13.489 | gain: global 0.212 head 0.223 all 0.223 | sign bit costs 0.864 | best model {'global': 9, 'head': 7}
+5.attn2.to_q (1152, 1152) cost 13.502 | gain: global 0.946 head 1.166 all 1.166 | sign bit costs 0.470 | best model {'head': 16}
+5.attn2.to_k (1152, 1152) cost 13.488 | gain: global 0.721 head 0.943 all 0.943 | sign bit costs 0.541 | best model {'global': 1, 'head': 15}
+5.attn1.to_v (1152, 1152) cost 13.497 | gain: global 0.229 head 0.235 all 0.235 | sign bit costs 0.873 | best model {'global': 9, 'head': 7}
+5.attn2.to_v (1152, 1152) cost 13.501 | gain: global 0.165 head 0.180 all 0.180 | sign bit costs 0.895 | best model {'global': 8, 'head': 8}
+5.attn1.to_out.0 (1152, 1152) cost 13.501 | gain: global 0.089 head 0.089 all 0.089 | sign bit costs 0.948 | best model {'global': 16}
+5.attn2.to_out.0 (1152, 1152) cost 13.487 | gain: global 0.089 head 0.089 all 0.089 | sign bit costs 0.944 | best model {'global': 16}
+5.ff.conv_inverted (5760, 1152) cost 13.510 | gain: global 0.137 head 0.137 all 0.137 | sign bit costs 0.921 | best model {'global': 16}
+5.ff.conv_point (2880, 1152) cost 13.511 | gain: global 0.071 head 0.071 all 0.071 | sign bit costs 0.963 | best model {'global': 16}
+8.attn1.to_q (1152, 1152) cost 13.496 | gain: global 0.192 head 0.200 all 0.200 | sign bit costs 0.881 | best model {'head': 6, 'global': 10}
+8.attn1.to_k (1152, 1152) cost 13.484 | gain: global 0.188 head 0.198 all 0.198 | sign bit costs 0.878 | best model {'head': 7, 'global': 9}
+8.attn2.to_q (1152, 1152) cost 13.508 | gain: global 0.518 head 0.709 all 0.709 | sign bit costs 0.641 | best model {'global': 1, 'head': 15}
+8.attn2.to_k (1152, 1152) cost 13.473 | gain: global 0.382 head 0.536 all 0.536 | sign bit costs 0.714 | best model {'global': 1, 'head': 15}
+8.attn1.to_v (1152, 1152) cost 13.508 | gain: global 0.143 head 0.144 all 0.144 | sign bit costs 0.916 | best model {'global': 14, 'head': 2}
+8.attn2.to_v (1152, 1152) cost 13.469 | gain: global 0.173 head 0.194 all 0.194 | sign bit costs 0.885 | best model {'global': 7, 'head': 9}
+8.attn1.to_out.0 (1152, 1152) cost 13.510 | gain: global 0.037 head 0.037 all 0.037 | sign bit costs 0.976 | best model {'global': 16}
+8.attn2.to_out.0 (1152, 1152) cost 13.500 | gain: global 0.098 head 0.098 all 0.098 | sign bit costs 0.939 | best model {'global': 16}
+8.ff.conv_inverted (5760, 1152) cost 13.500 | gain: global 0.078 head 0.078 all 0.078 | sign bit costs 0.950 | best model {'global': 16}
+8.ff.conv_point (2880, 1152) cost 13.513 | gain: global 0.064 head 0.064 all 0.064 | sign bit costs 0.963 | best model {'global': 16}
+11.attn1.to_q (1152, 1152) cost 13.496 | gain: global 0.207 head 0.217 all 0.217 | sign bit costs 0.878 | best model {'head': 8, 'global': 8}
+11.attn1.to_k (1152, 1152) cost 13.482 | gain: global 0.199 head 0.207 all 0.207 | sign bit costs 0.875 | best model {'head': 8, 'global': 8}
+11.attn2.to_q (1152, 1152) cost 13.484 | gain: global 0.654 head 0.791 all 0.791 | sign bit costs 0.593 | best model {'global': 1, 'head': 15}
+11.attn2.to_k (1152, 1152) cost 13.489 | gain: global 0.259 head 0.330 all 0.330 | sign bit costs 0.817 | best model {'global': 2, 'head': 14}
+11.attn1.to_v (1152, 1152) cost 13.513 | gain: global 0.115 head 0.115 all 0.115 | sign bit costs 0.929 | best model {'global': 14, 'head': 2}
+11.attn2.to_v (1152, 1152) cost 13.502 | gain: global 0.252 head 0.291 all 0.291 | sign bit costs 0.836 | best model {'global': 4, 'head': 12}
+11.attn1.to_out.0 (1152, 1152) cost 13.516 | gain: global 0.043 head 0.043 all 0.043 | sign bit costs 0.972 | best model {'global': 16}
+11.attn2.to_out.0 (1152, 1152) cost 13.494 | gain: global 0.140 head 0.140 all 0.140 | sign bit costs 0.914 | best model {'global': 16}
+11.ff.conv_inverted (5760, 1152) cost 13.525 | gain: global 0.095 head 0.095 all 0.095 | sign bit costs 0.944 | best model {'global': 16}
+11.ff.conv_point (2880, 1152) cost 13.513 | gain: global 0.061 head 0.061 all 0.061 | sign bit costs 0.962 | best model {'global': 16}
+14.attn1.to_q (1152, 1152) cost 13.510 | gain: global 0.119 head 0.127 all 0.127 | sign bit costs 0.921 | best model {'global': 6, 'head': 10}
+14.attn1.to_k (1152, 1152) cost 13.510 | gain: global 0.167 head 0.188 all 0.188 | sign bit costs 0.885 | best model {'head': 13, 'global': 3}
+14.attn2.to_q (1152, 1152) cost 13.472 | gain: global 0.589 head 0.697 all 0.697 | sign bit costs 0.637 | best model {'head': 16}
+14.attn2.to_k (1152, 1152) cost 13.497 | gain: global 0.242 head 0.297 all 0.297 | sign bit costs 0.829 | best model {'head': 16}
+14.attn1.to_v (1152, 1152) cost 13.504 | gain: global 0.119 head 0.126 all 0.126 | sign bit costs 0.928 | best model {'global': 11, 'head': 5}
+14.attn2.to_v (1152, 1152) cost 13.495 | gain: global 0.249 head 0.294 all 0.294 | sign bit costs 0.833 | best model {'global': 4, 'head': 12}
+14.attn1.to_out.0 (1152, 1152) cost 13.492 | gain: global 0.039 head 0.039 all 0.039 | sign bit costs 0.976 | best model {'global': 16}
+14.attn2.to_out.0 (1152, 1152) cost 13.504 | gain: global 0.157 head 0.157 all 0.157 | sign bit costs 0.910 | best model {'global': 16}
+14.ff.conv_inverted (5760, 1152) cost 13.543 | gain: global 0.082 head 0.082 all 0.082 | sign bit costs 0.953 | best model {'global': 16}
+14.ff.conv_point (2880, 1152) cost 13.510 | gain: global 0.027 head 0.027 all 0.027 | sign bit costs 0.984 | best model {'global': 16}
+17.attn1.to_q (1152, 1152) cost 13.512 | gain: global 0.117 head 0.128 all 0.128 | sign bit costs 0.923 | best model {'head': 5, 'global': 11}
+17.attn1.to_k (1152, 1152) cost 13.493 | gain: global 0.171 head 0.195 all 0.195 | sign bit costs 0.882 | best model {'head': 11, 'global': 5}
+17.attn2.to_q (1152, 1152) cost 13.481 | gain: global 0.769 head 0.924 all 0.924 | sign bit costs 0.559 | best model {'head': 16}
+17.attn2.to_k (1152, 1152) cost 13.484 | gain: global 0.350 head 0.447 all 0.447 | sign bit costs 0.750 | best model {'global': 1, 'head': 15}
+17.attn1.to_v (1152, 1152) cost 13.500 | gain: global 0.123 head 0.124 all 0.124 | sign bit costs 0.924 | best model {'global': 15, 'head': 1}
+17.attn2.to_v (1152, 1152) cost 13.485 | gain: global 0.259 head 0.319 all 0.319 | sign bit costs 0.822 | best model {'head': 14, 'global': 2}
+17.attn1.to_out.0 (1152, 1152) cost 13.510 | gain: global 0.039 head 0.039 all 0.039 | sign bit costs 0.973 | best model {'global': 16}
+17.attn2.to_out.0 (1152, 1152) cost 13.510 | gain: global 0.221 head 0.221 all 0.221 | sign bit costs 0.871 | best model {'global': 16}
+17.ff.conv_inverted (5760, 1152) cost 13.534 | gain: global 0.048 head 0.048 all 0.048 | sign bit costs 0.969 | best model {'global': 16}
+17.ff.conv_point (2880, 1152) cost 13.498 | gain: global 0.069 head 0.069 all 0.069 | sign bit costs 0.962 | best model {'global': 16}
+20.attn1.to_q (1152, 1152) cost 13.505 | gain: global 0.182 head 0.206 all 0.206 | sign bit costs 0.886 | best model {'global': 8, 'head': 8}
+20.attn1.to_k (1152, 1152) cost 13.483 | gain: global 0.245 head 0.276 all 0.276 | sign bit costs 0.839 | best model {'head': 13, 'global': 3}
+20.attn2.to_q (1152, 1152) cost 13.479 | gain: global 1.203 head 1.442 all 1.442 | sign bit costs 0.412 | best model {'head': 16}
+20.attn2.to_k (1152, 1152) cost 13.493 | gain: global 0.659 head 0.841 all 0.841 | sign bit costs 0.607 | best model {'global': 1, 'head': 15}
+20.attn1.to_v (1152, 1152) cost 13.496 | gain: global 0.221 head 0.226 all 0.226 | sign bit costs 0.869 | best model {'global': 11, 'head': 5}
+20.attn2.to_v (1152, 1152) cost 13.496 | gain: global 0.243 head 0.306 all 0.306 | sign bit costs 0.824 | best model {'head': 15, 'global': 1}
+20.attn1.to_out.0 (1152, 1152) cost 13.513 | gain: global 0.089 head 0.089 all 0.089 | sign bit costs 0.945 | best model {'global': 16}
+20.attn2.to_out.0 (1152, 1152) cost 13.498 | gain: global 0.219 head 0.219 all 0.219 | sign bit costs 0.871 | best model {'global': 16}
+20.ff.conv_inverted (5760, 1152) cost 13.535 | gain: global 0.089 head 0.089 all 0.089 | sign bit costs 0.948 | best model {'global': 16}
+20.ff.conv_point (2880, 1152) cost 13.532 | gain: global 0.077 head 0.077 all 0.077 | sign bit costs 0.956 | best model {'global': 16}
+23.attn1.to_q (1152, 1152) cost 13.526 | gain: global 0.113 head 0.118 all 0.118 | sign bit costs 0.931 | best model {'global': 11, 'head': 5}
+23.attn1.to_k (1152, 1152) cost 13.491 | gain: global 0.158 head 0.184 all 0.184 | sign bit costs 0.893 | best model {'global': 3, 'head': 13}
+23.attn2.to_q (1152, 1152) cost 13.443 | gain: global 1.879 head 2.070 all 2.070 | sign bit costs 0.261 | best model {'global': 1, 'head': 15}
+23.attn2.to_k (1152, 1152) cost 13.477 | gain: global 1.427 head 1.607 all 1.607 | sign bit costs 0.373 | best model {'global': 1, 'head': 15}
+23.attn1.to_v (1152, 1152) cost 13.505 | gain: global 0.262 head 0.281 all 0.281 | sign bit costs 0.838 | best model {'head': 14, 'global': 2}
+23.attn2.to_v (1152, 1152) cost 13.502 | gain: global 0.465 head 0.633 all 0.633 | sign bit costs 0.680 | best model {'head': 16}
+23.attn1.to_out.0 (1152, 1152) cost 13.507 | gain: global 0.173 head 0.173 all 0.173 | sign bit costs 0.903 | best model {'global': 16}
+23.attn2.to_out.0 (1152, 1152) cost 13.521 | gain: global 0.475 head 0.475 all 0.475 | sign bit costs 0.753 | best model {'global': 16}
+23.ff.conv_inverted (5760, 1152) cost 13.508 | gain: global 0.107 head 0.107 all 0.107 | sign bit costs 0.938 | best model {'global': 16}
+23.ff.conv_point (2880, 1152) cost 13.516 | gain: global 0.097 head 0.097 all 0.097 | sign bit costs 0.949 | best model {'global': 16}
+26.attn1.to_q (1152, 1152) cost 13.510 | gain: global 0.126 head 0.129 all 0.129 | sign bit costs 0.920 | best model {'global': 13, 'head': 3}
+26.attn1.to_k (1152, 1152) cost 13.489 | gain: global 0.162 head 0.209 all 0.209 | sign bit costs 0.879 | best model {'global': 1, 'head': 15}
+26.attn2.to_q (1152, 1152) cost 13.490 | gain: global 1.441 head 1.619 all 1.619 | sign bit costs 0.366 | best model {'global': 1, 'head': 15}
+26.attn2.to_k (1152, 1152) cost 13.491 | gain: global 1.327 head 1.500 all 1.500 | sign bit costs 0.384 | best model {'head': 16}
+26.attn1.to_v (1152, 1152) cost 13.526 | gain: global 0.475 head 0.546 all 0.546 | sign bit costs 0.731 | best model {'global': 3, 'head': 13}
+26.attn2.to_v (1152, 1152) cost 13.508 | gain: global 0.470 head 0.632 all 0.632 | sign bit costs 0.677 | best model {'head': 16}
+26.attn1.to_out.0 (1152, 1152) cost 13.517 | gain: global 0.318 head 0.318 all 0.318 | sign bit costs 0.828 | best model {'global': 16}
+26.attn2.to_out.0 (1152, 1152) cost 13.496 | gain: global 0.623 head 0.623 all 0.623 | sign bit costs 0.687 | best model {'global': 16}
+26.ff.conv_inverted (5760, 1152) cost 13.523 | gain: global 0.210 head 0.210 all 0.210 | sign bit costs 0.882 | best model {'global': 16}
+26.ff.conv_point (2880, 1152) cost 13.516 | gain: global 0.182 head 0.182 all 0.182 | sign bit costs 0.895 | best model {'global': 16}

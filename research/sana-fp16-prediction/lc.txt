@@ -1,0 +1,3 @@
+0.ff.conv_inverted (5760, 1152) cost 13.497 | gain: global 0.792 head 0.792 near 0.792 region 0.792 all 0.792 | sign bit costs 0.616 | best model {'global': 30}
+14.ff.conv_inverted (5760, 1152) cost 13.526 | gain: global 0.094 head 0.094 near 0.094 region 0.095 all 0.095 | sign bit costs 0.946 | best model {'global': 25, 'region': 5}
+27.ff.conv_inverted (5760, 1152) cost 13.520 | gain: global 0.247 head 0.247 near 0.248 region 0.247 all 0.248 | sign bit costs 0.863 | best model {'global': 27, 'near': 2, 'region': 1}

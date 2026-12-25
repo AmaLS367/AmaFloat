@@ -1,0 +1,6 @@
+fp16 9.ff.conv_inverted no prediction 13.530 | own 13.492 (gain 0.039; 2nd half of rows 0.062; best row 0.18; unexplained energy 0.95) | all 13.466 (gain 0.065; 2nd half of rows 0.086; best row 0.27; unexplained energy 0.92)
+fp16 24.ff.conv_inverted no prediction 13.519 | own 13.454 (gain 0.065; 2nd half of rows 0.096; best row 0.29; unexplained energy 0.92) | all 13.415 (gain 0.104; 2nd half of rows 0.128; best row 0.31; unexplained energy 0.88)
+fp16 9.ff.conv_point no prediction 13.516 | own 13.527 (gain -0.011; 2nd half of rows -0.005; best row 0.01; unexplained energy 1.01) | all 13.548 (gain -0.033; 2nd half of rows -0.024; best row -0.00; unexplained energy 1.05)
+fp16 24.ff.conv_point no prediction 13.533 | own 13.538 (gain -0.005; 2nd half of rows 0.001; best row 0.03; unexplained energy 1.01) | all 13.560 (gain -0.027; 2nd half of rows -0.017; best row 0.02; unexplained energy 1.03)
+fp16 9.attn2.to_v no prediction 13.505 | own 13.327 (gain 0.178; 2nd half of rows 0.258; best row 0.55; unexplained energy 0.81) | all 13.141 (gain 0.363; 2nd half of rows 0.399; best row 0.64; unexplained energy 0.65)
+fp16 24.attn2.to_v no prediction 13.518 | own 13.184 (gain 0.334; 2nd half of rows 0.477; best row 0.90; unexplained energy 0.69) | all 13.112 (gain 0.407; 2nd half of rows 0.546; best row 0.97; unexplained energy 0.65)

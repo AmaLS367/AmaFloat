@@ -1,0 +1,62 @@
+1.self_attn.q (1536, 1536) cost 13.449 | gain: global 0.091 head 0.095 all 0.095 | sign bit costs 0.947 | best model {'global': 12, 'head': 4}
+1.self_attn.k (1536, 1536) cost 13.419 | gain: global 0.077 head 0.080 all 0.080 | sign bit costs 0.955 | best model {'global': 13, 'head': 3}
+1.self_attn.v (1536, 1536) cost 13.415 | gain: global 0.070 head 0.070 all 0.070 | sign bit costs 0.962 | best model {'global': 15, 'head': 1}
+1.self_attn.o (1536, 1536) cost 13.446 | gain: global 0.051 head 0.051 all 0.051 | sign bit costs 0.971 | best model {'global': 16}
+1.cross_attn.q (1536, 1536) cost 13.410 | gain: global 0.202 head 0.210 all 0.210 | sign bit costs 0.892 | best model {'global': 8, 'head': 8}
+1.cross_attn.k (1536, 1536) cost 13.439 | gain: global 0.182 head 0.203 all 0.203 | sign bit costs 0.891 | best model {'global': 7, 'head': 9}
+1.cross_attn.v (1536, 1536) cost 13.404 | gain: global 0.031 head 0.041 all 0.041 | sign bit costs 0.980 | best model {'global': 9, 'head': 7}
+1.cross_attn.o (1536, 1536) cost 13.442 | gain: global 0.091 head 0.091 all 0.091 | sign bit costs 0.948 | best model {'global': 16}
+1.ffn.0 (8960, 1536) cost 13.475 | gain: global 0.164 head 0.164 all 0.164 | sign bit costs 0.901 | best model {'global': 16}
+1.ffn.2 (8960, 1536) cost 13.497 | gain: global 0.118 head 0.118 all 0.118 | sign bit costs 0.933 | best model {'global': 16}
+4.self_attn.q (1536, 1536) cost 13.481 | gain: global 0.153 head 0.158 all 0.158 | sign bit costs 0.913 | best model {'global': 12, 'head': 4}
+4.self_attn.k (1536, 1536) cost 13.482 | gain: global 0.160 head 0.161 all 0.161 | sign bit costs 0.909 | best model {'global': 15, 'head': 1}
+4.self_attn.v (1536, 1536) cost 13.463 | gain: global 0.036 head 0.036 all 0.036 | sign bit costs 0.978 | best model {'global': 16}
+4.self_attn.o (1536, 1536) cost 13.491 | gain: global 0.025 head 0.025 all 0.025 | sign bit costs 0.986 | best model {'global': 16}
+4.cross_attn.q (1536, 1536) cost 13.463 | gain: global 0.151 head 0.168 all 0.168 | sign bit costs 0.906 | best model {'global': 5, 'head': 11}
+4.cross_attn.k (1536, 1536) cost 13.447 | gain: global 0.118 head 0.135 all 0.135 | sign bit costs 0.926 | best model {'head': 12, 'global': 4}
+4.cross_attn.v (1536, 1536) cost 13.458 | gain: global 0.045 head 0.049 all 0.049 | sign bit costs 0.973 | best model {'global': 12, 'head': 4}
+4.cross_attn.o (1536, 1536) cost 13.463 | gain: global 0.084 head 0.084 all 0.084 | sign bit costs 0.951 | best model {'global': 16}
+4.ffn.0 (8960, 1536) cost 13.501 | gain: global 0.127 head 0.127 all 0.127 | sign bit costs 0.925 | best model {'global': 16}
+4.ffn.2 (8960, 1536) cost 13.482 | gain: global 0.051 head 0.051 all 0.051 | sign bit costs 0.970 | best model {'global': 16}
+7.self_attn.q (1536, 1536) cost 13.490 | gain: global 0.122 head 0.133 all 0.133 | sign bit costs 0.922 | best model {'global': 11, 'head': 5}
+7.self_attn.k (1536, 1536) cost 13.477 | gain: global 0.121 head 0.130 all 0.130 | sign bit costs 0.923 | best model {'global': 13, 'head': 3}
+7.self_attn.v (1536, 1536) cost 13.479 | gain: global 0.037 head 0.038 all 0.038 | sign bit costs 0.978 | best model {'global': 14, 'head': 2}
+7.self_attn.o (1536, 1536) cost 13.486 | gain: global 0.013 head 0.013 all 0.013 | sign bit costs 0.992 | best model {'global': 16}
+7.cross_attn.q (1536, 1536) cost 13.474 | gain: global 0.116 head 0.133 all 0.133 | sign bit costs 0.921 | best model {'global': 8, 'head': 8}
+7.cross_attn.k (1536, 1536) cost 13.456 | gain: global 0.098 head 0.114 all 0.114 | sign bit costs 0.932 | best model {'global': 10, 'head': 6}
+7.cross_attn.v (1536, 1536) cost 13.457 | gain: global 0.055 head 0.058 all 0.058 | sign bit costs 0.967 | best model {'global': 12, 'head': 4}
+7.cross_attn.o (1536, 1536) cost 13.462 | gain: global 0.071 head 0.071 all 0.071 | sign bit costs 0.959 | best model {'global': 16}
+7.ffn.0 (8960, 1536) cost 13.502 | gain: global 0.099 head 0.099 all 0.099 | sign bit costs 0.939 | best model {'global': 16}
+7.ffn.2 (8960, 1536) cost 13.487 | gain: global 0.050 head 0.050 all 0.050 | sign bit costs 0.972 | best model {'global': 16}
+10.self_attn.q (1536, 1536) cost 13.496 | gain: global 0.130 head 0.136 all 0.136 | sign bit costs 0.922 | best model {'head': 4, 'global': 12}
+10.self_attn.k (1536, 1536) cost 13.483 | gain: global 0.185 head 0.192 all 0.192 | sign bit costs 0.885 | best model {'head': 3, 'global': 13}
+10.self_attn.v (1536, 1536) cost 13.462 | gain: global 0.042 head 0.042 all 0.042 | sign bit costs 0.975 | best model {'global': 16}
+10.self_attn.o (1536, 1536) cost 13.472 | gain: global 0.018 head 0.018 all 0.018 | sign bit costs 0.988 | best model {'global': 16}
+10.cross_attn.q (1536, 1536) cost 13.472 | gain: global 0.119 head 0.126 all 0.126 | sign bit costs 0.928 | best model {'global': 12, 'head': 4}
+10.cross_attn.k (1536, 1536) cost 13.469 | gain: global 0.081 head 0.083 all 0.083 | sign bit costs 0.951 | best model {'global': 13, 'head': 3}
+10.cross_attn.v (1536, 1536) cost 13.462 | gain: global 0.051 head 0.052 all 0.052 | sign bit costs 0.969 | best model {'global': 15, 'head': 1}
+10.cross_attn.o (1536, 1536) cost 13.474 | gain: global 0.085 head 0.085 all 0.085 | sign bit costs 0.949 | best model {'global': 16}
+10.ffn.0 (8960, 1536) cost 13.494 | gain: global 0.118 head 0.118 all 0.118 | sign bit costs 0.925 | best model {'global': 16}
+10.ffn.2 (8960, 1536) cost 13.501 | gain: global 0.069 head 0.069 all 0.069 | sign bit costs 0.957 | best model {'global': 16}
+13.self_attn.q (1536, 1536) cost 13.493 | gain: global 0.091 head 0.091 all 0.091 | sign bit costs 0.944 | best model {'global': 15, 'head': 1}
+13.self_attn.k (1536, 1536) cost 13.485 | gain: global 0.160 head 0.165 all 0.165 | sign bit costs 0.902 | best model {'global': 13, 'head': 3}
+13.self_attn.v (1536, 1536) cost 13.468 | gain: global 0.029 head 0.029 all 0.029 | sign bit costs 0.982 | best model {'global': 16}
+13.self_attn.o (1536, 1536) cost 13.482 | gain: global 0.013 head 0.013 all 0.013 | sign bit costs 0.992 | best model {'global': 16}
+13.cross_attn.q (1536, 1536) cost 13.487 | gain: global 0.074 head 0.083 all 0.083 | sign bit costs 0.951 | best model {'global': 12, 'head': 4}
+13.cross_attn.k (1536, 1536) cost 13.467 | gain: global 0.062 head 0.064 all 0.064 | sign bit costs 0.963 | best model {'global': 15, 'head': 1}
+13.cross_attn.v (1536, 1536) cost 13.461 | gain: global 0.053 head 0.053 all 0.053 | sign bit costs 0.968 | best model {'global': 15, 'head': 1}
+13.cross_attn.o (1536, 1536) cost 13.474 | gain: global 0.056 head 0.056 all 0.056 | sign bit costs 0.967 | best model {'global': 16}
+13.ffn.0 (8960, 1536) cost 13.484 | gain: global 0.124 head 0.124 all 0.124 | sign bit costs 0.923 | best model {'global': 16}
+13.ffn.2 (8960, 1536) cost 13.487 | gain: global 0.047 head 0.047 all 0.047 | sign bit costs 0.974 | best model {'global': 16}
+16.self_attn.q (1536, 1536) cost 13.487 | gain: global 0.111 head 0.116 all 0.116 | sign bit costs 0.928 | best model {'global': 15, 'head': 1}
+16.self_attn.k (1536, 1536) cost 13.495 | gain: global 0.168 head 0.181 all 0.181 | sign bit costs 0.892 | best model {'global': 13, 'head': 3}
+16.self_attn.v (1536, 1536) cost 13.468 | gain: global 0.027 head 0.027 all 0.027 | sign bit costs 0.983 | best model {'global': 16}
+16.self_attn.o (1536, 1536) cost 13.478 | gain: global 0.016 head 0.016 all 0.016 | sign bit costs 0.991 | best model {'global': 16}
+16.cross_attn.q (1536, 1536) cost 13.481 | gain: global 0.064 head 0.072 all 0.072 | sign bit costs 0.960 | best model {'global': 7, 'head': 9}
+16.cross_attn.k (1536, 1536) cost 13.451 | gain: global 0.062 head 0.062 all 0.062 | sign bit costs 0.965 | best model {'global': 16}
+16.cross_attn.v (1536, 1536) cost 13.458 | gain: global 0.035 head 0.035 all 0.035 | sign bit costs 0.980 | best model {'global': 15, 'head': 1}
+16.cross_attn.o (1536, 1536) cost 13.479 | gain: global 0.049 head 0.049 all 0.049 | sign bit costs 0.971 | best model {'global': 16}
+16.ffn.0 (8960, 1536) cost 13.515 | gain: global 0.112 head 0.112 all 0.112 | sign bit costs 0.931 | best model {'global': 16}
+16.ffn.2 (8960, 1536) cost 13.497 | gain: global 0.065 head 0.065 all 0.065 | sign bit costs 0.960 | best model {'global': 16}
+19.self_attn.q (1536, 1536) cost 13.493 | gain: global 0.139 head 0.157 all 0.157 | sign bit costs 0.906 | best model {'global': 9, 'head': 7}
+19.self_attn.k (1536, 1536) cost 13.495 | gain: global 0.166 head 0.182 all 0.182 | sign bit costs 0.890 | best model {'global': 10, 'head': 6}
