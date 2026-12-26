@@ -7,10 +7,10 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
-- ComfyUI nodes: the original model works again after *AmaFloat Compress Model* in the same session, on its own, with
+- ComfyUI nodes 0.3.1: the original model works again after *AmaFloat Compress Model* in the same session, on its own, with
   LoRAs or in the same workflow. It failed with *Cannot copy out of meta tensor*. It now runs from the compressed
   weights, with the same images.
-- ComfyUI nodes, with `--disable-dynamic-vram`: compressing a model that had just run with a LoRA no longer keeps the
+- ComfyUI nodes 0.3.1, with `--disable-dynamic-vram`: compressing a model that had just run with a LoRA no longer keeps the
   LoRA in the compressed weights.
 - The one-command ComfyUI installer also installs the **AmaFloat LoRA** node, which was missing.
 
