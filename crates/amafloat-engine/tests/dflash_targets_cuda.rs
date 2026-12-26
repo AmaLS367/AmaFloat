@@ -30,6 +30,7 @@ fn args(model: &Path, hz: bool) -> EngineArgs {
         expert_cache: false,
         reserve: 0,
         kv_host: false,
+        bit_split: Default::default(),
         mtp: false,
         dflash: None,
         offload: Default::default(),

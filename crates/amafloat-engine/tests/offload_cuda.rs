@@ -49,6 +49,7 @@ fn load(model: &Path, hz: bool, kvz: bool, offload: Option<(&str, OffloadMode)>)
         expert_cache: false,
         reserve: 0,
         kv_host: false,
+        bit_split: Default::default(),
         mtp: false,
         dflash: None,
     };

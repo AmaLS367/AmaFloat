@@ -115,6 +115,17 @@ fn main() {
         ("mega_sw_sp_spec2", "mega", "-DSW -DSPLIT -DSPEC=2"),
         ("mega_hz2_sw_spec2", "mega", "-DHZ -DHZ2 -DSW -DSPEC=2"),
         ("mega_hz2_anyk_sw_spec2", "mega", "-DHZ -DHZ2 -DHZ_ANYK -DSW -DSPEC=2"),
+        // _bs<k>: the draft model of --bit-split, k mantissa bits per weight (HZ2 layout).
+        ("mega_hz2_bs3", "mega", "-DHZ -DHZ2 -DBS=3"),
+        ("mega_hz2_anyk_bs3", "mega", "-DHZ -DHZ2 -DHZ_ANYK -DBS=3"),
+        ("mega_hz2_sw_bs3", "mega", "-DHZ -DHZ2 -DSW -DBS=3"),
+        ("mega_hz2_pk_bs3", "mega", "-DHZ -DHZ2 -DSWIGLU_PK -DBS=3"),
+        ("mega_hz2_anyk_pk_bs3", "mega", "-DHZ -DHZ2 -DHZ_ANYK -DSWIGLU_PK -DBS=3"),
+        ("mega_hz2_bs4", "mega", "-DHZ -DHZ2 -DBS=4"),
+        ("mega_hz2_anyk_bs4", "mega", "-DHZ -DHZ2 -DHZ_ANYK -DBS=4"),
+        ("mega_hz2_sw_bs4", "mega", "-DHZ -DHZ2 -DSW -DBS=4"),
+        ("mega_hz2_pk_bs4", "mega", "-DHZ -DHZ2 -DSWIGLU_PK -DBS=4"),
+        ("mega_hz2_anyk_pk_bs4", "mega", "-DHZ -DHZ2 -DHZ_ANYK -DSWIGLU_PK -DBS=4"),
         ("hgemv", "hgemv", ""),
         // DFlash 2 draft models (dflash.rs).
         ("dflash", "dflash", ""),
@@ -122,10 +133,10 @@ fn main() {
         ("fattn", "fattn", ""),
     ];
     // _kvz: the same megakernel builds with KVZ caches (lossless compressed KV, kvz.cuh);
-    // several sequences at once and Dory do not take them.
+    // several sequences at once, Dory and --bit-split do not take them.
     let kvz: Vec<(String, &str, String)> = builds
         .iter()
-        .filter(|b| b.1 == "mega" && !b.0.ends_with("_spec2") && !b.0.ends_with("_dory"))
+        .filter(|b| b.1 == "mega" && !b.0.ends_with("_spec2") && !b.0.ends_with("_dory") && !b.0.contains("_bs"))
         .map(|&(name, src, defs)| (format!("{name}_kvz"), src, format!("{defs} -DKVZ")))
         .collect();
     let builds: Vec<(String, &str, String)> = builds.iter().map(|&(n, s, d)| (n.to_string(), s, d.to_string())).chain(kvz).collect();

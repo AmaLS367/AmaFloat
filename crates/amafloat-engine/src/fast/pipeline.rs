@@ -232,7 +232,7 @@ impl Pipeline {
         let mut stages = Vec::new();
         for shard in shards {
             let d = shard.device;
-            let mut m = FastModel::new_shard(arch, hz, kvz, ctx, w, shard, None).with_context(|| format!("loading CUDA {d}"))?;
+            let mut m = FastModel::new_shard(arch, hz, kvz, ctx, w, shard, None, None).with_context(|| format!("loading CUDA {d}"))?;
             if !capture.is_empty() {
                 m.enable_capture(capture)?;
             }

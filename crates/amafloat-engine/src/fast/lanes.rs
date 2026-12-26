@@ -74,6 +74,7 @@ impl FastModel {
             return Ok(());
         }
         ensure!(!self.kvz_on, "not with the compressed KV cache (--kvz)");
+        ensure!(self.split_bits.is_none(), "not with --bit-split");
         ensure!(self.mtp.is_none() && self.dflash.is_none() && self.cap_step.is_none(), "not with --mtp / --dflash");
         ensure!(self.mega.is_some() && !self.shard.split(), "needs the CUDA megakernel on one GPU");
         ensure!(self.prefill.is_none() && self.spec.is_none() && self.host_pos == 0, "lanes must be set up before the first token");

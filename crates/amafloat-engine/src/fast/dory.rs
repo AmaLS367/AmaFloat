@@ -336,7 +336,7 @@ impl DoryFast {
         unsafe { cctx.disable_event_tracking() };
         let s = cctx.new_stream()?;
         let sms = cctx.attribute(cu::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as u32;
-        let lay = MatLayout { hz, hz2: hz, compact: false, nw: sms as usize * 16, gps: 16, split: 1, host: None };
+        let lay = MatLayout { hz, hz2: hz, compact: false, nw: sms as usize * 16, gps: 16, split: 1, host: None, bits: None };
         let mut store = Store { s: s.clone(), lay, mats: Vec::new(), vecs: Vec::new() };
 
         // ---- weights ----

@@ -120,6 +120,9 @@ fn main() -> Result<()> {
     if a.probe {
         return probe(a.engine.backend, &a.engine.gpus);
     }
+    if a.engine.bit_split.bit_split.is_some() {
+        ensure!(!(a.spec || a.profile), "--bit-split: not with {}", if a.spec { "--spec" } else { "--profile" });
+    }
     let t0 = Instant::now();
     let tui = a.interactive && tui::available();
     runtime::set_quiet(tui);
@@ -306,6 +309,20 @@ fn stats(r: &Runner) -> Result<()> {
         && let Some(b) = m.kvz_overflow_bytes()?
     {
         println!("KVZ    : {:.2} MiB of raw rows in the overflow pool", b as f64 / (1 << 20) as f64);
+    }
+    if let Runner::Fast(m) = r
+        && let Some(s) = m.split_stats()
+        && s.checks > 0
+    {
+        let c = s.checks as f64;
+        println!(
+            "split  : {} checks, {:.1} % of {} drafts accepted, {:.2} tokens and {:.1} ms each",
+            s.checks,
+            100.0 * s.accepted as f64 / s.drafted.max(1) as f64,
+            s.drafted,
+            (s.accepted + s.checks) as f64 / c,
+            s.ms / c
+        );
     }
     if let Runner::Q4(m) = r {
         if let Some((hit, all, swaps)) = m.expert_stats() {

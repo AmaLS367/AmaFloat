@@ -7,6 +7,8 @@
 //! reads the token and position from device memory, so consecutive steps chain on
 //! the GPU without host work in between.
 
+mod bitsplit;
+pub use bitsplit::SplitStats;
 pub mod dory;
 mod lanes;
 mod offload;
@@ -217,6 +219,8 @@ enum Mat {
     Host(offload::HostMat),
     /// In host RAM, multiplied by the CPU (`--offload-mode cpu | cpu-hz`).
     Cpu(Arc<offload::CpuMat>),
+    /// High bits in VRAM, low ones in host RAM (`--bit-split`).
+    Split(Box<bitsplit::SplitMat>),
 }
 
 /// Device copy of an `HgemvLayout`; `desc` is `struct HMat` of mega.cu.
@@ -267,6 +271,7 @@ impl Mat {
             Mat::Shared(m, _) => m.bf(),
             Mat::Hz(_) => anyhow::bail!("compressed BF16 weights run only in the megakernel"),
             Mat::Host(_) | Mat::Cpu(_) => anyhow::bail!("offloaded layers run only in the megakernel"),
+            Mat::Split(_) => anyhow::bail!("bit-split weights run only in the megakernel"),
             Mat::U8(_) | Mat::Hz8(_) => anyhow::bail!("8-bit matrix cannot be used as BF16"),
         }
     }
@@ -296,6 +301,7 @@ impl Mat {
             Mat::Hz8(h) => h.stream.device_ptr(s).0,
             Mat::Host(h) => h.pin.dev,
             Mat::Cpu(c) => c.id(),
+            Mat::Split(m) => m.hz.desc.device_ptr(s).0,
         }
     }
 
@@ -314,6 +320,7 @@ impl Mat {
             Mat::Hz8(h) => h.bytes,
             Mat::Host(h) => h.n * h.k * 2,
             Mat::Cpu(c) => c.bytes(),
+            Mat::Split(m) => m.hz.bytes,
         }
     }
 }
@@ -329,6 +336,8 @@ struct MatLayout {
     split: usize,
     /// Where the matrices go (None: VRAM).
     host: Option<OffloadMode>,
+    /// `--bit-split`: mantissa bits in VRAM.
+    bits: Option<u32>,
 }
 
 impl MatLayout {
@@ -343,6 +352,9 @@ impl MatLayout {
     fn upload(self, stream: &Arc<CudaStream>, v: Vec<u16>, kd: usize, rows: bool) -> Result<(Mat, usize)> {
         let Self { hz, hz2, compact, nw, split, host, .. } = self;
         let n = v.len() / kd;
+        if let Some(bits) = self.bits {
+            return Ok((Mat::Split(Box::new(bitsplit::SplitMat::new(stream, &v, kd, rows, self, bits)?)), n));
+        }
         let host = host.filter(|_| !rows && !offload::keep_in_vram(v.len()));
         if let Some(mode) = host.filter(|&m| !hz || m != OffloadMode::Pcie) {
             return Ok((offload::host_mat(v, kd, mode)?, n));
@@ -478,8 +490,10 @@ struct GemmaState {
     boundary_scale: f32,
     // One mirror per external donor, shared by all its local consumers.
     mirrors: HashMap<usize, (CudaSlice<u16>, CudaSlice<u16>)>,
-    /// embed_tokens_per_layer, pinned host memory mapped for the device.
+    /// embed_tokens_per_layer, pinned host memory mapped for the device (`--bit-split`: the rows
+    /// in use, read from the file).
     table: Option<Pinned>,
+    ple_file: Option<bitsplit::PleFile>,
     /// projection output; per layer [gate out | per-layer input] (2 x ple_dim).
     raw: CudaSlice<u16>,
     buf: CudaSlice<u16>,
@@ -734,6 +748,8 @@ pub struct FastModel {
     prefill: Option<Prefill>,
     /// Split-K partial sums of the megakernel's GEMVs (`Op::part`).
     split_part: Option<CudaSlice<f32>>,
+    /// `--bit-split`: the truncated draft model and the exact pass.
+    split_bits: Option<Box<bitsplit::Split>>,
     /// Decode attention split over idle blocks: counters and partial results.
     attn_part: Option<CudaSlice<f32>>,
     /// prefill_setup ran (it may have left `prefill` unset).
@@ -853,6 +869,8 @@ enum PfMat {
     Host(usize, usize, usize),
     /// The CPU's: copied, or decoded there and copied.
     Cpu(Arc<offload::CpuMat>),
+    /// Bit-split: its bits joined on the GPU, in the scratch buffer of `bitsplit::Split`.
+    Split(bitsplit::Part),
 }
 
 impl PfMat {
@@ -862,6 +880,7 @@ impl PfMat {
             PfMat::Vram => None,
             PfMat::Hz(_, n, k, _) | PfMat::Host(_, n, k) => Some((*n, *k)),
             PfMat::Cpu(c) => Some((c.n, c.k)),
+            PfMat::Split(p) => Some(p.shape()),
         }
     }
 }
@@ -1293,15 +1312,44 @@ impl FastModel {
     /// `ctx`: KV cache length of Llama-like models (default `DEFAULT_CONTEXT`).
     /// `kvz`: lossless compressed KV caches (kvz.cuh; Llama-like models, Gemma 4, Qwen3.5; megakernel only).
     pub fn new(arch: &Arch, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
-        Self::new_shard(arch, hz, kvz, ctx, w, Shard::default(), None)
+        Self::new_shard(arch, hz, kvz, ctx, w, Shard::default(), None, None)
     }
 
     /// `new` with the last layers in host RAM.
     pub fn new_offload(arch: &Arch, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>, o: Option<Offload>) -> Result<Self> {
-        Self::new_shard(arch, hz, kvz, ctx, w, Shard::default(), o)
+        Self::new_shard(arch, hz, kvz, ctx, w, Shard::default(), o, None)
     }
 
-    fn new_shard(arch: &Arch, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>, shard: Shard, off: Option<Offload>) -> Result<Self> {
+    /// `new` with bit-split weights (`--bit-split`): `bits` mantissa bits in VRAM, the others in
+    /// host RAM. `enable_split` after `enable_mega`.
+    pub fn new_split(arch: &Arch, ctx: Option<usize>, w: &HashMap<String, RawTensor>, bits: u32) -> Result<Self> {
+        let Arch::Llama(c) = arch else { anyhow::bail!("--bit-split: attention-only Llama-like models only") };
+        ensure!(
+            c.layers.iter().all(|l| matches!(l, LayerKind::Attn { .. })) && c.loops == 1,
+            "--bit-split: not for models with convolution layers or looped layer stacks"
+        );
+        ensure!(c.vocab_size % HZ_ROWS == 0, "--bit-split: vocab_size must be a multiple of {HZ_ROWS}");
+        let values: usize = w.values().filter(|t| t.shape.len() == 2 && t.file.is_none()).map(|t| t.shape.iter().product::<usize>()).sum();
+        bitsplit::check_host_ram(values / 8 * amafloat_core::bitsplit::low_bytes(bits))?;
+        Self::new_shard(arch, false, false, ctx, w, Shard::default(), None, Some(bits))
+    }
+
+    /// Set up the draft and the exact pass of a `new_split` model.
+    pub fn enable_split(&mut self, opt: crate::bitsplit::BitSplit) -> Result<()> {
+        ensure!(self.mat_layout.bits == Some(opt.bits) && self.mega.is_some(), "enable_split needs a new_split model after enable_mega");
+        self.split_setup(opt)
+    }
+
+    fn new_shard(
+        arch: &Arch,
+        hz: bool,
+        kvz: bool,
+        ctx: Option<usize>,
+        w: &HashMap<String, RawTensor>,
+        shard: Shard,
+        off: Option<Offload>,
+        bits: Option<u32>,
+    ) -> Result<Self> {
         ensure!(!kvz || matches!(arch, Arch::Llama(_) | Arch::Qwen35 { .. }), "--kvz: not for this model yet");
         let mut d = match arch {
             Arch::Qwen4(_) => anyhow::bail!("qwen4 runs in fast_q4::Q4Fast"),
@@ -1449,8 +1497,8 @@ impl FastModel {
         };
         // Load one or more row-concatenated matrices (BF16 or 8-bit FP8/INT8). Each BF16
         // part is zero-padded to `part_rows` rows if given.
-        let slices_for = |n: usize, k: usize| MatLayout { hz, hz2, compact, nw, gps, split, host: None }.slices_for(n, k);
-        let lay = MatLayout { hz, hz2, compact, nw, gps, split, host: None };
+        let slices_for = |n: usize, k: usize| MatLayout { hz, hz2, compact, nw, gps, split, host: None, bits }.slices_for(n, k);
+        let lay = MatLayout { hz, hz2, compact, nw, gps, split, host: None, bits };
         // Set for each layer in turn; what is loaded after the layers goes to VRAM.
         let place = std::cell::Cell::new(None);
         let mut placer = offload::Placer::new(off, arch, w, hz, |i| match arch {
@@ -1773,7 +1821,11 @@ impl FastModel {
                 let t = g(&format!("{p}.embed_tokens_per_layer.weight"))?;
                 ensure!(t.dtype == "BF16" && t.shape == [c.vocab_size, nl * gm.ple_dim], "embed_tokens_per_layer: {} {:?}", t.dtype, t.shape);
                 ctx.bind_to_thread()?;
-                let table = shard.first().then(|| Pinned::from_tensor(t, c.vocab_size * nl * gm.ple_dim * 2)).transpose()?;
+                let ple_file = bits.map(|_| bitsplit::PleFile::new(t, &stream)).transpose()?;
+                let table = match &ple_file {
+                    Some(f) => Some(f.rows(crate::bitsplit::MAX_CHECK)?),
+                    None => shard.first().then(|| Pinned::from_tensor(t, c.vocab_size * nl * gm.ple_dim * 2)).transpose()?,
+                };
                 gemma = Some(GemmaState {
                     proj: if shard.first() {
                         Some(load_mat_k(&[format!("{p}.per_layer_model_projection.weight")], d.hidden, hp, false, None)?.0)
@@ -1784,6 +1836,7 @@ impl FastModel {
                     mirrors,
                     norm: norm_w(&format!("{p}.per_layer_projection_norm.weight"), gm.ple_dim)?,
                     table,
+                    ple_file,
                     raw: stream.alloc_zeros(nl * gm.ple_dim)?,
                     buf: stream.alloc_zeros(nl * 2 * gm.ple_dim)?,
                     // transformers scales by the bf16-cast sqrt(hidden).
@@ -1986,6 +2039,7 @@ impl FastModel {
             cpu_plan: None,
             prefill: None,
             split_part: None,
+            split_bits: None,
             attn_part: None,
             pf_tried: false,
             cap_ids: Vec::new(),
@@ -2118,6 +2172,7 @@ impl FastModel {
                 }
                 Mat::Hz(_) => anyhow::bail!("compressed BF16 weights run only in the megakernel"),
                 Mat::Host(_) | Mat::Cpu(_) => anyhow::bail!("offloaded layers run only in the megakernel"),
+                Mat::Split(_) => anyhow::bail!("bit-split weights run only in the megakernel"),
             }
             mark("embed", 0)?;
 
@@ -2871,12 +2926,20 @@ impl FastModel {
 
     /// Build the op table for the persistent megakernel and switch `step` to it.
     pub fn enable_mega(&mut self, ctx_ptx: Option<&str>) -> Result<()> {
+        self.mega = Some(self.build_mega(None, ctx_ptx)?.0);
+        self.plan_cpu()
+    }
+
+    /// The decode megakernel of this model, or with `draft` (`--bit-split`) the one that reads
+    /// only the bits in VRAM.
+    fn build_mega(&mut self, draft: Option<u32>, ctx_ptx: Option<&str>) -> Result<(Mega, Arc<CudaModule>)> {
         let ctx = self._ctx.clone();
+        let (hz, hz2) = (self.hz || draft.is_some(), self.hz2 || draft.is_some());
         let anyk = [self.d.hp, self.d.ip, self.d.qp].iter().any(|k| k % 256 != 0);
         ensure!(self.gemma.is_none() || self.d.sandwich, "Gemma 4 needs the sandwich builds");
         // Pascal has 48 KB per block for the staged input and the static tables together.
         let limit = self._ctx.attribute(cu::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize;
-        let pk = self.hz && !self.d.sandwich && (self.d.ip > PK_IP || self.d.ip * 4 + 4096 > limit);
+        let pk = hz && !self.d.sandwich && (self.d.ip > PK_IP || self.d.ip * 4 + 4096 > limit);
         let c = self.d.clone();
         ensure!(c.llama || c.hd == 256, "megakernel attention assumes head_dim == 256 (= block size)");
         // HZ embedding row: x f32, the row bf16, stream words, LUT (hz_row in mega.cu).
@@ -2916,7 +2979,11 @@ impl FastModel {
         }
         let ab = Acts::of(self);
         let done = s.alloc_zeros::<u32>(1)?;
-        let (ops, labels, ends) = self.mega_ops(&ab, a!(pv), a!(pi), a!(done));
+        let (mut ops, labels, ends) = self.mega_ops(&ab, a!(pv), a!(pi), a!(done));
+        if let Some(f) = self.gemma.as_ref().and_then(|g| g.ple_file.as_ref()) {
+            // The row of the token being drafted is the table's first.
+            ops.iter_mut().filter(|o| o.ty == OP_PLE).for_each(|o| o.p[1] = a!(f.zero));
+        }
         // SAFETY: Op is repr(C) plain data.
         // Split-K: the same slice counts as the Huffman layouts (split_slices).
         // Split-K GEMVs (wide GPUs): BF16 has its own builds (with the split loop next to the
@@ -2925,7 +2992,7 @@ impl FastModel {
         // K % 256 == 0).
         let gemvs = || ops.iter().filter(|o| o.ty == OP_GEMV);
         let any_split = gemvs().any(|o| o.sp > 0) && gemvs().all(|o| (o.n as usize).is_multiple_of(HZ_ROWS) && o.k % 256 == 0);
-        let base = match (self.hz, anyk, self.d.sandwich) {
+        let base = match (hz, anyk, self.d.sandwich) {
             (false, _, false) if any_split => "mega_sp",
             (false, _, true) if any_split => "mega_sw_sp",
             (true, false, false) if pk => "mega_hz_pk",
@@ -2937,9 +3004,12 @@ impl FastModel {
             (true, false, true) => "mega_hz_sw",
             (true, true, true) => "mega_hz_anyk_sw",
         };
-        let mut name = if self.hz2 { base.replacen("mega_hz", "mega_hz2", 1) } else { base.to_string() };
+        let mut name = if hz2 { base.replacen("mega_hz", "mega_hz2", 1) } else { base.to_string() };
         if self.kvz_on {
             name.push_str("_kvz");
+        }
+        if let Some(bits) = draft {
+            name.push_str(&format!("_bs{bits}"));
         }
         let ptx = mega_ptx(&name).ok_or_else(|| anyhow::anyhow!("no megakernel build {name}"))?;
         let m = load_ptx(&ctx, ctx_ptx.unwrap_or(ptx))?;
@@ -3044,7 +3114,7 @@ impl FastModel {
             pf: (
                 m.load_function("pf_stage")?,
                 m.load_function("pf_finish")?,
-                m.load_function("pf_dequant")?,
+                m.load_function(if draft.is_some() { "bs_join" } else { "pf_dequant" })?,
                 if c.sandwich { None } else { m.load_function("pf_delta").ok().zip(m.load_function("pf_delta_ring").ok()) },
                 m.load_function("pf_attn_kq")?,
                 m.load_function("pf_attn_q")?,
@@ -3052,8 +3122,7 @@ impl FastModel {
             ),
             pf_mhc: m.load_function("pf_mhc").ok(),
         };
-        self.mega = Some(mega);
-        self.plan_cpu()
+        Ok((mega, m))
     }
 
     /// One megakernel step with per-op timing: (label, calls, total ms) by time, and the step total.
@@ -3181,9 +3250,10 @@ impl FastModel {
             .iter()
             .map(|l| {
                 let (a, b, _) = l.mixer.mats();
-                a.bytes() + b.bytes() + l.w_gate_up.bytes() + l.w_down.bytes()
+                a.bytes() + b.bytes() + l.w_gate_up.bytes() + l.w_down.bytes() + l.ple.as_ref().map_or(0, |p| p.gate.bytes() + p.proj.bytes())
             })
-            .sum();
+            .sum::<usize>()
+            + self.gemma.as_ref().and_then(|g| g.proj.as_ref()).map_or(0, Mat::bytes);
         let t =
             self.mtp.as_ref().map_or(0, |t| [&t.fc_e, &t.fc_h, &t.attn.w_in, &t.attn.w_out, &t.w_gate_up, &t.w_down, &t.head].iter().map(|m| m.bytes()).sum());
         let v: usize = self.variants.iter().flatten().map(|(_, _, m)| m.bytes()).sum();
@@ -3432,6 +3502,9 @@ impl FastModel {
     /// megakernel and a compatible verify build
     /// (AMAF_SPEC_DBG prints why not).
     pub fn spec_tokens(&mut self) -> usize {
+        if self.split_bits.is_some() {
+            return 0; // drafts and checks by itself
+        }
         if !self.spec_tried {
             self.spec_tried = true;
             if let Err(e) = self.spec_setup()
@@ -3893,6 +3966,7 @@ impl FastModel {
     /// by the next tokens fed.
     pub fn rewind(&mut self, p: usize) -> Result<()> {
         ensure!(self.can_rewind() && p <= self.host_pos, "rewind not possible");
+        self.split_clear();
         self.stream.memcpy_htod(&[p as i32], &mut self.pos)?;
         self.host_pos = p;
         if let Some(d) = self.dflash.as_mut() {
@@ -3982,6 +4056,7 @@ impl FastModel {
     }
 
     fn restore_parts(&mut self, s: &SnapReader, kv: &mut usize, state: &mut usize) -> Result<()> {
+        self.split_clear();
         let stream = self.stream.clone();
         let mut i = *kv;
         let mut pool = self.kvz.is_some().then(Vec::new);
@@ -4013,6 +4088,7 @@ impl FastModel {
 
     /// Clear recurrent state and KV position.
     pub fn reset(&mut self) -> Result<()> {
+        self.split_clear();
         for l in &mut self.layers {
             match &mut l.mixer {
                 Mixer::Delta(d) => {
@@ -4039,6 +4115,7 @@ impl FastModel {
     /// Megakernel: every id but the last skips lm_head and the host round trip.
     pub fn feed(&mut self, ids: &[u32]) -> Result<u32> {
         ensure!(!ids.is_empty(), "empty chunk");
+        self.split_clear();
         if self.mega.is_none() || ids.len() == 1 {
             let mut next = 0;
             for &t in ids {
@@ -4061,6 +4138,9 @@ impl FastModel {
                 self.df_append(CapBuf::Prefill, c.len(), p0 + ci * t)?;
             }
             return self.step(Some(last[0]));
+        }
+        if self.split_bits.is_some() {
+            return self.split_feed(ids);
         }
         self.stream.memcpy_htod(&ids[..1], &mut self.tok)?;
         {
@@ -4110,6 +4190,9 @@ impl FastModel {
                 }
                 Mat::Cpu(c) => {
                     mats.insert(c.id(), PfMat::Cpu(c.clone()));
+                }
+                Mat::Split(m) => {
+                    mats.insert(m.hz.desc.device_ptr(&s).0, PfMat::Split(m.whole(&s, self.mat_layout.bits.unwrap_or(0))));
                 }
                 _ => ok = false,
             };
@@ -4166,7 +4249,8 @@ impl FastModel {
         // plain ones would leave room for.
         let free_plain = free.saturating_sub(self.kvz_saved_bytes());
         // --hz decodes every matrix once per chunk: longer chunks amortize it (BF16 gains nothing).
-        let t0 = if mats.values().any(|m| m.shape().is_some()) { 1024 } else { 512 };
+        // Bit-split weights: the BF16 model's chunk.
+        let t0 = if self.split_bits.is_none() && mats.values().any(|m| m.shape().is_some()) { 1024 } else { 512 };
         let mut t: usize = std::env::var("AMAF_PREFILL_T").ok().and_then(|v| v.parse().ok()).unwrap_or(t0).max(1);
         // + cuBLAS workspace and kernels.
         while t > 16 && t * per_tok + wmax * 2 + (64 << 20) > free_plain / 2 {
@@ -4210,6 +4294,9 @@ impl FastModel {
                 tb.extend(self.mtp_ops(&ab, ab.h, fnorm, ab.tok + 4, ab.pos + 4, false, 0, 0, 0).0);
             }
             tables.push(tb);
+        }
+        if self.split_bits.is_some() {
+            self.split_pf_tables(&mut tables)?;
         }
         let head = tables[0].len();
         let (mut flat, mut steps) = (Vec::<Op>::new(), Vec::new());
@@ -4349,7 +4436,8 @@ impl FastModel {
             _acts: acts,
             x: s.alloc_zeros(t * kmax)?,
             y: s.alloc_zeros(t * nmax)?,
-            w: s.alloc_zeros(wmax.max(1))?,
+            // (Bit-split matrices are joined in the exact pass's buffer.)
+            w: s.alloc_zeros(if self.split_bits.is_some() { 1 } else { wmax.max(1) })?,
         });
         Ok(())
     }
@@ -4421,6 +4509,11 @@ impl FastModel {
         s.memcpy_htod(&idv, &mut pf.tok.slice_mut(0..n + 1))?;
         let posv: Vec<i32> = (0..=n).map(|i| (p0 + i) as i32).collect();
         s.memcpy_htod(&posv, &mut pf.pos.slice_mut(0..n + 1))?;
+        if self.split_bits.is_some() {
+            let toks = pf.tok.device_ptr(&s).0;
+            self.split_pf_embed(toks, ids)?;
+        }
+        let pf = self.prefill.as_mut().unwrap();
         let ops0 = pf.ops.device_ptr(&s).0;
         let osz = std::mem::size_of::<Op>() as u64;
         let m = self.mega.as_mut().unwrap();
@@ -4460,6 +4553,11 @@ impl FastModel {
                             c.upload(&s, &mut pf.w)?;
                             tick!(1);
                             pf.w.device_ptr(&s).0
+                        }
+                        PfMat::Split(ref p) => {
+                            let w = self.split_bits.as_mut().unwrap().dequant(&s, p)?;
+                            tick!(1);
+                            w
                         }
                         PfMat::Hz(sl, _, _, split) => {
                             let wb = pf.w.device_ptr(&s).0;
@@ -4587,6 +4685,9 @@ impl FastModel {
     /// return the greedy next token.
     pub fn step(&mut self, token: Option<u32>) -> Result<u32> {
         ensure!(self.host_pos < self.d.ctx, "context limit {} reached", self.d.ctx);
+        if self.split_bits.is_some() {
+            return self.split_step(token);
+        }
         if let Some(t) = token {
             self.stream.memcpy_htod(&[t], &mut self.tok)?;
         }
@@ -4642,6 +4743,9 @@ impl FastModel {
 
     /// Logits of the last step (f32, bf16-rounded).
     pub fn logits(&self) -> Result<Vec<f32>> {
+        if self.split_bits.is_some() {
+            return self.split_logits();
+        }
         Ok(self.stream.clone_dtoh(&self.logits)?)
     }
 

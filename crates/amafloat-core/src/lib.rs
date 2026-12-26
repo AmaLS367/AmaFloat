@@ -6,6 +6,7 @@
 compile_error!("amafloat assumes a little-endian target");
 
 pub mod bits;
+pub mod bitsplit;
 pub mod blockcodec;
 pub mod codec;
 pub mod container;

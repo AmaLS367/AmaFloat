@@ -107,6 +107,8 @@ pub struct EngineArgs {
     pub gpu_layers: Vec<usize>,
     #[command(flatten)]
     pub offload: crate::offload::OffloadArgs,
+    #[command(flatten)]
+    pub bit_split: crate::bitsplit::BitSplitArgs,
     /// Fast engine: use the per-op CUDA graph instead of the persistent megakernel.
     #[arg(long)]
     pub no_mega: bool,
@@ -299,6 +301,21 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
             "--offload-mode cpu / cpu-hz: not with --mtp, --dflash or --parallel (use pcie)"
         );
     }
+    let bit_split = a.bit_split.parse()?;
+    if bit_split.is_some() {
+        anyhow::ensure!(fast && backend == Backend::Cuda && !a.no_mega, "--bit-split needs the fast CUDA megakernel");
+        for (on, flag) in [
+            (a.hz, "--hz"),
+            (a.kvz, "--kvz"),
+            (offload.is_some(), "--offload"),
+            (!a.gpus.is_empty(), "--gpus"),
+            (!a.variants.is_empty(), "--variant"),
+            (a.mtp, "--mtp"),
+            (a.dflash.is_some(), "--dflash"),
+        ] {
+            anyhow::ensure!(!on, "--bit-split: not with {flag}");
+        }
+    }
     let variants = parse_variants(&a.variants)?;
     if !variants.is_empty() {
         anyhow::ensure!(fast && backend == Backend::Cuda && !a.no_mega, "--variant needs the fast CUDA megakernel");
@@ -313,6 +330,10 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         // Phi-3 longrope: short or long factors for this KV cache length.
         c.set_ctx(a.ctx.unwrap_or(crate::DEFAULT_CONTEXT));
     }
+    anyhow::ensure!(
+        bit_split.is_none() || matches!(&arch, Arch::Llama(_)),
+        "--bit-split: attention-only Llama-like models only (not Qwen3.5, Qwen4 or Dory 2.0)"
+    );
     let tok = Tokenizer::from_file(a.model.join("tokenizer.json")).map_err(anyhow::Error::msg)?;
     let weights = if a.engine == Engine::Mock {
         Vec::new()
@@ -509,7 +530,10 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                 if let Some(o) = &mut offload {
                     o.extra = dflash.as_ref().map_or(0, Draft::bytes);
                 }
-                let mut m = FastModel::new_offload(&arch, a.hz, a.kvz, a.ctx, &w, offload)?;
+                let mut m = match bit_split {
+                    Some(o) => FastModel::new_split(&arch, a.ctx, &w, o.bits)?,
+                    None => FastModel::new_offload(&arch, a.hz, a.kvz, a.ctx, &w, offload)?,
+                };
                 if !capture.is_empty() {
                     m.enable_capture(capture)?;
                 }
@@ -526,6 +550,16 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                     // AMAF_MEGA_PTX: load an alternative megakernel build (A/B benchmarks).
                     let alt = std::env::var("AMAF_MEGA_PTX").ok().map(std::fs::read_to_string).transpose()?;
                     m.enable_mega(alt.as_deref())?;
+                    if let Some(o) = bit_split {
+                        m.enable_split(o)?;
+                        status!(
+                            "bit split: {} mantissa bits in VRAM, {:.1} MiB of low bits in host RAM, {:.1} MiB of check buffers in VRAM, {} drafts per check",
+                            o.bits,
+                            mib(m.split_host_bytes()),
+                            mib(m.split_buffer_bytes()),
+                            o.draft
+                        );
+                    }
                     let (g, n) = m.mega_info().unwrap();
                     status!(
                         "megakernel: {g} blocks, {n} ops, context {}, KV cache {:.1} MiB{}",
@@ -1130,6 +1164,7 @@ mod tests {
             expert_cache: false,
             reserve: 1024,
             kv_host: false,
+            bit_split: Default::default(),
             mtp: false,
             dflash: None,
             offload: Default::default(),

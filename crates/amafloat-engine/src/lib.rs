@@ -3,6 +3,7 @@
 
 #[cfg(test)]
 extern crate self as amafloat_engine;
+pub mod bitsplit;
 pub mod chat;
 #[cfg(feature = "cuda")]
 pub mod dflash;

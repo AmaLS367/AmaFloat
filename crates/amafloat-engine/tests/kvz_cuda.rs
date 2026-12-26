@@ -32,6 +32,7 @@ fn diff(name: &str, dir: &Path, hz: bool, steps: usize, vocab: u32) -> usize {
             expert_cache: false,
             reserve: 0,
             kv_host: false,
+            bit_split: Default::default(),
             mtp: false,
             dflash: None,
             offload: Default::default(),

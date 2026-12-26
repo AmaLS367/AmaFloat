@@ -1,0 +1,754 @@
+//! Bit-split weights (`--bit-split`): the sign, the exponent and the top `k` mantissa bits of
+//! every weight in VRAM (Huffman-coded, amafloat-core `bitsplit.rs`), the `7 - k` others in
+//! page-locked host RAM.
+//!
+//! - Draft: the truncated weights run as a decode megakernel of their own (`_bs<k>` builds) and
+//!   guess the next tokens, from the exact KV cache.
+//! - Check: the exact model runs over the guesses. Its op table is cut into chunks; for each one
+//!   the host bits are copied to VRAM, joined with the bits there into BF16 (`bs_join`), and the
+//!   BF16 verify build runs its ops, `SPEC_T` tokens per pass. Same kernels, same weights, same
+//!   order of every sum as the BF16 model: bit-identical logits. It rewrites the KV rows of the
+//!   draft; the rows after the first wrong guess are overwritten by the tokens fed next.
+//!
+//! Only tokens of a check leave this module. To everything else the model is the BF16 one
+//! (`FastModel::hz` is false): its builds, grid, prefill chunks and op tables.
+use super::*;
+use crate::bitsplit::BitSplit;
+use amafloat_core::{bitsplit as planes, hgemv2};
+use std::collections::VecDeque;
+
+/// BF16 weights joined at a time (more if a matrix is larger).
+const CHUNK: usize = 64 << 20;
+/// First rows of the lm_head's parts: multiples keep the GEMV's lane rotation.
+const HEAD_ROWS: usize = 128;
+/// Host RAM left free.
+const HOST_RESERVE: usize = 1 << 30;
+
+/// A matrix cut into VRAM and host bits. `hz.desc` (struct HMat of the `_bs` builds) names it in
+/// the op tables.
+pub(super) struct SplitMat {
+    pub hz: HzMat,
+    _ext: CudaSlice<u8>,
+    low: Pinned,
+    low_len: usize,
+}
+
+impl SplitMat {
+    pub fn new(stream: &Arc<CudaStream>, v: &[u16], k: usize, rows: bool, lay: MatLayout, bits: u32) -> Result<Self> {
+        ensure!(k >= 256 && k.is_multiple_of(8), "--bit-split needs K >= 256 and K % 8 == 0 (got {k})");
+        let n = v.len() / k;
+        ensure!(n.is_multiple_of(HZ_ROWS), "--bit-split: {n} rows are not a multiple of {HZ_ROWS}");
+        let sp = if rows { 0 } else { split_slices(n, k, lay.nw, lay.split) };
+        let slices = if sp > 0 { sp } else { lay.slices_for(n, k) };
+        let (l, go) = if sp > 0 {
+            (hgemv2::encode_split(v, n, k, sp)?, Vec::new())
+        } else {
+            hgemv2::encode_with_offsets(v, n, k, slices, hgemv2::Alpha::Hi, 8, 1, if rows { HZ_EVERY } else { 0 })?
+        };
+        let p = planes::split(&l.lo, bits)?;
+        let up = |b: &[u8]| -> Result<CudaSlice<u8>> { Ok(if b.is_empty() { stream.alloc_zeros(1)? } else { stream.clone_htod(b)? }) };
+        let (st, off, lut) = (stream.clone_htod(&l.stream)?, stream.clone_htod(&l.meta())?, stream.clone_htod(&l.lut_u16_rev())?);
+        let (top, ext) = (up(&p.top)?, up(&p.ext)?);
+        let goff = if rows { Some(stream.clone_htod(&go)?) } else { None };
+        let desc = [
+            st.device_ptr(stream).0,
+            off.device_ptr(stream).0,
+            top.device_ptr(stream).0,
+            lut.device_ptr(stream).0,
+            slices as u64 | (n as u64) << 32,
+            goff.as_ref().map_or(0, |g| g.device_ptr(stream).0),
+            ext.device_ptr(stream).0,
+        ];
+        // Everything this matrix holds in VRAM: planes, stream with guard words, slice table,
+        // Huffman table, row offsets, descriptor.
+        let bytes = (st.len() + off.len()) * 4 + top.len() + p.ext.len() + (lut.len() + go.len()) * 2 + std::mem::size_of_val(&desc);
+        let low = Pinned::from_bytes(&p.low)?;
+        Ok(Self {
+            hz: HzMat {
+                bytes,
+                desc: stream.clone_htod(&desc)?,
+                _stream: Some(st),
+                _off: off,
+                _lo: Some(top),
+                _pin: None,
+                _lut: lut,
+                _goff: goff,
+                slices,
+                n,
+                k,
+                split: sp > 0,
+            },
+            _ext: ext,
+            low,
+            low_len: p.low.len(),
+        })
+    }
+
+    fn part(&self, s: &CudaStream, bits: u32, r0: usize, r1: usize) -> Part {
+        let h = &self.hz;
+        let row = h.k / 8 * planes::low_bytes(bits);
+        // Slices holding the rows: whole matrices with split-K, else slice i starts at row group
+        // i * groups / slices.
+        let first = |i: usize| i * (h.n / HZ_ROWS) / h.slices * HZ_ROWS;
+        let (s0, s1) = if h.split {
+            (0, h.slices)
+        } else {
+            let s0 = (0..h.slices).rev().find(|&i| first(i) <= r0).unwrap_or(0);
+            (s0, (s0 + 1..h.slices).find(|&i| first(i) >= r1).unwrap_or(h.slices))
+        };
+        Part {
+            desc: h.desc.device_ptr(s).0,
+            k: h.k,
+            split: h.split,
+            host: self.low.host_ptr() as usize + r0 * row,
+            low_len: (r1 - r0) * row,
+            low_at: 0,
+            w_at: 0,
+            rows: (r0, r1),
+            slices: (s0, s1),
+        }
+    }
+}
+
+/// Rows of a matrix to join.
+#[derive(Clone, Copy)]
+pub(super) struct Part {
+    desc: u64,
+    k: usize,
+    split: bool,
+    /// Host bits of the rows, and their place in the staging buffer.
+    host: usize,
+    low_len: usize,
+    low_at: usize,
+    /// Offset of the BF16 rows in the scratch buffer, bytes.
+    w_at: usize,
+    rows: (usize, usize),
+    slices: (usize, usize),
+}
+
+struct Chunk {
+    parts: Vec<Part>,
+    /// Bytes in the staging buffer.
+    low_len: usize,
+}
+
+/// The exact model over up to `groups * SPEC_T` tokens.
+struct Exact {
+    /// The BF16 verify build; its table (one group) is the template of `tables`.
+    spec: Spec,
+    groups: usize,
+    chunks: Vec<Chunk>,
+    /// `tables[g - 1][c]`: the ops of chunk `c` for `g` groups.
+    tables: Vec<Vec<pipeline::Phase>>,
+    cnts: CudaSlice<u32>,
+    /// Activation regions, `spec.ts` bytes per token.
+    region: CudaSlice<u8>,
+    /// Positions; the lm_head's outputs nobody reads.
+    pos: CudaSlice<i32>,
+    _sink: CudaSlice<u32>,
+    /// Exact embedding rows of the tokens, and the row indices the ops look up instead of ids.
+    rows: CudaSlice<u16>,
+    _iota: CudaSlice<u32>,
+    /// Greedy token after each input token.
+    out: CudaSlice<u32>,
+    /// The scratch buffer: a chunk's weights in BF16.
+    w: CudaSlice<u16>,
+    /// Two chunks' host bits: one is read while the other fills.
+    low: [CudaSlice<u8>; 2],
+    /// Chunks whose copies are done or on their way (the first ones, started ahead).
+    primed: Vec<CudaEvent>,
+    copy: Arc<CudaStream>,
+}
+
+/// Gemma's per-layer embedding table left in its file (4.5 GB in E2B), read a token's row at a
+/// time into page-locked memory.
+pub(super) struct PleFile {
+    table: RawTensor,
+    row: usize,
+    /// Row index of the draft's lookups.
+    pub zero: CudaSlice<u32>,
+}
+
+impl PleFile {
+    pub fn new(t: &RawTensor, s: &Arc<CudaStream>) -> Result<Self> {
+        ensure!(
+            !matches!(t.file, Some(crate::loader::Lazy::Amaf(..))),
+            "--bit-split: Gemma 4 needs .safetensors weights (it reads single rows of the per-layer embedding from the file)"
+        );
+        let table = RawTensor { dtype: t.dtype.clone(), shape: t.shape.clone(), bytes: crate::loader::Bytes::Owned(Vec::new()), file: t.file.clone() };
+        Ok(Self { table, row: t.shape[1] * 2, zero: s.alloc_zeros(1)? })
+    }
+
+    /// A buffer for `n` tokens' rows.
+    pub fn rows(&self, n: usize) -> Result<Pinned> {
+        Pinned::from_bytes(&vec![0u8; n * self.row])
+    }
+
+    /// The rows of `ids` into a buffer of `rows`. No launched work may still read it.
+    fn fill(&self, ids: &[u32], cap: usize, dst: &mut Pinned) -> Result<()> {
+        ensure!(ids.len() <= cap, "bit split: {} per-layer rows, room for {cap}", ids.len());
+        for (d, &t) in dst.bytes_mut(ids.len() * self.row).chunks_exact_mut(self.row).zip(ids) {
+            ensure!((t as usize) < self.table.shape[0], "token {t} out of range");
+            self.table.read_range(t as usize * self.row, d)?;
+        }
+        Ok(())
+    }
+}
+
+/// Counters for the run's report.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SplitStats {
+    pub checks: usize,
+    pub drafted: usize,
+    pub accepted: usize,
+    /// Drafts and checks together.
+    pub ms: f64,
+}
+
+pub(super) struct Split {
+    pub opt: BitSplit,
+    /// The truncated model's decode megakernel.
+    draft: Mega,
+    join: CudaFunction,
+    embed: CudaFunction,
+    embed_smem: u32,
+    argmax: CudaFunction,
+    exact: Option<Exact>,
+    /// Input tokens of the current check: the last token, then the guesses.
+    toks: CudaSlice<u32>,
+    /// Checked tokens not handed out yet, with the check's row their logits are in.
+    ready: VecDeque<(u32, usize)>,
+    /// Row of the last token handed out.
+    row: usize,
+    last: u32,
+    /// Prefill: exact embedding rows of a chunk, their indices, and Gemma's per-layer rows.
+    pf_rows: Option<(CudaSlice<u16>, CudaSlice<u32>, Option<Pinned>)>,
+    pub stats: SplitStats,
+}
+
+fn shift(v: &mut u64, from: u64, len: u64, to: u64) {
+    if *v >= from && *v < from + len {
+        *v = *v - from + to;
+    }
+}
+
+fn launch_table(
+    s: &Arc<CudaStream>,
+    f: &CudaFunction,
+    (ops, nops): (&CudaSlice<u8>, i32),
+    (grid, smem): (u32, u32),
+    bar: (&mut CudaSlice<u64>, &mut u64),
+    cnts: &mut CudaSlice<u32>,
+) -> Result<()> {
+    let cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
+    let null = 0u64;
+    // SAFETY: the megakernel's signature; the table's buffers outlive the stream's work.
+    unsafe {
+        let mut b = s.launch_builder(f);
+        b.arg(ops).arg(&nops).arg(bar.0).arg(&*bar.1).arg(&null).arg(cnts);
+        b.launch_cooperative(cfg)?;
+    }
+    *bar.1 += (nops as u64 - 1) * grid as u64;
+    Ok(())
+}
+
+impl FastModel {
+    /// After `enable_mega` (the BF16 build): the draft's megakernel and the exact pass.
+    pub(super) fn split_setup(&mut self, opt: BitSplit) -> Result<()> {
+        ensure!(self.d.llama && self.d.loops == 1, "--bit-split: attention-only Llama-like models only");
+        ensure!(
+            self.layers.iter().all(|l| matches!(l.mixer, Mixer::Std(_))),
+            "--bit-split: attention layers only (this model has convolution or DeltaNet layers)"
+        );
+        let (draft, module) = self.build_mega(Some(opt.bits), None)?;
+        let s = self.stream.clone();
+        let embed = module.load_function("bs_embed")?;
+        // hz_row: the row, its stream words, the Huffman table.
+        let embed_smem = (self.d.hp * 2 + 32 * 4 * ((4 * self.d.hp / 8).div_ceil(32) * 2 + 5) + 512) as u32;
+        embed.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, embed_smem as i32)?;
+        self.split_bits = Some(Box::new(Split {
+            opt,
+            draft,
+            join: module.load_function("bs_join")?,
+            embed,
+            embed_smem,
+            argmax: module.load_function("bs_argmax")?,
+            exact: None,
+            toks: s.alloc_zeros(opt.draft + 1)?,
+            ready: VecDeque::new(),
+            row: 0,
+            last: 0,
+            pf_rows: None,
+            stats: SplitStats::default(),
+        }));
+        let exact = self.exact_build((opt.draft + 1) / SPEC_T)?;
+        self.split_bits.as_mut().unwrap().exact = Some(exact);
+        self.prime()
+    }
+
+    fn split_mats(&self) -> HashMap<u64, &SplitMat> {
+        let s = &self.stream;
+        let mut v: Vec<&Mat> = self.embed.iter().chain(&self.lm_head).collect();
+        for l in &self.layers {
+            let (a, b, _) = l.mixer.mats();
+            v.extend([a, b, &l.w_gate_up, &l.w_down]);
+            v.extend(l.ple.iter().flat_map(|p| [&p.gate, &p.proj]));
+        }
+        v.extend(self.gemma.iter().filter_map(|g| g.proj.as_ref()));
+        v.into_iter().filter_map(|m| if let Mat::Split(x) = m.inner() { Some((m.ptr(s), &**x)) } else { None }).collect()
+    }
+
+    fn exact_build(&mut self, groups: usize) -> Result<Exact> {
+        let spec = self.spec_build(SPEC_T)?;
+        let s = self.stream.clone();
+        let (t, ts, bits, k) = (spec.t, spec.ts, self.split_bits.as_ref().unwrap().opt.bits, self.d.hp);
+        let all = groups * t;
+        let region = s.alloc_zeros::<u8>(all * ts)?;
+        let (pos, sink) = (s.alloc_zeros::<i32>(all)?, s.alloc_zeros::<u32>(2 * t)?);
+        let rows = s.alloc_zeros::<u16>(all * k)?;
+        let iota = s.clone_htod(&(0..all as u32).collect::<Vec<_>>())?;
+        let mats = self.split_mats();
+        let embed = self.embed.as_ref().unwrap().ptr(&s);
+
+        // Chunks: consecutive ops whose matrices fit the scratch buffer.
+        let host = &spec.host;
+        let is_head = |o: &Op| o.ty == OP_GEMV && o.out_mode == OUT_LOGITS;
+        let mat = |o: &Op| mats.get(&o.w).copied().context("bit split: an op with an unknown matrix");
+        let bf = |m: &SplitMat| (m.hz.n * m.hz.k * 2).next_multiple_of(256);
+        let chunk: usize = std::env::var("AMAF_SPLIT_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(CHUNK);
+        let mut cap = chunk;
+        for o in host.iter().filter(|o| o.ty == OP_GEMV) {
+            // An lm_head summed in split-K order stays whole: its slices follow its row count.
+            if !is_head(o) || o.sp > 0 {
+                cap = cap.max(bf(mat(o)?));
+            }
+        }
+        let mut chunks: Vec<Chunk> = Vec::new();
+        // Per chunk its template ops: (index in `host`, scratch offset, first row, rows).
+        let mut plan: Vec<Vec<(usize, usize, usize, usize)>> = Vec::new();
+        let (mut parts, mut ops, mut at, mut low) = (Vec::<Part>::new(), Vec::new(), 0usize, 0usize);
+        macro_rules! close {
+            () => {
+                if !ops.is_empty() {
+                    chunks.push(Chunk { parts: std::mem::take(&mut parts), low_len: low });
+                    plan.push(std::mem::take(&mut ops));
+                    #[allow(unused_assignments)]
+                    {
+                        (at, low) = (0, 0);
+                    }
+                }
+            };
+        }
+        for (i, o) in host.iter().enumerate() {
+            if o.ty != OP_GEMV {
+                ops.push((i, 0, 0, 0));
+                continue;
+            }
+            let m = mat(o)?;
+            let n = o.n as usize;
+            ensure!(o.k as usize == m.hz.k && n <= m.hz.n, "bit split: op {i} does not match its matrix");
+            let step = if is_head(o) && o.sp == 0 { (chunk / (m.hz.k * 2) / HEAD_ROWS * HEAD_ROWS).max(HEAD_ROWS) } else { n };
+            for r0 in (0..n).step_by(step) {
+                let r1 = (r0 + step).min(n);
+                let len = ((r1 - r0) * m.hz.k * 2).next_multiple_of(256);
+                if at + len > cap {
+                    close!();
+                }
+                let p = Part { w_at: at, low_at: low, ..m.part(&s, bits, r0, r1) };
+                ops.push((i, at, r0, r1 - r0));
+                low += p.low_len.next_multiple_of(256);
+                at += len;
+                parts.push(p);
+            }
+        }
+        close!();
+        let w = s.alloc_zeros::<u16>(chunks.iter().flat_map(|c| c.parts.iter().map(|p| p.w_at / 2 + (p.rows.1 - p.rows.0) * p.k)).max().unwrap_or(1))?;
+        let low_max = chunks.iter().map(|c| c.low_len).max().unwrap_or(1);
+        let low = [s.alloc_zeros(low_max)?, s.alloc_zeros(low_max)?];
+
+        // The template's ops with every pointer of its token region moved to group g's.
+        let old = (spec._region.device_ptr(&s).0, (t * ts) as u64);
+        let (otok, opos) = (spec.tok.device_ptr(&s).0, spec.pos.device_ptr(&s).0);
+        let (wp, rp, pp, ip, kp) = (w.device_ptr(&s).0, region.device_ptr(&s).0, pos.device_ptr(&s).0, iota.device_ptr(&s).0, sink.device_ptr(&s).0);
+        let op_for = |g: usize, &(i, w_at, r0, n): &(usize, usize, usize, usize)| -> Op {
+            let mut o = host[i];
+            let four = 4 * (g * t) as u64;
+            let (head, emb) = (is_head(&o), o.ty == OP_GEMV && o.in_mode == IN_EMBED);
+            if emb {
+                debug_assert_eq!(o.x, embed);
+                o.x = rows.device_ptr(&s).0;
+                o.p[0] = ip + four;
+            }
+            if head {
+                o.p[0] = kp;
+                o.p[1] = kp + 4 * t as u64;
+                o.n = n as i32;
+                o.y += 4 * r0 as u64;
+            }
+            if o.ty == OP_GEMV {
+                o.w = wp + w_at as u64;
+            }
+            // (A per-layer lookup reads its token id at `tok + i`: the shift makes it an index.)
+            let to = rp + (g * t * ts) as u64;
+            let Op { x, y, p, s: res, .. } = &mut o;
+            for v in [x, y].into_iter().chain(p).chain(res) {
+                shift(v, old.0, old.1, to);
+                shift(v, otok, 4 * t as u64, ip + four);
+                shift(v, opos, 4 * t as u64, pp + four);
+            }
+            o
+        };
+        let mut tables = Vec::new();
+        let mut longest = 0;
+        for g in 1..=groups {
+            let mut per = Vec::new();
+            for c in &plan {
+                let flat: Vec<Op> = (0..g).flat_map(|g| c.iter().map(move |o| (g, o))).map(|(g, o)| op_for(g, o)).collect();
+                longest = longest.max(flat.len() + 1);
+                per.extend(pipeline::phases(&s, &flat, &[flat.len()])?);
+            }
+            tables.push(per);
+        }
+        Ok(Exact {
+            groups,
+            chunks,
+            tables,
+            cnts: s.alloc_zeros(longest)?,
+            region,
+            pos,
+            _sink: sink,
+            rows,
+            _iota: iota,
+            out: s.alloc_zeros(all)?,
+            w,
+            low,
+            primed: Vec::new(),
+            copy: self._ctx.new_stream()?,
+            spec,
+        })
+    }
+
+    /// Start the copies of the next check's first chunks.
+    fn prime(&mut self) -> Result<()> {
+        let e = self.split_bits.as_mut().unwrap().exact.as_mut().unwrap();
+        // Checks enqueued before read the buffers.
+        e.copy.join(&self.stream)?;
+        for c in 0..e.chunks.len().min(2) {
+            let ev = copy_low(&e.copy, &e.chunks[c].parts, &mut e.low[c])?;
+            e.primed.push(ev);
+        }
+        Ok(())
+    }
+
+    /// Run the exact model over the `n` tokens `Split::toks` holds at positions `host_pos ..`:
+    /// KV rows, logits, and the greedy tokens in `Exact::out`. Enqueued, not waited for.
+    /// `ids`: the same tokens on the host, for Gemma's per-layer rows.
+    fn exact_run(&mut self, n: usize, ids: &[u32]) -> Result<()> {
+        self.ple_rows(ids)?;
+        let (s, p0, ctx, hp, vocab) = (self.stream.clone(), self.host_pos, self.d.ctx, self.d.hp, self.d.vocab);
+        let sp = self.split_bits.as_mut().unwrap();
+        let e = sp.exact.as_mut().unwrap();
+        let t = e.spec.t;
+        let g = n.div_ceil(t);
+        ensure!(n > 0 && g <= e.groups && p0 + n <= ctx, "bit split: {n} tokens at {p0}");
+        // Inputs past the last token only fill the pass. At the end of the cache they reuse the
+        // last position, whose own token is done with it by then.
+        let pos: Vec<i32> = (0..g * t).map(|i| (p0 + i).min(ctx - 1) as i32).collect();
+        s.memcpy_htod(&pos, &mut e.pos.slice_mut(0..g * t))?;
+        let Mat::Split(emb) = self.embed.as_ref().unwrap().inner() else { unreachable!() };
+        embed_rows(&s, (&sp.embed, sp.embed_smem), emb, hp, sp.toks.device_ptr(&s).0, g * t, e.rows.device_ptr(&s).0)?;
+        let m = self.mega.as_mut().unwrap();
+        let mut done: [Option<CudaEvent>; 2] = [None, None];
+        let primed = std::mem::take(&mut e.primed);
+        for (c, chunk) in e.chunks.iter().enumerate() {
+            let b = c % 2;
+            if let Some(copied) = primed.get(c) {
+                s.wait(copied)?;
+            } else {
+                match &done[b] {
+                    Some(ev) => e.copy.wait(ev)?,
+                    // Not primed (a prefill used the buffers): wait for the work before this check.
+                    None => e.copy.join(&s)?,
+                }
+                s.wait(&copy_low(&e.copy, &chunk.parts, &mut e.low[b])?)?;
+            }
+            for p in &chunk.parts {
+                join(&s, &sp.join, p, e.low[b].device_ptr(&s).0 + p.low_at as u64, e.w.device_ptr(&s).0 + p.w_at as u64)?;
+            }
+            done[b] = Some(s.record_event(None)?);
+            let ph = &e.tables[g - 1][c];
+            launch_table(&s, &e.spec.func, (&ph.ops, ph.len), (e.spec.grid, e.spec.smem), (&mut m.bar, &mut m.bar_base), &mut e.cnts)?;
+        }
+        let (logits, stride, nv, out) = (e.region.device_ptr(&s).0 + e.spec.logits as u64, e.spec.ts as i64, vocab as i32, e.out.device_ptr(&s).0);
+        let cfg = LaunchConfig { grid_dim: (n as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        // SAFETY: bs_argmax(logits, stride, n, out) over n rows of the region.
+        unsafe { s.launch_builder(&sp.argmax).arg(&logits).arg(&stride).arg(&nv).arg(&out).launch(cfg)? };
+        self.prime()
+    }
+
+    /// Draft from token `last` at `host_pos` and check: refills `Split::ready`.
+    fn split_round(&mut self, last: u32, draft: bool) -> Result<()> {
+        let (s, p0) = (self.stream.clone(), self.host_pos);
+        ensure!(p0 < self.d.ctx, "context limit {} reached", self.d.ctx);
+        let sp = self.split_bits.as_mut().unwrap();
+        let n = if draft { (sp.opt.draft + 1).min(self.d.ctx - p0) } else { 1 };
+        let t0 = std::time::Instant::now();
+        s.memcpy_htod(&[last], &mut self.tok)?;
+        s.memcpy_htod(&[p0 as i32], &mut self.pos)?;
+        s.memcpy_dtod(&self.tok, &mut sp.toks.slice_mut(0..1))?;
+        let per_layer = self.gemma.is_some();
+        let mut guess = vec![last];
+        for i in 1..n {
+            if per_layer {
+                self.ple_rows(&guess[i - 1..])?;
+            }
+            let sp = self.split_bits.as_mut().unwrap();
+            let d = &mut sp.draft;
+            launch_table(&s, &d.func, (&d.ops, d.nops), (d.grid, d.smem), (&mut d.bar, &mut d.bar_base), &mut d.cnts)?;
+            s.memcpy_dtod(&self.tok, &mut sp.toks.slice_mut(i..i + 1))?;
+            if per_layer {
+                guess.push(s.clone_dtoh(&self.tok)?[0]);
+            }
+        }
+        let timing = std::env::var_os("AMAF_SPLIT_PROF").is_some();
+        if timing {
+            s.synchronize()?; // else the draft is only enqueued here
+        }
+        let t1 = std::time::Instant::now();
+        self.exact_run(n, &guess)?;
+        let sp = self.split_bits.as_mut().unwrap();
+        let out = s.clone_dtoh(&sp.exact.as_ref().unwrap().out)?;
+        let guess = s.clone_dtoh(&sp.toks)?;
+        let mut a = 1;
+        while a < n && guess[a] == out[a - 1] {
+            a += 1;
+        }
+        sp.ready = out[..a].iter().copied().zip(0..).collect();
+        if draft {
+            sp.stats.checks += 1;
+            sp.stats.drafted += n - 1;
+            sp.stats.accepted += a - 1;
+            sp.stats.ms += t0.elapsed().as_secs_f64() * 1e3;
+            if timing {
+                let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+                eprintln!("bit split: {} drafts {:.2} ms, check {:.2} ms, {a} tokens", n - 1, ms(t1 - t0), ms(t1.elapsed()));
+            }
+        }
+        Ok(())
+    }
+
+    /// `step` with bit-split weights: the next checked token, drafting and checking more when
+    /// none is left.
+    pub(super) fn split_step(&mut self, token: Option<u32>) -> Result<u32> {
+        let sp = self.split_bits.as_mut().unwrap();
+        if let Some(t) = token {
+            sp.ready.clear();
+            sp.last = t;
+        }
+        if sp.ready.is_empty() {
+            let last = sp.last;
+            self.split_round(last, token.is_none())?;
+        }
+        let sp = self.split_bits.as_mut().unwrap();
+        let (t, row) = sp.ready.pop_front().context("bit split: empty check")?;
+        (sp.last, sp.row) = (t, row);
+        self.host_pos += 1;
+        Ok(t)
+    }
+
+    /// Prompt tokens without batched prefill, through the exact pass.
+    pub(super) fn split_feed(&mut self, ids: &[u32]) -> Result<u32> {
+        let most = self.split_bits.as_ref().unwrap().toks.len();
+        let (head, last) = ids.split_at(ids.len() - 1);
+        for c in head.chunks(most) {
+            let s = self.stream.clone();
+            s.memcpy_htod(c, &mut self.split_bits.as_mut().unwrap().toks.slice_mut(0..c.len()))?;
+            self.exact_run(c.len(), c)?;
+            self.host_pos += c.len();
+        }
+        self.split_step(Some(last[0]))
+    }
+
+    /// The exact logits of the last token returned.
+    pub(super) fn split_logits(&self) -> Result<Vec<f32>> {
+        let sp = self.split_bits.as_ref().unwrap();
+        let e = sp.exact.as_ref().unwrap();
+        let at = sp.row * e.spec.ts + e.spec.logits;
+        let b = self.stream.clone_dtoh(&e.region.slice(at..at + 4 * self.d.vocab))?;
+        Ok(b.as_chunks::<4>().0.iter().map(|x| f32::from_le_bytes(*x)).collect())
+    }
+
+    /// Forget the checked tokens not handed out (rewind, reset).
+    pub(super) fn split_clear(&mut self) {
+        if let Some(sp) = self.split_bits.as_mut() {
+            sp.ready.clear();
+        }
+    }
+
+    /// Prefill: point a chunk's embedding lookups at exact rows (`split_pf_embed`).
+    pub(super) fn split_pf_tables(&mut self, tables: &mut [Vec<Op>]) -> Result<()> {
+        let s = self.stream.clone();
+        let rows = s.alloc_zeros::<u16>(tables.len() * self.d.hp)?;
+        let iota = s.clone_htod(&(0..tables.len() as u32).collect::<Vec<_>>())?;
+        for (i, tb) in tables.iter_mut().enumerate() {
+            for o in tb.iter_mut().filter(|o| o.ty == OP_GEMV && o.in_mode == IN_EMBED) {
+                o.x = rows.device_ptr(&s).0;
+                o.p[0] = iota.device_ptr(&s).0 + 4 * i as u64;
+            }
+        }
+        let ple = self.gemma.as_ref().and_then(|g| g.ple_file.as_ref()).map(|f| f.rows(tables.len())).transpose()?;
+        if let Some(b) = &ple {
+            for (i, tb) in tables.iter_mut().enumerate() {
+                for o in tb.iter_mut().filter(|o| o.ty == OP_PLE) {
+                    o.p[0] = b.dev;
+                    o.p[1] = iota.device_ptr(&s).0 + 4 * i as u64;
+                }
+            }
+        }
+        self.split_bits.as_mut().unwrap().pf_rows = Some((rows, iota, ple));
+        Ok(())
+    }
+
+    /// Gemma: the per-layer rows of `ids` where the draft (the first) and the check look them up.
+    fn ple_rows(&mut self, ids: &[u32]) -> Result<()> {
+        let Some(g) = self.gemma.as_mut() else { return Ok(()) };
+        self.stream.synchronize()?;
+        g.ple_file.as_ref().unwrap().fill(ids, crate::bitsplit::MAX_CHECK, g.table.as_mut().unwrap())
+    }
+
+    /// Prefill: the exact embedding rows (and Gemma's per-layer rows) of the chunk's tokens.
+    pub(super) fn split_pf_embed(&mut self, toks: u64, ids: &[u32]) -> Result<()> {
+        let n = ids.len();
+        if let Some(f) = self.gemma.as_ref().and_then(|g| g.ple_file.as_ref()) {
+            self.stream.synchronize()?;
+            let cap = self.prefill.as_ref().unwrap().t;
+            f.fill(ids, cap, self.split_bits.as_mut().unwrap().pf_rows.as_mut().unwrap().2.as_mut().unwrap())?;
+        }
+        let sp = self.split_bits.as_ref().unwrap();
+        let Mat::Split(emb) = self.embed.as_ref().unwrap().inner() else { unreachable!() };
+        let rows = sp.pf_rows.as_ref().unwrap().0.device_ptr(&self.stream).0;
+        embed_rows(&self.stream, (&sp.embed, sp.embed_smem), emb, self.d.hp, toks, n, rows)
+    }
+
+    pub fn split_stats(&self) -> Option<SplitStats> {
+        self.split_bits.as_ref().map(|s| s.stats)
+    }
+
+    /// Host RAM the weights' low bits take.
+    pub fn split_host_bytes(&self) -> usize {
+        self.split_mats().values().map(|m| m.low_len).sum()
+    }
+
+    /// VRAM of the scratch, staging and activation buffers of the exact pass.
+    pub fn split_buffer_bytes(&self) -> usize {
+        self.split_bits.as_ref().and_then(|s| s.exact.as_ref()).map_or(0, |e| e.w.len() * 2 + e.low.iter().map(|l| l.len()).sum::<usize>() + e.region.len())
+    }
+}
+
+impl Split {
+    /// Prefill: matrix `p` in BF16, in the scratch buffer.
+    pub fn dequant(&mut self, s: &Arc<CudaStream>, p: &Part) -> Result<u64> {
+        let e = self.exact.as_mut().unwrap();
+        // The buffer holds the next check's bits: overwritten here, copied again there.
+        e.primed.clear();
+        s.join(&e.copy)?;
+        copy_low(s, std::slice::from_ref(p), &mut e.low[0])?;
+        let w = e.w.device_ptr(s).0;
+        join(s, &self.join, p, e.low[0].device_ptr(s).0, w)?;
+        Ok(w)
+    }
+}
+
+impl SplitMat {
+    pub fn whole(&self, s: &CudaStream, bits: u32) -> Part {
+        self.part(s, bits, 0, self.hz.n)
+    }
+}
+
+impl Part {
+    pub fn shape(&self) -> (usize, usize) {
+        (self.rows.1 - self.rows.0, self.k)
+    }
+}
+
+/// Refuse to pin host RAM the machine does not have.
+pub(super) fn check_host_ram(need: usize) -> Result<()> {
+    if let Some(free) = offload::available_ram() {
+        let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
+        ensure!(
+            need + HOST_RESERVE <= free,
+            "--bit-split: {:.1} GiB of page-locked host RAM needed, {:.1} GiB available ({:.0} GiB stay free)",
+            gib(need),
+            gib(free),
+            gib(HOST_RESERVE)
+        );
+    }
+    Ok(())
+}
+
+fn copy_low(s: &Arc<CudaStream>, parts: &[Part], dst: &mut CudaSlice<u8>) -> Result<CudaEvent> {
+    s.context().bind_to_thread()?;
+    let len = dst.len();
+    let d = dst.device_ptr(s).0;
+    for p in parts {
+        ensure!(p.low_at + p.low_len <= len, "bit split: staging buffer too small");
+        // SAFETY: page-locked source of low_len bytes that lives as long as the model, never
+        // written after loading; destination range checked above.
+        unsafe { cu::cuMemcpyHtoDAsync_v2(d + p.low_at as u64, p.host as *const _, p.low_len, s.cu_stream()).result()? };
+    }
+    Ok(s.record_event(None)?)
+}
+
+fn join(s: &Arc<CudaStream>, f: &CudaFunction, p: &Part, low: u64, w: u64) -> Result<()> {
+    let threads = ((p.slices.1 - p.slices.0) * 32 * HZ_ROWS) as u32;
+    let (k, split, s0, r0, r1) = (p.k as i32, p.split as i32, p.slices.0 as i32, p.rows.0 as i64, p.rows.1 as i64);
+    let cfg = LaunchConfig { grid_dim: (threads.div_ceil(128), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+    // SAFETY: bs_join(mp, K, split, W, low, s0, r0, r1); W and low hold the part's rows.
+    unsafe { s.launch_builder(f).arg(&p.desc).arg(&k).arg(&split).arg(&w).arg(&low).arg(&s0).arg(&r0).arg(&r1).launch(cfg)? };
+    Ok(())
+}
+
+fn embed_rows(s: &Arc<CudaStream>, (f, smem): (&CudaFunction, u32), m: &SplitMat, k: usize, toks: u64, n: usize, out: u64) -> Result<()> {
+    let (desc, k, low) = (m.hz.desc.device_ptr(s).0, k as i32, m.low.dev);
+    let cfg = LaunchConfig { grid_dim: (n as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
+    // SAFETY: bs_embed(mp, K, toks, low, out): n ids, n rows of K values.
+    unsafe { s.launch_builder(f).arg(&desc).arg(&k).arg(&toks).arg(&low).arg(&out).launch(cfg)? };
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The kernels give back every weight from its VRAM and host bits: all BF16 patterns, in
+    /// both slice orders and cut at rows inside a slice.
+    #[test]
+    fn joined_on_the_gpu() -> Result<()> {
+        let Ok(ctx) = CudaContext::new(0) else {
+            eprintln!("no CUDA device: skipped");
+            return Ok(());
+        };
+        let s = ctx.default_stream();
+        let (n, k) = (512, 512);
+        let v: Vec<u16> = (0..(n * k) as u32).map(|i| (i.wrapping_mul(40_503) >> 2) as u16 ^ (i >> 16) as u16).collect();
+        let seen: std::collections::HashSet<u16> = v.iter().copied().collect();
+        assert_eq!(seen.len(), 1 << 16, "every pattern");
+        for bits in [3, 4] {
+            let f = load_ptx(&ctx, mega_ptx(&format!("mega_hz2_bs{bits}")).unwrap())?.load_function("bs_join")?;
+            for (rows, nw, split) in [(true, 8, 0), (false, 8, 0), (false, 32, 1), (false, 256, 1)] {
+                let lay = MatLayout { hz: false, hz2: false, compact: false, nw, gps: 4, split, host: None, bits: Some(bits) };
+                let m = SplitMat::new(&s, &v, k, rows, lay, bits)?;
+                let cuts = if m.hz.split { vec![(0, n)] } else { vec![(0, n), (0, 128), (128, 384), (384, 512)] };
+                for (r0, r1) in cuts {
+                    let p = m.part(&s, bits, r0, r1);
+                    let mut low = s.alloc_zeros::<u8>(p.low_len)?;
+                    let w = s.alloc_zeros::<u16>((r1 - r0) * k)?;
+                    copy_low(&s, &[p], &mut low)?;
+                    join(&s, &f, &p, low.device_ptr(&s).0, w.device_ptr(&s).0)?;
+                    assert!(s.clone_dtoh(&w)? == v[r0 * k..r1 * k], "k {bits} rows {rows} split {} [{r0}, {r1})", m.hz.split);
+                }
+            }
+        }
+        Ok(())
+    }
+}

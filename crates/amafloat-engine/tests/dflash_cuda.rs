@@ -298,6 +298,7 @@ fn engine_args(model: &Path, hz: bool, ctx: usize, dflash: bool) -> runtime::Eng
         expert_cache: false,
         reserve: 0,
         kv_host: false,
+        bit_split: Default::default(),
         mtp: false,
         dflash: dflash.then(|| fixture().join("draft")),
         offload: Default::default(),
