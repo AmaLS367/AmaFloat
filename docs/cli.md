@@ -132,6 +132,61 @@ Speed depends on the bytes read per token. `pcie` is limited by the PCIe link, `
 - Loading stops with an error if the offloaded layers would leave less than 1 GiB of host RAM free (Linux).
 - Not available with `--gpus`, `--variant`, 8-bit weights, SenseNova-Loop or Dory 2.0. Qwen4 MoE offloads its experts instead (`--expert-vram`, `--expert-cache`).
 
+## Half the VRAM for the weights: `--bit-split`
+
+`--bit-split` cuts every BF16 weight in two. The sign, the exponent and the top 3 mantissa bits stay in VRAM, entropy-coded as with `--hz`. The other 4 bits move to page-locked host RAM.
+
+> [!IMPORTANT]
+> This is a VRAM mode, not a better compression ratio. The bits leave the GPU, they do not disappear: VRAM and host RAM together hold about as much as `--hz` keeps in VRAM alone. If the model fits with `--hz`, use `--hz`: it is faster.
+
+```bash
+target/release/amafloat run ./models/my-model --bit-split
+target/release/amafloat-run --model ./models/my-model --bit-split 3 --split-draft 11 --prompt "Hello"
+```
+
+1. The weights in VRAM alone make a truncated model. It drafts the next tokens (11 by default).
+2. The GPU then runs the exact model over all of them at once. It copies the low bits from host RAM in chunks of up to 64 MiB of BF16 (more if one matrix is larger), joins them with the bits in VRAM and drops each chunk after use.
+3. Tokens are kept up to the first one where the exact model disagrees, and that one is replaced by the exact model's choice.
+
+Every token comes from the exact weights, so the greedy output is the one of a normal BF16 run. A wrong draft costs time only.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--bit-split [K]` | off, `3` without a number | Mantissa bits kept in VRAM: `3` or `4`. `4` takes more than half of the BF16 size and was slower here |
+| `--split-draft N` | `11` | Tokens drafted per check: 3, 7, 11, … 31 (`amafloat-run` only) |
+
+Measured on an RTX 3050 Laptop 4 GB (PCIe 4.0 x8) with an i5-11400H. Mean of 3 prompts, runs interleaved. Peak VRAM is the whole GPU: weights, KV cache, buffers and the CUDA context.
+
+**Qwen3-0.6B**, 160 tokens, weights 1136.8 MiB in BF16:
+
+| Mode | Weights in VRAM | Peak VRAM | Decode | Exact weights and sums |
+| --- | ---: | ---: | ---: | --- |
+| BF16 | 1136.8 MiB | 1750 MiB | 122.1 tok/s | yes |
+| `--hz` | 785.8 MiB | 1430 MiB | 142.4 tok/s | yes |
+| **`--bit-split`** | **501.6 MiB (44.1 %)** | **1206 MiB** | **80.7 tok/s** | **yes** |
+| `--bit-split 4` | 572.7 MiB (50.4 %) | 1270 MiB | 74.8 tok/s | yes |
+| `--hz --offload 11` | 557.6 MiB | 1206 MiB | 36.3 tok/s | yes |
+| `--hz --offload 11 --offload-mode cpu` | 557.6 MiB | 1206 MiB | 53.4 tok/s | no, sums in another order |
+
+**Gemma 4 E2B**, 96 tokens, `--ctx 1024`, weights 4384 MiB in BF16 (they do not fit in 4 GB):
+
+| Mode | Weights in VRAM | Peak VRAM | Decode | Exact weights and sums |
+| --- | ---: | ---: | ---: | --- |
+| `--hz` | 2924.7 MiB | 3350 MiB | 42.4 tok/s | yes |
+| **`--bit-split`** | **1895.4 MiB (43.2 %)** | **2328 MiB** | **24.5 tok/s** | **yes** |
+| `--hz --offload 3` | 2670.1 MiB | 3094 MiB | 21.0 tok/s | yes |
+| `--hz --offload 3 --offload-mode cpu` | 2670.1 MiB | 3094 MiB | 29.4 tok/s | no, sums in another order |
+| `--hz --offload 6` | 2415.9 MiB | 2998 MiB | 13.7 tok/s | yes |
+| `--hz --offload 6 --offload-mode cpu` | 2415.9 MiB | 2998 MiB | 21.6 tok/s | no, sums in another order |
+
+**Reading the numbers.** At the same peak VRAM, `--bit-split` decodes Qwen3-0.6B at 2.2 times the speed of `--offload` over PCIe, because one trip over the bus serves up to 12 tokens. Speed follows the share of accepted drafts, so it depends on the text: 77–89 % and 74–89 tok/s on the three Qwen3 prompts, 80–97 % and 23–25 tok/s on Gemma 4. Moving only two or three layers with `--offload-mode cpu` can be faster when that is enough to fit.
+
+- 💾 **Host RAM:** half a byte per weight, page-locked for the whole run: 284 MiB for Qwen3-0.6B, 1.1 GiB for Gemma 4 E2B. The whole process took about 0.6–0.9 GiB and 1.5–1.6 GiB of RAM while decoding, and up to 1.2 GiB and 3.1 GiB while loading. It stops with an error if less than 1 GiB would stay free (Linux).
+- 🧮 **Check buffers:** 103 MiB of VRAM for Qwen3-0.6B, 122 MiB for Gemma 4 E2B, on top of the weights and included in the peak. They grow with the largest matrix: 397 MiB with the matrices of Qwen2.5-7B.
+- 📄 **Gemma 4:** the per-layer embedding (4.4 GiB in E2B) stays in the `.safetensors` file and is read one row per token, so `.amaf` weights are refused and a slow disk slows decoding.
+- ⏱️ Tokens arrive in bursts of up to 12, and prompts take about 1.4 times as long as in BF16.
+- 🧱 **Scope:** greedy decoding with `run`, `benchmark` and `amafloat-run`, on one GPU with the CUDA megakernel, for attention-only models. Everything else stops with an error: the API server, `--hz`, `--kvz`, `--offload`, `--gpus`, `--variant`, `--spec`, `--mtp`, `--dflash`, `--profile`, looped layers, LFM3, Qwen3.5, Qwen4 MoE and Dory 2.0.
+
 ## Start a local API server
 
 Exit the terminal chat first to free GPU memory. Start the server and leave the terminal open.

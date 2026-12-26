@@ -36,6 +36,7 @@
   <a href="#quick-start">Quick Start</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#speculative-decoding">Speculative &amp; MTP</a> ·
+  <a href="#bit-split">Bit-Split</a> ·
   <a href="#qwen4-moe">Qwen4 MoE</a> ·
   <a href="#variants">Model Variants</a> ·
   <a href="#diffusion">Diffusion &amp; ComfyUI</a> ·
@@ -299,6 +300,46 @@ amafloat-run --model models/qwen3.5-0.8B --hz --mtp --chat --prompt "Refactor th
 amafloat-serve --model models/qwen3.5-0.8B --hz --mtp   # accelerates greedy API requests
 amafloat-run --model models/nanbeige4.3-3b --dflash models/nanbeige4.3-3b-dflash2 --chat --prompt "Write a parser..."
 ```
+
+---
+
+<a id="bit-split"></a>
+
+## ✂️ Under Half the Weight VRAM, Same Output (`--bit-split`)
+
+`--bit-split` keeps only the top bits of every weight in VRAM, **43–44 % of the BF16 size**, and moves the other bits to host RAM. The truncated model in VRAM drafts the next tokens, then the exact model checks all of them in one pass. Every token comes from the exact weights, so the greedy output is **bit-identical** to a normal run.
+
+```bash
+amafloat run ./models/my-model --bit-split   # CUDA build
+```
+
+| RTX 3050 Laptop 4 GB | Mode | Weights in VRAM | Peak VRAM | Decode | Bit-identical |
+| :--- | :--- | ---: | ---: | ---: | :---: |
+| **Qwen3-0.6B** | BF16 | `1137 MiB` | `1750 MiB` | `122.1 tok/s` | ✅ |
+| | `--hz` | `786 MiB` | `1430 MiB` | `142.4 tok/s` | ✅ |
+| | **`--bit-split`** | **`502 MiB`** | **`1206 MiB`** | **`80.7 tok/s`** | ✅ |
+| | `--hz --offload 11` (PCIe) | `558 MiB` | `1206 MiB` | `36.3 tok/s` | ✅ |
+| | `--hz --offload 11` (CPU) | `558 MiB` | `1206 MiB` | `53.4 tok/s` | ❌ |
+| **Gemma 4 E2B** | BF16 | `4384 MiB` | does not fit | — | — |
+| | `--hz` | `2925 MiB` | `3350 MiB` | `42.4 tok/s` | ✅ |
+| | **`--bit-split`** | **`1895 MiB`** | **`2328 MiB`** | **`24.5 tok/s`** | ✅ |
+| | `--hz --offload 6` (PCIe) | `2416 MiB` | `2998 MiB` | `13.7 tok/s` | ✅ |
+| | `--hz --offload 6` (CPU) | `2416 MiB` | `2998 MiB` | `21.6 tok/s` | ❌ |
+
+- **Reading the numbers:** at the same peak VRAM, Qwen3-0.6B decodes **×2.2 faster** than with `--offload` over PCIe, because one trip over the bus checks up to 12 tokens. On these prompts 77–97 % of the drafts were right; a wrong one costs time, never accuracy.
+- **When to use it:** when the model does not fit with `--hz`. If it fits, `--hz` is faster.
+- **What it costs:** this moves bits, it does not compress better. Host RAM holds half a byte per weight, page-locked: `284 MiB` for Qwen3-0.6B, `1.1 GiB` for Gemma 4 E2B. Prompts take about 1.4× as long as in BF16.
+- **Scope:** greedy decoding on one CUDA GPU, attention-only models, not in the API server yet. Unsupported combinations stop with an error. Details: [docs/cli.md](docs/cli.md#half-the-vram-for-the-weights---bit-split).
+
+<details>
+<summary><strong>How <code>--bit-split</code> works</strong></summary>
+
+- **In VRAM:** sign, exponent and the top 3 of 7 mantissa bits. The sign and the high exponent bits are Huffman-coded as with `--hz`. The draft fills the missing bits with the middle of their range.
+- **In host RAM:** the low 4 mantissa bits. For a check they go to the GPU in chunks, are joined with the bits in VRAM into the original BF16 weights, used and dropped.
+- **Exact by construction:** the check runs the BF16 kernels with the same summation order as a normal run, so the logits match bit for bit and not just the tokens.
+- **Checked:** every BF16 bit pattern survives the split; tokens and all logits compared on five real models and on synthetic ones with many rejected drafts. Gemma 4 E2B was compared with `--hz`, since its BF16 weights do not fit.
+
+</details>
 
 ---
 
@@ -618,8 +659,15 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 
 - [ ] Predicting weights from other rows, beyond per-weight entropy
 
+### Experiments
+
+Ideas to build and measure, not commitments. They stay only if they turn out faster with the same output.
+
+- 🧪 `--bit-split`: stop drafting early when the draft model is unsure of a token, so less work goes into rejected drafts
+- 🧪 `--bit-split`: check 8 tokens per pass over the weights instead of 4, which could make longer drafts pay off
+
 <details>
-<summary><strong>Shipped milestones (28 completed)</strong></summary>
+<summary><strong>Shipped milestones (29 completed)</strong></summary>
 
 - [x] Codec & container: `.safetensors` ↔ `.amaf` v3/v4 (per-tensor CRC-32, `1..=64` arbitrary bit widths, 8-bit `FP8`/`INT8` GEMV, hidden quantization `rowint` / `f32_wide`), CPU reference (`amafloat-core`)
 - [x] `amafloat` CLI on PyPI (`pip install amafloat`) + standalone GitHub Release ZIPs with `run`, `serve`, `benchmark`, `pull`, `doctor`, and codec tools
@@ -630,6 +678,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - [x] Concurrent request batching in `amafloat-serve` (`--parallel`, up to 4 requests per step, bit-identical logits; CUDA and Vulkan, every model but Qwen4 and Dory 2.0)
 - [x] Multi-GPU layer splitting (`--gpus 0,1`, uneven splits with `--gpu-layers`) in the CUDA megakernel, `serve` and `benchmark`
 - [x] CPU/RAM layer offloading for dense models (`--offload`): over PCIe, bit-identical, or on the CPU; CUDA megakernel
+- [x] Bit-split weights ([`--bit-split`](#bit-split)): 43–44 % of the BF16 weight size in VRAM, low bits in host RAM, bit-identical greedy output; CUDA megakernel
 - [x] Batched prefill (cuBLAS GEMM + `sm_80+` FlashAttention-2-style tensor-core kernel)
 - [x] Lossless compressed KV cache (`--kvz`) across CUDA, Vulkan, and Metal
 - [x] OpenAI / Ollama / Anthropic server (`amafloat-serve`): streaming, tool calls, structured output (`llguidance`), logprobs, `n`, conversation cache (`--cachez`: losslessly compressed)
