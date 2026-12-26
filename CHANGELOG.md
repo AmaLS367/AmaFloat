@@ -7,6 +7,9 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+- **The conversation cache works with Qwen4 MoE and Dory 2.0:** Qwen4 on CUDA (also split over several GPUs), Vulkan and
+  Metal, with `--kvz`, `--kv-host` and `--expert-cache`; Dory 2.0 on CUDA. Coming back to an earlier chat, or its next
+  turn, no longer processes the whole prompt again. A restored chat continues with bit-identical logits.
 - **The conversation cache works with `--kvz`** on CUDA, Vulkan and Metal: switching back to an earlier chat no longer
   processes its prompt again, and on CUDA attention-only models can now reuse any shared prefix with `--kvz`. Saved states
   are byte-identical to those of the plain KV cache. Rows dropped by a rewind no longer pile up in the overflow pool.
