@@ -44,6 +44,7 @@ impl Grammars {
     }
 }
 
+#[derive(Clone)]
 pub struct Constraint {
     m: Matcher,
     vocab: usize,

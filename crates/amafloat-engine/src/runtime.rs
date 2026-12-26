@@ -722,6 +722,18 @@ impl Runner {
         }
     }
 
+    /// `feed` of the one token a generation goes on with, however it was chosen. `--bit-split`
+    /// drafts up to `most - 1` tokens ahead from it, picked by `choose` (None: greedy). What it
+    /// picks changes the speed only.
+    #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+    pub fn advance(&mut self, t: u32, most: usize, choose: Option<crate::sampling::Choose>) -> Result<u32> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Runner::Fast(m) if m.is_split() => m.split_advance(t, most, choose),
+            _ => self.feed(&[t]),
+        }
+    }
+
     /// Continue from the token returned by the previous call.
     pub fn next(&mut self, prev: u32) -> Result<u32> {
         match self {

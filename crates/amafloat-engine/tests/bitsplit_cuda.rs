@@ -12,6 +12,7 @@ use std::sync::Once;
 use amafloat_engine::bitsplit::BitSplitArgs;
 use amafloat_engine::offload::OffloadArgs;
 use amafloat_engine::runtime::{self, Backend, Engine, EngineArgs, Runner};
+use amafloat_engine::sampling::{Sampler, SamplingParams};
 
 const CTX: usize = 256;
 
@@ -115,6 +116,46 @@ fn same_tokens_and_logits_with_wrong_drafts() {
         }
     }
     assert!(wrong > 0 && right > 0, "the drafts must be both right ({right}) and wrong ({wrong})");
+}
+
+/// Sampled answers, as the server runs them: the draft picks with a copy of the sampler, or
+/// greedily, or something absurd. The tokens and logits stay those of BF16.
+#[test]
+fn sampling_is_the_same_whatever_the_draft_picks() {
+    if !cuda() {
+        return;
+    }
+    let sampler = || Sampler::new(SamplingParams { temperature: 0.8, top_p: 0.95, presence_penalty: 0.3, seed: 11, ..Default::default() }, &[]);
+    let run = |r: &mut Runner, how: usize| {
+        let mut s = sampler();
+        r.feed(&prompt(40)).unwrap();
+        let mut out = Vec::new();
+        for i in 0..70 {
+            let l = r.logits().unwrap();
+            let t = s.sample(&mut l.clone());
+            s.accept(t);
+            out.push((t, l.iter().map(|x| x.to_bits()).collect::<Vec<_>>()));
+            let (mut copy, mut calls) = (s.clone(), 0);
+            let mut choose = |l: &mut [f32]| {
+                calls += 1;
+                let t = if how == 1 { copy.sample(l) } else { 7 };
+                copy.accept(t);
+                // Stops early now and then.
+                (calls < 6 || i % 2 == 0).then_some(t)
+            };
+            r.advance(t, 70 - i, if how == 0 { None } else { Some(&mut choose) }).unwrap();
+        }
+        out
+    };
+    for (name, m) in &models() {
+        let want = run(&mut load(m.path(), None), 0);
+        for how in 0..3 {
+            let mut r = load(m.path(), Some((3, 11)));
+            assert!(run(&mut r, how) == want, "{name}, draft {how}");
+            let s = stats(&r);
+            println!("{name}, draft {how}: {} of {} drafts right in {} checks", s.accepted, s.drafted, s.checks);
+        }
+    }
 }
 
 /// Up to the last KV slot, where a check has fewer tokens than a pass.

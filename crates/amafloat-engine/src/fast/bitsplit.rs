@@ -14,8 +14,8 @@
 //! (`FastModel::hz` is false): its builds, grid, prefill chunks and op tables.
 use super::*;
 use crate::bitsplit::BitSplit;
+use crate::sampling::Choose;
 use amafloat_core::{bitsplit as planes, hgemv2};
-use std::collections::VecDeque;
 
 /// BF16 weights joined at a time (more if a matrix is larger).
 const CHUNK: usize = 64 << 20;
@@ -216,11 +216,14 @@ pub(super) struct Split {
     exact: Option<Exact>,
     /// Input tokens of the current check: the last token, then the guesses.
     toks: CudaSlice<u32>,
-    /// Checked tokens not handed out yet, with the check's row their logits are in.
-    ready: VecDeque<(u32, usize)>,
-    /// Row of the last token handed out.
+    /// The last check: its input tokens and the greedy token after each. Empty: forgotten.
+    guess: Vec<u32>,
+    out: Vec<u32>,
+    /// Row of the check that the last token came from.
     row: usize,
     last: u32,
+    /// Milliseconds of the last draft and check, not in `stats` yet.
+    ms: f64,
     /// Prefill: exact embedding rows of a chunk, their indices, and Gemma's per-layer rows.
     pf_rows: Option<(CudaSlice<u16>, CudaSlice<u32>, Option<Pinned>)>,
     pub stats: SplitStats,
@@ -275,9 +278,11 @@ impl FastModel {
             argmax: module.load_function("bs_argmax")?,
             exact: None,
             toks: s.alloc_zeros(opt.draft + 1)?,
-            ready: VecDeque::new(),
+            guess: Vec::new(),
+            out: Vec::new(),
             row: 0,
             last: 0,
+            ms: 0.0,
             pf_rows: None,
             stats: SplitStats::default(),
         }));
@@ -486,12 +491,20 @@ impl FastModel {
         self.prime()
     }
 
-    /// Draft from token `last` at `host_pos` and check: refills `Split::ready`.
-    fn split_round(&mut self, last: u32, draft: bool) -> Result<()> {
+    /// Draft from token `last` at `host_pos` (`most` tokens with it) and check: refills `Split::guess` and `out`.
+    fn split_round(&mut self, last: u32, most: usize, mut choose: Option<Choose>) -> Result<()> {
         let (s, p0) = (self.stream.clone(), self.host_pos);
         ensure!(p0 < self.d.ctx, "context limit {} reached", self.d.ctx);
         let sp = self.split_bits.as_mut().unwrap();
-        let n = if draft { (sp.opt.draft + 1).min(self.d.ctx - p0) } else { 1 };
+        if sp.guess.len() > 1 {
+            // The previous check is used up: its rows reached are the drafts accepted.
+            sp.stats.checks += 1;
+            sp.stats.drafted += sp.guess.len() - 1;
+            sp.stats.accepted += sp.row;
+            sp.stats.ms += sp.ms;
+        }
+        sp.guess.clear();
+        let mut n = (sp.opt.draft + 1).min(self.d.ctx - p0).min(most.max(1));
         let t0 = std::time::Instant::now();
         s.memcpy_htod(&[last], &mut self.tok)?;
         s.memcpy_htod(&[p0 as i32], &mut self.pos)?;
@@ -505,6 +518,15 @@ impl FastModel {
             let sp = self.split_bits.as_mut().unwrap();
             let d = &mut sp.draft;
             launch_table(&s, &d.func, (&d.ops, d.nops), (d.grid, d.smem), (&mut d.bar, &mut d.bar_base), &mut d.cnts)?;
+            if let Some(choose) = choose.as_mut() {
+                // The draft's logits, read the way the caller will read the exact ones.
+                let Some(t) = choose(&mut s.clone_dtoh(&self.logits)?) else {
+                    n = i;
+                    break;
+                };
+                s.memcpy_htod(&[t], &mut self.tok)?;
+            }
+            let sp = self.split_bits.as_mut().unwrap();
             s.memcpy_dtod(&self.tok, &mut sp.toks.slice_mut(i..i + 1))?;
             if per_layer {
                 guess.push(s.clone_dtoh(&self.tok)?[0]);
@@ -517,43 +539,53 @@ impl FastModel {
         let t1 = std::time::Instant::now();
         self.exact_run(n, &guess)?;
         let sp = self.split_bits.as_mut().unwrap();
-        let out = s.clone_dtoh(&sp.exact.as_ref().unwrap().out)?;
-        let guess = s.clone_dtoh(&sp.toks)?;
-        let mut a = 1;
-        while a < n && guess[a] == out[a - 1] {
-            a += 1;
-        }
-        sp.ready = out[..a].iter().copied().zip(0..).collect();
-        if draft {
-            sp.stats.checks += 1;
-            sp.stats.drafted += n - 1;
-            sp.stats.accepted += a - 1;
-            sp.stats.ms += t0.elapsed().as_secs_f64() * 1e3;
-            if timing {
-                let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
-                eprintln!("bit split: {} drafts {:.2} ms, check {:.2} ms, {a} tokens", n - 1, ms(t1 - t0), ms(t1.elapsed()));
-            }
+        sp.out = s.clone_dtoh(&sp.exact.as_ref().unwrap().out)?;
+        sp.guess = s.clone_dtoh(&sp.toks)?;
+        sp.guess.truncate(n);
+        sp.ms = t0.elapsed().as_secs_f64() * 1e3;
+        if timing {
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+            eprintln!("bit split: {} drafts {:.2} ms, check {:.2} ms", n - 1, ms(t1 - t0), ms(t1.elapsed()));
         }
         Ok(())
     }
 
-    /// `step` with bit-split weights: the next checked token, drafting and checking more when
-    /// none is left.
+    /// `step` with bit-split weights: `Some` is a token fed on its own, `None` the greedy one.
     pub(super) fn split_step(&mut self, token: Option<u32>) -> Result<u32> {
-        let sp = self.split_bits.as_mut().unwrap();
-        if let Some(t) = token {
-            sp.ready.clear();
-            sp.last = t;
+        match token {
+            Some(t) => {
+                self.split_clear();
+                self.split_next(t, 1, None)
+            }
+            None => self.split_next(self.split_bits.as_ref().unwrap().last, usize::MAX, None),
         }
-        if sp.ready.is_empty() {
-            let last = sp.last;
-            self.split_round(last, token.is_none())?;
+    }
+
+    /// Feed `t`, chosen from the last logits in any way; returns the greedy next token. A row of
+    /// the last check stands for it when the draft guessed `t`: that row saw exactly the tokens
+    /// fed so far. Else it drafts and checks again from `t`.
+    fn split_next(&mut self, t: u32, most: usize, choose: Option<Choose>) -> Result<u32> {
+        let sp = self.split_bits.as_mut().unwrap();
+        if sp.guess.get(sp.row + 1) == Some(&t) {
+            sp.row += 1;
+        } else {
+            self.split_round(t, most, choose)?;
+            self.split_bits.as_mut().unwrap().row = 0;
         }
         let sp = self.split_bits.as_mut().unwrap();
-        let (t, row) = sp.ready.pop_front().context("bit split: empty check")?;
-        (sp.last, sp.row) = (t, row);
+        sp.last = sp.out[sp.row];
         self.host_pos += 1;
-        Ok(t)
+        Ok(sp.last)
+    }
+
+    /// `Runner::advance`: afterwards `logits` are the exact model's after `t`.
+    pub fn split_advance(&mut self, t: u32, most: usize, choose: Option<Choose>) -> Result<u32> {
+        ensure!(self.host_pos < self.d.ctx, "context limit {} reached", self.d.ctx);
+        self.split_next(t, most, choose)
+    }
+
+    pub fn is_split(&self) -> bool {
+        self.split_bits.is_some()
     }
 
     /// Prompt tokens without batched prefill, through the exact pass.
@@ -578,10 +610,10 @@ impl FastModel {
         Ok(b.as_chunks::<4>().0.iter().map(|x| f32::from_le_bytes(*x)).collect())
     }
 
-    /// Forget the checked tokens not handed out (rewind, reset).
+    /// Forget the last check (rewind, reset, tokens fed on their own).
     pub(super) fn split_clear(&mut self) {
         if let Some(sp) = self.split_bits.as_mut() {
-            sp.ready.clear();
+            sp.guess.clear();
         }
     }
 

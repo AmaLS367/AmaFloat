@@ -27,7 +27,7 @@ pub struct Options {
     #[arg(long, value_parser = ["pcie", "cpu", "cpu-hz"], requires = "offload")]
     offload_mode: Option<String>,
     /// Keep the top K mantissa bits (3 or 4) of every weight in VRAM and the others in host RAM: about half
-    /// the VRAM, same greedy output (CUDA builds, attention-only models, chat and benchmark).
+    /// the VRAM, same greedy output (CUDA builds, attention-only models).
     #[arg(long, value_name = "K", num_args = 0..=1, default_missing_value = "3", value_parser = clap::value_parser!(u32).range(3..=4), conflicts_with_all = ["offload", "gpus"])]
     bit_split: Option<u32>,
 }
@@ -95,7 +95,6 @@ fn context(free: Option<u64>, weights: u64) -> u32 {
 }
 
 pub fn start(options: Options, mode: Mode) -> Result<()> {
-    ensure!(options.bit_split.is_none() || !matches!(mode, Mode::Serve), "--bit-split: greedy decoding only, the server does not support it");
     let mut cmd = Command::new(binary(if matches!(mode, Mode::Serve) { "serve" } else { "run" })?);
     let path = PathBuf::from(&options.model);
     let single = path.is_file();

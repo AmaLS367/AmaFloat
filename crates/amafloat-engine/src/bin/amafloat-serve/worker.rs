@@ -140,14 +140,59 @@ enum Flow {
     Gone,
 }
 
-struct Decode {
-    t0: Instant,
-    t1: Instant,
-    reuse: usize,
+/// Chooses the tokens of an answer. A copy of it guesses the choices ahead (`--bit-split`).
+#[derive(Clone)]
+struct Pick {
     sampler: Sampler,
     cons: Option<Constraint>,
     /// Constraint state: 0 off, 1 waiting for </think>, 2 on.
     cstate: u8,
+    /// No token yet, and the model may still open a thinking block.
+    may_think: bool,
+    think: Option<(u32, u32)>,
+}
+
+impl Pick {
+    fn choose(&mut self, l: &mut [f32], bias: &[(u32, f32)], eos: &[u32]) -> Result<u32> {
+        for &(id, b) in bias {
+            if let Some(x) = l.get_mut(id as usize) {
+                *x += b;
+            }
+        }
+        if self.cstate == 2 {
+            let keep = self.think.filter(|_| self.may_think).map(|(o, _)| (o, l[o as usize]));
+            self.cons.as_mut().unwrap().mask(l, eos)?;
+            if let Some((o, v)) = keep {
+                l[o as usize] = v;
+            }
+        }
+        Ok(self.sampler.sample(l))
+    }
+
+    /// Record the token the answer goes on with (not an end-of-text one).
+    fn accept(&mut self, t: u32) -> Result<()> {
+        match self.cstate {
+            2 if self.may_think && self.think.is_some_and(|(o, _)| o == t) => self.cstate = 1,
+            2 => self.cons.as_mut().unwrap().accept(t)?,
+            1 if self.think.is_some_and(|(_, c)| c == t) => self.cstate = 2,
+            _ => {}
+        }
+        self.may_think = false;
+        self.sampler.accept(t);
+        Ok(())
+    }
+
+    /// The grammar is complete.
+    fn done(&self) -> bool {
+        self.cstate == 2 && self.cons.as_ref().is_some_and(|c| c.done())
+    }
+}
+
+struct Decode {
+    t0: Instant,
+    t1: Instant,
+    reuse: usize,
+    pick: Pick,
     need_logits: bool,
     channels: Option<amafloat_engine::chat::Channels>,
     decoder: Detok,
@@ -325,7 +370,16 @@ impl Worker {
             d.next = got[0];
             d.ahead.extend(&got[1..]);
         } else {
-            d.next = self.r.feed(&[t])?;
+            // Guess ahead with a copy of the state that will choose for real: same random numbers.
+            let (pick, eos, bias) = (&d.pick, &self.eos, &a.job.logit_bias);
+            let mut ahead: Option<Pick> = None;
+            let mut choose = |l: &mut [f32]| {
+                let p = ahead.get_or_insert_with(|| pick.clone());
+                let t = if p.done() { None } else { p.choose(l, bias, eos).ok() }?;
+                (!eos.contains(&t) && p.accept(t).is_ok()).then_some(t)
+            };
+            let most = a.job.max_tokens.saturating_sub(d.ids.len());
+            d.next = self.r.advance(t, most, if d.need_logits { Some(&mut choose) } else { None })?;
         }
         self.fed.push(t);
         Ok(())
@@ -559,9 +613,7 @@ impl Worker {
             t0,
             t1,
             reuse,
-            sampler,
-            cons,
-            cstate,
+            pick: Pick { sampler, cons, cstate, may_think: !job.think_open, think: self.think },
             need_logits,
             channels,
             decoder,
@@ -588,21 +640,7 @@ impl Worker {
             let t = if d.need_logits {
                 let mut l = if batched { self.r.batch_logits(lane)? } else { self.r.logits()? };
                 let lp = job.logprobs.map(|k| (log_softmax_norm(&l), k, l.clone()));
-                for &(id, b) in &job.logit_bias {
-                    if let Some(x) = l.get_mut(id as usize) {
-                        *x += b;
-                    }
-                }
-                if d.cstate == 2 {
-                    // At the very start the model may still open a thinking block.
-                    let escape = d.ids.is_empty() && !job.think_open && self.think.is_some();
-                    let keep = self.think.filter(|_| escape).map(|(o, _)| (o, l[o as usize]));
-                    d.cons.as_mut().unwrap().mask(&mut l, &self.eos)?;
-                    if let Some((o, v)) = keep {
-                        l[o as usize] = v;
-                    }
-                }
-                let t = d.sampler.sample(&mut l);
+                let t = d.pick.choose(&mut l, &job.logit_bias, &self.eos)?;
                 if let Some((lse, k, raw)) = lp
                     && !self.eos.contains(&t)
                 {
@@ -613,18 +651,12 @@ impl Worker {
                 d.next
             };
             d.cur = t;
-            match d.cstate {
-                2 if d.ids.is_empty() && !job.think_open && self.think.is_some_and(|(o, _)| o == t) => d.cstate = 1,
-                2 if !self.eos.contains(&t) => d.cons.as_mut().unwrap().accept(t)?,
-                1 if self.think.is_some_and(|(_, c)| c == t) => d.cstate = 2,
-                _ => {}
-            }
             if self.eos.contains(&t) {
                 finish = "stop";
                 break;
             }
+            d.pick.accept(t)?;
             d.ids.push(t);
-            d.sampler.accept(t);
             let mut piece = d.decoder.push(&self.tok, &d.ids)?;
             if let Some(c) = d.channels.as_mut() {
                 piece = c.push_think(&piece, false);
@@ -635,7 +667,7 @@ impl Worker {
             {
                 return Ok(Flow::Gone);
             }
-            if d.filter.stopped || (d.cstate == 2 && d.cons.as_ref().is_some_and(|c| c.done())) {
+            if d.filter.stopped || d.pick.done() {
                 finish = "stop";
                 break;
             }

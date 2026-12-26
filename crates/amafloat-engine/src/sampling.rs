@@ -27,6 +27,10 @@ impl Default for SamplingParams {
     }
 }
 
+/// Chooses a token from the logits (scratch from then on); None: none that is worth going on from.
+pub type Choose<'a> = &'a mut dyn FnMut(&mut [f32]) -> Option<u32>;
+
+#[derive(Clone)]
 pub struct Sampler {
     p: SamplingParams,
     rng: u64,
