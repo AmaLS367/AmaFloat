@@ -598,17 +598,25 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 
 ### Next Up
 
-- [ ] `amafloat-serve --parallel`: batching for Qwen4, and multi-token GEMVs on Metal
-- [ ] Vulkan: `--offload` for dense models
-- [ ] Metal: run and tune on Apple Silicon hardware
-- [ ] Vulkan: cooperative-matrix GEMM & prefill attention kernel; run and tune on AMD (Strix Halo)
-- [ ] Vulkan / Metal backends in `mistral.rs`
 - [ ] Support for the basalt / strata engines
-- [ ] Diffusion: FLUX.1 / Wan 14B / SD3.5 benchmarks
-- [ ] FP16 (`F16`) weight inference support (~15–17% lossless reduction over raw storage)
+- [ ] `amafloat-serve --parallel`: batching for Qwen4, then with `--kvz`
+- [ ] Vulkan: `--offload` for dense models
+- [ ] Windows: run the TUI and the ComfyUI installer on a real PC
+
+### Later
+
+- [ ] Diffusion: FLUX.1 / Wan 14B / SD3.5 benchmarks, with LoRA speed on wide models
+- [ ] Vulkan: cooperative-matrix GEMM & prefill attention kernel
 - [ ] Compressed N-gram tables beyond Qwen4's block-wise `.amaf` reads: fast O(1) entry lookup for general workloads
-- [ ] UQFF serialization (`serialize_uqff` / `deserialize_uqff`) & fused QKV / Gate+Up group kernels in `mistral.rs`
-- [ ] Fewer instructions per decoded weight & cross-weight correlation modeling beyond per-weight entropy
+
+### Waiting for hardware
+
+- [ ] Metal: run and tune on Apple Silicon, multi-token GEMVs for `--parallel`
+- [ ] Vulkan: tune on AMD (Strix Halo, [#25](https://github.com/AmaLS367/AmaFloat/issues/25))
+
+### Research
+
+- [ ] Predicting weights from other rows, beyond per-weight entropy
 
 <details>
 <summary><strong>Shipped milestones (28 completed)</strong></summary>
