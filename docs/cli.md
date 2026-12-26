@@ -184,8 +184,9 @@ Measured on an RTX 3050 Laptop 4 GB (PCIe 4.0 x8) with an i5-11400H. Mean of 3 p
 - 💾 **Host RAM:** half a byte per weight, page-locked for the whole run: 284 MiB for Qwen3-0.6B, 1.1 GiB for Gemma 4 E2B. The whole process took about 0.6–0.9 GiB and 1.5–1.6 GiB of RAM while decoding, and up to 1.2 GiB and 3.1 GiB while loading. It stops with an error if less than 1 GiB would stay free (Linux).
 - 🧮 **Check buffers:** 103 MiB of VRAM for Qwen3-0.6B, 122 MiB for Gemma 4 E2B, on top of the weights and included in the peak. They grow with the largest matrix: 397 MiB with the matrices of Qwen2.5-7B.
 - 📄 **Gemma 4:** the per-layer embedding (4.4 GiB in E2B) stays in the `.safetensors` file and is read one row per token, so `.amaf` weights are refused and a slow disk slows decoding.
+- 🎲 **API server:** `amafloat serve ./models/my-model --bit-split` works with sampling, penalties, structured output, tool calls, logprobs and the conversation cache. The answers are those of the BF16 server for the same seed. The draft picks its tokens with a copy of the request's sampler and random numbers, so most guesses still hit: Qwen3-0.6B gave 80 tok/s greedy, 59–69 tok/s at temperature 0.6 and 45 tok/s at 1.0 (BF16: 116–123).
 - ⏱️ Tokens arrive in bursts of up to 12, and prompts take about 1.4 times as long as in BF16.
-- 🧱 **Scope:** greedy decoding with `run`, `benchmark` and `amafloat-run`, on one GPU with the CUDA megakernel, for attention-only models. Everything else stops with an error: the API server, `--hz`, `--kvz`, `--offload`, `--gpus`, `--variant`, `--spec`, `--mtp`, `--dflash`, `--profile`, looped layers, LFM3, Qwen3.5, Qwen4 MoE and Dory 2.0.
+- 🧱 **Scope:** one GPU with the CUDA megakernel, attention-only models, one request at a time in the server. Everything else stops with an error: `--parallel`, `--hz`, `--kvz`, `--offload`, `--gpus`, `--variant`, `--spec`, `--mtp`, `--dflash`, `--profile`, looped layers, LFM3, Qwen3.5, Qwen4 MoE and Dory 2.0.
 
 ## Start a local API server
 

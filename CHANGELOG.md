@@ -10,7 +10,8 @@ Benchmark numbers come from the commits that introduced them; current results li
 - **`--bit-split` (CUDA):** about 44 % of the BF16 weight size in VRAM, with the same greedy output. The low 4 bits of every
   weight move to host RAM; the truncated model drafts and the exact one checks every token. Qwen3-0.6B decodes at 80.7 tok/s
   in 1206 MiB, against 36.3 tok/s for `--offload` over PCIe in the same VRAM. It moves bits to host RAM, it does not compress
-  better than `--hz` ([docs](docs/cli.md#half-the-vram-for-the-weights---bit-split)).
+  better than `--hz`. `amafloat-serve` supports it too, sampling and structured output included, with the answers of the
+  BF16 server ([docs](docs/cli.md#half-the-vram-for-the-weights---bit-split)).
 - ComfyUI nodes 0.3.1: the original model works again after *AmaFloat Compress Model* in the same session, on its own, with
   LoRAs or in the same workflow. It failed with *Cannot copy out of meta tensor*. It now runs from the compressed
   weights, with the same images.

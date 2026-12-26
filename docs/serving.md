@@ -174,6 +174,7 @@ prefill and decode speed.
 | `--cachez` | off | Compress them without loss to about ⅔ of the RAM ([Conversation cache](#conversation-cache)) |
 | `--offload [N]` | off | Dense models, CUDA: the last N layers in host RAM; without a number, as many as do not fit in VRAM ([details](cli.md#models-larger-than-vram)) |
 | `--offload-mode <mode>` | `pcie` | `pcie`: the GPU reads them over PCIe; `cpu` / `cpu-hz`: the CPU computes on BF16 / compressed weights |
+| `--bit-split [K]` | off | Attention-only models, CUDA: about 44 % of the BF16 weights in VRAM, the low bits in host RAM, the same answers as BF16. Not with `--hz`, `--parallel` or `--spec` ([details](cli.md#half-the-vram-for-the-weights---bit-split)) |
 | `--expert-vram <MiB>` | free VRAM | Qwen4 only: VRAM for the routed experts; the rest stay in host RAM |
 | `--expert-cache` | off | Qwen4 only: every expert in host RAM, the expert VRAM caches the most used ones (×2.6 decode at a 24 GB budget, more host RAM) |
 | `--reserve <MiB>` | 1024 | Qwen4 only: VRAM to leave free when placing the experts |

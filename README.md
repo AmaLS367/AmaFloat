@@ -310,7 +310,8 @@ amafloat-run --model models/nanbeige4.3-3b --dflash models/nanbeige4.3-3b-dflash
 `--bit-split` keeps only the top bits of every weight in VRAM, **43–44 % of the BF16 size**, and moves the other bits to host RAM. The truncated model in VRAM drafts the next tokens, then the exact model checks all of them in one pass. Every token comes from the exact weights, so the greedy output is **bit-identical** to a normal run.
 
 ```bash
-amafloat run ./models/my-model --bit-split   # CUDA build
+amafloat run ./models/my-model --bit-split     # CUDA build
+amafloat serve ./models/my-model --bit-split   # API server
 ```
 
 | RTX 3050 Laptop 4 GB | Mode | Weights in VRAM | Peak VRAM | Decode | Bit-identical |
@@ -329,7 +330,8 @@ amafloat run ./models/my-model --bit-split   # CUDA build
 - **Reading the numbers:** at the same peak VRAM, Qwen3-0.6B decodes **×2.2 faster** than with `--offload` over PCIe, because one trip over the bus checks up to 12 tokens. On these prompts 77–97 % of the drafts were right; a wrong one costs time, never accuracy.
 - **When to use it:** when the model does not fit with `--hz`. If it fits, `--hz` is faster.
 - **What it costs:** this moves bits, it does not compress better. Host RAM holds half a byte per weight, page-locked: `284 MiB` for Qwen3-0.6B, `1.1 GiB` for Gemma 4 E2B. Prompts take about 1.4× as long as in BF16.
-- **Scope:** greedy decoding on one CUDA GPU, attention-only models, not in the API server yet. Unsupported combinations stop with an error. Details: [docs/cli.md](docs/cli.md#half-the-vram-for-the-weights---bit-split).
+- **In the API server:** sampling, structured output, tool calls and logprobs work, with the answers of the BF16 server for the same seed. The draft guesses with a copy of the request's sampler: Qwen3-0.6B gives 80 tok/s greedy, 59–69 at temperature 0.6 and 45 at 1.0.
+- **Scope:** one CUDA GPU, attention-only models, one request at a time. Unsupported combinations stop with an error. Details: [docs/cli.md](docs/cli.md#half-the-vram-for-the-weights---bit-split).
 
 <details>
 <summary><strong>How <code>--bit-split</code> works</strong></summary>
