@@ -354,14 +354,14 @@ Full placement & prefill benchmarks: [docs/model-benchmarks.md#qwen4-35b-a3b-rou
 
 | RTX 3050 Laptop, i5-11400H | Cached chat | RAM per chat (plain → `--cachez`) | Ratio | Decode | Extra time to switch chats |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **Qwen3.5-0.8B** (DeltaNet + attention) | `1.1k tokens` | `32.0 → 21.6 MiB` | **0.67×** | `84.3 → 84.2 tok/s` | `+0.14 s` |
-| | `3.2k tokens` | `56.7 → 37.9 MiB` | **0.67×** | `82.6 → 82.6 tok/s` | `+0.18 s` |
-| **Qwen3-0.6B** (attention only) | `1.3k tokens` | `137 → 90 MiB` | **0.66×** | `97.4 → 97.6 tok/s` | `+0.35 s` |
-| | `3.4k tokens` | `375 → 246 MiB` | **0.66×** | `83.4 → 83.4 tok/s` | `+0.33 s` |
+| **Qwen3.5-0.8B** (DeltaNet + attention) | `1.0k tokens` | `32.2 → 22.4 MiB` | **0.70×** | `100.1 → 100.1 tok/s` | `+0.02 s` |
+| | `2.7k tokens` | `52.5 → 35.0 MiB` | **0.67×** | `97.9 → 97.9 tok/s` | `+0.03 s` |
+| **Qwen3-0.6B** (attention only) | `1.0k tokens` | `115 → 75 MiB` | **0.65×** | `112.9 → 112.8 tok/s` | `+0.06 s` |
+| | `2.7k tokens` | `305 → 197 MiB` | **0.64×** | `98.0 → 95.0 tok/s` | `+0.12 s` |
 
 - **What compresses:** KV rows to **0.65×**, Gated DeltaNet states (18 MiB per Qwen3.5-0.8B chat, however short) to **0.73–0.74×**.
-- **What it costs:** nothing while decoding; the CPU work happens when a chat is saved or restored. Models with recurrent states (Qwen3.5, LFM3) save a checkpoint on every turn, which adds about 0.1 s to each Qwen3.5-0.8B turn.
-- **With `--kvz`:** both work together, so the live chat takes less VRAM and the saved ones less RAM. `--kvz` rows are saved as plain rows and encoded again on restore. On Qwen3.5-0.8B, coming back to a chat of 1.1k–3.2k tokens takes 0.26–0.33 s with both.
+- **What it costs:** a saved chat is compressed in the background, on low-priority threads, and can be restored before that is done. Only decompression is left to wait for when you come back to a chat. The first half second of an answer after a switch, while the previous chat is being compressed, can decode up to 3 % slower (the table shows exactly that part: 48 tokens). Until they are compressed, up to two saved chats take their full size on top of `--cache-ram`.
+- **With `--kvz`:** both work together, so the live chat takes less VRAM and the saved ones less RAM. `--kvz` rows are saved as plain rows and encoded again on restore. On Qwen3.5-0.8B, coming back to a chat of 1.0k–2.7k tokens takes 0.10–0.13 s with both.
 - **Checked:** SHA-256 of every state after save → compress → restore, and all logits of a 200-token greedy run on Qwen3.5-0.8B with ten evictions in the middle, in BF16 and `--hz`, with and without `--kvz`.
 
 <details>

@@ -683,8 +683,10 @@ msg = client.messages.create(model="x", max_tokens=512,
   earlier assistant turns. Works with `--kvz`; not with Qwen4 or Dory 2.0.
 - **Compressed conversation cache (`--cachez`).** The saved states take about ⅔ of the RAM, so
   the same `--cache-ram` holds 1.5 times the conversations, and a restored one continues bit
-  for bit. Decoding speed does not change; saving and restoring take CPU time instead
-  (0.1–0.4 s per switch for chats of 1k–3k tokens on a 6-core laptop). `/metrics` shows the RAM in use as `amafloat_cache_bytes` and what it would be
+  for bit. A background thread compresses them, so saving costs a request nothing more than
+  without `--cachez`; decompression makes a switch 0.02–0.12 s longer for chats of 1k–3k tokens on a
+  6-core laptop. Decoding is up to 3 % slower while it compresses. Up to two states that are not compressed yet
+  come on top of `--cache-ram`. `/metrics` shows the RAM in use as `amafloat_cache_bytes` and what it would be
   without `--cachez` as `amafloat_cache_raw_bytes`. Numbers: [README](../README.md#cachez).
 - **Prompt speed.** The prompt is processed in batches of up to 512 tokens (1024 with `--hz`)
   as GEMMs, many times faster than decode.

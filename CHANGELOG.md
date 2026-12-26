@@ -11,9 +11,10 @@ Benchmark numbers come from the commits that introduced them; current results li
   processes its prompt again, and on CUDA attention-only models can now reuse any shared prefix with `--kvz`. Saved states
   are byte-identical to those of the plain KV cache. Rows dropped by a rewind no longer pile up in the overflow pool.
 - **`amafloat-serve --cachez`:** the conversation cache compressed without loss to about 2/3 of its RAM: KV rows to 0.65x,
-  Gated DeltaNet states to 0.73-0.74x. Restored chats continue with the same tokens and logits, checked by SHA-256 and over a
-  200-token run on Qwen3.5-0.8B. Decoding speed is unchanged. New metric `amafloat_cache_raw_bytes`
-  ([README](README.md#cachez)).
+  Gated DeltaNet states to 0.73-0.74x. Restored chats continue with the same tokens and logits, checked by SHA-256 and
+  over a 200-token run on Qwen3.5-0.8B. Chats are compressed in the background, so a request waits only for the
+  decompression of the chat it returns to (0.02-0.12 s for 1k-3k tokens). Decoding is up to 3 % slower while a chat is
+  being compressed and unchanged otherwise. New metric `amafloat_cache_raw_bytes` ([README](README.md#cachez)).
 - **Several LoRAs on a compressed diffusion model:** `amafloat.load_lora` / `set_loras` / `unload_lora` in Python and the
   **AmaFloat LoRA** node in ComfyUI. LoRAs are stored compressed without loss (BF16 ones at 71-78 % of their size), an
   inactive one takes no VRAM, and plain LoRAs run beside the layers instead of being merged on every decode. DoRA, LoHa,
