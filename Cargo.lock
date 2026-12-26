@@ -78,6 +78,7 @@ dependencies = [
  "crossterm",
  "cudarc",
  "futures-util",
+ "libc",
  "llguidance",
  "minijinja",
  "minijinja-contrib",

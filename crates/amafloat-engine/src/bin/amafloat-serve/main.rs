@@ -7,6 +7,7 @@
 //! conversations: a request that continues one of them only prefills the new part.
 
 mod anthropic;
+mod cache;
 mod ollama;
 mod openai;
 mod worker;
@@ -255,7 +256,9 @@ fn main() -> Result<()> {
         let _ = ready_tx.send(Ok((tok.clone(), model_type, r.context(), grammars.clone(), size, variants)));
         let mut w = worker::Worker::new(r, tok, eos, grammars, slots, slot_ram, wm);
         w.spec = spec;
-        w.cachez = cachez;
+        if cachez && let Err(e) = w.cache.compress() {
+            eprintln!("--cachez off: {e}");
+        }
         w.set_lanes(parallel);
         w.run(job_rx);
     });

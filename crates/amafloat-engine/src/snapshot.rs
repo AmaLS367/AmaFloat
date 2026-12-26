@@ -60,11 +60,18 @@ impl Snapshot {
         self.kv.iter().map(|v| v.data.len() * 2).sum::<usize>() + self.state.iter().map(StateBuf::bytes).sum::<usize>() + self.tokens.len() * 4
     }
 
-    /// Compress the KV rows and the recurrent states, bit-exactly (`--cachez`), if that makes
-    /// them smaller.
+    /// `compressed` in place, if that makes it smaller.
     pub fn compress(&mut self) {
+        if let Some(z) = self.compressed() {
+            *self = z;
+        }
+    }
+
+    /// The same state with its KV rows and recurrent states compressed, bit-exactly
+    /// (`--cachez`). None: no smaller, or compressed already.
+    pub fn compressed(&self) -> Option<Self> {
         if self.packed.is_some() || (self.kv.is_empty() && self.state.is_empty()) {
-            return;
+            return None;
         }
         let raw = self.plain_bytes() - self.tokens.len() * 4;
         let mut rows: Vec<Rows> = self.kv.iter().map(|k| Rows { data: &k.data, rows: self.pos, channels: k.hd }).collect();
@@ -85,11 +92,10 @@ impl Snapshot {
         }
         let z = StateZ::compress(&rows, &full);
         if z.bytes() >= raw {
-            return; // a tiny state: smaller than the tables
+            return None; // a tiny state: smaller than the tables
         }
-        self.packed = Some(Packed { z, kv: self.kv.len(), state, raw });
-        self.kv = Vec::new();
-        self.state = Vec::new();
+        let packed = Some(Packed { z, kv: self.kv.len(), state, raw });
+        Some(Snapshot { pos: self.pos, kv: Vec::new(), state: Vec::new(), tokens: self.tokens.clone(), packed })
     }
 
     /// Reads the buffers, compressed or not.
@@ -107,6 +113,14 @@ impl Snapshot {
         (0..state).try_for_each(|i| r.state(i).map(|b| f(bytemuck::cast_slice(&b))))?;
         f(bytemuck::cast_slice(&self.tokens));
         Ok(())
+    }
+
+    /// A state of one KV buffer with `pos` rows, each channel around a value of its own (for tests).
+    #[doc(hidden)]
+    pub fn synthetic(pos: usize) -> Self {
+        let hd = 64;
+        let data = (0..2 * pos * hd).map(|i| 0x3e00 + (i % hd) as u16 * 8 + ((i as u32).wrapping_mul(2654435761) >> 26) as u16).collect();
+        Snapshot { pos, kv: vec![KvRows { hd, data }], state: Vec::new(), tokens: Vec::new(), packed: None }
     }
 
     pub(crate) fn of_tokens(tokens: Vec<u32>) -> Self {
