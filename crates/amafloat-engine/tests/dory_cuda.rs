@@ -125,6 +125,21 @@ fn matches_the_reference() {
     let single = run(&mut bf, &ids[..1], &ids[1..]);
     let err = worst(&single[59..], &want);
     assert!(err < 0.05, "decode: relative error {err}");
+    // Saved after token 40, compressed, another chat, back.
+    assert!(bf.can_snapshot());
+    run(&mut bf, &ids[..1], &ids[1..40]);
+    let mut snap = bf.save().unwrap();
+    for z in [false, true] {
+        if z {
+            snap.compress();
+        }
+        run(&mut bf, prompt, rest);
+        bf.restore(&snap).unwrap();
+        for (i, &t) in ids.iter().enumerate().skip(40) {
+            bf.feed(&[t]).unwrap();
+            assert!(bf.logits().unwrap() == single[i], "token {i} after a restore differs, compressed {z}");
+        }
+    }
     drop(bf);
     let hz = run(&mut load(dir.path(), &["--hz"]), &ids[..1], &ids[1..]);
     assert!(hz == single, "--hz differs from BF16");

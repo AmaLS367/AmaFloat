@@ -365,7 +365,12 @@ fn snapshot_roundtrip(dir: &Path) {
 }
 
 fn snapshot_on(be: Backend, dir: &Path, kvz: bool) {
-    let mut r = runtime::load(&EngineArgs { backend: Some(be), kvz, ..args(dir, Engine::Fast, false) }).unwrap().runner;
+    snapshot_with(&EngineArgs { backend: Some(be), kvz, ..args(dir, Engine::Fast, false) });
+}
+
+fn snapshot_with(a: &EngineArgs) {
+    let kvz = a.kvz;
+    let mut r = runtime::load(a).unwrap().runner;
     assert!(r.can_snapshot());
     let (toks, mut want) = greedy(&mut r, 12);
     let prompt: Vec<u32> = PROMPT.iter().map(|&b| b as u32).collect();
@@ -399,7 +404,9 @@ fn snapshot_on(be: Backend, dir: &Path, kvz: bool) {
     }
     if r.can_rewind() {
         r.rewind(prompt.len() + 4).unwrap();
-        r.feed(&toks[4..6]).unwrap();
+        // One by one, as `want` was made.
+        r.feed(&toks[4..5]).unwrap();
+        r.feed(&toks[5..6]).unwrap();
         assert!(r.logits().unwrap() == want[6], "logits after rewind differ");
     }
 }
@@ -431,6 +438,24 @@ fn snapshots_sensenova_loop() {
     #[cfg(feature = "cuda")]
     for kvz in [false, true] {
         snapshot_on(Backend::Cuda, d.path(), kvz);
+    }
+}
+
+/// Qwen4: indexer keys and the n-gram context too; KV caches in host memory.
+#[test]
+fn snapshots_qwen4() {
+    let d = qwen4_like(true);
+    snapshot_roundtrip(d.path());
+    let check = |be: Backend, kvz: bool| snapshot_with(&EngineArgs { backend: Some(be), kvz, kv_host: true, ..args(d.path(), Engine::Fast, false) });
+    for kvz in [false, true] {
+        if have_vulkan() {
+            check(backend(), kvz);
+        }
+        #[cfg(feature = "cuda")]
+        if cudarc::driver::CudaContext::new(0).is_ok() {
+            snapshot_on(Backend::Cuda, d.path(), kvz);
+            check(Backend::Cuda, kvz);
+        }
     }
 }
 

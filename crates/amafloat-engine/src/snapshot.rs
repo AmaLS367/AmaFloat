@@ -13,7 +13,7 @@ pub struct Snapshot {
     pub(crate) pos: usize,
     pub(crate) kv: Vec<KvRows>,
     pub(crate) state: Vec<StateBuf>,
-    /// The mock engine's whole state.
+    /// The mock engine's whole state; Qwen4: the last tokens, which its n-gram embedding reads.
     pub(crate) tokens: Vec<u32>,
     /// After `compress`: what `kv` and `state` held.
     packed: Option<Packed>,
@@ -155,6 +155,15 @@ impl<'a> SnapReader<'a> {
         })
     }
 
+    /// State `i`, saved as `StateBuf::Bf16`.
+    pub(crate) fn state_bf16(&self, i: usize) -> Result<Vec<u16>> {
+        Ok(self.state(i)?.iter().map(|x| (x.to_bits() >> 16) as u16).collect())
+    }
+
+    pub(crate) fn tokens(&self) -> &'a [u32] {
+        &self.s.tokens
+    }
+
     pub(crate) fn state(&self, i: usize) -> Result<Cow<'a, [f32]>> {
         Ok(match &self.z {
             Some((p, r)) => match p.state[i] {
@@ -169,6 +178,20 @@ impl<'a> SnapReader<'a> {
 /// bf16 values as f32.
 fn widen(v: &[u16]) -> Vec<f32> {
     v.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect()
+}
+
+/// What a buffer of Qwen4's state holds.
+#[cfg_attr(not(any(feature = "cuda", feature = "gpu")), allow(dead_code))]
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Q4Part {
+    /// A K or V cache.
+    Kv,
+    /// Compressed indexer keys: a bf16 row per complete group of positions.
+    Index,
+    /// Raw indexer keys of the last positions (bf16).
+    Tail,
+    /// DeltaNet state, conv ring (f32).
+    Full,
 }
 
 /// A recurrent-state buffer. Buffers whose values are all bfloat16 (conv rings hold bf16

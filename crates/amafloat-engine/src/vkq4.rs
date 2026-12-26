@@ -16,12 +16,15 @@ use amafloat_gpu::device::{Api, Buffer, Gpu, Graph, HgemvGpu, Step};
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 
+use crate::kvz::Layout;
 use crate::loader::RawTensor;
 use crate::qwen4::{self, Config};
+use crate::snapshot::{Q4Part, Snapshot, StateBuf};
 use crate::vkdflash::{DflashConfig, VkDflash};
 use crate::vkfast::Rows;
 use crate::vkfast::{
-    HZ_LB, HZ_ROWS, IN_GATED, IN_PLAIN, OP_ARGMAX, OP_DELTA, OP_FEED, OP_GEMV, OUT_BF16, OUT_LOGITS, VkKvz, VkOp, WG_PER_CORE, kv_bytes, rope_table,
+    HZ_LB, HZ_ROWS, IN_GATED, IN_PLAIN, OP_ARGMAX, OP_DELTA, OP_FEED, OP_GEMV, OUT_BF16, OUT_LOGITS, VkKvz, VkOp, WG_PER_CORE, kv_bytes, restore_kv,
+    rope_table, save_kv,
 };
 use crate::vkspec::{SPEC_T, VkSpec};
 
@@ -291,8 +294,8 @@ pub struct VkQ4 {
     ids: Buffer,
     logits: Buffer,
     table: Buffer,
-    /// `mem.keep` indices of the recurrent / cache state (zeroed by `reset`).
-    zero_on_reset: Vec<usize>,
+    /// `mem.keep` indices of the recurrent / cache state (zeroed by `reset`) and what they hold.
+    state_bufs: Vec<(usize, Q4Part)>,
     /// n-gram PLE: host tables and the mapped row buffers the GEMVs read.
     ples: Vec<(qwen4::Ple, Buffer)>,
     ple_ctx: [u32; 2],
@@ -354,7 +357,7 @@ impl VkQ4 {
         let nw = vk.warps();
         let enc = Enc { hz, nw };
         let mut mem = Mem::default();
-        let mut zero_on_reset = Vec::new();
+        let mut state_bufs = Vec::new();
         let p = "model.language_model";
         let kvb = kv_bytes(nkv, maxt, hd, kvz);
         let n_attn_layers = (0..c.num_hidden_layers).filter(|&l| c.is_attn(l)).count();
@@ -471,7 +474,7 @@ impl VkQ4 {
                     conv_w: mem.f32s(&vk, &host.conv_w)?,
                     ring: {
                         let (a, i) = mem.zeros(&vk, nsh * 16 * 4)?;
-                        zero_on_reset.push(i);
+                        state_bufs.push((i, Q4Part::Full));
                         a
                     },
                 };
@@ -490,13 +493,13 @@ impl VkQ4 {
                     v.extend(bf(rm(w, &format!("{a}.{n}.weight"))?)?);
                 }
                 ensure!(v.len() == n_attn * h, "{a}: projection sizes");
-                let mut st = |n: usize, host: bool| -> Result<u64> {
+                let mut st = |n: usize, host: bool, part| -> Result<u64> {
                     let (a, i) = if host { mem.zeros_host(&vk, n)? } else { mem.zeros(&vk, n)? };
-                    zero_on_reset.push(i);
+                    state_bufs.push((i, part));
                     Ok(a)
                 };
-                let (kc, vc) = (st(kvb, kv_host)?, st(kvb, kv_host)?);
-                let (icomp, itail) = (st(maxt / ratio * di * 2, kv_host)?, st((ratio + 8) * di * 2, false)?);
+                let (kc, vc) = (st(kvb, kv_host, Q4Part::Kv)?, st(kvb, kv_host, Q4Part::Kv)?);
+                let (icomp, itail) = (st(maxt / ratio * di * 2, kv_host, Q4Part::Index)?, st((ratio + 8) * di * 2, false, Q4Part::Tail)?);
                 Mixer::Attn(Attn {
                     w_in: enc.mat(&mut mem, &vk, v, h, None)?,
                     n_in: n_attn.next_multiple_of(HZ_ROWS) as i32,
@@ -520,7 +523,7 @@ impl VkQ4 {
                 let conv_dim = 2 * nk * dk + nv * dv;
                 let (ring, ri) = mem.zeros(&vk, conv_dim * 4 * 4)?;
                 let (state, si_) = mem.zeros(&vk, nv * dk * dv * 4)?;
-                zero_on_reset.extend([ri, si_]);
+                state_bufs.extend([(ri, Q4Part::Full), (si_, Q4Part::Full)]);
                 let a_log = f32v(rm(w, &format!("{a}.A_log"))?)?;
                 Mixer::Delta(Delta {
                     w_in: enc.mat(&mut mem, &vk, v, h, None)?,
@@ -658,7 +661,7 @@ impl VkQ4 {
             ids,
             logits,
             table,
-            zero_on_reset,
+            state_bufs,
             ple_ctx: [c.eos(); 2],
             eos: c.eos(),
             hpn: c.heads_per_ngram,
@@ -1030,9 +1033,69 @@ impl VkQ4 {
         self.vk.read(&self.logits, self.d.vocab)
     }
 
+    fn kv_layout(&self) -> Layout {
+        Layout { heads: self.d.nkv, ctx: self.d.maxt, hd: self.d.hd }
+    }
+
+    /// The state after the tokens fed so far (as fast_q4.rs `save`).
+    pub fn save(&mut self) -> Result<Snapshot> {
+        let (l, p, di) = (self.kv_layout(), self.host_pos, self.d.di);
+        let pool = self.kvz.as_ref().map(|k| k.rows(&self.vk)).transpose()?;
+        let (mut kv, mut state) = (Vec::new(), Vec::new());
+        for &(i, part) in &self.state_bufs {
+            let b = &self.mem.keep[i];
+            match part {
+                Q4Part::Kv => kv.push(save_kv(&self.vk, b, l, p, pool.as_deref())?),
+                Q4Part::Index => state.push(StateBuf::Bf16(self.vk.read(b, p / self.d.ratio * di)?)),
+                Q4Part::Tail => state.push(StateBuf::Bf16(self.vk.read(b, (self.d.ratio + 8) * di)?)),
+                Q4Part::Full => state.push(StateBuf::pack(self.vk.read(b, b.size as usize / 4)?)),
+            }
+        }
+        let mut s = Snapshot::new(p, kv, state);
+        s.tokens = self.ple_ctx.to_vec();
+        Ok(s)
+    }
+
+    /// Load a state saved by `save` on this model.
+    pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
+        let (l, r) = (self.kv_layout(), s.reader());
+        let n = self.state_bufs.iter().filter(|b| b.1 == Q4Part::Kv).count();
+        ensure!(r.len() == (n, self.state_bufs.len() - n) && s.pos <= l.ctx, "snapshot of another model");
+        let ple_ctx = r.tokens().try_into().context("snapshot of another model")?;
+        let mut pool = self.kvz.is_some().then(Vec::new);
+        let (mut kv, mut state) = (0, 0);
+        for &(i, part) in &self.state_bufs {
+            let b = &self.mem.keep[i];
+            if part == Q4Part::Kv {
+                restore_kv(&self.vk, b, l, s.pos, &r.kv(kv)?, pool.as_mut())?;
+                kv += 1;
+                continue;
+            }
+            if part == Q4Part::Full {
+                self.vk.write_at(b, 0, &r.state(state)?)?;
+            } else {
+                self.vk.write_at(b, 0, &r.state_bf16(state)?)?;
+            }
+            state += 1;
+        }
+        if let (Some(k), Some(rows)) = (self.kvz.as_mut(), &pool) {
+            k.replace(&self.vk, rows)?;
+        }
+        let t = self.vk.read::<u32>(&self.state, 1)?;
+        self.vk.write_at(&self.state, 0, &[t[0], s.pos as u32])?;
+        self.ple_ctx = ple_ctx;
+        self.host_pos = s.pos;
+        self.last = None;
+        // The snapshot has no draft context: no drafts until the next reset.
+        if let Some(d) = self.dflash.as_mut() {
+            d.truncate(0);
+        }
+        Ok(())
+    }
+
     /// Clear the caches and recurrent state.
     pub fn reset(&mut self) -> Result<()> {
-        for &i in &self.zero_on_reset {
+        for &(i, _) in &self.state_bufs {
             self.vk.fill_zero(&self.mem.keep[i])?;
         }
         self.vk.write_at(&self.state, 0, &[0u32, 0, 0, 0])?;

@@ -567,6 +567,39 @@ impl DoryFast {
         Ok(())
     }
 
+    fn kv_layout(&self) -> Layout {
+        let c = &self.net.c;
+        Layout { heads: c.num_key_value_heads, ctx: self.net.ctx, hd: c.head_dim }
+    }
+
+    /// Copy the state (KV rows up to the position, GDP rings and states of every pass) to host memory.
+    pub fn save(&mut self) -> Result<Snapshot> {
+        let (s, l, mut kv) = (&self.stream, self.kv_layout(), Vec::new());
+        for c in &self.kv {
+            save_rows(s, l, self.host_pos, None, &mut kv, |r, b| Ok(s.memcpy_dtoh(&c.slice(r.start / 2..r.end / 2), b)?))?;
+        }
+        let state = self.state.iter().map(|b| Ok(StateBuf::pack(s.clone_dtoh(b)?))).collect::<Result<_>>()?;
+        Ok(Snapshot::new(self.host_pos, kv, state))
+    }
+
+    /// Load a state saved by `save` on this model.
+    pub fn restore(&mut self, snap: &Snapshot) -> Result<()> {
+        let (s, l, r) = (self.stream.clone(), self.kv_layout(), snap.reader());
+        ensure!(r.len() == (self.kv.len() * l.heads, self.state.len()) && r.pos() <= l.ctx, "snapshot of another model");
+        let mut i = 0;
+        for c in &mut self.kv {
+            restore_rows(&s, l, &r, &mut i, None, |r, b| Ok(s.memcpy_htod(b, &mut c.slice_mut(r.start / 2..r.end / 2))?))?;
+        }
+        for (i, b) in self.state.iter_mut().enumerate() {
+            s.memcpy_htod(&*r.state(i)?, b)?;
+        }
+        s.memcpy_htod(&[r.pos() as i32], &mut self.pos)?;
+        s.synchronize()?;
+        self.host_pos = r.pos();
+        self.last = None;
+        Ok(())
+    }
+
     /// Run one token; `pre`: without the lm_head.
     fn launch(&mut self, token: Option<u32>, pre: bool) -> Result<()> {
         ensure!(self.host_pos < self.net.ctx, "context limit {} reached", self.net.ctx);

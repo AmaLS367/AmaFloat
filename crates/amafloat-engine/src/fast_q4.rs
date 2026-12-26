@@ -16,9 +16,13 @@ use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice
 use rayon::prelude::*;
 
 use crate::fast::pipeline::{plan, transfer};
-use crate::fast::{self, HZ_EVERY, HZ_LB, HZ_ROWS, IN_GATED, IN_PLAIN, KvzPool, OP_DELTA, OP_FEED, OP_GEMV, OUT_BF16, OUT_LOGITS, Op, Pinned};
+use crate::fast::{
+    self, HZ_EVERY, HZ_LB, HZ_ROWS, IN_GATED, IN_PLAIN, KvzPool, OP_DELTA, OP_FEED, OP_GEMV, OUT_BF16, OUT_LOGITS, Op, Pinned, restore_rows, save_rows,
+};
+use crate::kvz::Layout;
 use crate::loader::RawTensor;
 use crate::qwen4::{self, Config};
+use crate::snapshot::{Q4Part, SnapReader, Snapshot, StateBuf};
 
 const OP_HCNORM: i32 = 8;
 const OP_MOE_UP: i32 = 9;
@@ -34,6 +38,35 @@ const IN_HCUP: i32 = 8;
 enum Buf {
     Dev(CudaSlice<u8>),
     Host(Pinned, usize),
+}
+
+impl Buf {
+    fn len(&self) -> usize {
+        match self {
+            Buf::Dev(s) => s.len(),
+            Buf::Host(_, n) => *n,
+        }
+    }
+
+    /// Copy the bytes `r` to `out` (nothing may be writing them: `synchronize` first).
+    fn read(&self, s: &Arc<CudaStream>, r: std::ops::Range<usize>, out: &mut [u8]) -> Result<()> {
+        match self {
+            _ if r.is_empty() => {}
+            Buf::Dev(b) => s.memcpy_dtoh(&b.slice(r), out)?,
+            Buf::Host(p, n) => out.copy_from_slice(&p.bytes(*n)[r]),
+        }
+        Ok(())
+    }
+
+    /// Write `v` at byte `at` (nothing may be using the buffer).
+    fn write(&mut self, s: &Arc<CudaStream>, at: usize, v: &[u8]) -> Result<()> {
+        match self {
+            _ if v.is_empty() => {}
+            Buf::Dev(b) => s.memcpy_htod(v, &mut b.slice_mut(at..at + v.len()))?,
+            Buf::Host(p, n) => p.bytes_mut(*n)[at..at + v.len()].copy_from_slice(v),
+        }
+        Ok(())
+    }
 }
 
 struct Mem {
@@ -288,6 +321,11 @@ struct Dims {
 }
 
 impl Dims {
+    /// bf16 values of the indexer's `part` to save at position `p`.
+    fn index_len(&self, part: Q4Part, p: usize) -> usize {
+        self.di * if part == Q4Part::Index { p / self.ratio } else { self.ratio + 8 }
+    }
+
     /// Bytes of the activation buffers, in `Bufs::of` order: hs, xn, hcd, hcu, mixed, proj,
     /// act, yb, gu, ybuf, route, cap (a draft model's captures).
     fn buf_bytes(&self) -> [usize; 12] {
@@ -1024,8 +1062,8 @@ pub struct Q4Fast {
     tok: CudaSlice<u32>,
     pos: CudaSlice<i32>,
     logits: CudaSlice<f32>,
-    /// `mem.keep` indices of the recurrent / cache state.
-    state: Vec<usize>,
+    /// `mem.keep` indices of the recurrent / cache state and what they hold.
+    state: Vec<(usize, Q4Part)>,
     ples: Vec<(qwen4::Ple, CudaSlice<u16>)>,
     ple_ctx: [u32; 2],
     eos: u32,
@@ -1274,7 +1312,7 @@ impl Q4Fast {
                     conv_w: mem.f32s(&conv_w)?,
                     ring: {
                         let (p, i) = mem.zeros(nsh * 16 * 4, false)?;
-                        state.push(i);
+                        state.push((i, Q4Part::Full));
                         p
                     },
                 })
@@ -1296,7 +1334,7 @@ impl Q4Fast {
                 let (vc, vi) = mem.zeros(kvb, kv_host)?;
                 let (icomp, ii) = mem.zeros(maxt / ratio * di * 2, kv_host)?;
                 let (itail, ti) = mem.zeros((ratio + 8) * di * 2, false)?; // q4.cuh QSA_TS
-                state.extend([ki, vi, ii, ti]);
+                state.extend([(ki, Q4Part::Kv), (vi, Q4Part::Kv), (ii, Q4Part::Index), (ti, Q4Part::Tail)]);
                 Mixer::Attn(Attn {
                     w_in: enc.mat(&mut mem, v, h, false)?,
                     n_in: n_attn.next_multiple_of(HZ_ROWS) as i32,
@@ -1320,7 +1358,7 @@ impl Q4Fast {
                 let conv_dim = 2 * nk * dk + nv * dv;
                 let (ring, ri) = mem.zeros(conv_dim * 4 * 4, false)?;
                 let (st, si_) = mem.zeros(nv * dk * dv * 4, false)?;
-                state.extend([ri, si_]);
+                state.extend([(ri, Q4Part::Full), (si_, Q4Part::Full)]);
                 let a_log = f32v(tk(&format!("{a}.A_log"))?)?;
                 Mixer::Delta(Delta {
                     w_in: enc.mat(&mut mem, v, h, false)?,
@@ -2574,10 +2612,86 @@ impl Q4Fast {
         Ok(self.stream.clone_dtoh(&self.logits)?)
     }
 
+    fn kv_layout(&self) -> Layout {
+        Layout { heads: self.net.d.nkv, ctx: self.maxt, hd: self.net.d.hd }
+    }
+
+    /// Copy the state (KV rows and indexer keys up to the position, recurrent states, the
+    /// n-gram context) to host memory.
+    pub fn save(&mut self) -> Result<Snapshot> {
+        self._ctx.bind_to_thread()?;
+        let (s, l, p) = (self.stream.clone(), self.kv_layout(), self.host_pos);
+        s.synchronize()?;
+        let pool = self.kvz.as_ref().map(|k| k.read(&s)).transpose()?;
+        let (mut kv, mut state) = (Vec::new(), Vec::new());
+        for &(i, part) in &self.state {
+            let b = &self.mem.keep[i];
+            match part {
+                Q4Part::Kv => save_rows(&s, l, p, pool.as_deref(), &mut kv, |r, out| b.read(&s, r, bytemuck::cast_slice_mut(out)))?,
+                Q4Part::Index | Q4Part::Tail => {
+                    let mut v = vec![0u16; self.net.d.index_len(part, p)];
+                    b.read(&s, 0..v.len() * 2, bytemuck::cast_slice_mut(&mut v))?;
+                    state.push(StateBuf::Bf16(v));
+                }
+                Q4Part::Full => {
+                    let mut v = vec![0f32; b.len() / 4];
+                    b.read(&s, 0..v.len() * 4, bytemuck::cast_slice_mut(&mut v))?;
+                    state.push(StateBuf::F32(v));
+                }
+            }
+        }
+        s.synchronize()?;
+        // After the copies have arrived: conv rings of bf16 inputs shrink to half.
+        let state = state.into_iter().map(|b| if let StateBuf::F32(v) = b { StateBuf::pack(v) } else { b }).collect();
+        let mut s = Snapshot::new(p, kv, state);
+        s.tokens = self.ple_ctx.to_vec();
+        Ok(s)
+    }
+
+    /// Load a state saved by `save` on this model.
+    pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
+        self.restore_parts(&s.reader(), &mut 0, &mut 0)
+    }
+
+    fn restore_parts(&mut self, r: &SnapReader, kv: &mut usize, state: &mut usize) -> Result<()> {
+        self._ctx.bind_to_thread()?;
+        let (s, l, p) = (self.stream.clone(), self.kv_layout(), r.pos());
+        ensure!(p <= self.maxt, "snapshot of {p} tokens, context {}", self.maxt);
+        let ple_ctx = r.tokens().try_into().context("snapshot of another model")?;
+        s.synchronize()?;
+        let mut pool = self.kvz.is_some().then(Vec::new);
+        for &(i, part) in &self.state {
+            let b = &mut self.mem.keep[i];
+            if part == Q4Part::Kv {
+                restore_rows(&s, l, r, kv, pool.as_mut(), |r, rows| b.write(&s, r.start, bytemuck::cast_slice(rows)))?;
+                continue;
+            }
+            if part == Q4Part::Full {
+                b.write(&s, 0, bytemuck::cast_slice(&r.state(*state)?))?;
+            } else {
+                b.write(&s, 0, bytemuck::cast_slice(&r.state_bf16(*state)?))?;
+            }
+            *state += 1;
+        }
+        if let (Some(k), Some(rows)) = (self.kvz.as_mut(), &pool) {
+            k.write(&s, rows)?;
+        }
+        s.memcpy_htod(&[p as i32], &mut self.pos)?;
+        s.synchronize()?;
+        self.ple_ctx = ple_ctx;
+        self.host_pos = p;
+        self.last = None;
+        if let Some(d) = self.dflash.as_mut() {
+            // The snapshot has no draft context: no drafts until the next reset.
+            d.truncate(0);
+        }
+        Ok(())
+    }
+
     /// Clear the caches and recurrent state.
     pub fn reset(&mut self) -> Result<()> {
         self.stream.synchronize()?;
-        for &i in &self.state {
+        for &(i, _) in &self.state {
             match &mut self.mem.keep[i] {
                 Buf::Dev(s) => self.stream.memset_zeros(s)?,
                 Buf::Host(p, n) => p.bytes_mut(*n).fill(0),
@@ -2761,6 +2875,19 @@ impl Q4Pipeline {
     pub(crate) fn reset(&mut self) -> Result<()> {
         self.stages.iter_mut().try_for_each(Q4Fast::reset)
     }
+    pub(crate) fn save(&mut self) -> Result<Snapshot> {
+        let mut s = self.stages[0].save()?;
+        for m in &mut self.stages[1..] {
+            let part = m.save()?;
+            s.kv.extend(part.kv);
+            s.state.extend(part.state);
+        }
+        Ok(s)
+    }
+    pub(crate) fn restore(&mut self, s: &Snapshot) -> Result<()> {
+        let (r, mut kv, mut state) = (s.reader(), 0, 0);
+        self.stages.iter_mut().try_for_each(|m| m.restore_parts(&r, &mut kv, &mut state))
+    }
     pub(crate) fn synchronize(&self) -> Result<()> {
         self.stages.iter().try_for_each(Q4Fast::synchronize)
     }
@@ -2803,6 +2930,17 @@ mod pipeline_tests {
             assert_eq!(t, *expected);
             assert!(p.logits()?.iter().zip(logits).all(|(a, b)| a.to_bits() == b.to_bits()));
             t = p.feed(&[t])?;
+        }
+        // Saved, another chat, back: the split model goes on as the whole one.
+        p.reset()?;
+        p.feed(&prompt)?;
+        let s = p.save()?;
+        p.reset()?;
+        p.feed(&prompt[5..])?;
+        p.restore(&s)?;
+        for w in reference.windows(2) {
+            assert_eq!(p.feed(&[w[0].0])?, w[1].0);
+            assert!(p.logits()?.iter().zip(&w[1].1).all(|(a, b)| a.to_bits() == b.to_bits()));
         }
         assert_eq!(p.spec_tokens(), 4);
         for accepted in 1..=4 {

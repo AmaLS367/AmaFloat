@@ -918,9 +918,13 @@ impl Runner {
         if let Runner::Pipeline(m) = self {
             return m.can_snapshot();
         }
+        #[cfg(feature = "cuda")]
+        if let Runner::Q4(_) | Runner::Q4Pipeline(_) | Runner::Dory(_) = self {
+            return true;
+        }
         #[cfg(feature = "gpu")]
-        if let Runner::Vk(m) = self {
-            return m.can_snapshot();
+        if let Runner::Vk(_) | Runner::VkQ4(_) = self {
+            return true;
         }
         matches!(self, Runner::Mock(_))
     }
@@ -961,9 +965,17 @@ impl Runner {
             Runner::Fast(m) => m.save(),
             #[cfg(feature = "cuda")]
             Runner::Pipeline(m) => m.save(),
+            #[cfg(feature = "cuda")]
+            Runner::Q4(m) => m.save(),
+            #[cfg(feature = "cuda")]
+            Runner::Q4Pipeline(m) => m.save(),
+            #[cfg(feature = "cuda")]
+            Runner::Dory(m) => m.save(),
             Runner::Mock(m) => Ok(Snapshot::of_tokens(m.tokens().to_vec())),
             #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.save(),
+            #[cfg(feature = "gpu")]
+            Runner::VkQ4(m) => m.save(),
             _ => anyhow::bail!("snapshots not supported"),
         }
     }
@@ -974,9 +986,17 @@ impl Runner {
             Runner::Fast(m) => m.restore(s),
             #[cfg(feature = "cuda")]
             Runner::Pipeline(m) => m.restore(s),
+            #[cfg(feature = "cuda")]
+            Runner::Q4(m) => m.restore(s),
+            #[cfg(feature = "cuda")]
+            Runner::Q4Pipeline(m) => m.restore(s),
+            #[cfg(feature = "cuda")]
+            Runner::Dory(m) => m.restore(s),
             Runner::Mock(m) => m.restore(s.tokens()),
             #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.restore(s),
+            #[cfg(feature = "gpu")]
+            Runner::VkQ4(m) => m.restore(s),
             _ => anyhow::bail!("snapshots not supported"),
         }
     }

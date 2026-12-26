@@ -1820,31 +1820,13 @@ impl VkModel {
         v
     }
 
-    /// Whether `save` / `restore` work.
-    pub fn can_snapshot(&self) -> bool {
-        true
-    }
-
     /// The state after the tokens fed so far (KV rows up to the position, recurrent state).
     pub fn save(&mut self) -> Result<Snapshot> {
         let (p, ctx) = (self.host_pos, self.d.ctx);
         let mut kv = Vec::new();
         let pool = self.kvz.as_ref().map(|k| k.rows(&self.vk)).transpose()?;
         for (b, nkv, hd) in self.kv_bufs() {
-            if let Some(pool) = &pool {
-                // KVZ: saved as plain rows.
-                let l = Layout { heads: nkv, ctx, hd };
-                let ranges: Vec<_> = (0..nkv).flat_map(|h| l.ranges(h, p)).collect();
-                let planes = self.vk.read_ranges(b, &ranges)?;
-                let mut data = Vec::with_capacity(nkv * p * hd);
-                for head in planes.chunks((planes.len() / nkv).max(1)) {
-                    data.extend(l.decode(head, pool)?);
-                }
-                kv.push(KvRows { hd, data });
-                continue;
-            }
-            let ranges: Vec<_> = (0..nkv).map(|h| (h * ctx * hd * 2, p * hd * 2)).collect();
-            kv.push(KvRows { hd, data: bytemuck::pod_collect_to_vec::<u8, u16>(&self.vk.read_ranges(b, &ranges)?) });
+            kv.push(save_kv(&self.vk, b, Layout { heads: nkv, ctx, hd }, p, pool.as_deref())?);
         }
         let mut state = Vec::new();
         for b in self.state_bufs() {
@@ -1862,15 +1844,7 @@ impl VkModel {
         ensure!(r.len() == (kvb.len(), stb.len()) && s.pos <= ctx, "snapshot of another model");
         let mut pool = self.kvz.is_some().then(Vec::new);
         for (i, (b, nkv, hd)) in kvb.into_iter().enumerate() {
-            if let Some(pool) = &mut pool {
-                let l = Layout { heads: nkv, ctx, hd };
-                let ranges: Vec<_> = (0..nkv).flat_map(|h| l.ranges(h, s.pos)).collect();
-                let planes: Vec<u16> = r.kv(i)?.chunks((s.pos * hd).max(1)).flat_map(|head| l.encode(head, pool)).collect();
-                self.vk.write_ranges(b, &ranges, bytemuck::cast_slice(&planes))?;
-                continue;
-            }
-            let ranges: Vec<_> = (0..nkv).map(|h| (h * ctx * hd * 2, s.pos * hd * 2)).collect();
-            self.vk.write_ranges(b, &ranges, bytemuck::cast_slice(&r.kv(i)?))?;
+            restore_kv(&self.vk, b, Layout { heads: nkv, ctx, hd }, s.pos, &r.kv(i)?, pool.as_mut())?;
         }
         for (i, b) in stb.into_iter().enumerate() {
             self.vk.write(b, &r.state(i)?)?;
@@ -1934,6 +1908,34 @@ pub(crate) fn kv_bytes(nkv: usize, ctx: usize, hd: usize, kvz: bool) -> usize {
 }
 
 /// KVZ overflow pool (rows with more than three escapes, stored raw) and its control block
+/// The first `p` rows of every head of a K or V cache, a KVZ one (`pool`: its overflow rows) as plain rows.
+pub(crate) fn save_kv(vk: &Gpu, b: &Buffer, l: Layout, p: usize, pool: Option<&[u16]>) -> Result<KvRows> {
+    let Layout { heads, ctx, hd } = l;
+    let Some(pool) = pool else {
+        let ranges: Vec<_> = (0..heads).map(|h| (h * ctx * hd * 2, p * hd * 2)).collect();
+        return Ok(KvRows { hd, data: bytemuck::pod_collect_to_vec::<u8, u16>(&vk.read_ranges(b, &ranges)?) });
+    };
+    let ranges: Vec<_> = (0..heads).flat_map(|h| l.ranges(h, p)).collect();
+    let planes = vk.read_ranges(b, &ranges)?;
+    let mut data = Vec::with_capacity(heads * p * hd);
+    for head in planes.chunks((planes.len() / heads).max(1)) {
+        data.extend(l.decode(head, pool)?);
+    }
+    Ok(KvRows { hd, data })
+}
+
+/// Write the rows `save_kv` read back to a cache; a KVZ one's overflow rows are appended to `pool`.
+pub(crate) fn restore_kv(vk: &Gpu, b: &Buffer, l: Layout, p: usize, rows: &[u16], pool: Option<&mut Vec<u16>>) -> Result<()> {
+    let Layout { heads, ctx, hd } = l;
+    let Some(pool) = pool else {
+        let ranges: Vec<_> = (0..heads).map(|h| (h * ctx * hd * 2, p * hd * 2)).collect();
+        return vk.write_ranges(b, &ranges, bytemuck::cast_slice(rows));
+    };
+    let ranges: Vec<_> = (0..heads).flat_map(|h| l.ranges(h, p)).collect();
+    let planes: Vec<u16> = rows.chunks((p * hd).max(1)).flat_map(|head| l.encode(head, pool)).collect();
+    vk.write_ranges(b, &ranges, bytemuck::cast_slice(&planes))
+}
+
 /// [pool address, capacity, count (uvec4 units), error flag] the kernels read (op.p[6]).
 /// The host keeps an upper bound of the use and grows the pool before a submission could
 /// exceed it: the kernels never run out (they would flag it and drop the row).
@@ -1998,13 +2000,13 @@ impl VkKvz {
     }
 
     /// The rows in use.
-    fn rows(&self, vk: &Gpu) -> Result<Vec<u16>> {
+    pub(crate) fn rows(&self, vk: &Gpu) -> Result<Vec<u16>> {
         let n = self.overflow_bytes(vk)? / 2;
         if n == 0 { Ok(Vec::new()) } else { vk.read::<u16>(&self.pool, n) }
     }
 
     /// Replace the pool's rows.
-    fn replace(&mut self, vk: &Gpu, rows: &[u16]) -> Result<()> {
+    pub(crate) fn replace(&mut self, vk: &Gpu, rows: &[u16]) -> Result<()> {
         let cnt = rows.len() / kvz::UNIT;
         if cnt > self.cap {
             let cap = cnt + self.step * 16;

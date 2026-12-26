@@ -121,6 +121,7 @@ fn restored_chat_is_bit_identical() {
         ("qwen3", qwen3_heads(5, "qwen3", &serde_json::json!({}), false, 16, 8)),
         ("lfm3", lfm3_like()),
         ("qwen35", qwen35_like()),
+        ("qwen4", qwen4_like(true)),
         ("kvz pool", qwen3_like(5, "qwen3", &serde_json::json!({}), true)),
     ];
     for (name, d) in &models {

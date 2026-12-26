@@ -528,6 +528,11 @@ impl Pinned {
     }
 
     /// The host bytes.
+    pub(crate) fn bytes(&self, len: usize) -> &[u8] {
+        // SAFETY: as `bytes_mut`.
+        unsafe { std::slice::from_raw_parts(self.host as *const u8, len) }
+    }
+
     pub(crate) fn bytes_mut(&mut self, len: usize) -> &mut [u8] {
         // SAFETY: the caller passes the allocation's length.
         unsafe { std::slice::from_raw_parts_mut(self.host as *mut u8, len) }
@@ -1095,7 +1100,7 @@ impl KvzPool {
     }
 
     /// The rows in use.
-    fn read(&self, s: &Arc<CudaStream>) -> Result<Vec<u16>> {
+    pub(crate) fn read(&self, s: &Arc<CudaStream>) -> Result<Vec<u16>> {
         let (cnt, err) = self.counters(s)?;
         ensure!(err == 0, "KVZ overflow pool exhausted (a bug: the host reserves ahead)");
         let mut b = vec![0u16; cnt * kvz::UNIT];
@@ -1106,7 +1111,7 @@ impl KvzPool {
     }
 
     /// Replace the pool's rows.
-    fn write(&mut self, s: &Arc<CudaStream>, rows: &[u16]) -> Result<()> {
+    pub(crate) fn write(&mut self, s: &Arc<CudaStream>, rows: &[u16]) -> Result<()> {
         let cnt = rows.len() / kvz::UNIT;
         self.grow(s, cnt + self.step * 16, 0)?;
         if cnt > 0 {
@@ -1123,6 +1128,73 @@ impl KvzPool {
         let limit = 2 * self.live + self.step * 16;
         Ok(self.used > limit && self.counters(s)?.0 > limit)
     }
+}
+
+/// The byte ranges of the first `p` rows of head `h` of a K or V cache.
+fn row_ranges(l: Layout, h: usize, p: usize, kvz: bool) -> Vec<(usize, usize)> {
+    if kvz { l.ranges(h, p).to_vec() } else { vec![(h * l.ctx * l.hd * 2, p * l.hd * 2)] }
+}
+
+/// Append the first `p` rows of every head of a K or V cache to `out`, KVZ ones (`pool`: their
+/// overflow rows) as plain rows. `copy` reads a byte range of the cache.
+pub(crate) fn save_rows(
+    stream: &CudaStream,
+    l: Layout,
+    p: usize,
+    pool: Option<&[u16]>,
+    out: &mut Vec<KvRows>,
+    mut copy: impl FnMut(std::ops::Range<usize>, &mut [u16]) -> Result<()>,
+) -> Result<()> {
+    for h in 0..l.heads {
+        let ranges = row_ranges(l, h, p, pool.is_some());
+        let mut buf = vec![0u16; ranges.iter().map(|r| r.1 / 2).sum()];
+        let mut rest = &mut buf[..];
+        for (at, n) in ranges {
+            let (a, b) = rest.split_at_mut(n / 2);
+            rest = b;
+            if n > 0 {
+                copy(at..at + n, a)?;
+            }
+        }
+        stream.synchronize()?;
+        let data = match pool {
+            Some(pool) => l.decode(bytemuck::cast_slice(&buf), pool)?,
+            None => buf,
+        };
+        out.push(KvRows { hd: l.hd, data });
+    }
+    Ok(())
+}
+
+/// Write the KV buffers `s[*i..]` back to a cache (`save_rows`). `pool`: a KVZ cache, its
+/// overflow rows are appended. `copy` writes a byte range of the cache.
+pub(crate) fn restore_rows(
+    stream: &CudaStream,
+    l: Layout,
+    s: &SnapReader,
+    i: &mut usize,
+    mut pool: Option<&mut Vec<u16>>,
+    mut copy: impl FnMut(std::ops::Range<usize>, &[u16]) -> Result<()>,
+) -> Result<()> {
+    for h in 0..l.heads {
+        let mut rows = s.kv(*i)?;
+        *i += 1;
+        let ranges = row_ranges(l, h, s.pos(), pool.is_some());
+        if let Some(pool) = pool.as_deref_mut() {
+            rows = l.encode(&rows, pool).into();
+        }
+        let mut rest = &rows[..];
+        for (at, n) in ranges {
+            let (a, b) = rest.split_at(n / 2);
+            rest = b;
+            if n > 0 {
+                copy(at..at + n, a)?;
+            }
+        }
+        // The copies read `rows`.
+        stream.synchronize()?;
+    }
+    Ok(())
 }
 
 struct Mega {
@@ -3891,30 +3963,8 @@ impl FastModel {
         let mut kv = Vec::new();
         let pool = self.kvz.as_ref().map(|k| k.read(&stream)).transpose()?;
         for (k, vv, l) in self.kv_views() {
-            let hd = l.hd;
             for c in [&*k, &*vv] {
-                for h in 0..l.heads {
-                    if let Some(pool) = &pool {
-                        // KVZ: saved as plain rows.
-                        let r = l.ranges(h, p);
-                        let mut buf = vec![0u16; r.iter().map(|r| r.1 / 2).sum()];
-                        let mut rest = &mut buf[..];
-                        for (at, n) in r {
-                            let (a, b) = rest.split_at_mut(n / 2);
-                            rest = b;
-                            if n > 0 {
-                                stream.memcpy_dtoh(&c.slice(at / 2..(at + n) / 2), a)?;
-                            }
-                        }
-                        stream.synchronize()?;
-                        kv.push(KvRows { hd, data: l.decode(bytemuck::cast_slice(&buf), pool)? });
-                        continue;
-                    }
-                    let a = h * l.ctx * hd;
-                    let mut buf = vec![0u16; p * hd];
-                    stream.memcpy_dtoh(&c.slice(a..a + p * hd), &mut buf)?;
-                    kv.push(KvRows { hd, data: buf });
-                }
+                save_rows(&stream, l, p, pool.as_deref(), &mut kv, |r, b| Ok(stream.memcpy_dtoh(&c.slice(r.start / 2..r.end / 2), b)?))?;
             }
         }
         let mut st = Vec::new();
@@ -3936,28 +3986,8 @@ impl FastModel {
         let mut i = *kv;
         let mut pool = self.kvz.is_some().then(Vec::new);
         for (k, vv, l) in self.kv_views() {
-            let hd = l.hd;
             for c in [k, vv] {
-                for h in 0..l.heads {
-                    if let Some(pool) = &mut pool {
-                        let planes = l.encode(&s.kv(i)?, pool);
-                        let mut rest = &planes[..];
-                        for (at, n) in l.ranges(h, s.pos()) {
-                            let (a, b) = rest.split_at(n / 2);
-                            rest = b;
-                            if n > 0 {
-                                stream.memcpy_htod(a, &mut c.slice_mut(at / 2..(at + n) / 2))?;
-                            }
-                        }
-                        // The copies read `planes`.
-                        stream.synchronize()?;
-                        i += 1;
-                        continue;
-                    }
-                    let a = h * l.ctx * hd;
-                    stream.memcpy_htod(&*s.kv(i)?, &mut c.slice_mut(a..a + s.pos() * hd))?;
-                    i += 1;
-                }
+                restore_rows(&stream, l, s, &mut i, pool.as_mut(), |r, b| Ok(stream.memcpy_htod(b, &mut c.slice_mut(r.start / 2..r.end / 2))?))?;
             }
         }
         *kv = i;
