@@ -318,16 +318,41 @@ def _others_need_room(patcher):
     return max(missing, default=0) > comfy.model_management.get_free_memory(dev)
 
 
+def _installed(patcher):
+    return CB_KEY in patcher.callbacks.get(comfy.patcher_extension.CallbacksMP.ON_PRE_RUN, {})
+
+
+def _cover_other_patchers(model, cm, budget_mb, reserve_mb):
+    """Compression happens in place, in the model ComfyUI caches. MODEL outputs from before the
+    Compress node share it and know nothing about it: set them up when they first run."""
+    cm._comfy_budget = budget_mb, reserve_mb
+    if hasattr(cm, "_comfy_cover_hook"):
+        return
+    ref = weakref.ref(model)
+
+    def hook(*_):
+        mp = getattr(ref(), "current_patcher", None)
+        if mp is not None and not _installed(mp):
+            _install(mp, cm, *cm._comfy_budget)(mp)
+
+    cm._comfy_cover_hook = cm.root.register_forward_pre_hook(hook, prepend=True)
+
+
 def _install(patcher, cm, budget_mb, reserve_mb):
-    """Keep the compressed weights in step with ComfyUI's loading / unloading of the model."""
+    """Keep the compressed weights in step with ComfyUI's loading / unloading of the model.
+    Returns the function that loads them for a patcher about to run."""
     # Preserve the loader's existing accounting before adding logical weight metadata.
     patcher.model_size()
     _expose_compressed_weights(cm)
-    active_patches = object()
-    active_patcher = None
+    _cover_other_patchers(patcher.model, cm, budget_mb, reserve_mb)
+    # What the weights are set up for now: shared by all patchers of the model.
+    if not hasattr(cm, "_comfy_patches"):
+        cm._comfy_patches, cm._comfy_patcher = object(), None
+
+    def is_active(mp):
+        return cm._comfy_patcher is not None and cm._comfy_patcher() is mp
 
     def on_load(mp, device_to, *args, **kw):
-        nonlocal active_patches, active_patcher
         if device_to is not None and comfy.model_management.is_device_cpu(device_to):
             return
         selected = _compressed_patches(mp, cm)
@@ -336,19 +361,19 @@ def _install(patcher, cm, budget_mb, reserve_mb):
         if lora:
             parked = lora.parked(mp, cm)
             factors = {id(f): f.merge for fs in by_entry.values() for f in fs}, {id(f) for f in parked}
-            if patch_id != active_patches or factors != getattr(cm, "_comfy_factors", ({}, set())):
+            if patch_id != cm._comfy_patches or factors != getattr(cm, "_comfy_factors", ({}, set())):
                 change = {}
-                if patch_id != active_patches:
+                if patch_id != cm._comfy_patches:
                     _drop_patched_scales(cm)
                     change = dict(transform=_make_weight_transform(selected, mp.is_dynamic()), stale={e.name for e in cm.entries})
                 cm.set_factors(by_entry, (), parked, **change)
                 cm._comfy_factors = factors
             lora.link(cm, beside)
-        elif patch_id != active_patches:
+        elif patch_id != cm._comfy_patches:
             _drop_patched_scales(cm)
             cm.set_weight_transform(_make_weight_transform(selected, mp.is_dynamic()))
-        if patch_id != active_patches:
-            active_patches = patch_id
+        if patch_id != cm._comfy_patches:
+            cm._comfy_patches = patch_id
             if selected:
                 logging.info("AmaFloat: applying weight patches to %d compressed layers", len(selected))
         # Decode straight into the dtype ComfyUI would cast each layer's weight to when it loads
@@ -363,19 +388,18 @@ def _install(patcher, cm, budget_mb, reserve_mb):
                 cm.set_budget(0)
                 cm.profiling = True
             cm.set_budget(_auto_budget(cm, reserve_mb))
-        active_patcher = weakref.ref(mp)
+        cm._comfy_patcher = weakref.ref(mp)
 
     def on_pre_run(mp):
         # The legacy ModelPatcher can skip ON_LOAD if the ordinary parameters are
         # already loaded, even though a previous clone offloaded the compressed ones.
-        if not cm.on_gpu or active_patcher is None or active_patcher() is not mp:
+        if not cm.on_gpu or not is_active(mp):
             on_load(mp, mp.load_device)
 
     def on_detach(mp, *args, **kw):
-        nonlocal active_patches, active_patcher
         # Clones share the compressed module. A discarded clone must not evict
         # the weights that another clone is currently using.
-        if active_patcher is not None and active_patcher() is not mp:
+        if cm._comfy_patcher is not None and not is_active(mp):
             return
         if cm.on_gpu:
             cm.offload()
@@ -385,8 +409,7 @@ def _install(patcher, cm, budget_mb, reserve_mb):
             lora.link(cm, {})
             cm.set_factors({})
             cm._comfy_factors = ({}, set())
-        active_patches = None
-        active_patcher = None
+        cm._comfy_patches = cm._comfy_patcher = None
 
     def on_cleanup(mp):
         # Sampling is over. With dynamic VRAM, ComfyUI does not unload a model for another one:
@@ -402,6 +425,7 @@ def _install(patcher, cm, budget_mb, reserve_mb):
                         (comfy.patcher_extension.CallbacksMP.ON_DETACH, on_detach)):
         patcher.remove_callbacks_with_key(cb_type, CB_KEY)
         patcher.add_callback_with_key(cb_type, CB_KEY, fn)
+    return on_pre_run
 
 
 def _budget_inputs():
@@ -454,6 +478,14 @@ def _compress_model(dm, device, min_numel, **kw):
     return cm
 
 
+def _unload(model):
+    """Without dynamic VRAM, ComfyUI writes LoRAs into the weights of the loaded model and keeps the
+    original ones aside. Unloading puts them back, so that they are the ones to be compressed."""
+    mm = comfy.model_management
+    if any(m.model is not None and m.model.model is model.model for m in mm.current_loaded_models):
+        getattr(mm, "unload_model_and_clones", lambda _: mm.unload_all_models())(model)
+
+
 class AmaFloatCompress:
     """Compress the BF16 and int8 weights of a diffusion model (in place, on the CPU)."""
 
@@ -475,6 +507,8 @@ class AmaFloatCompress:
         dm = model.model.diffusion_model
         cm = getattr(dm, "_amafloat", None)
         if cm is None:
+            if not model.is_dynamic():
+                _unload(model)
             device = comfy.model_management.get_torch_device()
             try:
                 cm = _compress_model(dm, device, min_numel, host_streaming=_host_streaming(host_streaming), **_pin_args())
