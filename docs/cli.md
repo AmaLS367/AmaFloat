@@ -4,7 +4,7 @@ The [amafloat package on PyPI](https://pypi.org/project/amafloat/) installs thre
 
 ## Install and chat
 
-The 0.2.0 wheels support **Windows x64** and **Linux x86-64 with glibc 2.39 or newer**. Inference uses Vulkan. Install a compatible GPU driver and make sure `curl` is on your PATH for downloads. You do not need a Rust compiler or the CUDA toolkit.
+The 0.3.0 wheels support **Windows x64** and **Linux x86-64 with glibc 2.39 or newer**. Inference uses Vulkan. Install a compatible GPU driver and make sure `curl` is on your PATH for downloads. You do not need a Rust compiler or the CUDA toolkit.
 
 ```bash
 pip install amafloat
@@ -168,7 +168,7 @@ For a local directory containing only original safetensors, omit `--weights`. Se
 | `amafloat serve owner/model` | Serve the model on the local API. |
 | `amafloat benchmark owner/model` | Measure compressed GPU generation speed over 128 output tokens. |
 
-If you omit the model from `run`, `serve` or `benchmark`, version 0.2.0 uses `qwen3:0.6b`. Run `amafloat help` or `amafloat run --help` for usage.
+If you omit the model from `run`, `serve` or `benchmark`, version 0.3.0 uses `qwen3:0.6b`. Run `amafloat help` or `amafloat run --help` for usage.
 
 - **No matching distribution.** Check your OS and CPU architecture. On Linux, use `ldd --version` to check glibc. The [source builds](#source-builds) are an alternative for other environments.
 - **GPU check failed.** Run `amafloat doctor` and check your Vulkan driver. The PyPI wheels use Vulkan even on NVIDIA GPUs. The `--backend` flag can only select a backend compiled into the installed engine.

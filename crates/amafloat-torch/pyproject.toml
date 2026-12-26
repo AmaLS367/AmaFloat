@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "amafloat-torch"
-version = "0.2.1"
+version = "0.3.0"
 description = "Lossless Huffman-coded BF16/FP16/F32 and packed pre-quantized grid weights in VRAM for PyTorch / diffusers (decoded per layer, bit-exact)"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.9"

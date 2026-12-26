@@ -88,8 +88,8 @@ hf download AmaLS367/Qwen3.5-0.8B-AmaFloat --local-dir models/Qwen3.5-0.8B-AmaFl
 - `AmaLS367/Qwen2.5-7B-Instruct-AmaFloat`
 - `AmaLS367/Qwen3-8B-AmaFloat`
 - `AmaLS367/Qwen3.5-9B-AmaFloat`
-- `AmaLS367/SenseNova-Loop-9B-AmaFloat` (needs a build from `master` until the release after 0.2.0)
-- `AmaLS367/NVIDIA-Nemotron-Labs-Dory2.0-4B-AmaFloat` (CUDA; needs a build from `master` until the release after 0.2.0)
+- `AmaLS367/SenseNova-Loop-9B-AmaFloat` (needs AmaFloat 0.3.0)
+- `AmaLS367/NVIDIA-Nemotron-Labs-Dory2.0-4B-AmaFloat` (needs AmaFloat 0.3.0 built from source with CUDA)
 - `AmaLS367/Qwen4-35B-A3B-AmaFloat` (MoE, 76 GB: experts that do not fit in VRAM run from host RAM)
 
 With `--hz` the weights take about 2/3 of their BF16 size, roughly 1.35 GB of VRAM per

@@ -7,6 +7,8 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-26
+
 - **The conversation cache works with Qwen4 MoE and Dory 2.0:** Qwen4 on CUDA (also split over several GPUs), Vulkan and
   Metal, with `--kvz`, `--kv-host` and `--expert-cache`; Dory 2.0 on CUDA. Coming back to an earlier chat, or its next
   turn, no longer processes the whole prompt again. A restored chat continues with bit-identical logits.
@@ -18,11 +20,6 @@ Benchmark numbers come from the commits that introduced them; current results li
   over a 200-token run on Qwen3.5-0.8B. Chats are compressed in the background, so a request waits only for the
   decompression of the chat it returns to (0.02-0.12 s for 1k-3k tokens). Decoding is up to 3 % slower while a chat is
   being compressed and unchanged otherwise. New metric `amafloat_cache_raw_bytes` ([README](README.md#cachez)).
-- **Several LoRAs on a compressed diffusion model:** `amafloat.load_lora` / `set_loras` / `unload_lora` in Python and the
-  **AmaFloat LoRA** node in ComfyUI. LoRAs are stored compressed without loss (BF16 ones at 71-78 % of their size), an
-  inactive one takes no VRAM, and plain LoRAs run beside the layers instead of being merged on every decode. DoRA, LoHa,
-  LoKr and weight differences are supported. On SANA 600M at 1024 px (RTX 3050), one rank 32 LoRA adds 7 % to a step
-  and three add 10 % ([docs](docs/diffusion.md#lora)).
 - **NVIDIA Dory 2.0** (`dory2`, Nemotron-Labs-Dory2.0-4B) on CUDA: a hybrid model that runs 24 of its 52 layers up to
   four times per token (`AMAF_LOOPS=1..4`, default from the config). With `--hz` and batched prefill, both bit-identical
   to BF16 on the 4B. On a free T4 `--hz` takes 6066 MiB instead of 8242 MiB and decodes at 10.7 instead of
@@ -52,12 +49,23 @@ Benchmark numbers come from the commits that introduced them; current results li
 - **Pascal GPUs (GTX 10xx, P100), experimental:** the CUDA engine builds for `sm_60` with `AMAF_PTX_ARCH=60` and a
   CUDA 12 toolkit, and the `amafloat-torch` wheels target `sm_60`. Not run on a Pascal GPU yet
   ([docs](docs/older-gpus.md)).
+- ComfyUI nodes 0.3.0: the **AmaFloat LoRA** node and compressed `int8_tensorwise` models. Needs `amafloat-torch` 0.3.0.
 - ComfyUI nodes 0.2.4: much less RAM with `amafloat-torch` 0.2.1, now installed from PyPI. `host_streaming` follows
   ComfyUI's `--disable-pinned-memory`.
 - ComfyUI nodes 0.2.3: a new prompt no longer fails with *VRAM grow failed* when the text encoder does not fit
   beside the compressed model. The weights move to RAM after sampling when another model needs the space.
 - ComfyUI nodes 0.2.2: `budget_mb` = 0 typed in the interface stays 0 (it became -1, all free VRAM); *Save Compressed
   Model* writes to `models/diffusion_models` instead of `models/unet`.
+
+### 🎨 `amafloat-torch` 0.3.0 — Several LoRAs and int8 models
+- **Several LoRAs on a compressed diffusion model:** `amafloat.load_lora` / `set_loras` / `unload_lora` in Python and the
+  **AmaFloat LoRA** node in ComfyUI. LoRAs are stored compressed without loss (BF16 ones at 71-78 % of their size), an
+  inactive one takes no VRAM, and plain LoRAs run beside the layers instead of being merged on every decode. DoRA, LoHa,
+  LoKr and weight differences are supported. On SANA 600M at 1024 px (RTX 3050), one rank 32 LoRA adds 7 % to a step
+  and three add 10 %
+  ([docs](https://github.com/AmaLS367/AmaFloat/blob/master/docs/diffusion.md#lora)).
+- **int8 weights stay compressed in VRAM:** layers in ComfyUI's `int8_tensorwise` format are Huffman-coded and decoded
+  one at a time, bit-identical. On MiniMax H3 layers they take 89.0 % of their int8 size.
 
 ### 🎨 `amafloat-torch` 0.2.1 — Much less RAM in ComfyUI
 - **Compressed weights are no longer copied into pinned memory**, where PyTorch rounded every block up to a power of
