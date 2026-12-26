@@ -26,10 +26,11 @@ pub struct Options {
     /// Who computes with the offloaded layers: the GPU over PCIe, or the CPU on BF16 or compressed weights.
     #[arg(long, value_parser = ["pcie", "cpu", "cpu-hz"], requires = "offload")]
     offload_mode: Option<String>,
-    /// Keep the top K mantissa bits (3 or 4) of every weight in VRAM and the others in host RAM: about half
-    /// the VRAM, same greedy output (CUDA builds, attention-only models).
-    #[arg(long, value_name = "K", num_args = 0..=1, default_missing_value = "3", value_parser = clap::value_parser!(u32).range(3..=4), conflicts_with_all = ["offload", "gpus"])]
-    bit_split: Option<u32>,
+    /// Keep an approximation of every weight in VRAM and the bits that make it exact in host RAM: grid,
+    /// grid-small (less VRAM, slower), or the top 3 or 4 mantissa bits. Less than half the VRAM, same
+    /// greedy output (CUDA builds, attention-only models). Put the model before this option.
+    #[arg(long, value_name = "MODE", num_args = 0..=1, default_missing_value = "3", value_parser = ["grid", "grid-small", "3", "4"], conflicts_with_all = ["offload", "gpus"])]
+    bit_split: Option<String>,
 }
 
 fn layers(v: &str) -> Result<String, String> {
@@ -151,7 +152,7 @@ pub fn start(options: Options, mode: Mode) -> Result<()> {
     };
     cmd.arg("--model").arg(&dir).args(["--backend", &device.backend, "--ctx", &ctx.to_string()]);
     match bit_split {
-        Some(k) => cmd.args(["--bit-split", &k.to_string()]),
+        Some(m) => cmd.args(["--bit-split", &m]),
         None => cmd.arg("--hz"),
     };
     if !single && std::fs::read_dir(&dir)?.flatten().any(|e| e.path().extension().is_some_and(|s| s == "amaf")) {

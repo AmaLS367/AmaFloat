@@ -9,12 +9,18 @@ use common::*;
 use std::path::Path;
 use std::sync::Once;
 
-use amafloat_engine::bitsplit::BitSplitArgs;
+use amafloat_engine::bitsplit::{BitSplitArgs, SplitMode};
 use amafloat_engine::offload::OffloadArgs;
 use amafloat_engine::runtime::{self, Backend, Engine, EngineArgs, Runner};
 use amafloat_engine::sampling::{Sampler, SamplingParams};
 
 const CTX: usize = 256;
+
+const BITS: SplitMode = SplitMode::Bits(3);
+/// A step so coarse that most drafts are wrong.
+const COARSE: SplitMode = SplitMode::Grid { step: 0.7 };
+/// Every kernel build, and grids from fine to coarse.
+const MODES: [SplitMode; 4] = [BITS, SplitMode::GRID, SplitMode::GRID_SMALL, COARSE];
 
 fn cuda() -> bool {
     static ENV: Once = Once::new();
@@ -33,7 +39,7 @@ fn cuda() -> bool {
     ok
 }
 
-fn args(model: &Path, split: Option<(u32, usize)>) -> EngineArgs {
+fn args(model: &Path, split: Option<(SplitMode, usize)>) -> EngineArgs {
     EngineArgs {
         model: model.to_path_buf(),
         weights: Vec::new(),
@@ -59,7 +65,7 @@ fn args(model: &Path, split: Option<(u32, usize)>) -> EngineArgs {
     }
 }
 
-fn load(model: &Path, split: Option<(u32, usize)>) -> Runner {
+fn load(model: &Path, split: Option<(SplitMode, usize)>) -> Runner {
     runtime::load(&args(model, split)).unwrap().runner
 }
 
@@ -87,32 +93,52 @@ fn stats(r: &Runner) -> amafloat_engine::fast::SplitStats {
     m.split_stats().unwrap()
 }
 
-fn models() -> Vec<(&'static str, tempfile::TempDir)> {
-    vec![("qwen3", qwen3_like(5, "qwen3", &serde_json::json!({}), false)), ("muse", muse_like()), ("gemma4", gemma4_like())]
+const MODELS: [&str; 3] = ["qwen3", "muse", "gemma4"];
+
+fn model(name: &str) -> tempfile::TempDir {
+    match name {
+        "qwen3" => qwen3_like(5, "qwen3", &serde_json::json!({}), false),
+        "muse" => muse_like(),
+        _ => gemma4_like(),
+    }
 }
 
-#[test]
-fn same_tokens_and_logits_with_wrong_drafts() {
+/// One test per model: they run side by side.
+macro_rules! per_model {
+    ($($test:ident: $qwen3:ident $muse:ident $gemma4:ident;)*) => {$(
+        #[test]
+        fn $qwen3() { $test("qwen3") }
+        #[test]
+        fn $muse() { $test("muse") }
+        #[test]
+        fn $gemma4() { $test("gemma4") }
+    )*};
+}
+per_model! {
+    same_tokens_and_logits_with_wrong_drafts: same_tokens_qwen3 same_tokens_muse same_tokens_gemma4;
+    sampling_is_the_same_whatever_the_draft_picks: sampling_qwen3 sampling_muse sampling_gemma4;
+}
+
+fn same_tokens_and_logits_with_wrong_drafts(name: &str) {
     if !cuda() {
         return;
     }
     let (mut wrong, mut right) = (0, 0);
-    for (name, m) in &models() {
-        // 2 tokens: before batched prefill is set up; 75: three chunks of it.
-        let want: Vec<_> = [2, 75].iter().map(|&p| generate(&mut load(m.path(), None), &prompt(p), 90)).collect();
-        for split in [(3, 11), (3, 3), (4, 15)] {
-            for (p, want) in [2, 75].iter().zip(&want) {
-                let mut r = load(m.path(), Some(split));
-                let got = generate(&mut r, &prompt(*p), 90);
-                for (i, (g, w)) in got.iter().zip(want).enumerate() {
-                    assert_eq!(g.0, w.0, "{name} {split:?} prompt {p}: token {i}");
-                    assert!(g.1 == w.1, "{name} {split:?} prompt {p}: logits of token {i} differ");
-                }
-                let s = stats(&r);
-                println!("{name} {split:?} prompt {p}: {} of {} drafts right in {} checks", s.accepted, s.drafted, s.checks);
-                right += s.accepted;
-                wrong += s.drafted - s.accepted;
+    let m = &model(name);
+    // 2 tokens: before batched prefill is set up; 75: three chunks of it.
+    let want: Vec<_> = [2, 75].iter().map(|&p| generate(&mut load(m.path(), None), &prompt(p), 90)).collect();
+    for split in [(BITS, 11), (BITS, 3), (SplitMode::Bits(4), 15), (SplitMode::GRID, 11), (SplitMode::GRID, 3), (SplitMode::GRID_SMALL, 7), (COARSE, 15)] {
+        for (p, want) in [2, 75].iter().zip(&want) {
+            let mut r = load(m.path(), Some(split));
+            let got = generate(&mut r, &prompt(*p), 90);
+            for (i, (g, w)) in got.iter().zip(want).enumerate() {
+                assert_eq!(g.0, w.0, "{name} {split:?} prompt {p}: token {i}");
+                assert!(g.1 == w.1, "{name} {split:?} prompt {p}: logits of token {i} differ");
             }
+            let s = stats(&r);
+            println!("{name} {split:?} prompt {p}: {} of {} drafts right in {} checks", s.accepted, s.drafted, s.checks);
+            right += s.accepted;
+            wrong += s.drafted - s.accepted;
         }
     }
     assert!(wrong > 0 && right > 0, "the drafts must be both right ({right}) and wrong ({wrong})");
@@ -120,8 +146,7 @@ fn same_tokens_and_logits_with_wrong_drafts() {
 
 /// Sampled answers, as the server runs them: the draft picks with a copy of the sampler, or
 /// greedily, or something absurd. The tokens and logits stay those of BF16.
-#[test]
-fn sampling_is_the_same_whatever_the_draft_picks() {
+fn sampling_is_the_same_whatever_the_draft_picks(name: &str) {
     if !cuda() {
         return;
     }
@@ -147,15 +172,44 @@ fn sampling_is_the_same_whatever_the_draft_picks() {
         }
         out
     };
-    for (name, m) in &models() {
-        let want = run(&mut load(m.path(), None), 0);
-        for how in 0..3 {
-            let mut r = load(m.path(), Some((3, 11)));
-            assert!(run(&mut r, how) == want, "{name}, draft {how}");
-            let s = stats(&r);
-            println!("{name}, draft {how}: {} of {} drafts right in {} checks", s.accepted, s.drafted, s.checks);
-        }
+    let m = &model(name);
+    let want = run(&mut load(m.path(), None), 0);
+    for (mode, how) in [BITS, SplitMode::GRID, SplitMode::GRID_SMALL].into_iter().flat_map(|m| (0..3).map(move |h| (m, h))) {
+        let mut r = load(m.path(), Some((mode, 11)));
+        assert!(run(&mut r, how) == want, "{name}, {mode}, draft {how}");
+        let s = stats(&r);
+        println!("{name}, {mode}, draft {how}: {} of {} drafts right in {} checks", s.accepted, s.drafted, s.checks);
     }
+}
+
+/// MLPs above 12288 have kernel builds of their own, and widths off 256 a general loop.
+fn wide_mlps(f: usize) {
+    if !cuda() {
+        return;
+    }
+    let m = qwen3_sized(5, "qwen3", &serde_json::json!({}), false, 4, 2, f);
+    let want = generate(&mut load(m.path(), None), &prompt(40), 50);
+    for mode in [BITS, SplitMode::GRID, SplitMode::GRID_SMALL] {
+        let mut r = load(m.path(), Some((mode, 11)));
+        assert!(generate(&mut r, &prompt(40), 50) == want, "MLP {f}, {mode}");
+        let s = stats(&r);
+        println!("MLP {f}, {mode}: {} of {} drafts right in {} checks", s.accepted, s.drafted, s.checks);
+    }
+}
+
+#[test]
+fn mlp_of_12800() {
+    wide_mlps(12800);
+}
+
+#[test]
+fn mlp_of_12808() {
+    wide_mlps(12808);
+}
+
+#[test]
+fn mlp_of_520() {
+    wide_mlps(520);
 }
 
 /// Up to the last KV slot, where a check has fewer tokens than a pass.
@@ -168,9 +222,11 @@ fn runs_to_the_end_of_the_context() {
     for p in [CTX as u32 - 9, CTX as u32 - 2, CTX as u32] {
         let n = CTX + 1 - p as usize;
         let want = generate(&mut load(m.path(), None), &prompt(p), n);
-        let mut r = load(m.path(), Some((3, 11)));
-        assert!(generate(&mut r, &prompt(p), n) == want, "prompt {p}");
-        assert!(r.next(0).unwrap_err().to_string().contains("context limit"));
+        for mode in MODES {
+            let mut r = load(m.path(), Some((mode, 11)));
+            assert!(generate(&mut r, &prompt(p), n) == want, "{mode}, prompt {p}");
+            assert!(r.next(0).unwrap_err().to_string().contains("context limit"));
+        }
     }
 }
 
@@ -196,7 +252,10 @@ fn rewind_and_other_tokens() {
         out.extend(next);
         out
     };
-    assert!(run(&mut load(m.path(), Some((3, 11)))) == run(&mut load(m.path(), None)));
+    let want = run(&mut load(m.path(), None));
+    for mode in MODES {
+        assert!(run(&mut load(m.path(), Some((mode, 11)))) == want, "{mode}");
+    }
 }
 
 #[test]
@@ -204,12 +263,13 @@ fn at_most_half_the_vram() {
     if !cuda() {
         return;
     }
-    for (name, m) in &models() {
+    for name in MODELS {
+        let m = model(name);
         let b = |s| load(m.path(), s).weight_bytes().unwrap() as f64;
-        let part = b(Some((3, 11))) / b(None);
-        // The tables of matrices this small weigh more than in a real model (43-44 %).
-        println!("{name}: {:.1} % of BF16", part * 100.0);
-        assert!(part < 0.55, "{name}: {part}");
+        // The tables of matrices this small weigh more than in a real model (43-44 %, grid 36 %).
+        let [bits, grid, small] = [BITS, SplitMode::GRID, SplitMode::GRID_SMALL].map(|m| b(Some((m, 11))) / b(None));
+        println!("{name}: {:.1} %, grid {:.1} %, small grid {:.1} % of BF16", bits * 100.0, grid * 100.0, small * 100.0);
+        assert!(bits < 0.55 && grid < bits && small < grid, "{name}: {bits} {grid} {small}");
     }
 }
 
@@ -219,7 +279,7 @@ fn refuses_what_it_does_not_support() {
         return;
     }
     let m = qwen3_like(5, "qwen3", &serde_json::json!({}), false);
-    let base = || args(m.path(), Some((3, 11)));
+    let base = || args(m.path(), Some((SplitMode::GRID, 11)));
     let fails = |a: EngineArgs, why: &str| {
         let e = runtime::load(&a).err().unwrap_or_else(|| panic!("{why}: accepted")).to_string();
         assert!(e.contains("--bit-split") && e.contains(why), "{why}: {e}");
@@ -232,9 +292,8 @@ fn refuses_what_it_does_not_support() {
     fails(EngineArgs { dflash: Some("x".into()), ..base() }, "--dflash");
     fails(EngineArgs { no_mega: true, ..base() }, "megakernel");
     fails(EngineArgs { engine: Engine::Candle, ..base() }, "megakernel");
-    fails(args(m.path(), Some((5, 11))), "3 to 4");
     for (d, why) in [(lfm3_like(), "convolution"), (qwen35_like(), "Qwen3.5"), (qwen4_like(false), "Qwen4")] {
-        fails(args(d.path(), Some((3, 11))), why);
+        fails(args(d.path(), Some((SplitMode::GRID, 11))), why);
     }
-    assert!(load(m.path(), Some((3, 11))).enable_lanes(2).is_err());
+    assert!(load(m.path(), Some((SplitMode::GRID, 11))).enable_lanes(2).is_err());
 }

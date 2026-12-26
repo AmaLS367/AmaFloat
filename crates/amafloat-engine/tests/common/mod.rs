@@ -85,7 +85,12 @@ pub fn qwen3_like(seed: u64, model_type: &str, extra: &serde_json::Value, zero_k
 
 /// `nh` heads x 64, `nkv` KV heads.
 pub fn qwen3_heads(seed: u64, model_type: &str, extra: &serde_json::Value, zero_kv: bool, nh: usize, nkv: usize) -> tempfile::TempDir {
-    let (h, f, hd) = (256, 512, 64);
+    qwen3_sized(seed, model_type, extra, zero_kv, nh, nkv, 512)
+}
+
+/// `f`: the MLP's width.
+pub fn qwen3_sized(seed: u64, model_type: &str, extra: &serde_json::Value, zero_kv: bool, nh: usize, nkv: usize, f: usize) -> tempfile::TempDir {
+    let (h, hd) = (256, 64);
     let mut r = Rng(seed);
     let mut st = St::default();
     st.bf(&mut r, "model.embed_tokens.weight", &[VOCAB, h], 1.0, 0.0);

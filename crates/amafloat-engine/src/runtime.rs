@@ -531,7 +531,7 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                     o.extra = dflash.as_ref().map_or(0, Draft::bytes);
                 }
                 let mut m = match bit_split {
-                    Some(o) => FastModel::new_split(&arch, a.ctx, &w, o.bits)?,
+                    Some(o) => FastModel::new_split(&arch, a.ctx, &w, o.mode)?,
                     None => FastModel::new_offload(&arch, a.hz, a.kvz, a.ctx, &w, offload)?,
                 };
                 if !capture.is_empty() {
@@ -553,8 +553,8 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                     if let Some(o) = bit_split {
                         m.enable_split(o)?;
                         status!(
-                            "bit split: {} mantissa bits in VRAM, {:.1} MiB of low bits in host RAM, {:.1} MiB of check buffers in VRAM, {} drafts per check",
-                            o.bits,
+                            "bit split: {} in VRAM, {:.1} MiB in host RAM, {:.1} MiB of check buffers in VRAM, {} drafts per check",
+                            o.mode,
                             mib(m.split_host_bytes()),
                             mib(m.split_buffer_bytes()),
                             o.draft

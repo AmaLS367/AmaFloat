@@ -13,6 +13,7 @@ pub mod dory;
 mod lanes;
 mod offload;
 pub(crate) mod pipeline;
+use crate::bitsplit::SplitMode;
 use crate::kvz::{self, Layout};
 pub use crate::snapshot::Snapshot;
 use crate::snapshot::{KvRows, SnapReader, StateBuf};
@@ -336,8 +337,8 @@ struct MatLayout {
     split: usize,
     /// Where the matrices go (None: VRAM).
     host: Option<OffloadMode>,
-    /// `--bit-split`: mantissa bits in VRAM.
-    bits: Option<u32>,
+    /// `--bit-split`: what stays in VRAM.
+    bits: Option<SplitMode>,
 }
 
 impl MatLayout {
@@ -353,7 +354,7 @@ impl MatLayout {
         let Self { hz, hz2, compact, nw, split, host, .. } = self;
         let n = v.len() / kd;
         if let Some(bits) = self.bits {
-            return Ok((Mat::Split(Box::new(bitsplit::SplitMat::new(stream, &v, kd, rows, self, bits)?)), n));
+            return Ok((Mat::Split(Box::new(bitsplit::SplitMat::new(stream, v, kd, rows, self, bits)?)), n));
         }
         let host = host.filter(|_| !rows && !offload::keep_in_vram(v.len()));
         if let Some(mode) = host.filter(|&m| !hz || m != OffloadMode::Pcie) {
@@ -1320,9 +1321,9 @@ impl FastModel {
         Self::new_shard(arch, hz, kvz, ctx, w, Shard::default(), o, None)
     }
 
-    /// `new` with bit-split weights (`--bit-split`): `bits` mantissa bits in VRAM, the others in
+    /// `new` with bit-split weights (`--bit-split`): `bits` says what stays in VRAM, the rest goes to
     /// host RAM. `enable_split` after `enable_mega`.
-    pub fn new_split(arch: &Arch, ctx: Option<usize>, w: &HashMap<String, RawTensor>, bits: u32) -> Result<Self> {
+    pub fn new_split(arch: &Arch, ctx: Option<usize>, w: &HashMap<String, RawTensor>, bits: SplitMode) -> Result<Self> {
         let Arch::Llama(c) = arch else { anyhow::bail!("--bit-split: attention-only Llama-like models only") };
         ensure!(
             c.layers.iter().all(|l| matches!(l, LayerKind::Attn { .. })) && c.loops == 1,
@@ -1330,13 +1331,13 @@ impl FastModel {
         );
         ensure!(c.vocab_size % HZ_ROWS == 0, "--bit-split: vocab_size must be a multiple of {HZ_ROWS}");
         let values: usize = w.values().filter(|t| t.shape.len() == 2 && t.file.is_none()).map(|t| t.shape.iter().product::<usize>()).sum();
-        bitsplit::check_host_ram(values / 8 * amafloat_core::bitsplit::low_bytes(bits))?;
+        bitsplit::check_host_ram((values as f64 * bits.host_bits() / 8.0) as usize)?;
         Self::new_shard(arch, false, false, ctx, w, Shard::default(), None, Some(bits))
     }
 
     /// Set up the draft and the exact pass of a `new_split` model.
     pub fn enable_split(&mut self, opt: crate::bitsplit::BitSplit) -> Result<()> {
-        ensure!(self.mat_layout.bits == Some(opt.bits) && self.mega.is_some(), "enable_split needs a new_split model after enable_mega");
+        ensure!(self.mat_layout.bits == Some(opt.mode) && self.mega.is_some(), "enable_split needs a new_split model after enable_mega");
         self.split_setup(opt)
     }
 
@@ -1348,7 +1349,7 @@ impl FastModel {
         w: &HashMap<String, RawTensor>,
         shard: Shard,
         off: Option<Offload>,
-        bits: Option<u32>,
+        bits: Option<SplitMode>,
     ) -> Result<Self> {
         ensure!(!kvz || matches!(arch, Arch::Llama(_) | Arch::Qwen35 { .. }), "--kvz: not for this model yet");
         let mut d = match arch {
@@ -2932,7 +2933,7 @@ impl FastModel {
 
     /// The decode megakernel of this model, or with `draft` (`--bit-split`) the one that reads
     /// only the bits in VRAM.
-    fn build_mega(&mut self, draft: Option<u32>, ctx_ptx: Option<&str>) -> Result<(Mega, Arc<CudaModule>)> {
+    fn build_mega(&mut self, draft: Option<SplitMode>, ctx_ptx: Option<&str>) -> Result<(Mega, Arc<CudaModule>)> {
         let ctx = self._ctx.clone();
         let (hz, hz2) = (self.hz || draft.is_some(), self.hz2 || draft.is_some());
         let anyk = [self.d.hp, self.d.ip, self.d.qp].iter().any(|k| k % 256 != 0);
@@ -2943,7 +2944,7 @@ impl FastModel {
         let c = self.d.clone();
         ensure!(c.llama || c.hd == 256, "megakernel attention assumes head_dim == 256 (= block size)");
         // HZ embedding row: x f32, the row bf16, stream words, LUT (hz_row in mega.cu).
-        let embed_row = c.hp * 6 + 32 * 4 * ((4 * c.hp / 8).div_ceil(32) * 2 + 5) + 512;
+        let embed_row = c.hp * 6 + 32 * 4 * ((4 * c.hp / 8).div_ceil(32) * 2 + 5) + draft.map_or(512, |d| d.lut_bytes());
         // attn_std_op: 512 + 64 + 2048 floats; attn_std_pair (KVZ): 768 + 64 + 2048;
         // attn_op / delta_op fit in that too.
         // attn_g_op (head_dim 512): 1088 + 8 * 512 floats; attn_g_pair (KVZ): 3 * 512 + 64 + 8 * 512.
@@ -3009,7 +3010,7 @@ impl FastModel {
             name.push_str("_kvz");
         }
         if let Some(bits) = draft {
-            name.push_str(&format!("_bs{bits}"));
+            name.push_str(&bits.build());
         }
         let ptx = mega_ptx(&name).ok_or_else(|| anyhow::anyhow!("no megakernel build {name}"))?;
         let m = load_ptx(&ctx, ctx_ptx.unwrap_or(ptx))?;
@@ -4192,7 +4193,7 @@ impl FastModel {
                     mats.insert(c.id(), PfMat::Cpu(c.clone()));
                 }
                 Mat::Split(m) => {
-                    mats.insert(m.hz.desc.device_ptr(&s).0, PfMat::Split(m.whole(&s, self.mat_layout.bits.unwrap_or(0))));
+                    mats.insert(m.hz.desc.device_ptr(&s).0, PfMat::Split(m.whole(&s)));
                 }
                 _ => ok = false,
             };

@@ -312,6 +312,7 @@ amafloat-run --model models/nanbeige4.3-3b --dflash models/nanbeige4.3-3b-dflash
 ```bash
 amafloat run ./models/my-model --bit-split     # CUDA build
 amafloat serve ./models/my-model --bit-split   # API server
+amafloat run ./models/my-model --bit-split grid   # 34 % of the BF16 size, slower
 ```
 
 | RTX 3050 Laptop 4 GB | Mode | Weights in VRAM | Peak VRAM | Decode | Bit-identical |
@@ -329,6 +330,7 @@ amafloat serve ./models/my-model --bit-split   # API server
 
 - **Reading the numbers:** at the same peak VRAM, Qwen3-0.6B decodes **×2.2 faster** than with `--offload` over PCIe, because one trip over the bus checks up to 12 tokens. On these prompts 77–97 % of the drafts were right; a wrong one costs time, never accuracy.
 - **When to use it:** when the model does not fit with `--hz`. If it fits, `--hz` is faster.
+- **Less VRAM still:** `--bit-split grid` keeps a coarse grid of the weights in VRAM, **34 % of the BF16 size** (`grid-small`: 30–31 %), with the same exact output. Qwen3-0.6B peaks at `1126 MiB` and decodes at 65 tok/s, Gemma 4 E2B at `1930 MiB` and 21 tok/s: 15–18 % slower than `--bit-split` in the same runs, with 40 % more host RAM ([numbers](docs/cli.md#smaller-still---bit-split-grid)).
 - **What it costs:** this moves bits, it does not compress better. Host RAM holds half a byte per weight, page-locked: `284 MiB` for Qwen3-0.6B, `1.1 GiB` for Gemma 4 E2B. Prompts take about 1.4× as long as in BF16.
 - **In the API server:** sampling, structured output, tool calls and logprobs work, with the answers of the BF16 server for the same seed. The draft guesses with a copy of the request's sampler: Qwen3-0.6B gives 80 tok/s greedy, 59–69 at temperature 0.6 and 45 at 1.0.
 - **Scope:** one CUDA GPU, attention-only models, one request at a time. Unsupported combinations stop with an error. Details: [docs/cli.md](docs/cli.md#half-the-vram-for-the-weights---bit-split).
@@ -680,7 +682,7 @@ Ideas to build and measure, not commitments. They stay only if they turn out fas
 - [x] Concurrent request batching in `amafloat-serve` (`--parallel`, up to 4 requests per step, bit-identical logits; CUDA and Vulkan, every model but Qwen4 and Dory 2.0)
 - [x] Multi-GPU layer splitting (`--gpus 0,1`, uneven splits with `--gpu-layers`) in the CUDA megakernel, `serve` and `benchmark`
 - [x] CPU/RAM layer offloading for dense models (`--offload`): over PCIe, bit-identical, or on the CPU; CUDA megakernel
-- [x] Bit-split weights ([`--bit-split`](#bit-split)): 43–44 % of the BF16 weight size in VRAM, low bits in host RAM, bit-identical greedy output; CUDA megakernel
+- [x] Bit-split weights ([`--bit-split`](#bit-split)): 43–44 % of the BF16 weight size in VRAM (34 % with `grid`), the other bits in host RAM, bit-identical greedy output; CUDA megakernel
 - [x] Batched prefill (cuBLAS GEMM + `sm_80+` FlashAttention-2-style tensor-core kernel)
 - [x] Lossless compressed KV cache (`--kvz`) across CUDA, Vulkan, and Metal
 - [x] OpenAI / Ollama / Anthropic server (`amafloat-serve`): streaming, tool calls, structured output (`llguidance`), logprobs, `n`, conversation cache (`--cachez`: losslessly compressed)

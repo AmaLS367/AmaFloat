@@ -141,6 +141,7 @@ Speed depends on the bytes read per token. `pcie` is limited by the PCIe link, `
 
 ```bash
 target/release/amafloat run ./models/my-model --bit-split
+target/release/amafloat run ./models/my-model --bit-split grid   # a third of the BF16 size
 target/release/amafloat-run --model ./models/my-model --bit-split 3 --split-draft 11 --prompt "Hello"
 ```
 
@@ -152,7 +153,7 @@ Every token comes from the exact weights, so the greedy output is the one of a n
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--bit-split [K]` | off, `3` without a number | Mantissa bits kept in VRAM: `3` or `4`. `4` takes more than half of the BF16 size and was slower here |
+| `--bit-split [MODE]` | off, `3` without a value | What stays in VRAM: the top `3` or `4` mantissa bits (`4` takes more than half of the BF16 size and was slower here), or a [grid](#smaller-still---bit-split-grid): `grid`, `grid-small` |
 | `--split-draft N` | `11` | Tokens drafted per check: 3, 7, 11, … 31 (`amafloat-run` only) |
 
 Measured on an RTX 3050 Laptop 4 GB (PCIe 4.0 x8) with an i5-11400H. Mean of 3 prompts, runs interleaved. Peak VRAM is the whole GPU: weights, KV cache, buffers and the CUDA context.
@@ -187,6 +188,46 @@ Measured on an RTX 3050 Laptop 4 GB (PCIe 4.0 x8) with an i5-11400H. Mean of 3 p
 - 🎲 **API server:** `amafloat serve ./models/my-model --bit-split` works with sampling, penalties, structured output, tool calls, logprobs and the conversation cache. The answers are those of the BF16 server for the same seed. The draft picks its tokens with a copy of the request's sampler and random numbers, so most guesses still hit: Qwen3-0.6B gave 80 tok/s greedy, 59–69 tok/s at temperature 0.6 and 45 tok/s at 1.0 (BF16: 116–123).
 - ⏱️ Tokens arrive in bursts of up to 12, and prompts take about 1.4 times as long as in BF16.
 - 🧱 **Scope:** one GPU with the CUDA megakernel, attention-only models, one request at a time in the server. Everything else stops with an error: `--parallel`, `--hz`, `--kvz`, `--offload`, `--gpus`, `--variant`, `--spec`, `--mtp`, `--dflash`, `--profile`, looped layers, LFM3, Qwen3.5, Qwen4 MoE and Dory 2.0.
+
+### Smaller still: `--bit-split grid`
+
+`--bit-split grid` keeps **about 34 % of the BF16 size** in VRAM instead of 44 %, and `grid-small` 30–31 %. Both decode more slowly than `--bit-split 3` and take more host RAM, so use them when the default does not fit.
+
+- **In VRAM:** every weight rounded down to a grid with one step per row, a power of two near 0.12 (`grid`) or 0.18 (`grid-small`) of the row's RMS. The high bits of the grid position are Huffman-coded, the 2 lowest are stored as they are.
+- **In host RAM:** what the grid leaves out. Few bits for large weights, up to 10 for those next to zero, 5.7 (`grid`) or 6.1 (`grid-small`) bits per weight on average. Together they give back every BF16 pattern, zeros, subnormals, Inf and NaN included.
+- **The check is the same:** the GPU restores the exact BF16 weights chunk by chunk, and they decide every token.
+
+> [!IMPORTANT]
+> This does not compress better, it moves more bits to host RAM. VRAM and RAM together hold about 70 % of the BF16 size, slightly more than `--hz` keeps in VRAM alone.
+
+Measured on the same laptop, all modes interleaved, mean of 3 prompts. Host RAM is page-locked for the whole run.
+
+**Qwen3-0.6B**, 160 tokens:
+
+| Mode | Weights in VRAM | Peak VRAM | Host RAM | Decode | Drafts accepted | Load |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BF16 | 1136.8 MiB | 1766 MiB | – | 121.0 tok/s | – | 1.2 s |
+| `--bit-split 3` | 501.6 MiB (44.1 %) | 1222 MiB | 284 MiB | 76.2 tok/s | 79 % | 1.7 s |
+| **`--bit-split grid`** | **386.5 MiB (34.0 %)** | **1126 MiB** | **403 MiB** | **64.8 tok/s** | 79 % | 3.0 s |
+| `--bit-split grid-small` | 353.8 MiB (31.1 %) | 1094 MiB | 435 MiB | 58.1 tok/s | 68 % | 3.4 s |
+| `--hz --offload 14` | 495.3 MiB | 1158 MiB | 291 MiB | 30.5 tok/s | – | 1.5 s |
+| `--hz --offload 17` | 433.1 MiB | 1094 MiB | 353 MiB | 25.7 tok/s | – | 1.6 s |
+
+**Gemma 4 E2B**, 96 tokens, `--ctx 1024`:
+
+| Mode | Weights in VRAM | Peak VRAM | Host RAM | Decode | Drafts accepted | Load |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `--hz` | 2982.4 MiB | 3374 MiB | – | 41.1 tok/s | – | 11.7 s |
+| `--bit-split 3` | 1895.4 MiB (43.2 %) | 2346 MiB | 1087 MiB | 25.6 tok/s | 96 % | 8.3 s |
+| **`--bit-split grid`** | **1471.0 MiB (33.6 %)** | **1930 MiB** | **1527 MiB** | **21.1 tok/s** | 92 % | 13.4 s |
+| `--bit-split grid-small` | 1316.0 MiB (30.0 %) | 1770 MiB | 1690 MiB | 19.9 tok/s | 86 % | 13.8 s |
+| `--hz --offload 10` | 2145.3 MiB | 2704 MiB | 837 MiB | 9.4 tok/s | – | 11.8 s |
+
+**Reading the numbers.** Against `--bit-split 3`, `grid` saves 96 MiB of peak VRAM on Qwen3-0.6B and 416 MiB on Gemma 4 E2B, for 15–18 % of the speed. Against `--offload` over PCIe it is more than twice as fast with less VRAM. The weight sizes of Gemma 4 include its small per-layer matrices, which the `--hz` and `--offload` rows of the older table above leave out (58 MiB with `--hz`).
+
+- ⏱️ **Where the time goes:** a check of Qwen3-0.6B copies 40 % more data over PCIe than with `--bit-split 3` and takes twice as long to restore the weights: 29 instead of 14 ms, about 40 GB of BF16 per second. On Gemma 4 E2B it is 99 instead of 58 ms.
+- 💾 **RAM while loading:** the process peaked at 1.2 GiB for Qwen3-0.6B and 3.2 GiB for Gemma 4 E2B, without the mapped model file.
+- 🧮 **Check buffers:** 117 MiB of VRAM for Qwen3-0.6B, 136 MiB for Gemma 4 E2B, included in the peak.
 
 ## Start a local API server
 

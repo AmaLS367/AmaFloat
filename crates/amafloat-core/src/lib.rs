@@ -12,6 +12,7 @@ pub mod codec;
 pub mod container;
 pub mod cpu;
 pub mod delta;
+pub mod gridsplit;
 pub mod hgemv;
 pub mod hgemv2;
 pub mod hgemv_cb;

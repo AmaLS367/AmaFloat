@@ -112,10 +112,10 @@ impl Hg2Layout {
     }
 
     /// [`Self::lut_u16`] followed by the same table indexed by the bit-reversed window, for
-    /// decoders that read the backward streams LSB-first (`lb == 8`).
+    /// decoders that read the backward streams LSB-first.
     pub fn lut_u16_rev(&self) -> Vec<u16> {
         let t = self.lut_u16();
-        let rev: Vec<u16> = (0..256usize).map(|i| t[(i as u8).reverse_bits() as usize]).collect();
+        let rev: Vec<u16> = (0..t.len()).map(|i| t[i.reverse_bits() >> (usize::BITS - self.lb)]).collect();
         [t, rev].concat()
     }
 
@@ -266,16 +266,36 @@ pub fn encode(w: &[u16], n: usize, k: usize, slices: usize, alpha: Alpha, lb: u3
 /// streams of its slice, `[a / every][r * 32 + lane]` (0 for a slice's first group).
 #[allow(clippy::too_many_arguments)]
 pub fn encode_with_offsets(w: &[u16], n: usize, k: usize, slices: usize, alpha: Alpha, lb: u32, books: usize, every: usize) -> Result<(Hg2Layout, Vec<u16>)> {
-    encode_impl(w, n, k, slices, alpha, lb, books, every, false)
+    encode_impl(w, n, k, slices, alpha, lb, books, every, false, None)
 }
 
 /// The same 256-column partition as v1, with the megakernel's fixed Hi/L8 table.
 pub fn encode_split(w: &[u16], n: usize, k: usize, slices: usize) -> Result<Hg2Layout> {
-    Ok(encode_impl(w, n, k, slices, Alpha::Hi, 8, 1, 0, true)?.0)
+    Ok(encode_impl(w, n, k, slices, Alpha::Hi, 8, 1, 0, true, None)?.0)
+}
+
+/// The high bytes of `w` alone (`lo` stays empty), with code lengths the caller chose: at most
+/// `lb`, a code for every symbol present, no group of 4 above 32 bits.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_symbols(w: &[u16], n: usize, k: usize, slices: usize, lengths: &[u8; 256], lb: u32, every: usize, split: bool) -> Result<(Hg2Layout, Vec<u16>)> {
+    let r = encode_impl(w, n, k, slices, Alpha::Hi, lb, 1, every, split, Some(lengths))?;
+    ensure!(r.0.rot.iter().all(|r| r >> 5 == 0), "a group of 4 codes is longer than 32 bits");
+    Ok(r)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_impl(w: &[u16], n: usize, k: usize, slices: usize, alpha: Alpha, lb: u32, books: usize, every: usize, split: bool) -> Result<(Hg2Layout, Vec<u16>)> {
+fn encode_impl(
+    w: &[u16],
+    n: usize,
+    k: usize,
+    slices: usize,
+    alpha: Alpha,
+    lb: u32,
+    books: usize,
+    every: usize,
+    split: bool,
+    given: Option<&[u8; 256]>,
+) -> Result<(Hg2Layout, Vec<u16>)> {
     ensure!(n.checked_mul(k) == Some(w.len()) && k >= 256 && k.is_multiple_of(8) && n.is_multiple_of(ROWS), "bad shape");
     ensure!(!split || k.is_multiple_of(256), "split needs aligned K");
     ensure!((8..=10).contains(&lb), "lb must be 8..=10");
@@ -299,7 +319,8 @@ fn encode_impl(w: &[u16], n: usize, k: usize, slices: usize, alpha: Alpha, lb: u
                 a
             },
         );
-    let l_main = code_lengths(&hist, lb);
+    let l_main = given.copied().unwrap_or_else(|| code_lengths(&hist, lb));
+    ensure!(hist.iter().zip(&l_main).all(|(&h, &l)| (h == 0 || l > 0) && l as u32 <= lb), "code lengths do not fit the symbols");
     let (lengths, book): (Vec<[u8; 256]>, Vec<u8>) = if lb > 8 {
         (vec![l_main, code_lengths(&hist, 8)], vec![0; slices])
     } else if books > 1 {
@@ -426,7 +447,7 @@ fn encode_impl(w: &[u16], n: usize, k: usize, slices: usize, alpha: Alpha, lb: u
     ensure!(stream.len() <= u32::MAX as usize, "stream too large");
     off.push(stream.len() as u32);
     stream.resize(stream.len() + POST, 0);
-    let mut lo = vec![0; w.len()];
+    let mut lo = vec![0; if given.is_some() { 0 } else { w.len() }];
     lo.par_chunks_mut(1 << 16).zip(w.par_chunks(1 << 16)).for_each(|(dst, src)| {
         for (out, &v) in dst.iter_mut().zip(src) {
             *out = alpha.raw(v);

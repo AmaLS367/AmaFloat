@@ -68,17 +68,65 @@ struct HMat {
 #ifdef BS
     const unsigned char* ext;  // k > 3: one more bit per weight
 #endif
+#ifdef BG
+    const unsigned char* step;  // biased exponent of each row's step
+    const unsigned* roff;       // [N + 1] first word of each row's correction; split-K: then
+                                // [S][HR] the bit of it at which a slice starts
+#endif
 };
 #define HZ_EVERY 4
 
 // Raw low bytes of a chunk of 8 weights: LowC as loaded, low_w0 / low_w1 the bytes of its
 // weights 0..3 / 4..7. LO_AT(v): byte offset of value v (v % 8 == 0) in HMat.lo.
+#if defined(BS) || defined(BG)
+#define BSPLIT
+#if !defined(HZ2) || defined(SPEC) || (defined(BS) && defined(BG))
+#error "bit split: draft builds only, over the HZ2 layout"
+#endif
+#endif
+// Huffman tables: longest code, bytes per entry in shared memory (log2).
+#ifdef BG
+#define HLB 9
+#define HSH 2
+typedef unsigned HLut;
+#else
+#define HLB 8
+#define HSH 1
+typedef unsigned short HLut;
+#endif
+#define HMASK (((1u << HLB) - 1) << HSH)
+#ifdef BG
+// Grid builds (--bit-split grid; amafloat-core gridsplit.rs): a code's symbol is the high 7 bits
+// of the weight's level b, HMat.lo holds its 2 low bits. A weight is computed as the float
+// f = 1 + b / 512, put together by one byte_perm, and is worth (f - BG_MID) * 512 * step: gemv_hz
+// takes the constant out of every chunk's sum and scales a row's sum once.
+#define BG_HALF 256
+#define BG_MID (1.5f - 1.0f / 1024)
+#define LO_AT(v) ((v) >> 2)
+typedef unsigned LowC;  // the raw bits of weights 0..3 at the top of its bytes, of 4..7 four bits lower
+#define LOW_ARGS
+#define LOW_PASS
+__device__ __forceinline__ LowC low_ld(const unsigned char* p) {
+    const unsigned v = __ldg(reinterpret_cast<const unsigned short*>(p));
+    return v | v << 18;
+}
+__device__ __forceinline__ unsigned low_w0(LowC c) { return c & 0xc0c0c0c0u; }
+__device__ __forceinline__ unsigned low_w1(LowC c) { return c << 4 & 0xc0c0c0c0u; }
+// The level of a symbol and weight e's raw bits in lw.
+__device__ __forceinline__ unsigned bg_level(unsigned sym, unsigned lw, int e) { return sym << 2 | (lw >> (8 * e + 6) & 3u); }
+__device__ __forceinline__ float bg_scale(const unsigned char* step, int row) { return __uint_as_float((__ldg(step + row) + 9u) << 23); }
+#define ROW_SCALE(a, row) ((a) * bg_scale(step, row))
+// A shared memory entry of the stored one (len | sym << 8).
+__device__ __forceinline__ unsigned bg_entry(unsigned t) { return (t & 0xffu) | (t & 0xff00u) << 8 | 0x3f800000u; }
+#else
+#define ROW_SCALE(a, row) (a)
+#endif
 #ifdef BS
 // Bit-split builds (--bit-split, k = BS; amafloat-core bitsplit.rs): HMat.lo holds the high
 // nibbles of the low bytes, `ext` one more bit per weight for k = 4. The 7 - k lowest mantissa
 // bits are not in VRAM: the draft model has the middle of their range instead.
-#if !defined(HZ2) || defined(SPEC) || (BS != 3 && BS != 4)
-#error "BS: draft builds only, over the HZ2 layout, k = 3 or 4"
+#if BS != 3 && BS != 4
+#error "BS: k = 3 or 4"
 #endif
 #define LO_AT(v) ((v) >> 1)
 #define LOW_MID ((1u << (6 - BS)) * 0x01010101u)
@@ -119,7 +167,7 @@ __device__ __forceinline__ uint2 low_rest(const unsigned char* low, size_t c) {
     return r;
 #endif
 }
-#else
+#elif !defined(BG)
 #define LO_AT(v) (v)
 typedef uint2 LowC;
 #define LOW_ARGS
@@ -354,6 +402,9 @@ __device__ __forceinline__ unsigned hz_pair(unsigned lw, unsigned e0, unsigned e
 
 // f32 of the bf16 (sym of LUT entry en : byte e of lw).
 __device__ __forceinline__ float hz_val(unsigned lw, unsigned en, int e) {
+#ifdef BG
+    return __uint_as_float(__byte_perm(lw, en, 0x7605 | (e << 4)));
+#endif
     return __uint_as_float(__byte_perm(lw, en, 0x5066 | (e << 8)));
 }
 
@@ -362,7 +413,7 @@ __device__ __forceinline__ float hz_val(unsigned lw, unsigned en, int e) {
 // elements 0..3 of a chunk, f = x1 w1 first; else elements 4..7). sb = this lane's
 // column of stream 0; lw[r] = the four low bytes.
 template <bool FIRST>
-__device__ __forceinline__ void hz_half(HzStream (&st)[HR], const unsigned* sb, const unsigned short* lut, const unsigned (&lw)[HR],
+__device__ __forceinline__ void hz_half(HzStream (&st)[HR], const unsigned* sb, const HLut* lut, const unsigned (&lw)[HR],
                                         float4 x, float (&f)[HR]) {
 #pragma unroll
     for (int r = 0; r < HR; r++) {
@@ -411,10 +462,11 @@ __device__ __forceinline__ void hz_half(HzStream (&st)[HR], const unsigned* sb, 
             // Backward streams (LSB-first): window = hi rotated right by (lengths before - 1),
             // looked up in the bit-reversed-index table at lut + 256; used starts at 31 (= -1).
             const bool rev = r & 1;
-            const unsigned o = rev ? (h ? __funnelshift_r(st[r].hi, st[r].hi, used[r]) & 0x1feu : (st[r].hi << 1) & 0x1feu)
-                                   : (h ? __funnelshift_l(st[r].hi, st[r].hi, used[r]) & 0x1feu : (st[r].hi >> 23) & 0x1feu);
-            const unsigned e = *reinterpret_cast<const unsigned short*>(reinterpret_cast<const char*>(lut) + (rev ? 512 : 0) + o);
-            used[r] = h ? used[r] + e : e + (rev ? 31 : 9);
+            // (HLB-bit codes and entries of 1 << HSH bytes: the constants are for 8 and 1.)
+            const unsigned o = rev ? (h ? __funnelshift_r(st[r].hi, st[r].hi, used[r]) & HMASK : (st[r].hi << HSH) & HMASK)
+                                   : (h ? __funnelshift_l(st[r].hi, st[r].hi, used[r]) & HMASK : (st[r].hi >> (32 - HLB - HSH)) & HMASK);
+            const unsigned e = *reinterpret_cast<const HLut*>(reinterpret_cast<const char*>(lut) + (rev ? 1 << (HLB + HSH) : 0) + o);
+            used[r] = h ? used[r] + e : e + (rev ? 32 - HSH : HLB + HSH);
 #else
             const unsigned o = h ? __funnelshift_l(st[r].hi, st[r].hi, used[r]) & 0x1feu : (st[r].hi >> 23) & 0x1feu;
             const unsigned e = *reinterpret_cast<const unsigned short*>(reinterpret_cast<const char*>(lut) + o);
@@ -430,14 +482,14 @@ __device__ __forceinline__ void hz_half(HzStream (&st)[HR], const unsigned* sb, 
     for (int r = 0; r < HR; r++) {
 #ifdef HZ2
         if (r & 1) {
-            const unsigned len = (used[r] & 0xff) - 31;  // <= 32
+            const unsigned len = (used[r] & 0xff) - (32 - HSH);  // <= 32
             st[r].hi = __funnelshift_rc(st[r].hi, st[r].lo, len);
             st[r].lo = __funnelshift_rc(st[r].lo, 0u, len);
             st[r].cnt -= len;
             continue;
         }
 #endif
-        const unsigned len = (used[r] & 0xff) - 9;  // <= 32
+        const unsigned len = (used[r] & 0xff) - (HLB + HSH);  // <= 32
         st[r].hi = __funnelshift_lc(st[r].lo, st[r].hi, len);
         st[r].lo = __funnelshift_lc(0u, st[r].lo, len);
         st[r].cnt -= len;
@@ -449,6 +501,8 @@ __device__ __forceinline__ void hz_half(HzStream (&st)[HR], const unsigned* sb, 
 // block: start at the nearest group offset (goff) before the row, load the stream
 // words up to the row into shared memory (wb), then warp 0 decodes from there,
 // skipping < HZ_EVERY groups. Shared memory past ebuf: wb, then the LUT.
+// Grid builds: the draft's values, or with LEVELS the levels.
+template <bool LEVELS = false>
 __device__ void hz_row(const HMat* mp, int K, unsigned t, bf16* ebuf) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     const int G = __ldg(&mp->N) / HR, S = __ldg(&mp->S), g = t / HR, r = t % HR, kc = K >> 3;
@@ -494,7 +548,7 @@ __device__ void hz_row(const HMat* mp, int K, unsigned t, bf16* ebuf) {
                           __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->off) + s) + (bo >> 5) * (32u * HR) + r * 32 + lane;
     for (int i = w; i < nwords; i += WPB) wb[i * 32 + lane] = __ldg(col + i * (32u * HR));
 #endif
-    if (threadIdx.x < 128) ((unsigned*)lut)[threadIdx.x] = __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->lut) + threadIdx.x);
+    if (threadIdx.x < 1 << (HLB - 1)) ((unsigned*)lut)[threadIdx.x] = __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->lut) + threadIdx.x);
     __syncthreads();
     if (w != 0) return;
     // Bit-aligned view: word j of the stream from bit bo.
@@ -512,7 +566,7 @@ __device__ void hz_row(const HMat* mp, int K, unsigned t, bf16* ebuf) {
         unsigned used = 0;
 #pragma unroll
         for (int h = 0; h < 4; h++) {
-            en[h] = lut[hi >> 24];
+            en[h] = lut[hi >> (32 - HLB)];
             hi = __funnelshift_l(lw, hi, en[h]);
             lw = __funnelshift_l(0u, lw, en[h]);
             used += en[h];
@@ -524,16 +578,29 @@ __device__ void hz_row(const HMat* mp, int K, unsigned t, bf16* ebuf) {
     // streams start at its first 32-chunk window, with dummy chunks before g0 * kc.
     const int from = a == g0 ? (g0 * kc) & ~31 : a * kc;
     for (int i = (((g * kc + 31 - lane) >> 5) - ((from + 31 - lane) >> 5)) * 2; i > 0; i--) four(ea);
-#ifdef BS
+#ifdef BSPLIT
     const unsigned char* lo = (const unsigned char*)__ldg((const unsigned long long*)&mp->lo);
-#if BS > 3
+#if defined(BS) && BS > 3
     const unsigned char* ext = (const unsigned char*)__ldg((const unsigned long long*)&mp->ext);
 #endif
     const unsigned char* lob = lo + LO_AT((size_t)t * K);
 #else
     const unsigned char* lob = (const unsigned char*)__ldg((const unsigned long long*)&mp->lo) + (size_t)t * K;
 #endif
+#ifdef BG
+    const float unit = __uint_as_float((unsigned)__ldg((const unsigned char*)__ldg((const unsigned long long*)&mp->step) + t) << 23);
+#endif
     for (int c = (lane - ((g * kc) & 31)) & 31; c < kc; c += 32) {
+#ifdef BG
+        const LowC lc = low_ld(lob + LO_AT((size_t)c * 8));
+        four(ea);
+        four(eb);
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const unsigned b = bg_level((i < 4 ? ea[i & 3] : eb[i & 3]) >> 8 & 0x7fu, i < 4 ? low_w0(lc) : low_w1(lc), i & 3);
+            ebuf[c * 8 + i] = LEVELS ? (bf16)b : f2bf(((float)((int)b - BG_HALF) + 0.5f) * unit);
+        }
+#else
 #ifdef BS
         const LowC lc = low_ld(lob + LO_AT((size_t)c * 8) LOW_PASS);
         const uint2 l = make_uint2(low_w0(lc), low_w1(lc));
@@ -544,6 +611,7 @@ __device__ void hz_row(const HMat* mp, int K, unsigned t, bf16* ebuf) {
         four(eb);
         reinterpret_cast<uint4*>(ebuf)[c] = make_uint4(hz_pair(l.x, ea[0], ea[1], 0), hz_pair(l.x, ea[2], ea[3], 1),
                                                        hz_pair(l.y, eb[0], eb[1], 0), hz_pair(l.y, eb[2], eb[3], 1));
+#endif
     }
 }
 
@@ -1145,7 +1213,7 @@ __device__ void gemv_op(const Op& op, float* xs, float* red, unsigned* cnt) {
 #if defined(HZ2) && !defined(HZ2_LOCAL_LUT)
 // All GEMV specializations use the same block scratch. The grid barrier
 // separates ops, and stage_x publishes the next LUT before use.
-__shared__ __align__(16) unsigned short hz2_lut[512];
+__shared__ __align__(16) HLut hz2_lut[2 << HLB];
 #endif
 
 // Huffman-coded weights: slices from the work queue (the first one per warp is static).
@@ -1153,9 +1221,9 @@ template <int IN, int OUT>
 __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
 #ifdef HZ2
 #ifdef HZ2_LOCAL_LUT
-    __shared__ __align__(16) unsigned short lut[512];
+    __shared__ __align__(16) HLut lut[2 << HLB];
 #else
-    unsigned short* const lut = hz2_lut;
+    HLut* const lut = hz2_lut;
 #endif
 #else
     __shared__ __align__(16) unsigned short lut[256];
@@ -1175,7 +1243,13 @@ __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
 #if defined(BS) && BS > 3
     const unsigned char* ext = (const unsigned char*)__ldg((const unsigned long long*)&mp->ext);
 #endif
-#ifdef HZ2
+#ifdef BG
+    const unsigned char* step = (const unsigned char*)__ldg((const unsigned long long*)&mp->step);
+    {
+        const uint2 v = __ldg((const uint2*)__ldg((const unsigned long long*)&mp->lut) + threadIdx.x);
+        reinterpret_cast<uint4*>(lut)[threadIdx.x] = make_uint4(bg_entry(v.x & 0xffffu), bg_entry(v.x >> 16), bg_entry(v.y & 0xffffu), bg_entry(v.y >> 16));
+    }
+#elif defined(HZ2)
     if (threadIdx.x < 256) ((unsigned*)lut)[threadIdx.x] = __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->lut) + threadIdx.x);
 #else
     if (threadIdx.x < 128) ((unsigned*)lut)[threadIdx.x] = __ldg((const unsigned*)__ldg((const unsigned long long*)&mp->lut) + threadIdx.x);
@@ -1258,12 +1332,17 @@ __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
 #pragma unroll
             for (int r = 0; r < HR; r++) lw[r] = low_w1(cl[r]);
             hz_half<false>(st, sb, lut, lw, xb, f);
+#ifdef BG
+            const float sx = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
+#pragma unroll
+            for (int r = 0; r < HR; r++) f[r] = __fmaf_rn(-BG_MID, sx, f[r]);
+#endif
             if (rem <= 32) {
                 // Rows end inside this window: lanes < rem still hold their chunk.
                 const bool mine = lane < rem;
 #pragma unroll
                 for (int r = 0; r < HR; r++) {
-                    store_row<OUT>(op, row + r, warp_sum(mine ? acc[r] + f[r] : acc[r]), best, bi);
+                    store_row<OUT>(op, row + r, ROW_SCALE(warp_sum(mine ? acc[r] + f[r] : acc[r]), row + r), best, bi);
                     acc[r] = mine ? 0.0f : __fadd_rn(0.0f, f[r]);
                 }
                 row += HR;
@@ -1312,13 +1391,18 @@ __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
 #pragma unroll
             for (int r = 0; r < HR; r++) lw[r] = low_w1(cl[r]);
             hz_half<false>(st, sb, lut, lw, xb, f);
+#ifdef BG
+            const float sx = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
+#pragma unroll
+            for (int r = 0; r < HR; r++) f[r] = __fmaf_rn(-BG_MID, sx, f[r]);
+#endif
 #pragma unroll
             for (int r = 0; r < HR; r++) acc[r] += f[r];
             if (op.sp) {
                 if (++u == nu || it + 1 == total) {
                     float a[HR];
 #pragma unroll
-                    for (int r = 0; r < HR; r++) a[r] = warp_sum(acc[r]), acc[r] = 0.0f;
+                    for (int r = 0; r < HR; r++) a[r] = ROW_SCALE(warp_sum(acc[r]), row + r), acc[r] = 0.0f;
                     split_rows<OUT>(op, row / HR, s, nu, a, best, bi);
                     if (u == nu) u = 0, row += HR;
                 }
@@ -1326,7 +1410,7 @@ __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
                 u = 0;
 #pragma unroll
                 for (int r = 0; r < HR; r++) {
-                    store_row<OUT>(op, row + r, warp_sum(acc[r]), best, bi);
+                    store_row<OUT>(op, row + r, ROW_SCALE(warp_sum(acc[r]), row + r), best, bi);
                     acc[r] = 0.0f;
                 }
                 row += HR;
@@ -3412,6 +3496,7 @@ extern "C" __global__ void pf_finish(const Op* ops, const float* Y, int ldy) {
 
 // Huffman matrix (HMat, K columns, split = split-K layout) -> BF16 row-major W[N][K].
 // One thread per stream (slice s, row r of the group, lane), as hgemv.rs decode().
+#ifndef BG  // (bs_join below)
 #ifdef BS
 // The exact weights of the rows [r0, r1) into W; low: their host bits, from row r0 on.
 __device__ __forceinline__ void dequant_hmat(const HMat* mp, int K, int split, bf16* W, int gid, const unsigned char* low, long long r0, long long r1) {
@@ -3493,6 +3578,177 @@ __device__ __forceinline__ void dequant_hmat(const HMat* mp, int K, int split, b
     }
 }
 
+#endif  // BG
+
+#ifdef BG
+// Bits of the corrections of a chunk's levels: a[i] = cell, nb[i] = bits.
+__device__ __forceinline__ unsigned bg_fields(const unsigned (&b)[8], unsigned (&a)[8], unsigned (&nb)[8]) {
+    unsigned tot = 0;
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        const int x = (int)b[i] - BG_HALF;
+        a[i] = (unsigned)(x ^ (x >> 31));  // x < 0: -1 - x
+        const int lg = 31 - __clz((int)a[i]);
+        nb[i] = lg < 0 ? 10u : (unsigned)max(7 - lg, 0);
+        tot += nb[i];
+    }
+    return tot;
+}
+
+// The exact weights of a chunk: its fields start at bit `at` of w.
+__device__ __forceinline__ uint4 bg_weights(const unsigned (&b)[8], const unsigned (&a)[8], const unsigned (&nb)[8], const unsigned* w, unsigned at, unsigned step) {
+    const unsigned* p = w + (at >> 5);
+    unsigned w0 = p[0], w1 = p[1], w2 = p[2], w3 = p[3];  // at most 80 bits, from any bit on
+    w0 = __funnelshift_r(w0, w1, at), w1 = __funnelshift_r(w1, w2, at), w2 = __funnelshift_r(w2, w3, at);
+    unsigned o[4];
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        const unsigned f = w0 & ((1u << nb[i]) - 1);
+        w0 = __funnelshift_r(w0, w1, nb[i]), w1 = __funnelshift_r(w1, w2, nb[i]), w2 >>= nb[i];
+        unsigned mag;
+        if (a[i] == 0) {
+            const unsigned d = f >> 7, e = d == 7 || step < 1 + d ? 0u : step - 1 - d;
+            mag = e << 7 | (f & 127u);
+        } else {
+            const int lg = 31 - __clz((int)a[i]);
+            mag = ((step + lg) << 7) + (((a[i] << 8 >> (lg + 1)) & 127u) | f);
+        }
+        const unsigned x = (mag & 0x7fffu) | (b[i] < BG_HALF ? 0x8000u : 0u);
+        if (i & 1) o[i >> 1] |= x << 16;
+        else o[i >> 1] = x;
+    }
+    return make_uint4(o[0], o[1], o[2], o[3]);
+}
+
+// One warp, after it wrote the weights [from, to) of a row: those the levels do not give back.
+// w: the row's n correction words, the last one the count of the position | value << 16 before it.
+__device__ __forceinline__ void bg_exceptions(const unsigned* w, unsigned n, bf16* row, unsigned from, unsigned to) {
+    __syncwarp();
+    const unsigned cnt = w[n - 1];
+    for (unsigned i = threadIdx.x & 31; i < cnt; i += 32) {
+        const unsigned e = w[n - 1 - cnt + i];
+        if ((e & 0xffffu) >= from && (e & 0xffffu) < to) row[e & 0xffffu] = (bf16)(e >> 16);
+    }
+}
+
+// Exact rows [r0, r1) of a grid matrix, BF16 row-major from W on; low: their correction, from row
+// r0 on. 32 * HR threads per slice, from slice s0: a warp decodes the levels of one row of every
+// group of its slice, 32 chunks side by side. A level gives the length of its correction, a scan
+// over the warp the place of every chunk's.
+extern "C" __global__ void bs_join(const HMat* mp, int K, int split, bf16* W, const unsigned* low, int s0, long long r0, long long r1) {
+    const int gid = blockIdx.x * blockDim.x + threadIdx.x, nc = 32 * HR;
+    const int s = s0 + gid / nc, r = gid % nc / 32, lane = gid % 32, kc = K / 8;
+    const int S = mp->S, G = mp->N / HR;
+    if (s >= S) return;
+    const unsigned char* lo = mp->lo;
+    const unsigned short* lut = mp->lut;
+    const unsigned* roff = mp->roff;
+    unsigned i0[HR];
+    hz2_start(mp->off, s, lane, i0);
+    const unsigned ib = r == 0 ? i0[0] : r == 1 ? i0[1] : r == 2 ? i0[2] : i0[3];
+    const int sd = (r & 1) ? -32 : 32;
+    const unsigned* sw = mp->stream + ib;
+    auto wd = [&](int j) { const unsigned v = sw[(long long)j * sd]; return (r & 1) ? __brev(v) : v; };
+    unsigned long long buf = (unsigned long long)wd(0) << 32 | wd(1);
+    int cnt = 64, next = 2;
+    // The slice's chunks [js, je), group-major, in windows of 32 (lane = chunk % 32); before js
+    // the first window holds dummy chunks.
+    const long long V = (long long)G * (kc / 32);
+    const long long js = split ? s * V / S * 32 : (long long)s * G / S * kc, je = split ? (s + 1) * V / S * 32 : (long long)(s + 1) * G / S * kc;
+    if (js >= je) return;
+    int g = (int)(js / kc);  // the row being decoded: row r of group g, its chunks from `from` on
+    int from = (int)(js % kc);
+    unsigned pos = split && from ? roff[mp->N + 1 + s * HR + r] : 0u;  // its bit at this window
+    for (long long jw = js & ~31LL; jw < je; jw += 32) {
+        const long long j = jw + lane;
+        const long long end = min((long long)(g + 1) * kc, je);  // end of the row, or of the slice's part
+        const bool mine = j >= js && j < je, nxt = j >= end;     // nxt: the chunk belongs to the next row
+        unsigned b[8], a[8], nb[8], tot = 0;
+        const long long row = (long long)(g + nxt) * HR + r;
+        const int c = (int)(j - (long long)(g + nxt) * kc);
+        if (j < je) {
+            unsigned v[8];
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                if (cnt < 32) {
+                    buf |= (unsigned long long)wd(next++) << (32 - cnt);
+                    cnt += 32;
+                }
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    const unsigned ent = lut[buf >> (64 - HLB)];
+                    buf <<= ent & 0xff;
+                    cnt -= ent & 0xff;
+                    v[h * 4 + e] = ent >> 8;
+                }
+            }
+            if (mine) {
+                const LowC lc = low_ld(lo + LO_AT(row * K + c * 8));
+#pragma unroll
+                for (int e = 0; e < 8; e++) b[e] = bg_level(v[e], e < 4 ? low_w0(lc) : low_w1(lc), e & 3);
+                tot = bg_fields(b, a, nb);
+            }
+        }
+        unsigned sum = tot;
+#pragma unroll
+        for (int k = 1; k < 32; k <<= 1) {
+            const unsigned t = __shfl_up_sync(0xffffffffu, sum, k);
+            if (lane >= k) sum += t;
+        }
+        // Bits of this window that belong to the row.
+        const int last = (int)min(end - jw, 32LL) - 1;
+        const unsigned mid = __shfl_sync(0xffffffffu, sum, last), all = __shfl_sync(0xffffffffu, sum, 31);
+        if (mine && row >= r0 && row < r1) {
+            const unsigned at = nxt ? sum - tot - mid : pos + sum - tot;
+            reinterpret_cast<uint4*>(W + (row - r0) * K)[c] = bg_weights(b, a, nb, low + (roff[row] - roff[r0]), at, mp->step[row]);
+        }
+        if (end > jw + 32) {
+            pos += all;
+            continue;
+        }
+        const long long done = (long long)g * HR + r;
+        if (done >= r0 && done < r1)
+            bg_exceptions(low + (roff[done] - roff[r0]), roff[done + 1] - roff[done], W + (done - r0) * K, from * 8, (unsigned)(end - (long long)g * kc) * 8);
+        pos = all - mid;
+        from = 0;
+        g++;
+    }
+}
+
+// Exact embedding rows of toks[0 .. gridDim.x) into out, a block each; low: the correction of the
+// whole matrix, mapped.
+extern "C" __global__ void __launch_bounds__(NT) bs_embed(const HMat* mp, int K, const unsigned* toks, const unsigned* low, bf16* out) {
+    extern __shared__ float sm[];
+    const unsigned t = toks[blockIdx.x];
+    hz_row<true>(mp, K, t, (bf16*)sm);
+    __syncthreads();
+    const int lane = threadIdx.x, kc = K >> 3;
+    if (lane >= 32) return;
+    const unsigned* w = low + mp->roff[t];
+    const unsigned step = mp->step[t];
+    out += (size_t)blockIdx.x * K;
+    unsigned pos = 0;
+    for (int c = lane; c < kc + lane; c += 32) {
+        unsigned b[8], a[8], nb[8], tot = 0;
+        if (c < kc) {
+#pragma unroll
+            for (int i = 0; i < 8; i++) b[i] = ((const bf16*)sm)[c * 8 + i];
+            tot = bg_fields(b, a, nb);
+        }
+        unsigned sum = tot;
+#pragma unroll
+        for (int k = 1; k < 32; k <<= 1) {
+            const unsigned x = __shfl_up_sync(0xffffffffu, sum, k);
+            if (lane >= k) sum += x;
+        }
+        if (c < kc) reinterpret_cast<uint4*>(out)[c] = bg_weights(b, a, nb, w, pos + sum - tot, step);
+        pos += __shfl_sync(0xffffffffu, sum, 31);
+    }
+    bg_exceptions(w, mp->roff[t + 1] - mp->roff[t], out, 0, K);
+}
+#endif
+
+#ifdef BSPLIT
 #ifdef BS
 // Exact rows [r0, r1) of a bit-split matrix, BF16 row-major from W on: the VRAM bits joined with
 // the host bits `low` (of row r0 on). 32 * HR threads per slice, from slice s0.
@@ -3516,6 +3772,8 @@ extern "C" __global__ void __launch_bounds__(NT) bs_embed(const HMat* mp, int K,
         for (int i = 0; i < 8; i++) out[c * 8 + i] = (bf16)((e[c * 8 + i] & ~drop) | (((i < 4 ? l.x : l.y) >> (8 * (i & 3))) & 0xff));
     }
 }
+
+#endif  // BS
 
 // Greedy tokens of gridDim.x rows of n logits (`stride` bytes apart), chosen as logits_tail does.
 extern "C" __global__ void __launch_bounds__(NT) bs_argmax(const float* logits, long long stride, int n, unsigned* out) {
@@ -3543,7 +3801,7 @@ extern "C" __global__ void pf_dequant(const HMat* mp, int K, int split, bf16* W)
 extern "C" __global__ void pf_dequant_n(const HMat* mp, const int* list, int K, bf16* W, long long stride) {
     dequant_hmat(mp + list[blockIdx.y], K, 0, W + blockIdx.y * stride, blockIdx.x * blockDim.x + threadIdx.x);
 }
-#endif  // BS
+#endif  // BSPLIT
 
 #ifndef SW
 // delta_op over T tokens (ops[t], token-major): block = work item (value head h, column

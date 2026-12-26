@@ -1,9 +1,13 @@
-//! Bit-split weights (`--bit-split`): the sign, the exponent and the top `k` mantissa bits of
-//! every weight in VRAM (Huffman-coded, amafloat-core `bitsplit.rs`), the `7 - k` others in
-//! page-locked host RAM.
+//! Bit-split weights (`--bit-split`): an approximation of every weight in VRAM, what makes it
+//! exact in page-locked host RAM. Two formats:
 //!
-//! - Draft: the truncated weights run as a decode megakernel of their own (`_bs<k>` builds) and
-//!   guess the next tokens, from the exact KV cache.
+//! - `SplitMode::Bits`: the sign, the exponent and the top `k` mantissa bits in VRAM
+//!   (Huffman-coded, amafloat-core `bitsplit.rs`), the `7 - k` others in host RAM.
+//! - `SplitMode::Grid`: a uniform grid with a step per row in VRAM (amafloat-core
+//!   `gridsplit.rs`), corrections of a length that follows from the grid level in host RAM.
+//!
+//! - Draft: the weights in VRAM run as a decode megakernel of their own (`_bs<k>` / `_bg`
+//!   builds) and guess the next tokens, from the exact KV cache.
 //! - Check: the exact model runs over the guesses. Its op table is cut into chunks; for each one
 //!   the host bits are copied to VRAM, joined with the bits there into BF16 (`bs_join`), and the
 //!   BF16 verify build runs its ops, `SPEC_T` tokens per pass. Same kernels, same weights, same
@@ -13,9 +17,9 @@
 //! Only tokens of a check leave this module. To everything else the model is the BF16 one
 //! (`FastModel::hz` is false): its builds, grid, prefill chunks and op tables.
 use super::*;
-use crate::bitsplit::BitSplit;
+use crate::bitsplit::{BitSplit, SplitMode};
 use crate::sampling::Choose;
-use amafloat_core::{bitsplit as planes, hgemv2};
+use amafloat_core::{bitsplit as planes, gridsplit, hgemv2};
 
 /// BF16 weights joined at a time (more if a matrix is larger).
 const CHUNK: usize = 64 << 20;
@@ -28,27 +32,61 @@ const HOST_RESERVE: usize = 1 << 30;
 /// the op tables.
 pub(super) struct SplitMat {
     pub hz: HzMat,
+    /// Bits: one more mantissa bit per weight. Grid: the steps of the rows.
     _ext: CudaSlice<u8>,
+    _roff: Option<CudaSlice<u32>>,
     low: Pinned,
     low_len: usize,
+    /// Grid: first word of each row in `low`, and the end (then `Grid::slice_starts`). Else rows of
+    /// one size.
+    rows: Vec<u32>,
 }
 
 impl SplitMat {
-    pub fn new(stream: &Arc<CudaStream>, v: &[u16], k: usize, rows: bool, lay: MatLayout, bits: u32) -> Result<Self> {
+    pub fn new(stream: &Arc<CudaStream>, mut v: Vec<u16>, k: usize, rows: bool, lay: MatLayout, mode: SplitMode) -> Result<Self> {
         ensure!(k >= 256 && k.is_multiple_of(8), "--bit-split needs K >= 256 and K % 8 == 0 (got {k})");
         let n = v.len() / k;
         ensure!(n.is_multiple_of(HZ_ROWS), "--bit-split: {n} rows are not a multiple of {HZ_ROWS}");
         let sp = if rows { 0 } else { split_slices(n, k, lay.nw, lay.split) };
         let slices = if sp > 0 { sp } else { lay.slices_for(n, k) };
-        let (l, go) = if sp > 0 {
-            (hgemv2::encode_split(v, n, k, sp)?, Vec::new())
-        } else {
-            hgemv2::encode_with_offsets(v, n, k, slices, hgemv2::Alpha::Hi, 8, 1, if rows { HZ_EVERY } else { 0 })?
+        let every = if rows { HZ_EVERY } else { 0 };
+        // The Huffman streams; per weight: raw bits, more bits (Bits) or steps (Grid), host bits.
+        let (l, go, top, ext, low, low_len, row_off) = match mode {
+            SplitMode::Bits(bits) => {
+                let (l, go) = if sp > 0 {
+                    (hgemv2::encode_split(&v, n, k, sp)?, Vec::new())
+                } else {
+                    hgemv2::encode_with_offsets(&v, n, k, slices, hgemv2::Alpha::Hi, 8, 1, every)?
+                };
+                drop(v);
+                let p = planes::split(&l.lo, bits)?;
+                (l, go, p.top, p.ext, Pinned::from_bytes(&p.low)?, p.low.len(), Vec::new())
+            }
+            SplitMode::Grid { step } => {
+                let mut g = gridsplit::split(&mut v, n, k, step)?;
+                let len = g.lengths[..].try_into().context("256 code lengths")?;
+                let (l, go) = hgemv2::encode_symbols(&v, n, k, slices, &len, gridsplit::LB, every, sp > 0)?;
+                let starts = if sp > 0 { g.slice_starts(&v, slices) } else { Vec::new() };
+                drop(v);
+                let bytes = g.corr_bytes() + gridsplit::PAD_WORDS * 4;
+                check_host_ram(bytes)?;
+                let mut parts = Vec::with_capacity(g.corr.len() + 1);
+                let mut at = 0;
+                for c in &g.corr {
+                    parts.push((at, bytemuck::cast_slice(c)));
+                    at += c.len() * 4;
+                }
+                parts.push((at, &[0; gridsplit::PAD_WORDS * 4][..]));
+                let low = Pinned::from_parts(&parts)?;
+                drop(parts);
+                g.off.extend(starts);
+                (l, go, g.raw, g.step, low, bytes, g.off)
+            }
         };
-        let p = planes::split(&l.lo, bits)?;
         let up = |b: &[u8]| -> Result<CudaSlice<u8>> { Ok(if b.is_empty() { stream.alloc_zeros(1)? } else { stream.clone_htod(b)? }) };
         let (st, off, lut) = (stream.clone_htod(&l.stream)?, stream.clone_htod(&l.meta())?, stream.clone_htod(&l.lut_u16_rev())?);
-        let (top, ext) = (up(&p.top)?, up(&p.ext)?);
+        let (top, ext, ext_len) = (up(&top)?, up(&ext)?, ext.len());
+        let roff = if row_off.is_empty() { None } else { Some(stream.clone_htod(&row_off)?) };
         let goff = if rows { Some(stream.clone_htod(&go)?) } else { None };
         let desc = [
             st.device_ptr(stream).0,
@@ -58,11 +96,11 @@ impl SplitMat {
             slices as u64 | (n as u64) << 32,
             goff.as_ref().map_or(0, |g| g.device_ptr(stream).0),
             ext.device_ptr(stream).0,
+            roff.as_ref().map_or(0, |r| r.device_ptr(stream).0),
         ];
-        // Everything this matrix holds in VRAM: planes, stream with guard words, slice table,
-        // Huffman table, row offsets, descriptor.
-        let bytes = (st.len() + off.len()) * 4 + top.len() + p.ext.len() + (lut.len() + go.len()) * 2 + std::mem::size_of_val(&desc);
-        let low = Pinned::from_bytes(&p.low)?;
+        // Everything this matrix holds in VRAM: planes or raw bits and steps, stream with guard
+        // words, slice table, Huffman table, row offsets, descriptor.
+        let bytes = (st.len() + off.len() + row_off.len()) * 4 + top.len() + ext_len + (lut.len() + go.len()) * 2 + std::mem::size_of_val(&desc);
         Ok(Self {
             hz: HzMat {
                 bytes,
@@ -79,14 +117,21 @@ impl SplitMat {
                 split: sp > 0,
             },
             _ext: ext,
+            _roff: roff,
             low,
-            low_len: p.low.len(),
+            low_len,
+            rows: row_off,
         })
     }
 
-    fn part(&self, s: &CudaStream, bits: u32, r0: usize, r1: usize) -> Part {
+    fn part(&self, s: &CudaStream, r0: usize, r1: usize) -> Part {
         let h = &self.hz;
-        let row = h.k / 8 * planes::low_bytes(bits);
+        let (at, low_len) = if self.rows.is_empty() {
+            let row = self.low_len / h.n;
+            (r0 * row, (r1 - r0) * row)
+        } else {
+            (self.rows[r0] as usize * 4, (self.rows[r1] as usize - self.rows[r0] as usize + gridsplit::PAD_WORDS) * 4)
+        };
         // Slices holding the rows: whole matrices with split-K, else slice i starts at row group
         // i * groups / slices.
         let first = |i: usize| i * (h.n / HZ_ROWS) / h.slices * HZ_ROWS;
@@ -100,8 +145,8 @@ impl SplitMat {
             desc: h.desc.device_ptr(s).0,
             k: h.k,
             split: h.split,
-            host: self.low.host_ptr() as usize + r0 * row,
-            low_len: (r1 - r0) * row,
+            host: self.low.host_ptr() as usize + at,
+            low_len,
             low_at: 0,
             w_at: 0,
             rows: (r0, r1),
@@ -263,11 +308,11 @@ impl FastModel {
             self.layers.iter().all(|l| matches!(l.mixer, Mixer::Std(_))),
             "--bit-split: attention layers only (this model has convolution or DeltaNet layers)"
         );
-        let (draft, module) = self.build_mega(Some(opt.bits), None)?;
+        let (draft, module) = self.build_mega(Some(opt.mode), None)?;
         let s = self.stream.clone();
         let embed = module.load_function("bs_embed")?;
         // hz_row: the row, its stream words, the Huffman table.
-        let embed_smem = (self.d.hp * 2 + 32 * 4 * ((4 * self.d.hp / 8).div_ceil(32) * 2 + 5) + 512) as u32;
+        let embed_smem = (self.d.hp * 2 + 32 * 4 * ((4 * self.d.hp / 8).div_ceil(32) * 2 + 5) + opt.mode.lut_bytes()) as u32;
         embed.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, embed_smem as i32)?;
         self.split_bits = Some(Box::new(Split {
             opt,
@@ -306,7 +351,7 @@ impl FastModel {
     fn exact_build(&mut self, groups: usize) -> Result<Exact> {
         let spec = self.spec_build(SPEC_T)?;
         let s = self.stream.clone();
-        let (t, ts, bits, k) = (spec.t, spec.ts, self.split_bits.as_ref().unwrap().opt.bits, self.d.hp);
+        let (t, ts, k) = (spec.t, spec.ts, self.d.hp);
         let all = groups * t;
         let region = s.alloc_zeros::<u8>(all * ts)?;
         let (pos, sink) = (s.alloc_zeros::<i32>(all)?, s.alloc_zeros::<u32>(2 * t)?);
@@ -359,7 +404,7 @@ impl FastModel {
                 if at + len > cap {
                     close!();
                 }
-                let p = Part { w_at: at, low_at: low, ..m.part(&s, bits, r0, r1) };
+                let p = Part { w_at: at, low_at: low, ..m.part(&s, r0, r1) };
                 ops.push((i, at, r0, r1 - r0));
                 low += p.low_len.next_multiple_of(256);
                 at += len;
@@ -465,9 +510,25 @@ impl FastModel {
         let m = self.mega.as_mut().unwrap();
         let mut done: [Option<CudaEvent>; 2] = [None, None];
         let primed = std::mem::take(&mut e.primed);
+        // AMAF_SPLIT_PROF=2: every part on its own, one after another (copies, joins, passes).
+        let alone = std::env::var("AMAF_SPLIT_PROF").is_ok_and(|v| v == "2");
+        let mut took = [0.0f64; 3];
+        let mut lap = |i: usize, e: &CudaStream, t: &mut std::time::Instant| -> Result<()> {
+            if alone {
+                e.synchronize()?;
+                took[i] += t.elapsed().as_secs_f64() * 1e3;
+                *t = std::time::Instant::now();
+            }
+            Ok(())
+        };
+        if alone {
+            s.synchronize()?;
+            e.copy.synchronize()?;
+        }
         for (c, chunk) in e.chunks.iter().enumerate() {
             let b = c % 2;
-            if let Some(copied) = primed.get(c) {
+            let mut t = std::time::Instant::now();
+            if let Some(copied) = primed.get(c).filter(|_| !alone) {
                 s.wait(copied)?;
             } else {
                 match &done[b] {
@@ -477,12 +538,19 @@ impl FastModel {
                 }
                 s.wait(&copy_low(&e.copy, &chunk.parts, &mut e.low[b])?)?;
             }
+            lap(0, &e.copy, &mut t)?;
             for p in &chunk.parts {
                 join(&s, &sp.join, p, e.low[b].device_ptr(&s).0 + p.low_at as u64, e.w.device_ptr(&s).0 + p.w_at as u64)?;
             }
+            lap(1, &s, &mut t)?;
             done[b] = Some(s.record_event(None)?);
             let ph = &e.tables[g - 1][c];
             launch_table(&s, &e.spec.func, (&ph.ops, ph.len), (e.spec.grid, e.spec.smem), (&mut m.bar, &mut m.bar_base), &mut e.cnts)?;
+            lap(2, &s, &mut t)?;
+        }
+        if alone {
+            let mib: usize = e.chunks.iter().flat_map(|c| &c.parts).map(|p| p.low_len).sum::<usize>() >> 20;
+            eprintln!("bit split: copies {:.2} ms ({mib} MiB), joins {:.2} ms, passes {:.2} ms", took[0], took[1], took[2]);
         }
         let (logits, stride, nv, out) = (e.region.device_ptr(&s).0 + e.spec.logits as u64, e.spec.ts as i64, vocab as i32, e.out.device_ptr(&s).0);
         let cfg = LaunchConfig { grid_dim: (n as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
@@ -666,7 +734,7 @@ impl FastModel {
         self.split_bits.as_ref().map(|s| s.stats)
     }
 
-    /// Host RAM the weights' low bits take.
+    /// Page-locked host RAM of the weights.
     pub fn split_host_bytes(&self) -> usize {
         self.split_mats().values().map(|m| m.low_len).sum()
     }
@@ -692,8 +760,8 @@ impl Split {
 }
 
 impl SplitMat {
-    pub fn whole(&self, s: &CudaStream, bits: u32) -> Part {
-        self.part(s, bits, 0, self.hz.n)
+    pub fn whole(&self, s: &CudaStream) -> Part {
+        self.part(s, 0, self.hz.n)
     }
 }
 
@@ -765,19 +833,25 @@ mod tests {
         let v: Vec<u16> = (0..(n * k) as u32).map(|i| (i.wrapping_mul(40_503) >> 2) as u16 ^ (i >> 16) as u16).collect();
         let seen: std::collections::HashSet<u16> = v.iter().copied().collect();
         assert_eq!(seen.len(), 1 << 16, "every pattern");
-        for bits in [3, 4] {
-            let f = load_ptx(&ctx, mega_ptx(&format!("mega_hz2_bs{bits}")).unwrap())?.load_function("bs_join")?;
+        let even: Vec<u16> = (0..n * k).map(|i| ((0.01 * ((i as f32 * 0.7311).sin() + (i as f32 * 0.0137).cos().powi(5))).to_bits() >> 16) as u16).collect();
+        for mode in
+            [SplitMode::Bits(3), SplitMode::Bits(4), SplitMode::GRID, SplitMode::GRID_SMALL, SplitMode::Grid { step: 0.5 }, SplitMode::Grid { step: 0.02 }]
+        {
+            let f = load_ptx(&ctx, mega_ptx(&format!("mega_hz2{}", mode.build())).unwrap())?.load_function("bs_join")?;
             for (rows, nw, split) in [(true, 8, 0), (false, 8, 0), (false, 32, 1), (false, 256, 1)] {
-                let lay = MatLayout { hz: false, hz2: false, compact: false, nw, gps: 4, split, host: None, bits: Some(bits) };
-                let m = SplitMat::new(&s, &v, k, rows, lay, bits)?;
-                let cuts = if m.hz.split { vec![(0, n)] } else { vec![(0, n), (0, 128), (128, 384), (384, 512)] };
-                for (r0, r1) in cuts {
-                    let p = m.part(&s, bits, r0, r1);
-                    let mut low = s.alloc_zeros::<u8>(p.low_len)?;
-                    let w = s.alloc_zeros::<u16>((r1 - r0) * k)?;
-                    copy_low(&s, &[p], &mut low)?;
-                    join(&s, &f, &p, low.device_ptr(&s).0, w.device_ptr(&s).0)?;
-                    assert!(s.clone_dtoh(&w)? == v[r0 * k..r1 * k], "k {bits} rows {rows} split {} [{r0}, {r1})", m.hz.split);
+                let lay = MatLayout { hz: false, hz2: false, compact: false, nw, gps: 4, split, host: None, bits: Some(mode) };
+                // Random patterns, and rows of like magnitudes (few exceptions in a grid).
+                for v in [&v, &even] {
+                    let m = SplitMat::new(&s, v.clone(), k, rows, lay, mode)?;
+                    let cuts = if m.hz.split { vec![(0, n)] } else { vec![(0, n), (0, 128), (128, 384), (384, 512)] };
+                    for (r0, r1) in cuts {
+                        let p = m.part(&s, r0, r1);
+                        let mut low = s.alloc_zeros::<u8>(p.low_len)?;
+                        let w = s.alloc_zeros::<u16>((r1 - r0) * k)?;
+                        copy_low(&s, &[p], &mut low)?;
+                        join(&s, &f, &p, low.device_ptr(&s).0, w.device_ptr(&s).0)?;
+                        assert!(s.clone_dtoh(&w)? == v[r0 * k..r1 * k], "{mode} rows {rows} split {} [{r0}, {r1})", m.hz.split);
+                    }
                 }
             }
         }
