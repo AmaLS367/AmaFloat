@@ -194,7 +194,7 @@ Load LoRAs **after** the AmaFloat node. Chain several to combine them:
 AmaFloat Compress Model  →  AmaFloat LoRA  →  AmaFloat LoRA  →  KSampler
 ```
 
-**AmaFloat LoRA** (needs `amafloat-torch` newer than 0.2.1) keeps the LoRA compressed as well:
+**AmaFloat LoRA** (needs `amafloat-torch` 0.3.0) keeps the LoRA compressed as well:
 
 | Setting | Default | What it does |
 | :--- | :--- | :--- |
