@@ -654,6 +654,17 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - [ ] Vulkan: cooperative-matrix GEMM & prefill attention kernel
 - [ ] Compressed N-gram tables beyond Qwen4's block-wise `.amaf` reads: fast O(1) entry lookup for general workloads
 
+### `--bit-split` on more fronts
+
+- [ ] **MoE** (Qwen4 first): draft with a grid of the experts, then fetch over PCIe only the exact bits of the experts a check uses
+- [ ] MoE larger than RAM: the exact bits of rarely used experts on the SSD
+- [ ] With `--offload`: some layers of the grid in host RAM too, for 7–8B dense models on 4 GB
+- [ ] With `--kvz`, for longer contexts in the same VRAM
+- [ ] More architectures: Qwen3.5, LFM3, looped layers (Nanbeige, Dory 2.0)
+- [ ] Gemma 4 from `.amaf`: read single rows of the per-layer embedding
+- [ ] `amafloat-serve --parallel`, and `--gpus`
+- [ ] Vulkan and Metal
+
 ### Waiting for hardware
 
 - [ ] Metal: run and tune on Apple Silicon, multi-token GEMVs for `--parallel`
