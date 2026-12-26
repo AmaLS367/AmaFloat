@@ -221,7 +221,8 @@ ComfyUI's own **Load LoRA (Model Only)** works too, and both can be mixed:
 ## ⚠️ Limitations
 
 - NVIDIA GPUs only, on Windows and Linux.
-- Checkpoints in BF16, FP16, or F32 that holds such values. Quantized files are not supported.
+- Checkpoints in BF16, FP16, F32 that holds such values, or int8 in ComfyUI's `int8_tensorwise` format. Other quantized
+  files are not supported.
 - With `--disable-dynamic-vram`, ComfyUI converts BF16 checkpoints to FP16 at load on some GPUs, and most of
   the saving is lost. Start it with `--bf16-unet` in that case.
 - No LoRA or patch that changes the shape of a weight, or that patches tied weights separately.

@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 
 RAW = "https://raw.githubusercontent.com/AmaLS367/AmaFloat/master/comfyui/"
-FILES = ("__init__.py", "nodes.py", "requirements.txt", "README.md")
+FILES = ("__init__.py", "nodes.py", "lora.py", "requirements.txt", "README.md")
 FOLDER = "ComfyUI-AmaFloat"
 
 CHECK = """
