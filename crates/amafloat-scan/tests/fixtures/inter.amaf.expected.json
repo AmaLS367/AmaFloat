@@ -1,9 +1,14 @@
-{"totals": [46502, 29102], "findings": [
-["inter_dup:blk.0.near.weight:blk.1.near.weight", "inter_tensor_duplicate", 6804],
-["inter_dup:blk.0.values.weight:blk.1.values.weight", "inter_tensor_duplicate", 13624],
-["inter_dup:token_embd.weight:output.weight", "inter_tensor_duplicate", 8176],
-["inter_pair:blk.0.near.weight:blk.1.near.weight", "inter_tensor_value_corr", 4199],
-["inter_pair:blk.0.scales_f32.weight:blk.1.scales_f32.weight", "inter_tensor_value_corr", 205],
-["inter_pair:blk.0.values.weight:blk.1.values.weight", "inter_tensor_value_corr", 8441],
-["inter_pair:token_embd.weight:output.weight", "inter_tensor_value_corr", 5053]
+{"totals": [31067, 24748], "findings": [
+["inter_dup:token_embd.weight:output.weight","inter_tensor_duplicate",8176],
+["inter_pair:blk.0.flipped_bf16.weight:blk.1.flipped_bf16.weight","inter_tensor_byte_xor_verified",1410],
+["inter_pair:blk.0.flipped_f16.weight:blk.1.flipped_f16.weight","inter_tensor_byte_xor_verified",1457],
+["inter_pair:blk.0.mixed.weight:blk.1.mixed.weight","inter_tensor_scale_corr",735],
+["inter_pair:blk.0.near.weight:blk.1.near.weight","inter_tensor_byte_xor_verified",5215],
+["inter_pair:blk.0.scales_bf16.weight:blk.1.scales_bf16.weight","inter_tensor_byte_xor_verified",867],
+["inter_pair:blk.0.scales_f32.weight:blk.1.scales_f32.weight","inter_tensor_byte_xor_verified",727],
+["inter_pair:blk.0.signs_bf16.weight:blk.1.signs_bf16.weight","inter_tensor_byte_xor_verified",92],
+["inter_pair:blk.0.values.weight:blk.0.mixed.weight","inter_tensor_sign_corr",598],
+["inter_pair:blk.0.values.weight:blk.1.values.weight","inter_tensor_byte_xor_verified",4895],
+["inter_pair:blk.1.values.weight:blk.1.mixed.weight","inter_tensor_scale_corr",586],
+["inter_pair:token_embd.weight:output.weight","inter_tensor_byte_xor_verified",6309]
 ]}

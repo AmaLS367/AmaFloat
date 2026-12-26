@@ -1,6 +1,6 @@
 //! Detectors on quantized GGUF tensors (AmaBits `analyzeGgufQuantTensor` at deep depth).
 
-use super::inter::Sketch;
+use super::inter::{Sample, Sketch};
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
@@ -106,32 +106,22 @@ struct Counts {
 pub(crate) fn sketch(spec: &Spec, data: &[u8]) -> Sketch {
     let blocks = data.len() / spec.block_bytes;
     let block = |i: usize| &data[i * spec.block_bytes..(i + 1) * spec.block_bytes];
-    let mut s = Sketch { hash: hash_pair(&data[..data.len().min(65_536)]), ..Sketch::default() };
     let scale_at = spec.field(Kind::Scale).map_or(0, |f| f.offset);
-    s.scales = (0..blocks)
-        .step_by((blocks / 128).max(1))
-        .take(128)
-        .map(|i| {
-            let v = f16_to_f32(u16::from_le_bytes([block(i)[scale_at], block(i)[scale_at + 1]]));
+    let threshold = if spec.code_min < 0 { 0.0 } else { f32::from(spec.code_min + spec.code_max) * 0.5 };
+    Sketch::new(data, |wanted, salt| {
+        let mut codes = [0i16; 256];
+        let values: Vec<f32> = spread(blocks * spec.block_size, wanted, salt)
+            .map(|i| {
+                spec.native(block(i / spec.block_size), &mut codes);
+                f32::from(codes[i % spec.block_size])
+            })
+            .collect();
+        let scale = |i: usize| {
+            let v = f16_to_f32(u16::from_le_bytes([block(i)[scale_at], block(i)[scale_at + 1]])) as f32;
             if v.is_finite() { v } else { 0.0 }
-        })
-        .collect();
-    s.has_scales = blocks >= 16;
-    let threshold = if spec.code_min < 0 { 0.0 } else { f64::from(spec.code_min + spec.code_max) * 0.5 };
-    let mut codes = [0i16; 256];
-    for i in (0..blocks).step_by((blocks / MAX_NATIVE_BLOCKS).max(1)).take(MAX_NATIVE_BLOCKS) {
-        if s.values.len() >= 256 {
-            break;
-        }
-        spec.native(block(i), &mut codes);
-        for &v in codes[..spec.block_size].iter().step_by((spec.block_size / 8).max(1)) {
-            if s.values.len() < 256 {
-                s.values.push(f64::from(v));
-                s.push_sign(f64::from(v) < threshold);
-            }
-        }
-    }
-    s
+        };
+        Sample { signs: values.iter().map(|&v| v < threshold).collect(), values, scales: spread(blocks, wanted / 2, salt + 1).map(scale).collect() }
+    })
 }
 
 pub(crate) fn analyze(spec: &'static Spec, t: &Tensor, data: &[u8], shape: &[u64]) -> Vec<Finding> {

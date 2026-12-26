@@ -14,7 +14,6 @@ use super::dtype::{Arith, dtype_of};
 use super::exp_context::ExpContext;
 use super::finding::{Draft, Tensor, finding};
 use super::hilo::{ColPred, LoContext, LoResult, Winner};
-use super::inter::Sketch;
 use super::stats::*;
 use super::{low_rank, quant_grid, row_sim};
 use crate::report::Finding;
@@ -233,7 +232,6 @@ struct Amaf<'a> {
     height: usize,
     width: usize,
     out: Vec<Finding>,
-    sketch: Sketch,
 }
 
 fn pick_grid_width(len: usize, align: usize) -> usize {
@@ -604,12 +602,6 @@ impl<'a> Amaf<'a> {
         let values = words(self.data(s)?);
         let units = values.len();
         let (name, enc) = (self.t.name, self.t.encoding);
-        let wanted = 128 - self.sketch.scales.len();
-        self.sketch.scales.extend(values.iter().step_by((units / 128).max(1)).take(wanted).map(|&u| {
-            let v = f32::from_bits(u);
-            if v.is_finite() { f64::from(v) } else { 0.0 }
-        }));
-        self.sketch.has_scales = units >= 16;
         let width = s.grid.map_or(units.min(512), |g| g.0).max(1);
         let len = s.data.len as f64;
         let (mut counts, mut dh, mut dv) = (Counter::new(), Counter::new(), Counter::new());
@@ -943,9 +935,6 @@ impl<'a> Amaf<'a> {
             let chunk = lo_bytes.map(|l| &l[first..end]);
 
             decoded.iter().for_each(|&x| hist[usize::from(x)] += 1);
-            if hilo {
-                decoded.iter().step_by((block / 16).max(1)).for_each(|&x| self.sketch.push_sign(x & 0x80 != 0));
-            }
             for w in decoded.windows(2) {
                 markov[usize::from(w[0]) * 256 + usize::from(w[1])] += 1;
                 pairs += 1;
@@ -1289,18 +1278,7 @@ fn sample_runs(total: usize, max: usize, preferred: usize) -> Vec<(usize, usize)
     runs
 }
 
-/// The first stored section of a coded tensor, which other tensors are compared against.
-pub(crate) fn first_section<'a>(file: &'a AmafFile, entry: &TensorEntry) -> Result<&'a [u8]> {
-    let mut sections = Vec::new();
-    payload_sections(&entry.payload, (entry.shape.last().map_or(1, |&x| x as usize), 1), &mut sections, false);
-    sections.retain(|s| s.data.len > 0);
-    Ok(match sections.iter().min_by_key(|s| s.data.offset) {
-        Some(s) => file.bytes(s.data)?,
-        None => &[],
-    })
-}
-
-pub(crate) fn analyze(file: &AmafFile, entry: &TensorEntry, t: &Tensor) -> Result<(Vec<Finding>, Sketch)> {
+pub(crate) fn analyze(file: &AmafFile, entry: &TensorEntry, t: &Tensor) -> Result<Vec<Finding>> {
     if dtype_of(&entry.dtype).is_none() {
         return Ok(Default::default());
     }
@@ -1311,20 +1289,12 @@ pub(crate) fn analyze(file: &AmafFile, entry: &TensorEntry, t: &Tensor) -> Resul
     sections.retain(|s| s.data.len > 0);
     sections.sort_by_key(|s| s.data.offset);
 
-    let mut a = Amaf { t, file, height, width, out: Vec::new(), sketch: Sketch::default() };
-    let mut hashed = false;
+    let mut a = Amaf { t, file, height, width, out: Vec::new() };
     let lo = matches!(entry.payload, Payload::Bf16HiHuff { .. }).then(|| sections.iter().find(|s| s.key == "lo")).flatten();
     for s in &sections {
         let len = s.data.len;
         match s.kind {
             Kind::RawPlane | Kind::Stream => {
-                let data = a.data(s)?;
-                if !hashed {
-                    (a.sketch.hash, hashed) = (hash_pair(&data[..data.len().min(65_536)]), true);
-                }
-                let step = (data.len().min(t.bytes as usize) / 256).max(1);
-                let wanted = 256 - a.sketch.values.len();
-                a.sketch.values.extend(data.iter().step_by(step).take(wanted).map(|&b| f64::from(b)));
                 let (stats, rows) = a.byte_statistics(s)?;
                 a.byte_findings(s, &stats, rows);
                 if s.kind == Kind::Stream {
@@ -1335,16 +1305,12 @@ pub(crate) fn analyze(file: &AmafFile, entry: &TensorEntry, t: &Tensor) -> Resul
             Kind::Scales if len >= 16 => a.scales(s)?,
             Kind::ExcIdx if len >= 16 => a.exception_gaps(s)?,
             _ => {
-                if !hashed {
-                    let data = a.data(s)?;
-                    (a.sketch.hash, hashed) = (hash_pair(&data[..data.len().min(65_536)]), true);
-                }
                 a.auxiliary(s)?;
             }
         }
     }
     a.var_bit(entry, &sections)?;
-    Ok((a.out, a.sketch))
+    Ok(a.out)
 }
 
 /// `TensorEntry::encoding` as a static label: there are only a few of them.

@@ -11,7 +11,16 @@ pub(crate) fn row_picker(total: usize, max: usize) -> impl Fn(usize) -> bool {
     let len = max / STRIPES;
     let step = total.saturating_sub(len) as f64 / (STRIPES - 1) as f64;
     let starts: [usize; STRIPES] = std::array::from_fn(|k| (k as f64 * step + 0.5).floor() as usize);
-    move |i| total <= max || starts.iter().any(|&s| i >= s && i < s + len)
+    move |i| {
+        i < total
+            && (total <= max
+                || match max {
+                    0 => false,
+                    1 => i == total / 2,
+                    2 => i == 0 || i == total - 1,
+                    _ => starts.iter().any(|&s| i >= s && i < s + len),
+                })
+    }
 }
 
 /// A run of sample rows that are also consecutive tensor rows.
@@ -91,4 +100,30 @@ pub(crate) fn zero_bits(format: Arith, bits: &[u32]) -> f64 {
     let zero = i64::from(format.zero_ordered());
     let extra = bits.iter().map(|&b| observe(i64::from(format.ordered(b)), zero, &mut hist)).sum();
     payload(&hist, bits.len(), extra).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::row_picker;
+
+    #[test]
+    fn very_wide_tensors_still_supply_rows_with_tiny_budgets() {
+        let selected = |budget| (0..1000).filter(|&r| row_picker(1000, budget)(r)).collect::<Vec<_>>();
+        assert!(selected(0).is_empty());
+        assert_eq!(selected(1), [500]);
+        assert_eq!(selected(2), [0, 999]);
+    }
+
+    #[test]
+    fn row_samples_stay_within_the_tensor_and_budget() {
+        for total in 0..40 {
+            for budget in 0..40 {
+                let pick = row_picker(total, budget);
+                let selected: Vec<_> = (0..=total).filter(|&r| pick(r)).collect();
+                assert!(selected.len() <= total.min(budget));
+                assert!(selected.iter().all(|&r| r < total));
+                assert_eq!(selected.is_empty(), total == 0 || budget == 0);
+            }
+        }
+    }
 }

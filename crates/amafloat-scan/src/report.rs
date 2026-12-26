@@ -262,6 +262,7 @@ pub(crate) fn build(m: &Model, hits: Vec<Hit>, patterns: Option<Aggregate>, star
         summary["totalPotentialNetBytes"] = all.into();
         summary["totalPotentialPct"] = pct(all, total).into();
         summary["topIndependentEstimateBytes"] = p.non_overlapping.into();
+        summary["notSearched"] = p.not_searched.clone().into();
         summary["topIndependentEstimatePct"] = pct(p.non_overlapping, total).into();
         overlap_accounting = p.accounting;
         findings.extend(p.findings);

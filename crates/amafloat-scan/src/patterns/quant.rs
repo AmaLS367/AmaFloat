@@ -1,5 +1,9 @@
 //! GGML block types: sizes, fields and native codes (AmaBits `ggufDequant.ts`, `ggufLayout.ts`).
 
+use rayon::prelude::*;
+
+use super::stats::f16_to_f32;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {
     Scale,
@@ -80,6 +84,12 @@ pub(crate) static SPECS: [Spec; 13] = [
     spec!("TQ2_0", 35, 256, 66, 2, -1, 1, true, 256, 1, &[field("qs", Codes, 0, 64, "2-bit packed ternary codes (4 trits/byte)"), field("d", Scale, 64, 2, "F16 super-block scale")]),
 ];
 
+/// How the codes of each sub-block turn into weights: `step * code + base`.
+pub(crate) struct Grid {
+    pub step: [f32; 16],
+    pub base: [f32; 16],
+}
+
 pub(crate) fn by_type(ty: u64) -> Option<&'static Spec> {
     SPECS.iter().find(|s| s.ty == ty)
 }
@@ -87,6 +97,74 @@ pub(crate) fn by_type(ty: u64) -> Option<&'static Spec> {
 impl Spec {
     pub fn field(&self, kind: Kind) -> Option<&'static Field> {
         self.fields.iter().find(|f| f.kind == kind)
+    }
+
+    /// Weights per step of a [`Grid`].
+    pub fn group(&self) -> usize {
+        self.block_size / self.scales_per_block
+    }
+
+    /// The steps of one block; code `i` belongs to step `i / group()`.
+    pub fn grid(&self, b: &[u8]) -> Grid {
+        let half = |kind| self.field(kind).map_or(0.0, |f| f16_to_f32(u16::from_le_bytes([b[f.offset], b[f.offset + 1]])) as f32);
+        let (d, m) = (half(Kind::Scale), half(Kind::Min));
+        let (mut step, mut base) = ([d; 16], [0f32; 16]);
+        let at = self.field(Kind::SubScales).map_or(0, |f| f.offset);
+        match self.ty {
+            3 | 7 => base = [m; 16],
+            10 => {
+                for i in 0..16 {
+                    step[i] = d * f32::from(b[at + i] & 15);
+                    base[i] = -m * f32::from(b[at + i] >> 4);
+                }
+            }
+            11 => {
+                for i in 0..16 {
+                    let low = if i < 8 { b[at + i] & 15 } else { b[at + i - 8] >> 4 };
+                    step[i] = d * (f32::from(low | (b[at + 8 + i % 4] >> (2 * (i / 4)) & 3) << 4) - 32.0);
+                }
+            }
+            12 | 13 => {
+                for i in 0..4 {
+                    let (s, l, both) = (b[at + i], b[at + 4 + i], b[at + 8 + i]);
+                    step[i] = d * f32::from(s & 63);
+                    step[i + 4] = d * f32::from(both & 15 | s >> 6 << 4);
+                    base[i] = -m * f32::from(l & 63);
+                    base[i + 4] = -m * f32::from(both >> 4 | l >> 6 << 4);
+                }
+            }
+            14 => {
+                for i in 0..16 {
+                    step[i] = d * f32::from(b[at + i] as i8);
+                }
+            }
+            _ => {}
+        }
+        Grid { step, base }
+    }
+
+    /// The weights a tensor's blocks stand for, as ggml decodes them.
+    pub fn weights(&self, data: &[u8]) -> Vec<f32> {
+        let mut out = vec![0f32; data.len() / self.block_bytes * self.block_size];
+        out.par_chunks_mut(self.block_size).zip(data.par_chunks_exact(self.block_bytes)).for_each(|(out, b)| {
+            let mut codes = [0i16; 256];
+            self.native(b, &mut codes);
+            let g = self.grid(b);
+            for (i, v) in out.iter_mut().enumerate() {
+                *v = g.step[i / self.group()] * f32::from(codes[i]) + g.base[i / self.group()];
+            }
+        });
+        out
+    }
+
+    /// Mean square of the rounding error: what no predictor can remove from a weight.
+    pub fn grain(&self, data: &[u8]) -> f64 {
+        let blocks = (data.len() / self.block_bytes).max(1);
+        let sum: f64 = data
+            .par_chunks_exact(self.block_bytes)
+            .map(|b| self.grid(b).step[..self.scales_per_block].iter().map(|&s| f64::from(s).powi(2)).sum::<f64>())
+            .sum();
+        sum / (12 * blocks * self.scales_per_block) as f64
     }
 
     /// The `block_size` integer codes of one block, without scales or minimums.
@@ -185,5 +263,36 @@ impl Spec {
             }
             _ => unreachable!("type without a spec"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    #[derive(serde::Deserialize)]
+    struct Reference {
+        tensor: String,
+        weights: Vec<Option<f32>>,
+    }
+
+    #[test]
+    fn weights_match_ggml() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let expected: BTreeMap<String, Reference> = serde_json::from_str(&std::fs::read_to_string(dir.join("quant.dequant.json")).unwrap()).unwrap();
+        let file = std::fs::read(dir.join("quant.gguf")).unwrap();
+        let (tensors, ranges) = crate::gguf::parse(&file).unwrap();
+        for (name, r) in &expected {
+            let i = tensors.iter().position(|t| t.name == r.tensor).unwrap();
+            let spec = super::super::spec_of(&tensors[i].dtype).unwrap();
+            assert_eq!(spec.name, name);
+            let got = spec.weights(&file[ranges[i].0..ranges[i].1]);
+            for (k, (got, want)) in got.iter().step_by(7).zip(&r.weights).enumerate() {
+                let Some(want) = *want else { continue };
+                assert!((got - want).abs() <= 1e-5 * want.abs().max(1e-6), "{name} weight {}: {got}, ggml has {want}", 7 * k);
+            }
+        }
+        assert_eq!(expected.len(), 12);
     }
 }

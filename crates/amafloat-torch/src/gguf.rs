@@ -15,7 +15,7 @@ use cudarc::driver::sys;
 use crate::check;
 
 const PTX: &str = concat!(include_str!(concat!(env!("OUT_DIR"), "/gguf.ptx")), "\0");
-const THREADS: u32 = 256;
+pub(crate) const THREADS: u32 = 256;
 
 /// VRAM of the first tensors of a group, stored as they are and coded (with tables), as
 /// the driver's free-memory counter saw it.
@@ -58,29 +58,29 @@ pub struct Gpu {
 }
 
 /// Device memory, freed on drop.
-struct Buf(u64);
+pub(crate) struct Buf(pub(crate) u64);
 
 impl Buf {
-    fn alloc(bytes: usize) -> Result<Buf> {
+    pub(crate) fn alloc(bytes: usize) -> Result<Buf> {
         let mut p = 0;
         unsafe { check(sys::cuMemAlloc_v2(&mut p, bytes.max(4)), "cuMemAlloc")? };
         Ok(Buf(p))
     }
 
-    fn upload(&self, at: usize, data: &[u8]) -> Result<()> {
+    pub(crate) fn upload(&self, at: usize, data: &[u8]) -> Result<()> {
         if data.is_empty() {
             return Ok(());
         }
         unsafe { check(sys::cuMemcpyHtoD_v2(self.0 + at as u64, data.as_ptr().cast(), data.len()), "cuMemcpyHtoD") }
     }
 
-    fn holding(data: &[u8]) -> Result<Buf> {
+    pub(crate) fn holding(data: &[u8]) -> Result<Buf> {
         let b = Buf::alloc(data.len())?;
         b.upload(0, data)?;
         Ok(b)
     }
 
-    fn download(&self, out: &mut [u8]) -> Result<()> {
+    pub(crate) fn download(&self, out: &mut [u8]) -> Result<()> {
         unsafe { check(sys::cuMemcpyDtoH_v2(out.as_mut_ptr().cast(), self.0, out.len()), "cuMemcpyDtoH") }
     }
 }
@@ -147,7 +147,7 @@ impl Gpu {
     }
 
     /// Launch and wait; returns the seconds it took.
-    fn run(&self, name: &str, items: usize, params: &mut [*mut c_void]) -> Result<f64> {
+    pub(crate) fn run(&self, name: &str, items: usize, params: &mut [*mut c_void]) -> Result<f64> {
         let cname = CString::new(name)?;
         unsafe {
             let mut f = std::ptr::null_mut();

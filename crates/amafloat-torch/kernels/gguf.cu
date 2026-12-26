@@ -225,3 +225,5 @@ extern "C" __global__ void lohi_decode(const unsigned short* __restrict__ hi_lut
         out[i] = (unsigned short)(hi << 8 | v);
     }
 }
+
+#include "formula.cuh"

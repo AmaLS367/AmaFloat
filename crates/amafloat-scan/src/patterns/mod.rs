@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use amafloat_core::container::Payload;
 use anyhow::{Context, Result};
+use serde_json::json;
 
 use crate::model::Model;
 use crate::report::Finding;
@@ -17,7 +18,7 @@ mod dtype;
 mod exp_context;
 mod finding;
 mod float;
-mod formula;
+pub(crate) mod formula;
 mod gguf;
 mod hilo;
 mod inter;
@@ -76,9 +77,12 @@ fn detect_tensor<'a>(m: &'a Model, i: usize, total: u64) -> Result<Scanned<'a>> 
         if let (Payload::Raw { data }, Some(d)) = (&entry.payload, d) {
             return Ok(float(d, file.bytes(*data)?));
         }
-        let (found, sketch) = amaf::analyze(file, entry, &info).with_context(|| entry.name.clone())?;
-        let data = Stored::Coded(amaf::first_section(file, entry)?);
-        return Ok((found, d.and_then(|d| print(d.id, data, "raw", "raw_byte_value", sketch))));
+        let found = amaf::analyze(file, entry, &info).with_context(|| entry.name.clone())?;
+        // A reference to a base model has nothing to decode here.
+        let own = !matches!(entry.payload, Payload::Same { .. } | Payload::Delta { .. });
+        let data = Stored::Coded(file, entry);
+        // Its sketch needs the decoded tensor: made later, one tensor at a time.
+        return Ok((found, d.filter(|_| own).and_then(|d| print(d.id, data, "raw", "raw_byte_value", inter::Sketch::default()))));
     }
     Ok(match (spec_of(&t.dtype), dtype::dtype_of(&t.dtype)) {
         (Some(spec), _) => {
@@ -91,7 +95,7 @@ fn detect_tensor<'a>(m: &'a Model, i: usize, total: u64) -> Result<Scanned<'a>> 
     })
 }
 
-/// The values of a BF16, FP16 or F32 tensor, raw or coded, and its stored type.
+/// The weights of a float tensor, raw or coded, or of a quantized one, and its stored type.
 fn values(m: &Model, i: usize) -> Result<Option<(Vec<f32>, &str)>> {
     let t = &m.tensors[i];
     let owned;
@@ -105,6 +109,9 @@ fn values(m: &Model, i: usize) -> Result<Option<(Vec<f32>, &str)>> {
         }
         None => (t.dtype.as_str(), m.data(i)),
     };
+    if let Some(spec) = spec_of(dtype) {
+        return Ok(Some((spec.weights(data), dtype)));
+    }
     let half = |f: fn(u16) -> f32| data.as_chunks::<2>().0.iter().map(|b| f(u16::from_le_bytes(*b))).collect::<Vec<_>>();
     let values = match dtype {
         "BF16" => half(|x| f32::from_bits(u32::from(x) << 16)),
@@ -124,13 +131,19 @@ fn matrix(m: &Model, i: usize) -> Result<Option<(Vec<f32>, usize, usize)>> {
     Ok(values(m, i)?.map(|(v, _)| (v, rows, cols)))
 }
 
+/// Mean square of the rounding error in a tensor's weights: 0 for floats.
+fn grain(m: &Model, i: usize) -> f64 {
+    spec_of(&m.tensors[i].dtype).map_or(0.0, |spec| spec.grain(m.data(i)))
+}
+
 /// The first layer index in a tensor name.
 fn layer_of(name: &str) -> Option<u64> {
     name.split('.').find_map(|s| s.parse().ok())
 }
 
 /// MLP matrices by the role they play for a neuron, in decoding order.
-const MLP_ROLES: [(&[&str], bool); 3] = [(&["gate_proj", "w1"], false), (&["up_proj", "w3"], false), (&["down_proj", "w2"], true)];
+const MLP_ROLES: [(&[&str], bool); 3] =
+    [(&["gate_proj", "w1", "ffn_gate"], false), (&["up_proj", "w3", "ffn_up"], false), (&["down_proj", "w2", "ffn_down"], true)];
 
 /// The matrices of each MLP, matched neuron by neuron.
 fn neurons(m: &Model, loaded: &[usize], total: u64) -> Result<Vec<Finding>> {
@@ -149,7 +162,7 @@ fn neurons(m: &Model, loaded: &[usize], total: u64) -> Result<Vec<Finding>> {
             let Some(i) = i else { continue };
             let Some((values, rows, cols)) = matrix(m, i)? else { continue };
             names.push(m.tensors[i].name.as_str());
-            sides.push(neuron::Side::new(&values, rows, cols, MLP_ROLES[role].1));
+            sides.push(neuron::Side::new(&values, rows, cols, MLP_ROLES[role].1, grain(m, i)));
             last = Some(i);
         }
         let Some(last) = last else { continue };
@@ -169,46 +182,65 @@ fn previous_layers(m: &Model, loaded: &[usize], total: u64) -> Result<Vec<Findin
             groups.entry((group_key(&t.name), t.shape.as_slice())).or_default().push((layer, i));
         }
     }
-    let read = |i: usize| -> Result<Option<prev_layer::Values>> {
-        Ok(values(m, i)?.and_then(|(v, dtype)| matches!(dtype, "BF16" | "F32").then(|| prev_layer::Values { v, bf16: dtype == "BF16" })))
-    };
     let mut out = Vec::new();
     for mut members in groups.into_values() {
         members.sort_unstable();
-        let mut previous: Option<(usize, prev_layer::Values)> = None;
+        let mut previous: Option<(usize, prev_layer::Values, &str)> = None;
         for (_, i) in members {
-            let Some(current) = read(i)? else { break };
-            if let Some((p, before)) = &previous {
+            let Some((v, dtype)) = values(m, i)? else { break };
+            let current = prev_layer::Values { v, bf16: dtype == "BF16" };
+            if let Some((p, before, before_dtype)) = &previous {
                 let t = &m.tensors[i];
                 let info = finding::Tensor { name: &t.name, encoding: encoding_of(&t.dtype), bytes: t.stored_bytes, model_bytes: total };
-                out.extend(prev_layer::analyze(&info, &m.tensors[*p].name, before, &current));
+                let name = &m.tensors[*p].name;
+                out.extend(match spec_of(dtype) {
+                    Some(spec) => prev_layer::analyze_codes(&info, name, &before.v, &current.v, spec, m.data(i)),
+                    None if matches!(dtype, "BF16" | "F32") && dtype == *before_dtype => prev_layer::analyze(&info, name, before, &current),
+                    None => None,
+                });
             }
-            previous = Some((i, current));
+            previous = Some((i, current, dtype));
         }
     }
     Ok(out)
 }
 
-pub(crate) fn detect(m: &Model) -> Result<Aggregate> {
+pub(crate) fn detect(m: &Model, device: Option<&dyn formula::Search>) -> Result<Aggregate> {
     let total = m.vram_model_bytes();
     let loaded: Vec<usize> = (0..m.tensors.len()).filter(|&i| !m.is_tied_copy(i)).collect();
     let scanned: Vec<Scanned> = loaded.par_iter().map(|&i| i).map(|i| detect_tensor(m, i, total)).collect::<Result<_>>()?;
     let (found, prints): (Vec<_>, Vec<_>) = scanned.into_iter().unzip();
-    let prints: Vec<Print> = prints.into_iter().flatten().collect();
-    let inter = inter::analyze(&prints, total);
+    let mut prints: Vec<Print> = prints.into_iter().flatten().collect();
+    for p in prints.iter_mut().filter(|p| matches!(p.data, Stored::Coded(..))) {
+        if let Some(d) = dtype::dtype_of(p.dtype) {
+            p.sketch = float::sketch(d, &p.data.bytes()?, p.shape);
+        }
+    }
+    let inter = inter::analyze(&prints, total)?;
     let mut found: Vec<Vec<Finding>> = found;
+    let mut not_searched = Vec::new();
     // One matrix at a time: the search itself runs on every core.
     for (&i, out) in loaded.iter().zip(&mut found) {
         let t = &m.tensors[i];
         let info = finding::Tensor { name: &t.name, encoding: encoding_of(&t.dtype), bytes: t.stored_bytes, model_bytes: total };
         if let Some((values, rows, cols)) = matrix(m, i)? {
-            out.extend(formula::analyze(&info, &values, rows, cols));
-            out.extend(formula::head_pairs(&info, &values, rows, cols));
+            let grain = grain(m, i);
+            let turned = formula::transpose(&values, rows, cols);
+            out.extend(formula::analyze(&info, &values, &turned, rows, cols, grain, device)?);
+            out.extend(formula::head_pairs(&info, &values, &turned, rows, cols, grain));
+        } else if t.shape.len() > 1 {
+            let why = match t.shape.as_slice() {
+                &[rows, cols] if !formula::searchable(rows as usize, cols as usize) => "too large",
+                [_, _] => "weights of this type are not read",
+                _ => "not a matrix",
+            };
+            not_searched.push(json!({ "tensorName": t.name, "bytes": t.stored_bytes, "reason": why }));
         }
     }
     let meta: Vec<Meta> =
         loaded.iter().map(|&i| &m.tensors[i]).map(|t| Meta { name: t.name.clone(), encoding: encoding_of(&t.dtype), bytes: t.stored_bytes }).collect();
     let mut all = aggregate(found.into_iter().flatten().collect(), inter, &meta, total);
+    all.not_searched = not_searched;
     // Listed beside AmaBits' totals, not added: its correlated-pair detector covers the same bytes.
     all.findings.extend(previous_layers(m, &loaded, total)?);
     all.findings.extend(neurons(m, &loaded, total)?);

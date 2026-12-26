@@ -1,10 +1,9 @@
-"""Writes inter.safetensors, inter.gguf and inter.amaf: tensor pairs for every AmaBits inter-tensor detector.
+"""Writes inter.safetensors, inter.gguf and inter.amaf: tensor pairs for every inter-tensor detector.
 
   cargo build --release -p amafloat-cli
   python3 make_inter.py
-The expected findings next to them are AmaBits' own output:
-  node scripts/scan-patterns.mjs inter.gguf --depth deep --out report.json
-  python3 make_inter.py --expect gguf report.json    (and the same for safetensors and amaf)
+The expected findings next to them come from the scanner itself, to be read before they are kept:
+  UPDATE_EXPECTED=1 cargo test -p amafloat-scan --test inter_tensor
 """
 import json, struct, subprocess, sys
 from pathlib import Path
@@ -127,17 +126,5 @@ def write():
     subprocess.run([CLI, "compress", "--force", HERE / "inter.safetensors", HERE / "inter.amaf"], check=True)
 
 
-def expect(kind, report):
-    report = json.loads(Path(report).read_text())
-    report = report.get("report", report)
-    rows = sorted([f["id"], f["detector"], f["savings"]["netBytes"]] for f in report["findings"]
-                  if f["detector"].startswith("inter_tensor") or f["detector"].endswith("_inter_region"))
-    acct = report["overlapAccounting"]
-    totals = [acct["rawSumInterTensorBytes"], acct["nonOverlappingTotalBytes"]]
-    (HERE / f"inter.{kind}.expected.json").write_text(
-        '{"totals": ' + json.dumps(totals) + ', "findings": [\n' + ",\n".join(json.dumps(r) for r in rows) + "\n]}\n")
-    print(kind, totals, len(rows), "findings;", sorted({r[1] for r in rows}))
-
-
 if __name__ == "__main__":
-    expect(*sys.argv[2:4]) if sys.argv[1:2] == ["--expect"] else write()
+    write()

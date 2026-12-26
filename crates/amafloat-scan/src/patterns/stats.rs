@@ -149,6 +149,23 @@ pub(crate) fn hash_pair(bytes: &[u8]) -> u64 {
     u64::from(a) << 32 | u64::from(b)
 }
 
+/// Up to `wanted` of `total` positions, one at a pseudo-random place in each equal stretch.
+///
+/// A constant step would keep to one column whenever it is a multiple of the row length. The
+/// places depend only on the arguments, so tensors of one size are read at the same positions.
+pub(crate) fn spread(total: usize, wanted: usize, salt: u64) -> impl Iterator<Item = usize> {
+    let n = wanted.min(total);
+    (0..n).map(move |k| {
+        let at = |k: usize| (k as u128 * total as u128 / n as u128) as usize;
+        let (from, to) = (at(k), at(k + 1));
+        // splitmix64
+        let mut x = (k as u64 ^ salt << 32).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ x >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ x >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+        from + ((x ^ x >> 31) % (to - from) as u64) as usize
+    })
+}
+
 /// Order-preserving map of binary16 bits to `u16`.
 pub(crate) fn ordered_f16(h: u16) -> u16 {
     if h & 0x8000 != 0 { !h } else { h ^ 0x8000 }
@@ -177,5 +194,22 @@ mod fixed_tests {
         assert_eq!(super::fixed(31.25, 1), "31.3");
         assert_eq!(super::fixed(-2.5, 0), "-3");
         assert_eq!(super::fixed(1.005, 2), "1.00"); // not a tie in binary
+    }
+}
+
+#[cfg(test)]
+mod spread_tests {
+    use super::spread;
+
+    #[test]
+    fn covers_the_columns_of_a_matrix() {
+        for (rows, cols) in [(14336usize, 4096usize), (4096, 4096), (4864, 896)] {
+            let at: Vec<usize> = spread(rows * cols, 256, 1).collect();
+            assert!(at.windows(2).all(|w| w[0] < w[1]) && at[255] < rows * cols);
+            let columns: std::collections::HashSet<usize> = at.iter().map(|i| i % cols).collect();
+            assert!(columns.len() > 200, "{rows}x{cols}: {} columns", columns.len());
+        }
+        assert_eq!(spread(5, 256, 1).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
+        assert_eq!(spread(0, 256, 1).count(), 0);
     }
 }

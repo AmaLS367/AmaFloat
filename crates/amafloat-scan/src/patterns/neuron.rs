@@ -5,6 +5,7 @@ use rayon::prelude::*;
 use serde_json::json;
 
 use super::finding::{Draft, Tensor, finding};
+use super::formula::relative;
 use super::stats::chi_to_z;
 use crate::report::Finding;
 
@@ -15,11 +16,13 @@ const BYTES_PER_NEURON: f64 = 6.0;
 pub(crate) struct Side {
     pub v: Vec<f32>,
     pub dim: usize,
+    /// Mean square of the rounding error, relative to the weights: 0 for floats.
+    pub grain: f64,
 }
 
 impl Side {
     /// `values`: `rows × cols`; neurons are its rows, or its columns when `by_column`.
-    pub fn new(values: &[f32], rows: usize, cols: usize, by_column: bool) -> Side {
+    pub fn new(values: &[f32], rows: usize, cols: usize, by_column: bool, grain: f64) -> Side {
         let (n, dim) = if by_column { (cols, rows) } else { (rows, cols) };
         let mut v: Vec<f32> = if by_column { (0..n).flat_map(|c| (0..dim).map(move |r| values[r * cols + c])).collect() } else { values.to_vec() };
         for row in v.chunks_mut(dim.max(1)) {
@@ -28,7 +31,7 @@ impl Side {
                 row.iter_mut().for_each(|x| *x = (f64::from(*x) / norm) as f32);
             }
         }
-        Side { v, dim }
+        Side { v, dim, grain: relative(grain, values) }
     }
 
     fn row(&self, i: usize) -> &[f32] {
@@ -65,7 +68,8 @@ pub(crate) fn analyze(t: &Tensor, names: &[&str], sides: &[Side]) -> Option<Find
                 }
                 let left = (1.0 - (0..a).map(|k| l[a][k] * l[a][k]).sum::<f64>()).max(1e-9);
                 l[a][a] = left.sqrt();
-                log2_det += left.log2();
+                let grain = sides[a].grain;
+                log2_det += ((left + grain) / (1.0 + grain)).log2();
             }
             let gain = -0.5 * log2_det * dim as f64 / 8.0;
             // Twice the cost of its scales: less is within chance.

@@ -94,3 +94,34 @@ fn finds_groups_of_more_than_two_heads() {
     assert_eq!(f.len(), 1, "{f:?}");
     assert_eq!(f[0].1, 384);
 }
+
+/// More rows than one search takes: weak rows that copy each other, spread over noise.
+#[test]
+fn finds_a_place_in_a_matrix_with_too_many_rows() {
+    let mut r = noise(7);
+    let mut m: Vec<f32> = (0..5000 * 1024).map(|_| r()).collect();
+    let base: Vec<f32> = (0..1024).map(|_| r()).collect();
+    for row in (100..4900).step_by(80) {
+        for j in 0..1024 {
+            m[row * 1024 + j] = 0.1 * base[j] + 0.02 * r();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.safetensors");
+    let header = format!(r#"{{"w.weight":{{"dtype":"F32","shape":[5000,1024],"data_offsets":[0,{}]}}}}"#, m.len() * 4);
+    let mut b = (header.len() as u64).to_le_bytes().to_vec();
+    b.extend(header.bytes());
+    m.iter().for_each(|v| b.extend(v.to_le_bytes()));
+    std::fs::write(&path, b).unwrap();
+    let report = scan(&path).unwrap();
+    let f = report.findings.iter().find(|f| f.detector == "row_formula").expect("the weak rows");
+    let place = &f.metrics["place"];
+    assert_eq!((place["first"].as_u64().unwrap() - 100) % 80, 0);
+    // An eighth of the 60 copies stays as stored for the others to read.
+    assert!((45..=52).contains(&place["count"].as_u64().unwrap()), "{place}");
+    // The residual is a fifth of the row, seen through other noisy copies: 1.5 to 2.3 bits.
+    assert!((1.4..2.4).contains(&place["bitsPerWeight"].as_f64().unwrap()), "{place}");
+    assert_eq!(place["weakShare"], 1.0);
+    // The other half of the rows is noise and only got the quick look.
+    assert!(f.metrics["quietGroups"].as_u64().unwrap() >= 1);
+}

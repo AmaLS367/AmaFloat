@@ -62,7 +62,7 @@ enum Cmd {
         /// Write the report as JSON.
         #[arg(long)]
         json: Option<PathBuf>,
-        /// Decode every finding on the GPU: check it, time it, measure VRAM (build with `--features cuda`).
+        /// Search formulas and decode every finding on the GPU: check it, time it, measure VRAM (build with `--features cuda`).
         #[arg(long)]
         gpu: bool,
     },

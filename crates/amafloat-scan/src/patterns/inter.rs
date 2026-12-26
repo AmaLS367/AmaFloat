@@ -1,38 +1,47 @@
 //! Structure shared between tensors: duplicates, correlated pairs and alike row bands.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
+use amafloat_core::container::{AmafFile, TensorEntry};
+use anyhow::Result;
 use serde_json::{Map, Value, json};
 
 use super::finding::{Draft, Tensor, finding, significance};
 use super::quant::{Kind, Spec};
-use super::stats::{MIN_Z, RANS_LOSS, binary_entropy, entropy, fixed, fx, js_round, ordered_f16};
+use super::stats::{MIN_Z, RANS_LOSS, binary_entropy, entropy, fixed, fx, hash_pair, js_round, ordered_f16, spread};
 use crate::report::{Finding, Savings};
 
 /// Depth "deep": how many candidate pairs are reported and how many are checked on real bytes.
 const MAX_PAIRS: usize = 200;
 const MAX_VERIFIED: usize = 48;
 
-/// What one tensor's analyzer samples for comparisons with other tensors.
+/// Values read at the same positions of every tensor of a shape.
+#[derive(Default)]
+pub(crate) struct Sample {
+    /// Signed exponents or codes.
+    pub values: Vec<f32>,
+    /// Empty for a dtype without a sign.
+    pub signs: Vec<bool>,
+    /// Block scales or exponents.
+    pub scales: Vec<f32>,
+}
+
+/// What of one tensor is compared with the others.
 #[derive(Default)]
 pub(crate) struct Sketch {
-    /// Hash of the first 64 KiB of the first coded or raw section.
+    /// Hash of the first 64 KiB.
     pub hash: u64,
-    /// Up to 256 values or codes.
-    pub values: Vec<f64>,
-    pub signs: [u32; 8],
-    pub sign_count: usize,
-    /// Up to 128 block scales or exponents.
-    pub scales: Vec<f64>,
-    pub has_scales: bool,
+    /// Picks the pairs worth a look.
+    pub first: Sample,
+    /// Other positions, on which a picked pair has to hold up; its price comes from here.
+    pub check: Sample,
 }
 
 impl Sketch {
-    pub fn push_sign(&mut self, negative: bool) {
-        if self.sign_count < 256 {
-            self.signs[self.sign_count >> 5] |= u32::from(negative) << (self.sign_count & 31);
-            self.sign_count += 1;
-        }
+    /// `sample(wanted, salt)`: `wanted` values and signs and half as many scales.
+    pub fn new(data: &[u8], mut sample: impl FnMut(usize, u64) -> Sample) -> Sketch {
+        Sketch { hash: hash_pair(&data[..data.len().min(65_536)]), first: sample(256, 1), check: sample(2048, 3) }
     }
 }
 
@@ -41,15 +50,20 @@ pub(crate) enum Stored<'a> {
     /// Uncoded floats or integers.
     Raw(&'a [u8]),
     Quant(&'static Spec, &'a [u8]),
-    /// The first section of a coded `.amaf` tensor.
-    Coded(&'a [u8]),
+    /// A coded `.amaf` tensor, decoded when it is compared.
+    Coded(&'a AmafFile, &'a TensorEntry),
 }
 
 impl<'a> Stored<'a> {
-    fn bytes(&self) -> &'a [u8] {
-        match *self {
-            Stored::Raw(b) | Stored::Quant(_, b) | Stored::Coded(b) => b,
-        }
+    pub fn bytes(&self) -> Result<Cow<'a, [u8]>> {
+        Ok(match *self {
+            Stored::Raw(b) | Stored::Quant(_, b) => b.into(),
+            Stored::Coded(file, entry) => {
+                let mut out = vec![0u8; entry.src_len() as usize];
+                file.decode_tensor(entry, &mut out)?;
+                out.into()
+            }
+        })
     }
 }
 
@@ -84,20 +98,6 @@ fn layer_and_role(name: &str) -> (Option<u64>, &str) {
     (None, name)
 }
 
-/// Zero mean, unit variance, held in `f32` as AmaBits holds it.
-fn normalized(samples: &[f64], len: usize) -> Vec<f32> {
-    let mut out = vec![0f32; len];
-    let n = len.min(samples.len());
-    if n == 0 {
-        return out;
-    }
-    let mean = samples[..n].iter().sum::<f64>() / n as f64;
-    let std = (samples[..n].iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / n as f64).sqrt();
-    let inverse = if std > 1e-12 { 1.0 / std } else { 0.0 };
-    out.iter_mut().zip(&samples[..n]).for_each(|(o, x)| *o = ((x - mean) * inverse) as f32);
-    out
-}
-
 fn pearson(a: &[f32], b: &[f32]) -> f64 {
     let n = a.len().min(b.len());
     if n < 4 {
@@ -120,8 +120,6 @@ struct Ready<'a> {
     print: &'a Print<'a>,
     layer: Option<u64>,
     role: &'a str,
-    values: Vec<f32>,
-    scales: Vec<f32>,
 }
 
 fn priority(a: &Ready, b: &Ready) -> bool {
@@ -190,19 +188,20 @@ fn pair_finding(a: &Ready, b: &Ready, model_bytes: u64, id: String, family: Stri
     }
 }
 
-fn duplicates(ready: &[Ready], model_bytes: u64, out: &mut Vec<Finding>) {
-    let keys = ready.iter().filter(|r| r.print.stored_bytes >= 1024).map(|r| ((r.print.shape, r.print.label, r.print.sketch.hash), r));
-    for group in grouped(keys) {
+fn duplicates(ready: &[Ready], model_bytes: u64, out: &mut Vec<Finding>) -> Result<()> {
+    let keys = ready.iter().filter(|r| r.print.stored_bytes >= 1024).map(|r| ((r.print.shape, r.print.dtype, r.print.label, r.print.sketch.hash), r));
+    for group in grouped(keys).into_iter().filter(|g| g.len() > 1) {
         let a = group[0];
-        let first = a.print.data.bytes();
-        let checked = first.len().min(262_144);
+        // The hash of the beginning only selects candidates: whole tensors are compared.
+        let first = a.print.data.bytes()?;
+        let checked = first.len();
         for &b in group.iter().take(16).skip(1) {
-            let other = b.print.data.bytes();
-            if other.len() != first.len() {
+            let other = b.print.data.bytes()?;
+            if checked == 0 || other.len() != checked {
                 continue;
             }
-            let equal = first[..checked].iter().zip(&other[..checked]).filter(|(x, y)| x == y).count();
-            let ratio = if checked > 0 { equal as f64 / checked as f64 } else { 0.0 };
+            let equal = first.iter().zip(other.iter()).filter(|(x, y)| x == y).count();
+            let ratio = equal as f64 / checked as f64;
             let stored = b.print.stored_bytes as f64;
             let gross = js_round(stored * ratio);
             let over = js_round(stored * (1.0 - ratio) * 1.5) + 64.0;
@@ -212,33 +211,32 @@ fn duplicates(ready: &[Ready], model_bytes: u64, out: &mut Vec<Finding>) {
             }
             let (x, y) = (a.print.name, b.print.name);
             let whole = equal == checked;
-            let partition = format!("{y}:all");
             let mut f = pair_finding(
                 a,
                 b,
                 model_bytes,
                 format!("inter_dup:{x}:{y}"),
                 format!("inter_dup:{}", a.print.label),
-                partition,
+                format!("{y}:all"),
                 "inter_tensor_duplicate",
                 "inter_tensor",
                 net,
             );
             f.detector_params = json!({ "checkLenBytes": checked, "minMatchRatio": 0.98 });
             f.title = if whole { format!("Duplicate tensor: {y} == {x}") } else { format!("Near-duplicate tensors ({}% match)", fixed(ratio * 100.0, 1)) };
-            f.description =
-                format!("{y} matches {x} byte-for-byte on {}% of the checked {} KB window.", fixed(ratio * 100.0, 2), fixed(checked as f64 / 1024.0, 0));
+            f.description = format!("{y} matches {x} on {}% of all {checked} bytes.", fixed(ratio * 100.0, 2));
             f.location = format!("{x} ↔ {y}");
             f.savings.gross_bytes = gross as u64;
             f.savings.overhead_bytes = over as u64;
             f.savings.baseline_bytes = b.print.stored_bytes;
             f.savings.overhead_note = if whole { "Tensor reference pointer" } else { "Sparse byte-diff patch" }.into();
             f.savings.codec_hint = if whole { "Deduplication" } else { "Delta patch" }.into();
-            f.significance = significance((equal as f64 * 8.0).sqrt(), checked as u64, checked as f64 / first.len() as f64, "Byte-exact verification");
+            f.significance = significance((equal as f64 * 8.0).sqrt(), checked as u64, 1.0, "Byte-exact verification");
             f.metrics = json!({ "matchPct": format!("{}%", fixed(ratio * 100.0, 2)), "verifiedBytes": checked });
             out.push(f);
         }
     }
+    Ok(())
 }
 
 /// Entropy of symbols, summed in order of first appearance.
@@ -255,14 +253,31 @@ fn symbol_entropy(symbols: impl Iterator<Item = i32>, total: usize) -> (f64, usi
     (entropy(&counts, total as u64), counts.len())
 }
 
+/// How alike two tensors are at the sampled positions.
+struct Likeness {
+    values: f64,
+    scales: f64,
+    /// Share of equal signs; a dtype without a sign is never evidence of agreement.
+    agreement: f64,
+    z: f64,
+}
+
+fn likeness(x: &Sample, y: &Sample) -> Likeness {
+    let z = |r: f64, n: usize| r.abs() * (n.saturating_sub(2) as f64).sqrt();
+    let values = pearson(&x.values, &y.values);
+    let scales = if x.scales.len().min(y.scales.len()) >= 16 { pearson(&x.scales, &y.scales) } else { 0.0 };
+    let signs = x.signs.len().min(y.signs.len());
+    let agreement = if signs >= 256 { x.signs.iter().zip(&y.signs).filter(|(p, q)| p == q).count() as f64 / signs as f64 } else { 0.5 };
+    let sign_z = (agreement - 0.5).abs() / (0.25 / signs.max(1) as f64).sqrt();
+    Likeness { values, scales, agreement, z: z(values, x.values.len()).max(z(scales, x.scales.len())).max(sign_z) }
+}
+
 struct Candidate<'r, 'a> {
     a: &'r Ready<'a>,
     b: &'r Ready<'a>,
-    values: f64,
-    scales: f64,
-    agreement: f64,
+    /// On the second sample.
+    like: Likeness,
     score: f64,
-    z: f64,
 }
 
 /// What a pair is worth: measured on real bytes, or estimated from the sketches.
@@ -277,31 +292,64 @@ struct Priced {
     hint: &'static str,
 }
 
-/// The measured gain in bits per symbol and, when it pays, its price.
-fn verify(c: &Candidate, scale_dominant: bool) -> (Option<f64>, Option<Priced>, usize) {
-    let (a, b) = (c.a.print, c.b.print);
-    let (first, second) = (a.data.bytes(), b.data.bytes());
-    if a.label != b.label || first.len() != second.len() {
-        return (None, None, 0);
+/// Up to `wanted` of `total` positions in 16 unbroken stretches from all over.
+fn stretches(total: usize, wanted: usize) -> Vec<usize> {
+    if total <= wanted {
+        return (0..total).collect();
     }
-    let read = first.len().min(65_536);
+    let len = wanted / 16;
+    spread(total / len, 16, 5).flat_map(|k| k * len..(k + 1) * len).collect()
+}
+
+/// Two halves that are stretches of different places.
+fn halves(at: &[usize]) -> [Vec<usize>; 2] {
+    let len = at.len().div_ceil(16).max(1);
+    [0, 1].map(|h| at.chunks(len).skip(h).step_by(2).flatten().copied().collect())
+}
+
+/// The measured gain in bits per symbol and, when it pays, its price.
+///
+/// Read in stretches from all over the tensors; the gain has to show in both halves of them.
+fn verify(c: &Candidate, scale_dominant: bool) -> Result<(Option<f64>, Option<Priced>, usize)> {
+    let (a, b) = (c.a.print, c.b.print);
+    let readable = match (&a.data, &b.data) {
+        (Stored::Quant(..), Stored::Quant(..)) => scale_dominant,
+        (Stored::Quant(..), _) | (_, Stored::Quant(..)) => false,
+        _ => a.dtype == b.dtype,
+    };
+    if a.label != b.label || !readable {
+        return Ok((None, None, 0));
+    }
+    let (first, second) = (a.data.bytes()?, b.data.bytes()?);
+    if first.len() != second.len() {
+        return Ok((None, None, 0));
+    }
     let target = a.stored_bytes.min(b.stored_bytes) as f64;
     match (&a.data, &b.data) {
         (Stored::Quant(spec, _), Stored::Quant(..)) if scale_dominant => {
-            let blocks = read / spec.block_bytes;
-            let Some(field) = spec.field(Kind::Scale).filter(|_| blocks >= 32) else { return (None, None, read) };
+            let at = stretches(second.len() / spec.block_bytes, 16_384);
+            let (blocks, read) = (at.len(), at.len() * spec.block_bytes);
+            let Some(field) = spec.field(Kind::Scale).filter(|_| blocks >= 32) else { return Ok((None, None, 0)) };
             let ordered = |d: &[u8], k: usize| {
                 let at = k * spec.block_bytes + field.offset;
                 i32::from(ordered_f16(u16::from_le_bytes([d[at], d[at + 1]])))
             };
-            let (before, _) = symbol_entropy((0..blocks).map(|k| ordered(second, k)), blocks);
-            let delta = (0..blocks).map(|k| {
-                let d = ordered(second, k) - ordered(first, k);
-                if d >= 0 { d * 2 } else { -d * 2 - 1 }
-            });
-            let (after, distinct) = symbol_entropy(delta, blocks);
+            let measure = |at: &[usize]| {
+                let (before, _) = symbol_entropy(at.iter().map(|&k| ordered(&second, k)), at.len());
+                let delta = at.iter().map(|&k| {
+                    let d = ordered(&second, k) - ordered(&first, k);
+                    if d >= 0 { d * 2 } else { -d * 2 - 1 }
+                });
+                let (after, distinct) = symbol_entropy(delta, at.len());
+                (before, after, distinct)
+            };
+            let (before, after, distinct) = measure(&at);
             let gain = before - after - RANS_LOSS;
-            let priced = (gain > 0.05).then(|| {
+            let holds = halves(&at).iter().all(|half| {
+                let (before, after, _) = measure(half);
+                before > after
+            });
+            let priced = (gain > 0.05 && holds).then(|| {
                 let baseline = second.len() as f64 / spec.block_bytes as f64 * 2.0;
                 Priced {
                     gross: gain / 16.0 * baseline,
@@ -309,7 +357,7 @@ fn verify(c: &Candidate, scale_dominant: bool) -> (Option<f64>, Option<Priced>, 
                     baseline,
                     detector: "inter_tensor_scale_delta_verified",
                     partition: format!("{}:field:{}", b.name, field.name),
-                    title: format!("Verified scale Δ: {} ↔ {} (r={}, −{} b)", a.name, b.name, fixed(c.scales, 2), fixed(gain, 2)),
+                    title: format!("Verified scale Δ: {} ↔ {} (r={}, −{} b)", a.name, b.name, fixed(c.like.scales, 2), fixed(gain, 2)),
                     description: format!(
                         "Verified on {} KB ({blocks} blocks): predicting B's F16 scale from A drops entropy from {} to {} bits/scale.",
                         fixed(read as f64 / 1024.0, 0),
@@ -319,17 +367,26 @@ fn verify(c: &Candidate, scale_dominant: bool) -> (Option<f64>, Option<Priced>, 
                     hint: "Cross-tensor scale Δ + rANS",
                 }
             });
-            (Some(gain), priced, read)
+            Ok((Some(gain), priced, read))
         }
-        (Stored::Raw(_), Stored::Raw(_)) => {
-            let (mut plain, mut xored) = ([0u32; 256], [0u32; 256]);
-            for (&x, &y) in first[..read].iter().zip(&second[..read]) {
-                plain[usize::from(y)] += 1;
-                xored[usize::from(x ^ y)] += 1;
-            }
-            let (before, after) = (entropy(&plain, read as u64), entropy(&xored, read as u64));
+        _ => {
+            let at = stretches(second.len(), 65_536);
+            let read = at.len();
+            let measure = |at: &[usize]| {
+                let (mut plain, mut xored) = ([0u32; 256], [0u32; 256]);
+                for &i in at {
+                    plain[usize::from(second[i])] += 1;
+                    xored[usize::from(first[i] ^ second[i])] += 1;
+                }
+                (entropy(&plain, at.len() as u64), entropy(&xored, at.len() as u64))
+            };
+            let (before, after) = measure(&at);
             let gain = before - after - RANS_LOSS;
-            let priced = (gain > 0.05).then(|| Priced {
+            let holds = halves(&at).iter().all(|half| {
+                let (before, after) = measure(half);
+                before > after
+            });
+            let priced = (gain > 0.05 && holds).then(|| Priced {
                 gross: gain / 8.0 * target,
                 overhead: 64.0 + (target / 65536.0).ceil() * 4.0,
                 baseline: target,
@@ -341,19 +398,19 @@ fn verify(c: &Candidate, scale_dominant: bool) -> (Option<f64>, Option<Priced>, 
                     fixed(read as f64 / 1024.0, 0),
                     fixed(before, 2),
                     fixed(after, 2),
-                    fixed(c.values, 3)
+                    fixed(c.like.values, 3)
                 ),
                 hint: "Cross-tensor byte XOR + rANS",
             });
-            (Some(gain), priced, read)
+            Ok((Some(gain), priced, read))
         }
-        _ => (None, None, read),
     }
 }
 
 /// The price of a pair nothing was measured for.
 fn estimate(c: &Candidate, scale_dominant: bool, sign_dominant: bool, inverted: bool) -> Priced {
     let (a, b) = (c.a.print, c.b.print);
+    let c = &c.like;
     let target = a.stored_bytes.min(b.stored_bytes) as f64;
     let same = a.label == b.label;
     let linear = |r: f64| (-0.5 * (1.0 - r * r).max(1e-6).log2() - RANS_LOSS).max(0.0);
@@ -415,31 +472,22 @@ fn estimate(c: &Candidate, scale_dominant: bool, sign_dominant: bool, inverted: 
     }
 }
 
-fn pairs(ready: &[Ready], model_bytes: u64, out: &mut Vec<Finding>) {
+fn pairs(ready: &[Ready], model_bytes: u64, out: &mut Vec<Finding>) -> Result<()> {
     let shaped = ready.iter().filter(|r| r.print.stored_bytes >= 4096).map(|r| (r.print.shape, r));
     let mut candidates = Vec::new();
     for group in grouped(shaped) {
         for (i, &a) in group.iter().enumerate() {
             for &b in &group[i + 1..] {
-                if !priority(a, b) {
-                    continue;
-                }
                 let (x, y) = (&a.print.sketch, &b.print.sketch);
-                let values = pearson(&a.values, &b.values);
-                let scales = if x.has_scales && y.has_scales { pearson(&a.scales, &b.scales) } else { 0.0 };
-                // Padding, or a dtype without a sign, is never evidence of agreement.
-                let agreement = if x.sign_count == 256 && y.sign_count == 256 {
-                    let same: u32 = x.signs.iter().zip(y.signs).map(|(&p, q)| (p ^ q).count_zeros()).sum();
-                    f64::from(same) / 256.0
-                } else {
-                    0.5
-                };
-                let z = (values.abs() * 254f64.sqrt()).max(scales.abs() * 126f64.sqrt()).max((agreement - 0.5).abs() / (0.25f64 / 256.0).sqrt());
-                if z < MIN_Z {
+                if !priority(a, b) || likeness(&x.first, &y.first).z < MIN_Z {
                     continue;
                 }
-                let score = z * (a.print.stored_bytes.min(b.print.stored_bytes).max(10) as f64).log10();
-                candidates.push(Candidate { a, b, values, scales, agreement, score, z });
+                let like = likeness(&x.check, &y.check);
+                if like.z < MIN_Z {
+                    continue;
+                }
+                let score = like.z * (a.print.stored_bytes.min(b.print.stored_bytes).max(10) as f64).log10();
+                candidates.push(Candidate { a, b, like, score });
             }
         }
     }
@@ -447,16 +495,16 @@ fn pairs(ready: &[Ready], model_bytes: u64, out: &mut Vec<Finding>) {
 
     for (index, c) in candidates.iter().take(MAX_PAIRS).enumerate() {
         let (a, b) = (c.a.print, c.b.print);
-        let scale_dominant = c.scales.abs() >= c.values.abs() && c.scales.abs() > 0.35;
-        let sign_dominant = (c.agreement - 0.5).abs() > 0.14 && !scale_dominant;
+        let scale_dominant = c.like.scales.abs() >= c.like.values.abs() && c.like.scales.abs() > 0.35;
+        let sign_dominant = (c.like.agreement - 0.5).abs() > 0.14 && !scale_dominant;
         let inverted = if scale_dominant {
-            c.scales < 0.0
+            c.like.scales < 0.0
         } else if sign_dominant {
-            c.agreement < 0.5
+            c.like.agreement < 0.5
         } else {
-            c.values < 0.0
+            c.like.values < 0.0
         };
-        let (gain, measured, verified) = if index < MAX_VERIFIED { verify(c, scale_dominant) } else { (None, None, 0) };
+        let (gain, measured, verified) = if index < MAX_VERIFIED { verify(c, scale_dominant)? } else { (None, None, 0) };
         // A measured loss overrides an optimistic sketch correlation.
         if gain.is_some() && measured.is_none() {
             continue;
@@ -484,14 +532,14 @@ fn pairs(ready: &[Ready], model_bytes: u64, out: &mut Vec<Finding>) {
         f.savings.codec_hint = p.hint.into();
         let target = a.stored_bytes.min(b.stored_bytes) as f64;
         f.significance = if verified > 0 {
-            significance(c.z, verified as u64, (verified as f64 / target.max(1.0)).min(1.0), "Verified window + sketch Z-test")
+            significance(c.like.z, verified as u64, (verified as f64 / target.max(1.0)).min(1.0), "Verified window + sketch Z-test")
         } else {
-            significance(c.z, 256, 256.0 / (target / 4.0).max(256.0), "Sketch Pearson / sign Z-test")
+            significance(c.like.z, 2048, 2048.0 / (target / 4.0).max(2048.0), "Independent-sample Pearson / sign Z-test")
         };
         let mut metrics = Map::new();
-        metrics.insert("rValue".into(), fx(c.values, 4).into());
-        metrics.insert("rScale".into(), fx(c.scales, 4).into());
-        metrics.insert("signAgreePct".into(), format!("{}%", fixed(c.agreement * 100.0, 1)).into());
+        metrics.insert("rValue".into(), fx(c.like.values, 4).into());
+        metrics.insert("rScale".into(), fx(c.like.scales, 4).into());
+        metrics.insert("signAgreePct".into(), format!("{}%", fixed(c.like.agreement * 100.0, 1)).into());
         if verified > 0 {
             metrics.insert("verifiedBytes".into(), verified.into());
         }
@@ -504,11 +552,11 @@ fn pairs(ready: &[Ready], model_bytes: u64, out: &mut Vec<Finding>) {
         f.metrics = metrics.into();
         out.push(f);
     }
+    Ok(())
 }
 
 const ROWS: usize = 48;
 const COLS: usize = 256;
-const CELLS: usize = ROWS * COLS;
 
 /// A square band of rows, sampled.
 struct Band {
@@ -519,15 +567,11 @@ struct Band {
 }
 
 fn band(data: &[u8], start: usize, rows: usize, width: usize) -> Band {
-    let (row_step, col_step) = ((rows / ROWS).max(1), (width / COLS).max(1));
-    let mut bits = vec![0u16; CELLS];
-    for r in 0..ROWS {
-        let row = start + (rows - 1).min(r * row_step);
-        for c in 0..COLS {
-            let at = (row * width + (width - 1).min(c * col_step)) * 2;
-            bits[r * COLS + c] = u16::from_le_bytes([data[at], data[at + 1]]);
-        }
-    }
+    let columns: Vec<usize> = spread(width, COLS, 7).collect();
+    let bits: Vec<u16> = spread(rows, ROWS, 6)
+        .flat_map(|r| columns.iter().map(move |&c| ((start + r) * width + c) * 2))
+        .map(|at| u16::from_le_bytes([data[at], data[at + 1]]))
+        .collect();
     let mut unit: Vec<f32> = bits
         .iter()
         .map(|&b| {
@@ -535,7 +579,7 @@ fn band(data: &[u8], start: usize, rows: usize, width: usize) -> Band {
             if v.is_finite() { v } else { 0.0 }
         })
         .collect();
-    let mean = unit.iter().map(|&v| f64::from(v)).sum::<f64>() / CELLS as f64;
+    let mean = unit.iter().map(|&v| f64::from(v)).sum::<f64>() / bits.len() as f64;
     let mut squares = 0.0;
     for v in &mut unit {
         *v = (f64::from(*v) - mean) as f32;
@@ -558,11 +602,15 @@ fn conditional_gain(a: &[u16], b: &[u16], range: usize, field: impl Fn(u16) -> u
         alone[y] += 1;
         joint[x * range + y] += 1;
     }
+    let n = b.len() as f64;
     let mut conditional = 0.0;
-    for (x, &n) in given.iter().enumerate().filter(|g| *g.1 > 0) {
-        conditional += f64::from(n) / CELLS as f64 * entropy(&joint[x * range..(x + 1) * range], u64::from(n));
+    for (x, &count) in given.iter().enumerate().filter(|g| *g.1 > 0) {
+        conditional += f64::from(count) / n * entropy(&joint[x * range..(x + 1) * range], u64::from(count));
     }
-    entropy(&alone, CELLS as u64) - conditional
+    // Miller-Madow: finer tables look better by chance.
+    let used = |t: &[u32]| t.iter().filter(|&&c| c > 0).count() as f64;
+    let chance = (used(&joint) - used(&given) - used(&alone) + 1.0) / (2.0 * n * std::f64::consts::LN_2);
+    entropy(&alone, b.len() as u64) - conditional - chance.max(0.0)
 }
 
 #[derive(Default)]
@@ -570,12 +618,14 @@ struct Saved {
     sign: f64,
     exp: f64,
     elements: usize,
+    /// Weights compared per band.
+    cells: usize,
     z: f64,
     refs: Vec<usize>,
 }
 
 /// Stacks of square row bands (experts, heads) predicted from the same band of another tensor.
-fn regions(prints: &[Print], model_bytes: u64, out: &mut Vec<Finding>) {
+fn regions(prints: &[Print], model_bytes: u64, out: &mut Vec<Finding>) -> Result<()> {
     let eligible = prints.iter().filter(|p| matches!(p.data, Stored::Raw(_)) && p.dtype == "BF16" && p.shape.len() == 2).filter(|p| {
         let (h, w) = (p.shape[0], p.shape[1]);
         w >= 32 && h >= 2 * w && h % w == 0 && h / w <= 64
@@ -585,7 +635,8 @@ fn regions(prints: &[Print], model_bytes: u64, out: &mut Vec<Finding>) {
             continue;
         }
         let (height, width) = (group[0].shape[0] as usize, group[0].shape[1] as usize);
-        let bands: Vec<Vec<Band>> = group.iter().map(|p| (0..height / width).map(|g| band(p.data.bytes(), g * width, width, width)).collect()).collect();
+        let bytes = group.iter().map(|p| p.data.bytes()).collect::<Result<Vec<_>>>()?;
+        let bands: Vec<Vec<Band>> = bytes.iter().map(|b| (0..height / width).map(|g| band(b, g * width, width, width)).collect()).collect();
         let mut saved: Vec<Saved> = group.iter().map(|_| Saved::default()).collect();
         let mut order = Vec::new();
         for g in 0..height / width {
@@ -616,7 +667,8 @@ fn regions(prints: &[Print], model_bytes: u64, out: &mut Vec<Finding>) {
                 s.sign += sign * elements as f64;
                 s.exp += exp * elements as f64;
                 s.elements += elements;
-                s.z = s.z.max(r.abs() * ((CELLS - 2) as f64).sqrt());
+                s.cells = to.len();
+                s.z = s.z.max(r.abs() * ((to.len() - 2) as f64).sqrt());
                 if !s.refs.contains(&a) {
                     s.refs.push(a);
                 }
@@ -624,7 +676,7 @@ fn regions(prints: &[Print], model_bytes: u64, out: &mut Vec<Finding>) {
         }
         for b in order {
             let (p, s) = (group[b], &saved[b]);
-            let stored = p.data.bytes().len();
+            let stored = bytes[b].len();
             let refs = s.refs.iter().take(3).map(|&a| group[a].name).collect::<Vec<_>>().join(", ");
             let over = 256.0 + s.refs.len() as f64 * 128.0;
             let t = Tensor { name: p.name, encoding: p.label, bytes: stored as u64, model_bytes };
@@ -641,7 +693,7 @@ fn regions(prints: &[Print], model_bytes: u64, out: &mut Vec<Finding>) {
                 category: "inter_tensor",
                 overhead: over,
                 z: s.z,
-                samples: CELLS as u64,
+                samples: s.cells as u64,
                 method: "Conditional entropy on aligned row-band samples",
                 rounded_gross: true,
                 ..Draft::default()
@@ -690,25 +742,74 @@ fn regions(prints: &[Print], model_bytes: u64, out: &mut Vec<Finding>) {
             }
         }
     }
+    Ok(())
 }
 
-pub(crate) fn analyze(prints: &[Print], model_bytes: u64) -> Vec<Finding> {
+pub(crate) fn analyze(prints: &[Print], model_bytes: u64) -> Result<Vec<Finding>> {
     let ready: Vec<Ready> = prints
         .iter()
         .map(|print| {
             let (layer, role) = layer_and_role(print.name);
-            Ready { print, layer, role, values: normalized(&print.sketch.values, 256), scales: normalized(&print.sketch.scales, 128) }
+            Ready { print, layer, role }
         })
         .collect();
     let mut out = Vec::new();
-    duplicates(&ready, model_bytes, &mut out);
-    pairs(&ready, model_bytes, &mut out);
-    regions(prints, model_bytes, &mut out);
-    out
+    duplicates(&ready, model_bytes, &mut out)?;
+    pairs(&ready, model_bytes, &mut out)?;
+    regions(prints, model_bytes, &mut out)?;
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{Print, Ready, Sketch, Stored, duplicates};
+
+    fn print<'a>(name: &'a str, data: &'a [u8]) -> Print<'a> {
+        Print {
+            name,
+            shape: &[256, 1024],
+            label: "test",
+            dtype: "BF16",
+            stored_bytes: data.len() as u64,
+            data: Stored::Raw(data),
+            grid_mode: "raw",
+            view: "raw_byte_value",
+            sketch: Sketch::default(),
+        }
+    }
+
+    fn dedup(prints: &[Print]) -> Vec<crate::report::Finding> {
+        let ready: Vec<_> = prints.iter().map(|print| Ready { print, layer: None, role: "" }).collect();
+        let mut out = vec![];
+        duplicates(&ready, prints.iter().map(|p| p.stored_bytes).sum(), &mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn shared_prefix_does_not_make_whole_tensors_duplicates() {
+        let first = vec![0u8; 512 * 1024];
+        let mut second = first.clone();
+        second[256 * 1024..].fill(1);
+        assert!(dedup(&[print("a", &first), print("b", &second)]).is_empty());
+    }
+
+    #[test]
+    fn raw_duplicates_are_checked_in_full() {
+        let data = vec![7u8; 512 * 1024];
+        let found = dedup(&[print("a", &data), print("b", &data)]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].metrics["verifiedBytes"], data.len());
+        assert_eq!(found[0].savings.net_bytes, data.len() as u64 - 64);
+    }
+
+    #[test]
+    fn identical_bytes_with_different_dtypes_are_not_tensor_duplicates() {
+        let data = vec![7u8; 4096];
+        let mut prints = [print("a", &data), print("b", &data)];
+        prints[1].dtype = "F16";
+        assert!(dedup(&prints).is_empty());
+    }
+
     #[test]
     fn layers_are_read_from_names() {
         assert_eq!(super::layer_and_role("model.layers.12.mlp.weight"), (Some(12), "mlp.weight"));

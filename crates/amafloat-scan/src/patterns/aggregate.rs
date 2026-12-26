@@ -260,6 +260,8 @@ pub(crate) struct Aggregate {
     pub findings: Vec<Finding>,
     pub accounting: Value,
     pub non_overlapping: u64,
+    /// Tensors no formula was searched in, with the reason.
+    pub not_searched: Vec<Value>,
 }
 
 pub(crate) fn aggregate(mut per_tensor: Vec<Finding>, inter: Vec<Finding>, meta: &[Meta], model_bytes: u64) -> Aggregate {
@@ -270,5 +272,5 @@ pub(crate) fn aggregate(mut per_tensor: Vec<Finding>, inter: Vec<Finding>, meta:
     findings.append(&mut per_tensor);
     let z = |f: &Finding| f.significance["zScore"].as_f64().unwrap_or(0.0);
     findings.sort_by(|a, b| b.savings.net_bytes.cmp(&a.savings.net_bytes).then_with(|| z(b).total_cmp(&z(a))));
-    Aggregate { findings, accounting, non_overlapping }
+    Aggregate { findings, accounting, non_overlapping, not_searched: Vec::new() }
 }
