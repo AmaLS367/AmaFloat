@@ -67,6 +67,21 @@ python3 ../../comfyui/install.py --comfyui /path/to/ComfyUI --wheel dist/amafloa
 
 </details>
 
+For reproducible installs or benchmarks, use a full checkout at the chosen tag or commit
+and an explicitly selected, verified wheel from the same source (or a matching release).
+Record the checkout commit and the wheel's version and SHA-256 separately. Run the checkout's
+installer with explicit paths, for example:
+
+```bash
+python3 /path/to/AmaFloat/comfyui/install.py --comfyui /path/to/ComfyUI --python /path/to/python --wheel /path/to/amafloat_torch-0.3.0-cp39-abi3-manylinux_2_28_x86_64.whl
+```
+
+The installer then copies the node files beside it, rather than fetching them from GitHub.
+Pinning only the URL of the piped installer does not pin the nodes: the network fallback
+still downloads from master. Without `--wheel`, the requirements specify a minimum package
+version rather than an exact wheel. Check the installed package version and node files
+before comparing benchmark results.
+
 ## 🚀 First workflow
 
 **1. Find the node.** Double-click an empty spot of the canvas and type `AmaFloat`.
