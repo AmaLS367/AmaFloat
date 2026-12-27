@@ -93,30 +93,37 @@ fn stats(r: &Runner) -> amafloat_engine::fast::SplitStats {
     m.split_stats().unwrap()
 }
 
-const MODELS: [&str; 3] = ["qwen3", "muse", "gemma4"];
+const MODELS: [&str; 7] = ["qwen3", "muse", "gemma4", "nanbeige", "lfm3", "qwen35", "sensenova"];
 
 fn model(name: &str) -> tempfile::TempDir {
     match name {
         "qwen3" => qwen3_like(5, "qwen3", &serde_json::json!({}), false),
         "muse" => muse_like(),
+        "nanbeige" => qwen3_like(3, "nanbeige", &serde_json::json!({"num_loops": 3}), false),
+        "lfm3" => lfm3_like(),
+        "qwen35" => qwen35_like(),
+        "sensenova" => sensenova_loop_like(),
         _ => gemma4_like(),
     }
 }
 
 /// One test per model: they run side by side.
 macro_rules! per_model {
-    ($($test:ident: $qwen3:ident $muse:ident $gemma4:ident;)*) => {$(
+    ($($test:ident: $($name:ident = $model:literal),*;)*) => {$($(
         #[test]
-        fn $qwen3() { $test("qwen3") }
-        #[test]
-        fn $muse() { $test("muse") }
-        #[test]
-        fn $gemma4() { $test("gemma4") }
-    )*};
+        fn $name() { $test($model) }
+    )*)*};
 }
 per_model! {
-    same_tokens_and_logits_with_wrong_drafts: same_tokens_qwen3 same_tokens_muse same_tokens_gemma4;
-    sampling_is_the_same_whatever_the_draft_picks: sampling_qwen3 sampling_muse sampling_gemma4;
+    same_tokens_and_logits_with_wrong_drafts:
+        same_tokens_qwen3 = "qwen3", same_tokens_muse = "muse", same_tokens_gemma4 = "gemma4", same_tokens_nanbeige = "nanbeige",
+        same_tokens_lfm3 = "lfm3", same_tokens_qwen35 = "qwen35", same_tokens_sensenova = "sensenova";
+    sampling_is_the_same_whatever_the_draft_picks:
+        sampling_qwen3 = "qwen3", sampling_muse = "muse", sampling_gemma4 = "gemma4", sampling_nanbeige = "nanbeige",
+        sampling_lfm3 = "lfm3", sampling_qwen35 = "qwen35", sampling_sensenova = "sensenova";
+    snapshots_and_other_tokens:
+        snapshots_qwen3 = "qwen3", snapshots_nanbeige = "nanbeige", snapshots_lfm3 = "lfm3", snapshots_qwen35 = "qwen35",
+        snapshots_sensenova = "sensenova";
 }
 
 fn same_tokens_and_logits_with_wrong_drafts(name: &str) {
@@ -230,31 +237,39 @@ fn runs_to_the_end_of_the_context() {
     }
 }
 
-/// Tokens checked ahead are dropped when the caller goes back or feeds something else.
-#[test]
-fn rewind_and_other_tokens() {
+/// Tokens checked ahead are dropped when the caller goes back or feeds something else, and a
+/// state saved in the middle of a check is the state at the position.
+fn snapshots_and_other_tokens(name: &str) {
     if !cuda() {
         return;
     }
-    let m = qwen3_like(5, "qwen3", &serde_json::json!({}), false);
+    let m = model(name);
     let run = |r: &mut Runner| {
         let mut out = generate(r, &prompt(40), 6);
         r.feed(&[7]).unwrap();
         out.push((0, bits(r)));
         out.extend(generate(r, &prompt(9), 5));
-        r.rewind(44).unwrap();
+        if r.can_rewind() {
+            r.rewind(44).unwrap();
+        }
         out.extend(generate(r, &[3, 4, 5], 20));
         let s = r.save().unwrap();
-        let next = generate(r, &[6], 4);
+        // On through the same check, then back, twice.
+        let t = out.last().unwrap().0;
+        let next = generate(r, &[t], 9);
+        for other in [&[6][..], &prompt(30)] {
+            r.feed(other).unwrap();
+            r.restore(&s).unwrap();
+            assert!(generate(r, &[t], 9) == next);
+        }
         r.reset().unwrap();
-        r.restore(&s).unwrap();
-        assert!(generate(r, &[6], 4) == next);
         out.extend(next);
+        out.extend(generate(r, &prompt(5), 12));
         out
     };
     let want = run(&mut load(m.path(), None));
     for mode in MODES {
-        assert!(run(&mut load(m.path(), Some((mode, 11)))) == want, "{mode}");
+        assert!(run(&mut load(m.path(), Some((mode, 11)))) == want, "{name}, {mode}");
     }
 }
 
@@ -292,8 +307,6 @@ fn refuses_what_it_does_not_support() {
     fails(EngineArgs { dflash: Some("x".into()), ..base() }, "--dflash");
     fails(EngineArgs { no_mega: true, ..base() }, "megakernel");
     fails(EngineArgs { engine: Engine::Candle, ..base() }, "megakernel");
-    for (d, why) in [(lfm3_like(), "convolution"), (qwen35_like(), "Qwen3.5"), (qwen4_like(false), "Qwen4")] {
-        fails(args(d.path(), Some((SplitMode::GRID, 11))), why);
-    }
+    fails(args(qwen4_like(false).path(), Some((SplitMode::GRID, 11))), "--expert-cache");
     assert!(load(m.path(), Some((SplitMode::GRID, 11))).enable_lanes(2).is_err());
 }

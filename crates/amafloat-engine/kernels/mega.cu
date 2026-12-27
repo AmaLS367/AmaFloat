@@ -3866,8 +3866,8 @@ extern "C" __global__ void __launch_bounds__(NT) pf_delta(const Op* ops, int T) 
         float kvp = 0.0f;
 #pragma unroll
         for (int r = 0; r < 16; r++) {
-            s[r] *= decay;
-            kvp += s[r] * ks[w * 16 + r];
+            s[r] = __fmul_rn(s[r], decay);  // pinned as in delta_op_t: --bit-split replays its tokens here
+            kvp = __fmaf_rn(s[r], ks[w * 16 + r], kvp);
         }
         part[w * 32 + lane] = kvp;
         __syncthreads();
@@ -3879,8 +3879,8 @@ extern "C" __global__ void __launch_bounds__(NT) pf_delta(const Op* ops, int T) 
         float o_ = 0.0f;
 #pragma unroll
         for (int r = 0; r < 16; r++) {
-            s[r] += ks[w * 16 + r] * delta;
-            o_ += s[r] * qs[w * 16 + r];
+            s[r] = __fmaf_rn(ks[w * 16 + r], delta, s[r]);
+            o_ = __fmaf_rn(s[r], qs[w * 16 + r], o_);
         }
         part[w * 32 + lane] = o_;
         __syncthreads();

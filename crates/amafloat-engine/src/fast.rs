@@ -654,6 +654,11 @@ impl Mixer {
             Mixer::Conv(c) => (&c.w_in, &c.w_out, c.n_in),
         }
     }
+
+    /// Whether it has a state that every token changes (a KV cache is indexed by position).
+    fn recurrent(&self) -> bool {
+        matches!(self, Mixer::Delta(_) | Mixer::Conv(_))
+    }
 }
 
 struct Layer {
@@ -800,6 +805,9 @@ struct Acts {
     dlog: u64,
     /// Layer captures (`enable_capture`): rows `[layer][hidden]` of this token (0: none).
     cap: u64,
+    /// `--bit-split`: a projection row per recurrent layer (`keep_row`), for replaying their
+    /// states (0: they use `proj`).
+    keep: u64,
 }
 
 impl Acts {
@@ -821,6 +829,7 @@ impl Acts {
             mpos: m.mtp.as_ref().map_or(0, |t| t.mpos.device_ptr(s).0),
             dlog: m.mtp.as_ref().map_or(0, |t| t.dlogits.device_ptr(s).0),
             cap: m.cap_step.as_ref().map_or(0, |c| c.device_ptr(s).0),
+            keep: 0,
         }
     }
 }
@@ -1324,12 +1333,12 @@ impl FastModel {
     /// `new` with bit-split weights (`--bit-split`): `bits` says what stays in VRAM, the rest goes to
     /// host RAM. `enable_split` after `enable_mega`.
     pub fn new_split(arch: &Arch, ctx: Option<usize>, w: &HashMap<String, RawTensor>, bits: SplitMode) -> Result<Self> {
-        let Arch::Llama(c) = arch else { anyhow::bail!("--bit-split: attention-only Llama-like models only") };
-        ensure!(
-            c.layers.iter().all(|l| matches!(l, LayerKind::Attn { .. })) && c.loops == 1,
-            "--bit-split: not for models with convolution layers or looped layer stacks"
-        );
-        ensure!(c.vocab_size % HZ_ROWS == 0, "--bit-split: vocab_size must be a multiple of {HZ_ROWS}");
+        let vocab = match arch {
+            Arch::Llama(c) => c.vocab_size,
+            Arch::Qwen35 { cfg, .. } => cfg.vocab_size,
+            _ => anyhow::bail!("--bit-split: Llama-like and Qwen3.5 models only"),
+        };
+        ensure!(vocab % HZ_ROWS == 0, "--bit-split: vocab_size must be a multiple of {HZ_ROWS}");
         let values: usize = w.values().filter(|t| t.shape.len() == 2 && t.file.is_none()).map(|t| t.shape.iter().product::<usize>()).sum();
         bitsplit::check_host_ram((values as f64 * bits.host_bits() / 8.0) as usize)?;
         Self::new_shard(arch, false, false, ctx, w, Shard::default(), None, Some(bits))
@@ -2602,6 +2611,7 @@ impl FastModel {
             }
         } else {
             let nl = self.layers.len();
+            let mut kept = 0;
             for (gi, l) in self.layers.iter().cycle().take(nl * c.loops).enumerate() {
                 let (li, pass) = (gi % nl, gi / nl);
                 if li == 0 && pass > 0 && self.shard.first() {
@@ -2647,6 +2657,12 @@ impl FastModel {
                     labels.push("mhc");
                 }
                 let bias = if let Mixer::Std(at) = &l.mixer { opt(&at.bias) } else { 0 };
+                let proj = if ab.keep != 0 && l.mixer.recurrent() {
+                    kept += 1;
+                    ab.keep + ((kept - 1) * self.keep_row().1) as u64
+                } else {
+                    ab.proj
+                };
                 // in_proj: the first layer reads the embedding row (and seeds h).
                 ops.push(if gi == 0 && self.shard.first() {
                     Op {
@@ -2660,7 +2676,7 @@ impl FastModel {
                         f0: eps,
                         w: w_in.ptr(s),
                         x: self.embed.as_ref().unwrap().ptr(s),
-                        y: ab.proj,
+                        y: proj,
                         p: [ab.tok, ab.h, a!(l.ln1), 0, 0, 0, bias],
                         ..Default::default()
                     }
@@ -2677,7 +2693,7 @@ impl FastModel {
                         f0: eps,
                         w: w_in.ptr(s),
                         x,
-                        y: ab.proj,
+                        y: proj,
                         p: [0, 0, a!(l.ln1), 0, 0, 0, bias],
                         s: sv,
                         ..Default::default()
@@ -2707,12 +2723,12 @@ impl FastModel {
                             i0: nvh,
                             i1: c.nkh as i32,
                             w: a!(d.state),
-                            x: ab.proj,
+                            x: proj,
                             y: ab.act,
                             p: [a!(d.ring), a!(d.conv_w), a!(d.neg_a), a!(d.dt_bias), ab.pos, 0, 0],
                             ..Default::default()
                         });
-                        let z = ab.proj + qkv_dim * 2;
+                        let z = proj + qkv_dim * 2;
                         ops.push(Op {
                             ty: OP_GEMV,
                             in_mode: IN_GATED,
@@ -2798,7 +2814,7 @@ impl FastModel {
                             ty: OP_CONV,
                             i0: hidden,
                             i1: c.conv_width as i32,
-                            x: ab.proj,
+                            x: proj,
                             y: ab.act,
                             p: [a!(cv.ring), a!(cv.conv_w), 0, 0, ab.pos, 0, 0],
                             ..Default::default()
@@ -3522,6 +3538,12 @@ impl FastModel {
         Ok(())
     }
 
+    /// Recurrent layers, and the bytes of one's projection row.
+    fn keep_row(&self) -> (usize, usize) {
+        let rows = self.layers.iter().filter(|l| l.mixer.recurrent()).map(|l| l.mixer.mats().2 as usize * 2);
+        (rows.clone().count(), rows.max().unwrap_or(0).next_multiple_of(256))
+    }
+
     /// The verify build of `want` tokens: `_spec` (`SPEC_T`), or `_spec2` (2, for `batch_step`:
     /// no KVZ and no global staging).
     fn spec_build(&mut self, want: usize) -> Result<Spec> {
@@ -3627,7 +3649,11 @@ impl FastModel {
         }
         let (o_logits, o_pv, o_pi, o_done) =
             (r, r + al(c.vocab * 4), r + al(c.vocab * 4) + al(grid as usize * 4), r + al(c.vocab * 4) + 2 * al(grid as usize * 4));
-        let ts = o_done + 256;
+        // --bit-split goes back to any checked token by replaying the recurrent layers.
+        let replay = self.split_bits.is_some();
+        let (keeps, keep_row) = if replay { self.keep_row() } else { (0, 0) };
+        let o_keep = o_done + 256;
+        let ts = o_keep + keeps * keep_row;
         let region = s.alloc_zeros::<u8>(ts * t)?;
         let tok = s.alloc_zeros::<u32>(t)?;
         let pos = s.alloc_zeros::<i32>(t)?;
@@ -3653,6 +3679,7 @@ impl FastModel {
                 mpos: self.mtp.as_ref().map_or(0, |m| m.mpos.device_ptr(&s).0 + 4 * i as u64),
                 dlog: base + o_logits as u64,
                 cap: self.cap_step.as_ref().map_or(0, |c| c.device_ptr(&s).0 + (i * self.cap_ids.len() * self.d.hidden * 2) as u64),
+                keep: if keeps > 0 { base + o_keep as u64 } else { 0 },
             };
             mtp_tmp.push(ab.tmp);
             let (tb, lb, ends) = self.mega_ops(&ab, base + o_pv as u64, base + o_pi as u64, base + o_done as u64);
@@ -3678,8 +3705,15 @@ impl FastModel {
         let mut delta_ops: HashMap<u64, (u64, u64)> = HashMap::new();
         for (li, l) in self.layers.iter().enumerate() {
             if let Mixer::Delta(d) = &l.mixer {
+                if replay && let Some((_, st, _)) = snaps.first() {
+                    // Nobody reads the snapshots: one buffer takes them all. (`exact_build` places
+                    // the rings.)
+                    let st: &CudaSlice<f32> = st;
+                    delta_ops.insert(d.state.device_ptr(&s).0, (st.device_ptr(&s).0, 0));
+                    continue;
+                }
                 let st = s.alloc_zeros::<f32>(d.state.len() * (t - 1).max(1))?;
-                let rg = s.alloc_zeros::<f32>(d.ring.len() * t)?;
+                let rg = s.alloc_zeros::<f32>(if replay { 1 } else { d.ring.len() * t })?;
                 delta_ops.insert(d.state.device_ptr(&s).0, (st.device_ptr(&s).0, rg.device_ptr(&s).0));
                 snaps.push((li, st, rg));
             }
@@ -4033,6 +4067,7 @@ impl FastModel {
     /// Copy the state (KV rows up to the position, recurrent states) to host memory.
     pub fn save(&mut self) -> Result<Snapshot> {
         ensure!(self.can_snapshot(), "snapshots need the megakernel");
+        self.split_settle()?;
         let p = self.host_pos;
         let stream = self.stream.clone();
         let mut kv = Vec::new();
@@ -4116,7 +4151,7 @@ impl FastModel {
     /// Megakernel: every id but the last skips lm_head and the host round trip.
     pub fn feed(&mut self, ids: &[u32]) -> Result<u32> {
         ensure!(!ids.is_empty(), "empty chunk");
-        self.split_clear();
+        self.split_leave()?;
         if self.mega.is_none() || ids.len() == 1 {
             let mut next = 0;
             for &t in ids {

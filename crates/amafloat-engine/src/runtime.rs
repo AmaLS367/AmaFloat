@@ -331,8 +331,8 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         c.set_ctx(a.ctx.unwrap_or(crate::DEFAULT_CONTEXT));
     }
     anyhow::ensure!(
-        bit_split.is_none() || matches!(&arch, Arch::Llama(_)),
-        "--bit-split: attention-only Llama-like models only (not Qwen3.5, Qwen4 or Dory 2.0)"
+        bit_split.is_none() || !matches!(&arch, Arch::Qwen4(_)),
+        "--bit-split: not for Qwen4: --expert-cache reads less over PCIe there (with --expert-vram for less VRAM)"
     );
     let tok = Tokenizer::from_file(a.model.join("tokenizer.json")).map_err(anyhow::Error::msg)?;
     let weights = if a.engine == Engine::Mock {
