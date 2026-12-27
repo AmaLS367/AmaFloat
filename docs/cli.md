@@ -406,7 +406,7 @@ Mean of 3 prompts, 160 tokens, `--ctx 1024`. **RTX 3050 Laptop 4 GB:**
 **Reading the numbers**
 
 - 🎯 **Bit-identical:** 96 greedy tokens of the first prompt and all their logits match the BF16 run on every model and in both modes. SenseNova-Loop was compared with `--hz`, since its BF16 weights do not fit on a T4.
-- 💾 **VRAM is what you buy, speed is the price.** Decoding runs at 37–68 % of the BF16 speed. The looped models lose the most: they read their matrices over PCIe in every pass.
+- 💾 **VRAM is what you buy, speed is the price.** Decoding runs at 37–68 % of the BF16 speed. Most of the time goes into the drafts, not into PCIe: 57 % of a round for LFM3-1.7B on the RTX 3050, about 65 % for Dory 2.0 and Nanbeige on the T4.
 - 🧮 **Check buffers** with the copies of the states take 106–151 MiB on the 3050 models, 198–225 MiB on Dory 2.0 and Nanbeige and 424–466 MiB on SenseNova-Loop. They are included in the peak.
 
 <a id="several-gpus"></a>

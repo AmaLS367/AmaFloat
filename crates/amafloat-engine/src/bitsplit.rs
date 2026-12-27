@@ -81,7 +81,7 @@ pub struct BitSplitArgs {
     /// Keep an approximation of every weight in VRAM and the bits that make it exact in host RAM:
     /// grid, grid-small (less VRAM, slower), or the top 3 or 4 mantissa bits. The approximate model
     /// drafts, the exact one checks every token: same greedy output, less than half the VRAM (CUDA
-    /// megakernel, attention-only models).
+    /// megakernel, dense models).
     #[arg(long, value_name = "MODE", num_args = 0..=1, default_missing_value = "3")]
     pub bit_split: Option<SplitMode>,
     /// Tokens drafted per check: 3, 7, 11, ... 31 (a check runs 4 tokens per pass over the weights).

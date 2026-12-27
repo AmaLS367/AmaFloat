@@ -680,7 +680,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 
 Ideas to build and measure, not commitments. They stay only if they turn out faster with the same output.
 
-- 🧪 `--bit-split`: stop drafting early when the draft model is unsure of a token, so less work goes into rejected drafts
+- 🧪 `--bit-split`: a draft of plain 5–6-bit weights without Huffman codes. Drafting takes more than half of the time and is limited by decoding, not by memory bandwidth
 - 🧪 `--bit-split`: check 8 tokens per pass over the weights instead of 4, which could make longer drafts pay off
 
 <details>
