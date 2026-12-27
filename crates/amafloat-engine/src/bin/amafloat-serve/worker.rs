@@ -862,7 +862,8 @@ impl Filter {
                 break;
             }
             if let Some(i) = stop_at {
-                content.push_str(&self.buf[..i]);
+                let before = if self.at_start && self.split_think { self.buf[..i].trim_start_matches('\n') } else { &self.buf[..i] };
+                content.push_str(before);
                 self.buf.clear();
                 self.stopped = true;
                 break;
@@ -930,6 +931,25 @@ mod tests {
         // Raw completions keep leading newlines.
         let mut f = Filter::new(vec![], false, false);
         assert_eq!(run(&mut f, &["\n\nx"]), ("\n\nx".into(), String::new(), false));
+    }
+
+    #[test]
+    fn stop_strings_preserve_split_think_spacing() {
+        let pieces: &[&[&str]] = &[&["thought</think>\n\nanswerSTOP"], &["thought</think>", "\n\nanswer", "STOP"], &["thought</think>\n\nanswerST", "OP"]];
+        for p in pieces {
+            let mut f = Filter::new(vec!["STOP".into()], true, true);
+            assert_eq!(run(&mut f, p), ("answer".into(), "thought".into(), true));
+        }
+        let mut f = Filter::new(vec!["STOP".into()], true, true);
+        f.tool_open = Some("<tool_call>");
+        assert_eq!(run(&mut f, &["thought</think>\n\nanswerSTOP<tool_call>"]), ("answer".into(), "thought".into(), true));
+        assert!(f.tool.is_none(), "a later tool marker must not override a stop");
+        let mut f = Filter::new(vec!["STOP".into()], true, false);
+        assert_eq!(run(&mut f, &["\n\nanswerSTOP"]), ("answer".into(), String::new(), true));
+        let mut f = Filter::new(vec!["STOP".into()], false, false);
+        assert_eq!(run(&mut f, &["\n\nanswerSTOP"]), ("\n\nanswer".into(), String::new(), true));
+        let mut f = Filter::new(vec!["STOP".into()], true, true);
+        assert_eq!(run(&mut f, &["thought</think>", "\n\nanswer", "\nmoreSTOP"]), ("answer\nmore".into(), "thought".into(), true));
     }
 
     /// Muse Glimmer's addressed messages, as the worker feeds them to the filter.

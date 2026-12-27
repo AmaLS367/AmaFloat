@@ -622,7 +622,7 @@ fn write_container(src: &SafeTensorsFile, base: Option<&dyn BaseTensors>, dst: &
     let (mut comp_src, mut comp_out) = (0u64, 0u64);
     let mut by_dtype: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     let mut tensors: Vec<TensorEntry> = Vec::with_capacity(src.tensors.len());
-    // Index of the first tensor with each checksum, to store tied weights once.
+    // Index of the first self-contained tensor with each checksum, to store tied weights once.
     let mut seen: BTreeMap<u32, usize> = BTreeMap::new();
     for t in &src.tensors {
         let data = src.data(t);
@@ -634,7 +634,6 @@ fn write_container(src: &SafeTensorsFile, base: Option<&dyn BaseTensors>, dst: &
             let first = &src.tensors[i];
             !data.is_empty() && first.dtype == t.dtype && first.shape == t.shape && src.data(first) == data
         });
-        seen.entry(crc).or_insert(tensors.len());
         let referred = match base {
             Some(base) if same.is_none() => against_base(&mut out, t, data, base, block_size).with_context(|| format!("tensor {}", t.name))?,
             _ => None,
@@ -681,6 +680,11 @@ fn write_container(src: &SafeTensorsFile, base: Option<&dyn BaseTensors>, dst: &
         } else {
             Payload::Raw { data: out.section(data)? }
         };
+        // Base-dependent payloads refer to a tensor by its own name, not a stored section.
+        // Sharing one under another name may decode against a missing or different base tensor.
+        if !matches!(&payload, Payload::Same { .. } | Payload::Delta { .. }) {
+            seen.entry(crc).or_insert(tensors.len());
+        }
         let written = out.pos - start;
         let entry = by_dtype.entry(t.dtype.clone()).or_default();
         entry.0 += data.len() as u64;

@@ -4,7 +4,7 @@
 use std::ffi::{CString, c_void};
 use std::time::Instant;
 
-use amafloat_core::blockcodec::{Coded, Kind, STREAM_BLOCKS, Tables, WINDOW_BYTES};
+use amafloat_core::blockcodec::{Coded, Kind, Tables, WINDOW_BYTES};
 use amafloat_core::container::{AmafFile, TensorEntry};
 use amafloat_core::huffman;
 use amafloat_core::lohi::{self, LoHi};
@@ -112,7 +112,7 @@ fn vram_of(parts: &[&[u8]]) -> Result<u64> {
     Ok(before.saturating_sub(free_vram()?))
 }
 
-/// How many leading tensors fit `limit` native bytes (at least one).
+/// How many leading chunks fit `limit` native bytes (at least one).
 fn leading(tensors: &[&[u8]], limit: u64) -> usize {
     let mut sum = 0;
     tensors
@@ -161,26 +161,48 @@ impl Gpu {
     }
 
     /// Code `tensors` (native bytes of one kind) with shared tables, decode every one of
-    /// them on the GPU and compare; `sample` caps the native bytes of the VRAM sample.
+    /// them on the GPU and compare. Sample leading chunks up to `sample` bytes (at least one chunk).
     pub fn measure_blocks(&self, kind: Kind, tensors: &[&[u8]], sample: u64) -> Result<Measured> {
         let tables = Tables::build(kind, tensors)?.context("these tensors cannot be coded exactly")?;
+        self.measure_coded(&tables, tensors, sample)
+    }
+
+    pub fn measure_rans(&self, kind: Kind, tensors: &[&[u8]], sample: u64, signed: bool) -> Result<Measured> {
+        let tables = Tables::build_rans(kind, tensors, signed)?.context("unsupported rANS layout")?;
+        self.measure_coded(&tables, tensors, sample)
+    }
+
+    fn measure_coded(&self, tables: &Tables, tensors: &[&[u8]], sample: u64) -> Result<Measured> {
+        let kind = tables.kind;
         let name = match kind {
             Kind::Tq1 => "tq1_decode",
             Kind::Q2K => "q2k_decode",
             Kind::Q3K => "q3k_decode",
+            Kind::Q4K => "q4k_decode",
+            Kind::Q5K => "q5k_decode",
+            Kind::Q6K => "q6k_decode",
+            Kind::Q4_0 => "q4_0_decode",
+            Kind::Q5_0 => "q5_0_decode",
+            Kind::Q8_0 => "q8_0_decode",
+            Kind::Half => "half_decode",
+            Kind::Byte => "byte_decode",
         };
-        let stream_bytes = STREAM_BLOCKS * kind.block_bytes();
+        let kernel = if tables.is_rans() { name.replace("_decode", "_rans") } else { name.to_owned() };
+        let name = kernel.as_str();
+        let stream_bytes = kind.stream_blocks() * kind.block_bytes();
+        let mut stride = i32::try_from(kind.stream_blocks())?;
         let largest = tensors.iter().map(|t| t.len()).max().unwrap_or(0);
         let window_streams = (largest.min(WINDOW_BYTES as usize) / stream_bytes).max(1);
-        let window_bytes = window_streams * stream_bytes;
+        let window_bytes = (window_streams * stream_bytes).min(largest);
         let table_buf = Buf::holding(words(&tables.words))?;
         let window = Buf::alloc(window_bytes)?;
         let mut back = vec![0u8; window_bytes];
         let mut m = Measured { window_bytes: window_bytes as u64, ..Measured::default() };
-        let keep = leading(tensors, sample);
+        let chunks: Vec<_> = tensors.iter().flat_map(|data| data.chunks(kind.chunk_bytes())).collect();
+        let keep = leading(&chunks, sample);
         let mut kept: Vec<Coded> = Vec::with_capacity(keep);
 
-        for (i, original) in tensors.iter().enumerate() {
+        for (i, original) in chunks.iter().enumerate() {
             let c = tables.encode(original)?;
             let (data, offsets) = (Buf::holding(words(&c.words))?, Buf::holding(words(&c.offsets))?);
             let mut first = 0;
@@ -199,24 +221,26 @@ impl Gpu {
                     (&raw mut zeros).cast(),
                     (&raw mut f).cast(),
                     (&raw mut n).cast(),
+                    (&raw mut stride).cast(),
                 ];
+                let threads = if kind == Kind::Tq1 { count * kind.stream_blocks() } else { count };
                 if m.decoded_bytes == 0 {
-                    self.run(name, count, &mut params)?; // warm-up: not timed
+                    self.run(name, threads, &mut params)?; // warm-up: not timed
                 }
-                m.seconds += self.run(name, count, &mut params)?;
+                m.seconds += self.run(name, threads, &mut params)?;
                 window.download(&mut back[..to - from])?;
-                ensure!(back[..to - from] == original[from..to], "{kind:?}: tensor {i} differs in streams {first}..{}", first + count);
+                ensure!(back[..to - from] == original[from..to], "{kind:?}: chunk {i} differs in streams {first}..{}", first + count);
                 m.decoded_bytes += (to - from) as u64;
                 first += count;
             }
-            m.tensors += 1;
             if i < keep {
                 kept.push(c);
             }
         }
         drop((table_buf, window));
 
-        let native = &tensors[..keep];
+        m.tensors = tensors.len();
+        let native = &chunks[..keep];
         let mut parts: Vec<&[u8]> = vec![words(&tables.words)];
         for c in &kept {
             parts.extend([words(&c.words), words(&c.offsets)]);

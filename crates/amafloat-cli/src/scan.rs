@@ -73,17 +73,18 @@ fn print_places(r: &amafloat_scan::ScanReport) {
     }
 }
 
-pub fn run(paths: &[PathBuf], json: Option<&Path>, gpu: bool) -> Result<()> {
+pub fn run(paths: &[PathBuf], json: Option<&Path>, gpu: bool, codecs_only: bool) -> Result<()> {
     ensure!(!gpu || cfg!(feature = "cuda"), "--gpu needs a build with `--features cuda`");
     let mut reports = Vec::new();
     let mut failed = 0;
     #[cfg(feature = "cuda")]
     let device = if gpu { Some(measure::Device::new()?) } else { None };
+    #[cfg(feature = "cuda")]
+    let search = device.as_ref().map(|d| d as &dyn amafloat_scan::Search);
+    #[cfg(not(feature = "cuda"))]
+    let search = None;
     for path in paths {
-        #[cfg(feature = "cuda")]
-        let scanned = amafloat_scan::scan_with(path, device.as_ref().map(|d| d as &dyn amafloat_scan::Search));
-        #[cfg(not(feature = "cuda"))]
-        let scanned = amafloat_scan::scan(path);
+        let scanned = if codecs_only { amafloat_scan::scan_codecs(path) } else { amafloat_scan::scan_with(path, search) };
         match scanned {
             #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
             Ok(mut r) => {
@@ -193,7 +194,12 @@ mod measure {
                     let kind =
                         amafloat_scan::kind_of(&model.tensors[model.tensors.iter().position(|t| t.name == f.tensor_name).context("tensor vanished")?].dtype)
                             .context("no codec for this type")?;
-                    gpu.measure_blocks(kind, &data, SAMPLE)?
+                    if f.detector == "block_rans" {
+                        let signed = f.encoding == "I8";
+                        gpu.measure_rans(kind, &data, SAMPLE, signed)?
+                    } else {
+                        gpu.measure_blocks(kind, &data, SAMPLE)?
+                    }
                 }
             };
             pass += m.seconds;

@@ -8,21 +8,25 @@ Benchmark numbers come from the commits that introduced them; current results li
 ## [Unreleased]
 
 - Accept valid safetensors files with empty tensors placed after nonempty tensors sharing the same data offset in the header.
+- Preserve byte-exact delta roundtrips when identical target tensors have different or missing base tensors.
 
 - **`--bit-split` (CUDA):** about 44 % of the BF16 weight size in VRAM, with the same greedy output. The low 4 bits of every
   weight move to host RAM; the truncated model drafts and the exact one checks every token. Qwen3-0.6B decodes at 80.7 tok/s
   in 1206 MiB, against 36.3 tok/s for `--offload` over PCIe in the same VRAM. It moves bits to host RAM, it does not compress
   better than `--hz`. `amafloat-serve` supports it too, sampling and structured output included, with the answers of the
   BF16 server ([docs](docs/cli.md#half-the-vram-for-the-weights---bit-split)).
+- The initial large-weight placement search now reuses running size totals instead of rescanning every candidate split.
 - **`--bit-split grid` and `grid-small` (CUDA):** about 34 % and 30–31 % of the BF16 weight size in VRAM, same exact output.
   VRAM holds a coarse grid of the weights, host RAM the rest: more RAM than `--bit-split 3`, and 15–18 % slower with `grid`
   ([docs](docs/cli.md#smaller-still---bit-split-grid)).
+- Stop sequences in split-reasoning responses now preserve the same leading-newline handling regardless of how decoded text is chunked.
 - ComfyUI nodes 0.3.1: the original model works again after *AmaFloat Compress Model* in the same session, on its own, with
   LoRAs or in the same workflow. It failed with *Cannot copy out of meta tensor*. It now runs from the compressed
   weights, with the same images.
 - ComfyUI nodes 0.3.1, with `--disable-dynamic-vram`: compressing a model that had just run with a LoRA no longer keeps the
   LoRA in the compressed weights.
 - The one-command ComfyUI installer also installs the **AmaFloat LoRA** node, which was missing.
+- The ComfyUI installer now skips CPU-only PyTorch environments when auto-detecting a CUDA-enabled Python.
 
 ## [0.3.0] - 2026-12-26
 

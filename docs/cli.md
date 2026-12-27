@@ -297,6 +297,10 @@ amafloat decompress derived.amaf restored.safetensors --base base.safetensors
 
 ## Pattern scan
 
+Use `--codecs-only` to encode weights, decode them and count the net VRAM saving without
+running the statistical search. A plain `scan` performs the same checks and also looks for
+patterns that might support future codecs. Both modes leave the original model untouched.
+
 `row_formula` (not from AmaBits) looks for rows or columns of a matrix that are a short weighted
 sum of others, such as the same dimension in the two query heads of a GQA group. The saving is
 measured on positions the formula was not fitted on, minus its coefficients; no codec exists yet,
@@ -318,6 +322,7 @@ out of every VRAM figure.
 ```bash
 amafloat scan model.gguf                  # or .amaf, .safetensors, or a directory of shards
 amafloat scan a.gguf b/ --json scan.json  # several models, JSON report
+amafloat scan model.gguf --codecs-only    # just the implemented lossless codecs
 ```
 
 ```bash
@@ -330,14 +335,36 @@ correlated pairs, alike row bands). Ids and byte counts match AmaBits' deep scan
 have status `potential`: structure with an estimated saving and no codec yet, listed apart and
 never added to the VRAM total.
 
-Three codecs, all lossless and counted in VRAM bytes:
+Four lossless codecs contribute to the VRAM total.
 
-- `shared_dict`: F32 tensors of the same role across layers that share a small set of values.
-- `block_huffman`: GGUF TQ1_0, Q2_K and Q3_K blocks, Huffman-coded in independent streams of
-  16 blocks, with tables shared by the type. The count includes one 8 MiB decode window per
-  model: it assumes the runtime decodes large tensors a window at a time.
-- `lo_given_hi`: the low bytes of `.amaf` BF16 tensors (stored raw there), top 5 bits
-  Huffman-coded with a table per high byte, decoded in the same pass as the high bytes.
+- `shared_dict` uses a common dictionary for F32 tensors of the same role across layers.
+- `block_huffman` shares tables across tensors of the same type. It compares length-limited
+  Huffman tables of different sizes with fixed-width storage for each field. Q2_K encodes
+  the super-block minimum separately from its scale. Q4_K and Q5_K code adjacent pairs
+  using the zero point derived from each group's scales and minima. Q3_K sub-scales and
+  Q6_K weights are reassembled from split bit planes and coded in pairs. For unpacked
+  BF16 and F16, four bits of the high byte select a table for the low byte.
+- `block_rans` uses range asymmetric numeral systems. For Q4_0, Q5_0, Q8_0, Q4_K and Q5_K,
+  it records the position of the first extreme code in each 32-weight group, including an
+  explicit case for groups without one. Positions before and after it use different
+  distributions. Q6_K uses its sub-block scale. For BF16, F16, I8 and FP8, the encoder
+  classifies groups of 256 values by average magnitude and stores the class in the stream.
+- `lo_given_hi` encodes the top five bits of each raw low byte in an `.amaf` BF16 tensor
+  using a table selected by the high byte.
+
+For canonical TQ1_0 blocks with a fixed number of zeros, `block_huffman` ranks zero
+positions over all 256 trits together. With 84 zeros, two blocks use 803 bits including
+signs, plus scales. Each stream restarts with an independently coded FP16 scale and
+stores the following scales as differences of their bit patterns.
+
+Where both block codecs run, the scanner verifies both and counts only the smaller result
+for that type. The JSON metrics `huffmanBytes` and `ransBytes` include the respective
+tables, offsets, alignment and padding. The stream length is 16 blocks for Q2_K and Q3_K,
+32 for Q4_K through Q6_K, 128 for the other supported quants and 2048 values for scalars.
+Chunks are at most 32 MiB. All block types share one decode window of up to 8 MiB.
+The JSON fields `summary.vramNetBytes` and `summary.vramNetPct` include this cost. The GPU
+sample measures the stored buffers separately from the window. The GPU decodes the
+selected codec for each type. A smaller representation can take longer to decode.
 
 F32 tensors that only hold BF16 or FP16 values are left out of `shared_dict`: AmaFloat
 already stores them as 16-bit weights.

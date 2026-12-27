@@ -27,13 +27,22 @@ pub fn scan(path: &Path) -> Result<ScanReport> {
 
 /// [`scan`] with the formula search on another device.
 pub fn scan_with(path: &Path, device: Option<&dyn Search>) -> Result<ScanReport> {
+    run(path, device, true)
+}
+
+/// Check only implemented codecs, skipping the statistical pattern search.
+pub fn scan_codecs(path: &Path) -> Result<ScanReport> {
+    run(path, None, false)
+}
+
+fn run(path: &Path, device: Option<&dyn Search>, deep: bool) -> Result<ScanReport> {
     let started = Instant::now();
     let model = model::Model::open(path)?;
     let mut hits = shared_values::detect(&model)?;
     hits.extend(block_huffman::detect(&model)?);
     hits.extend(low_bytes::detect(&model)?);
-    let patterns = patterns::detect(&model, device)?;
-    Ok(report::build(&model, hits, Some(patterns), started))
+    let patterns = deep.then(|| patterns::detect(&model, device)).transpose()?;
+    Ok(report::build(&model, hits, patterns, started))
 }
 
 /// One group of tensors that a codec stores in less VRAM, checked to decode bit for bit.
