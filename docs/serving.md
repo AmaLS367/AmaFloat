@@ -177,7 +177,7 @@ prefill and decode speed.
 | `--variant <name=path>` | none | LFM3, CUDA: serve edited copies of the model next to it ([Model variants](#model-variants)) |
 | `--offload [N]` | off | Dense models, CUDA: the last N layers in host RAM; without a number, as many as do not fit in VRAM ([details](cli.md#models-larger-than-vram)) |
 | `--offload-mode <mode>` | `pcie` | `pcie`: the GPU reads them over PCIe; `cpu` / `cpu-hz`: the CPU computes on BF16 / compressed weights |
-| `--bit-split [MODE]` | off | Attention-only models, CUDA: about 44 % of the BF16 weights in VRAM (34 % with `grid`), the other bits in host RAM, the same answers as BF16. Not with `--hz`, `--parallel` or `--spec` ([details](cli.md#half-the-vram-for-the-weights---bit-split)) |
+| `--bit-split [MODE]` | off | Dense models (not Qwen4 MoE), CUDA: about 44 % of the BF16 weights in VRAM (34 % with `grid`), the other bits in host RAM, the same answers as BF16. Not with `--hz`, `--parallel` or `--spec` ([details](cli.md#half-the-vram-for-the-weights---bit-split)) |
 | `--expert-vram <MiB>` | free VRAM | Qwen4 only: VRAM for the routed experts; the rest stay in host RAM |
 | `--expert-cache` | off | Qwen4 only: the most used experts move into the expert VRAM (×2.6 decode at a 24 GB budget). On CUDA each expert is kept once, in VRAM or host RAM; on Vulkan / Metal host RAM keeps all of them |
 | `--reserve <MiB>` | 1024 | Qwen4 only: VRAM to leave free when placing the experts |

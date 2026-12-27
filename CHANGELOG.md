@@ -19,6 +19,10 @@ Benchmark numbers come from the commits that introduced them; current results li
   in 1206 MiB, against 36.3 tok/s for `--offload` over PCIe in the same VRAM. It moves bits to host RAM, it does not compress
   better than `--hz`. `amafloat-serve` supports it too, sampling and structured output included, with the answers of the
   BF16 server ([docs](docs/cli.md#half-the-vram-for-the-weights---bit-split)).
+- **`--bit-split` runs every dense model:** LFM3, Qwen3.5, Nanbeige, SenseNova-Loop and Dory 2.0 joined the attention-only ones, with
+  logits bit-identical to BF16. LFM3-1.7B on an RTX 3050 peaks at 1769 MiB instead of 3527 and decodes at 31.9 tok/s against
+  46.9; Dory 2.0 4B on a T4 keeps 3351 MiB of weights in VRAM instead of 7666, at 6.9 tok/s against 14.1. Qwen4 MoE is
+  refused with a pointer to `--expert-cache` ([docs](docs/cli.md#bit-split-recurrent)).
 - The initial large-weight placement search now reuses running size totals instead of rescanning every candidate split.
 - **`--bit-split grid` and `grid-small` (CUDA):** about 34 % and 30–31 % of the BF16 weight size in VRAM, same exact output.
   VRAM holds a coarse grid of the weights, host RAM the rest: more RAM than `--bit-split 3`, and 15–18 % slower with `grid`

@@ -179,7 +179,7 @@ that is not enough:
 | Your situation | Use | Output |
 | :--- | :--- | :--- |
 | A few layers do not fit | [`--offload`](#models-larger-than-vram) | Bit-identical over PCIe |
-| Much more is missing, attention-only model | [`--bit-split`](#half-the-vram-for-the-weights---bit-split), then [`grid`](#smaller-still---bit-split-grid) | Same greedy output as BF16 |
+| Much more is missing, dense model | [`--bit-split`](#half-the-vram-for-the-weights---bit-split), then [`grid`](#smaller-still---bit-split-grid) | Same greedy output as BF16 |
 | You have a second NVIDIA GPU | [`--gpus`](#several-gpus) | Same weights, layers split |
 | Qwen4 MoE | `--expert-vram`, `--expert-cache` of `amafloat-run` and `amafloat-serve` ([options](serving.md#options)); on Vulkan too | Identical |
 
@@ -289,7 +289,7 @@ Measured on an RTX 3050 Laptop 4 GB (PCIe 4.0 x8) with an i5-11400H. Mean of 3 p
 - 📄 **Gemma 4:** the per-layer embedding (4.4 GiB in E2B) stays in the `.safetensors` file and is read one row per token, so `.amaf` weights are refused and a slow disk slows decoding.
 - 🎲 **API server:** `amafloat serve ./models/my-model --bit-split` works with sampling, penalties, structured output, tool calls, logprobs and the conversation cache. The answers are those of the BF16 server for the same seed. The draft picks its tokens with a copy of the request's sampler and random numbers, so most guesses still hit: Qwen3-0.6B gave 80 tok/s greedy, 59–69 tok/s at temperature 0.6 and 45 tok/s at 1.0 (BF16: 116–123).
 - ⏱️ Tokens arrive in bursts of up to 12, and prompts take about 1.4 times as long as in BF16.
-- 🧱 **Scope:** one GPU with the CUDA megakernel, attention-only models, one request at a time in the server. Everything else stops with an error: `--parallel`, `--hz`, `--kvz`, `--offload`, `--gpus`, `--variant`, `--spec`, `--mtp`, `--dflash`, `--profile`, looped layers, LFM3, Qwen3.5, Qwen4 MoE and Dory 2.0.
+- 🧱 **Scope:** one GPU with the CUDA megakernel, dense models, one request at a time in the server. Everything else stops with an error: `--parallel`, `--hz`, `--kvz`, `--offload`, `--gpus`, `--variant`, `--spec`, `--mtp`, `--dflash`, `--profile`, and Qwen4 MoE (`--expert-cache` reads less over PCIe there).
 
 <a id="smaller-still---bit-split-grid"></a>
 
@@ -344,6 +344,47 @@ Measured on the same laptop, all modes interleaved, mean of 3 prompts. Host RAM 
 - ⏱️ **Where the time goes:** a check of Qwen3-0.6B copies 40 % more data over PCIe than with `--bit-split 3` and takes twice as long to restore the weights: 29 instead of 14 ms, about 40 GB of BF16 per second. On Gemma 4 E2B it is 99 instead of 58 ms.
 - 📈 **RAM while loading:** the process peaked at 1.2 GiB for Qwen3-0.6B, 3.2 GiB for Gemma 4 E2B and 5.6 GiB for Gemma 4 E4B (`grid`), without the mapped model file.
 - 🧮 **Check buffers:** 117 MiB of VRAM for Qwen3-0.6B, 136 MiB for Gemma 4 E2B, 187 MiB for Gemma 4 E4B, included in the peak.
+
+<a id="bit-split-recurrent"></a>
+
+### 🔁 Recurrent and looped models
+
+`--bit-split` also runs LFM3, Qwen3.5, Nanbeige, SenseNova-Loop and Dory 2.0. A draft changes the recurrent states of LFM3, Qwen3.5, SenseNova-Loop and Dory 2.0, so AmaFloat keeps a copy from before the draft and, once the check has decided, replays only the accepted tokens. Looped models read the same matrix in every pass, and a check copies its low bits over PCIe each time.
+
+Mean of 3 prompts, 160 tokens, `--ctx 1024`. **RTX 3050 Laptop 4 GB:**
+
+| Model | Mode | Weights in VRAM | Peak VRAM | Host RAM | Decode | Drafts accepted |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **LFM3-1.7B** | BF16 | 3296.7 MiB | 3527 MiB | – | 46.9 tok/s | – |
+| | `--hz` | 2250.0 MiB | 2631 MiB | – | 57.6 tok/s | – |
+| | **`--bit-split 3`** | **1425.8 MiB (43 %)** | **1769 MiB** | **824 MiB** | **31.9 tok/s** | 81 % |
+| | `--bit-split grid` | 1163.7 MiB (35 %) | 1515 MiB | 1097 MiB | 28.3 tok/s | 86 % |
+| **Qwen3.5-0.8B** | BF16 | 1434.1 MiB | 1735 MiB | – | 99.8 tok/s | – |
+| | `--hz` | 988.6 MiB | 1351 MiB | – | 117.4 tok/s | – |
+| | **`--bit-split 3`** | **630.0 MiB (44 %)** | **1063 MiB** | **359 MiB** | **68.2 tok/s** | 82 % |
+| | `--bit-split grid` | 499.5 MiB (35 %) | 935 MiB | 492 MiB | 52.8 tok/s | 73 % |
+
+**Tesla T4 16 GB** (Colab):
+
+| Model | Mode | Weights in VRAM | Peak VRAM | Host RAM | Decode | Drafts accepted |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **Dory 2.0 4B** | BF16 | 7665.8 MiB | 8053 MiB | – | 14.1 tok/s | – |
+| | `--hz` | 5267.4 MiB | 5909 MiB | – | 10.7 tok/s | – |
+| | **`--bit-split 3`** | **3350.9 MiB (44 %)** | **3993 MiB** | **1916 MiB** | **6.9 tok/s** | 80 % |
+| | `--bit-split grid` | 2665.1 MiB (35 %) | 3321 MiB | 2631 MiB | 6.2 tok/s | 77 % |
+| **Nanbeige4.3-3B** | BF16 | 7953.0 MiB | 8405 MiB | – | 18.6 tok/s | – |
+| | `--hz` | 5435.6 MiB | 6133 MiB | – | 13.6 tok/s | – |
+| | **`--bit-split 3`** | **3447.4 MiB (43 %)** | **4091 MiB** | **1988 MiB** | **7.1 tok/s** | 65 % |
+| | `--bit-split grid` | 2619.5 MiB (33 %) | 3293 MiB | 2828 MiB | 6.9 tok/s | 60 % |
+| **SenseNova-Loop 9B** | `--hz` | 11549.3 MiB | 12757 MiB | – | 9.1 tok/s | – |
+| | **`--bit-split 3`** | **7280.3 MiB (43 %)** | **8575 MiB** | **4269 MiB** | **5.5 tok/s** | 88 % |
+| | `--bit-split grid` | 5763.1 MiB (34 %) | 7107 MiB | 5942 MiB | 4.2 tok/s | 86 % |
+
+**Reading the numbers**
+
+- 🎯 **Bit-identical:** 96 greedy tokens of the first prompt and all their logits match the BF16 run on every model and in both modes. SenseNova-Loop was compared with `--hz`, since its BF16 weights do not fit on a T4.
+- 💾 **VRAM is what you buy, speed is the price.** Decoding runs at 37–68 % of the BF16 speed. The looped models lose the most: they read their matrices over PCIe in every pass.
+- 🧮 **Check buffers** with the copies of the states take 106–151 MiB on the 3050 models, 198–225 MiB on Dory 2.0 and Nanbeige and 424–466 MiB on SenseNova-Loop. They are included in the peak.
 
 <a id="several-gpus"></a>
 

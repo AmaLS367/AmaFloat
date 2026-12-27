@@ -336,7 +336,7 @@ amafloat run ./models/my-model --bit-split grid   # 34 % of the BF16 size, slowe
 - **💎 Gemma 4 E4B on a 4 GB laptop:** 8.7 GiB of BF16 weights run with `--bit-split grid` at 10.4 tok/s, with 3.0 GiB of page-locked host RAM ([numbers](docs/cli.md#smaller-still---bit-split-grid)).
 - **What it costs:** this moves bits, it does not compress better. Host RAM holds half a byte per weight, page-locked: `284 MiB` for Qwen3-0.6B, `1.1 GiB` for Gemma 4 E2B. Prompts take about 1.4× as long as in BF16.
 - **In the API server:** sampling, structured output, tool calls and logprobs work, with the answers of the BF16 server for the same seed. The draft guesses with a copy of the request's sampler: Qwen3-0.6B gives 80 tok/s greedy, 59–69 at temperature 0.6 and 45 at 1.0.
-- **Scope:** one CUDA GPU, attention-only models, one request at a time. Unsupported combinations stop with an error. Details: [docs/cli.md](docs/cli.md#half-the-vram-for-the-weights---bit-split).
+- **Scope:** one CUDA GPU, one request at a time, every dense model: attention-only ones, LFM3, Qwen3.5, and the looped Nanbeige, SenseNova-Loop and Dory 2.0. Qwen4 MoE has `--expert-cache` instead. On a T4, Dory 2.0 4B takes 2665 MiB of weights with `grid` instead of 7666 ([numbers](docs/cli.md#bit-split-recurrent)). Unsupported combinations stop with an error. Details: [docs/cli.md](docs/cli.md#half-the-vram-for-the-weights---bit-split).
 
 <details>
 <summary><strong>How <code>--bit-split</code> works</strong></summary>
@@ -663,7 +663,6 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - [ ] MoE larger than RAM: the exact bits of rarely used experts on the SSD
 - [ ] With `--offload`: some layers of the grid in host RAM too, for 7–8B dense models on 4 GB
 - [ ] With `--kvz`, for longer contexts in the same VRAM
-- [ ] More architectures: Qwen3.5, LFM3, looped layers (Nanbeige, Dory 2.0)
 - [ ] Gemma 4 from `.amaf`: read single rows of the per-layer embedding
 - [ ] `amafloat-serve --parallel`, and `--gpus`
 - [ ] Vulkan and Metal
@@ -696,7 +695,7 @@ Ideas to build and measure, not commitments. They stay only if they turn out fas
 - [x] Concurrent request batching in `amafloat-serve` (`--parallel`, up to 4 requests per step, bit-identical logits; CUDA and Vulkan, every model but Qwen4 and Dory 2.0)
 - [x] Multi-GPU layer splitting (`--gpus 0,1`, uneven splits with `--gpu-layers`) in the CUDA megakernel, `serve` and `benchmark`
 - [x] CPU/RAM layer offloading for dense models (`--offload`): over PCIe, bit-identical, or on the CPU; CUDA megakernel
-- [x] Bit-split weights ([`--bit-split`](#bit-split)): 43–44 % of the BF16 weight size in VRAM (34 % with `grid`), the other bits in host RAM, bit-identical greedy output; CUDA megakernel
+- [x] Bit-split weights ([`--bit-split`](#bit-split)): 43–44 % of the BF16 weight size in VRAM (34 % with `grid`), the other bits in host RAM, bit-identical greedy output, every dense model; CUDA megakernel
 - [x] Batched prefill (cuBLAS GEMM + `sm_80+` FlashAttention-2-style tensor-core kernel)
 - [x] Lossless compressed KV cache (`--kvz`) across CUDA, Vulkan, and Metal
 - [x] OpenAI / Ollama / Anthropic server (`amafloat-serve`): streaming, tool calls, structured output (`llguidance`), logprobs, `n`, conversation cache (`--cachez`: losslessly compressed)
