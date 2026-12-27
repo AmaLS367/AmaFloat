@@ -132,6 +132,30 @@ fn with_manifest(b: &[u8], json: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn empty_tensors_at_shared_offsets_roundtrip() {
+    let d = tmp_dir("empty_offsets");
+    let (src, dst) = (d.join("m.safetensors"), d.join("m.amaf"));
+    // The header is not required to follow the physical data order. Empty
+    // tensors can share the next nonempty tensor's starting offset.
+    let h = concat!(
+        r#"{"head":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]},"#,
+        r#""empty0":{"dtype":"BF16","shape":[0],"data_offsets":[0,0]},"#,
+        r#""tail":{"dtype":"BF16","shape":[1],"data_offsets":[2,4]},"#,
+        r#""empty1":{"dtype":"BF16","shape":[0],"data_offsets":[2,2]}}"#,
+    )
+    .as_bytes();
+    let mut bytes = (h.len() as u64).to_le_bytes().to_vec();
+    bytes.extend_from_slice(h);
+    bytes.extend_from_slice(&[0x80, 0x3f, 0x00, 0x40]);
+    std::fs::write(&src, &bytes).unwrap();
+    let st = SafeTensorsFile::open(&src).unwrap();
+    container::compress(&st, &dst, 256).unwrap();
+    let f = AmafFile::open(&dst).unwrap();
+    assert_eq!(rebuild(&f).unwrap(), bytes);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn corrupted_files_fail_cleanly() {
     let (amaf, src) = compress_bytes("corrupt", &sample_tensors(11, 3000), 256);
     assert_eq!(try_decode(&amaf).unwrap().as_deref(), Some(&src[..]));

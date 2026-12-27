@@ -52,7 +52,9 @@ impl SafeTensorsFile {
             ensure!(start <= end, "bad data_offsets for {name}");
             tensors.push(StTensor { name: name.clone(), dtype, shape, start, end });
         }
-        tensors.sort_by_key(|t| t.start);
+        // Empty tensors at an offset must precede a nonempty tensor starting there,
+        // regardless of the order of the header entries.
+        tensors.sort_by_key(|t| (t.start, t.end));
 
         let data_start = 8 + hlen;
         let data_len = (mmap.len() - data_start) as u64;
