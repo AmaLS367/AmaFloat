@@ -327,10 +327,13 @@ amafloat run ./models/my-model --bit-split grid   # 34 % of the BF16 size, slowe
 | | **`--bit-split`** | **`1895 MiB`** | **`2328 MiB`** | **`24.5 tok/s`** | ✅ |
 | | `--hz --offload 6` (PCIe) | `2416 MiB` | `2998 MiB` | `13.7 tok/s` | ✅ |
 | | `--hz --offload 6` (CPU) | `2416 MiB` | `2998 MiB` | `21.6 tok/s` | ❌ |
+| **Gemma 4 E4B** | BF16 | `8859 MiB` | does not fit | — | — |
+| | **`--bit-split grid`** | **`3002 MiB`** | **`3439 MiB`** | **`10.4 tok/s`** | ✅ |
 
 - **Reading the numbers:** at the same peak VRAM, Qwen3-0.6B decodes **×2.2 faster** than with `--offload` over PCIe, because one trip over the bus checks up to 12 tokens. On these prompts 77–97 % of the drafts were right; a wrong one costs time, never accuracy.
 - **When to use it:** when the model does not fit with `--hz`. If it fits, `--hz` is faster.
 - **Less VRAM still:** `--bit-split grid` keeps a coarse grid of the weights in VRAM, **34 % of the BF16 size** (`grid-small`: 30–31 %), with the same exact output. Qwen3-0.6B peaks at `1126 MiB` and decodes at 65 tok/s, Gemma 4 E2B at `1930 MiB` and 21 tok/s: 15–18 % slower than `--bit-split` in the same runs, with 40 % more host RAM ([numbers](docs/cli.md#smaller-still---bit-split-grid)).
+- **💎 Gemma 4 E4B on a 4 GB laptop:** 8.7 GiB of BF16 weights run with `--bit-split grid` at 10.4 tok/s, with 3.0 GiB of page-locked host RAM ([numbers](docs/cli.md#smaller-still---bit-split-grid)).
 - **What it costs:** this moves bits, it does not compress better. Host RAM holds half a byte per weight, page-locked: `284 MiB` for Qwen3-0.6B, `1.1 GiB` for Gemma 4 E2B. Prompts take about 1.4× as long as in BF16.
 - **In the API server:** sampling, structured output, tool calls and logprobs work, with the answers of the BF16 server for the same seed. The draft guesses with a copy of the request's sampler: Qwen3-0.6B gives 80 tok/s greedy, 59–69 at temperature 0.6 and 45 at 1.0.
 - **Scope:** one CUDA GPU, attention-only models, one request at a time. Unsupported combinations stop with an error. Details: [docs/cli.md](docs/cli.md#half-the-vram-for-the-weights---bit-split).
@@ -341,7 +344,7 @@ amafloat run ./models/my-model --bit-split grid   # 34 % of the BF16 size, slowe
 - **In VRAM:** sign, exponent and the top 3 of 7 mantissa bits. The sign and the high exponent bits are Huffman-coded as with `--hz`. The draft fills the missing bits with the middle of their range.
 - **In host RAM:** the low 4 mantissa bits. For a check they go to the GPU in chunks, are joined with the bits in VRAM into the original BF16 weights, used and dropped.
 - **Exact by construction:** the check runs the BF16 kernels with the same summation order as a normal run, so the logits match bit for bit and not just the tokens.
-- **Checked:** every BF16 bit pattern survives the split; tokens and all logits compared on five real models and on synthetic ones with many rejected drafts. Gemma 4 E2B was compared with `--hz`, since its BF16 weights do not fit.
+- **Checked:** every BF16 bit pattern survives the split; tokens and all logits compared on five real models and on synthetic ones with many rejected drafts. Gemma 4 E2B was compared with `--hz`, since its BF16 weights do not fit. Gemma 4 E4B was not compared with a reference run; it uses the same code.
 
 </details>
 

@@ -327,14 +327,23 @@ Measured on the same laptop, all modes interleaved, mean of 3 prompts. Host RAM 
 | `--bit-split grid-small` | 1316.0 MiB (30.0 %) | 1770 MiB | 1690 MiB | 19.9 tok/s | 86 % | 13.8 s |
 | `--hz --offload 10` | 2145.3 MiB | 2704 MiB | 837 MiB | 9.4 tok/s | – | 11.8 s |
 
+**Gemma 4 E4B**, 96 tokens, `--ctx 1024`, weights 8859 MiB in BF16, more than twice the card's memory:
+
+| Mode | Weights in VRAM | Peak VRAM | Host RAM | Decode | Drafts accepted | Load |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `--bit-split 3` | does not fit | – | – | – | – | – |
+| **`--bit-split grid`** | **3001.5 MiB (33.9 %)** | **3439 MiB** | **3100 MiB** | **10.4 tok/s** | 83 % | 23.9 s |
+| `--bit-split grid-small` | 2671.3 MiB (30.2 %) | 3215 MiB | 3397 MiB | 9.4 tok/s | 72 % | 23.7 s |
+
 **Reading the numbers**
 
 - 💾 Against `--bit-split 3`, `grid` saves 96 MiB of peak VRAM on Qwen3-0.6B and 416 MiB on Gemma 4 E2B, for 15–18 % of the speed.
+- 💎 **8.7 GiB of BF16 weights on a 4 GB card.** Gemma 4 E4B decodes at 10.0–11.1 tok/s with `grid`. `grid-small` saves 224 MiB of peak VRAM, but more of its drafts are wrong: 8.4–11.3 tok/s. Both gave the same text on all three prompts; there was no BF16 run to compare with, since it does not fit.
 - 🚀 Against `--offload` over PCIe it is more than twice as fast with less VRAM.
 - 📏 The weight sizes of Gemma 4 include its small per-layer matrices, which the `--hz` and `--offload` rows of the older table above leave out (58 MiB with `--hz`).
 - ⏱️ **Where the time goes:** a check of Qwen3-0.6B copies 40 % more data over PCIe than with `--bit-split 3` and takes twice as long to restore the weights: 29 instead of 14 ms, about 40 GB of BF16 per second. On Gemma 4 E2B it is 99 instead of 58 ms.
-- 📈 **RAM while loading:** the process peaked at 1.2 GiB for Qwen3-0.6B and 3.2 GiB for Gemma 4 E2B, without the mapped model file.
-- 🧮 **Check buffers:** 117 MiB of VRAM for Qwen3-0.6B, 136 MiB for Gemma 4 E2B, included in the peak.
+- 📈 **RAM while loading:** the process peaked at 1.2 GiB for Qwen3-0.6B, 3.2 GiB for Gemma 4 E2B and 5.6 GiB for Gemma 4 E4B (`grid`), without the mapped model file.
+- 🧮 **Check buffers:** 117 MiB of VRAM for Qwen3-0.6B, 136 MiB for Gemma 4 E2B, 187 MiB for Gemma 4 E4B, included in the peak.
 
 <a id="several-gpus"></a>
 
