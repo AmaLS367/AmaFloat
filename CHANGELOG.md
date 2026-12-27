@@ -21,6 +21,7 @@ Benchmark numbers come from the commits that introduced them; current results li
 - ComfyUI nodes 0.3.1, with `--disable-dynamic-vram`: compressing a model that had just run with a LoRA no longer keeps the
   LoRA in the compressed weights.
 - The one-command ComfyUI installer also installs the **AmaFloat LoRA** node, which was missing.
+- The ComfyUI installer now skips CPU-only PyTorch environments when auto-detecting a CUDA-enabled Python.
 
 ## [0.3.0] - 2026-12-26
 
