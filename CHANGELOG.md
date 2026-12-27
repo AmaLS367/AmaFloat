@@ -7,6 +7,7 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+- Accept valid safetensors files with empty tensors placed after nonempty tensors sharing the same data offset in the header.
 - Preserve byte-exact delta roundtrips when identical target tensors have different or missing base tensors.
 
 - **`--bit-split` (CUDA):** about 44 % of the BF16 weight size in VRAM, with the same greedy output. The low 4 bits of every
