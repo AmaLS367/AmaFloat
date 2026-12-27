@@ -1,0 +1,67 @@
+"""Tests for installer discovery without installing or importing PyTorch."""
+
+import importlib.util
+import os
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+
+spec = importlib.util.spec_from_file_location("amafloat_install", Path(__file__).resolve().parents[1] / "install.py")
+installer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(installer)
+
+CPU = ["2.9.0+cpu", "None", "False"]
+CUDA = ["2.9.0+cu126", "12.6", "True"]
+CUDA_UNAVAILABLE = ["2.9.0+cu126", "12.6", "False"]
+
+
+class FindPythonTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path("comfyui-model-test")
+        exe = Path("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        self.venv = self.root / ".venv" / exe
+        self.second = self.root / "venv" / exe
+        self.system = Path("system-python")
+        self.portable = self.root.parent / "python_embeded" / "python.exe"
+
+    def select(self, infos, given=None):
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(installer.sys, "executable", str(self.system)),
+            patch.object(Path, "is_file", autospec=True, side_effect=lambda path: path in infos),
+            patch.object(installer, "torch_cuda", side_effect=infos.get) as probe,
+        ):
+            result = installer.find_python(self.root, given)
+        return result, probe
+
+    def test_cpu_only_first_candidate_does_not_hide_cuda_python(self):
+        result, probe = self.select({self.venv: CPU, self.second: CUDA})
+        self.assertEqual(result, (self.second, CUDA))
+        self.assertEqual([call.args[0] for call in probe.call_args_list], [self.venv, self.second])
+
+    def test_windows_portable_candidate_after_cpu(self):
+        result, _ = self.select({self.venv: CPU, self.portable: CUDA})
+        self.assertEqual(result, (self.portable, CUDA))
+
+    def test_explicit_python_is_authoritative_even_if_cpu_only(self):
+        result, probe = self.select({self.venv: CPU, self.second: CUDA}, given=str(self.venv))
+        self.assertEqual(result, (self.venv, CPU))
+        probe.assert_called_once_with(self.venv)
+
+    def test_only_cpu_build_preserves_existing_diagnostic_path(self):
+        result, _ = self.select({self.venv: CPU, self.second: CPU})
+        self.assertEqual(result, (self.venv, CPU))
+
+    def test_cuda_build_without_visible_gpu_keeps_preferred_environment(self):
+        result, probe = self.select({self.venv: CUDA_UNAVAILABLE, self.second: CUDA})
+        self.assertEqual(result, (self.venv, CUDA_UNAVAILABLE))
+        probe.assert_called_once_with(self.venv)
+
+    def test_no_pytorch_keeps_existing_no_pytorch_error(self):
+        with self.assertRaisesRegex(SystemExit, "no Python with PyTorch found"):
+            self.select({self.venv: None})
+
+
+if __name__ == "__main__":
+    unittest.main()
