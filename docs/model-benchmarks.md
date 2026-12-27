@@ -307,12 +307,30 @@ rest of the model, the cache and the CUDA context bring the total to ~28 GB.
 
 ### ⚡ Expert cache: `--expert-cache`
 
-With `--expert-cache` every routed expert stays in host RAM and the expert VRAM becomes a cache of the
-experts used most recently. After each token the host reads how often each expert was picked (decayed
-counts), then copies up to 32 hot experts into VRAM over DMA (~2.5x faster than the zero-copy reads) on a
-side stream, in place of the coldest ones. The copies run during the next token and are used from the
-token after that. A conversation keeps choosing the same few experts, so the cache quickly holds most
-of them.
+With `--expert-cache` the expert VRAM becomes a cache of the experts used most recently. After each token
+the host reads how often each expert was picked (decayed counts), then copies up to 32 hot experts into
+VRAM over DMA (~2.5x faster than the zero-copy reads) on a side stream, in place of the coldest ones. The
+copies run during the next token and are used from the token after that. A conversation keeps choosing the
+same few experts, so the cache quickly holds most of them.
+
+**On CUDA every expert is kept once**, in VRAM or in host RAM: one that enters VRAM trades places with one
+that leaves it. Before that, host RAM held a copy of all of them (still the case on Vulkan and Metal, and on
+CUDA with `AMAF_EC_COPIES=1`).
+
+L40S, `.amaf` → `--hz`, one binary and one container, the chat prompt below, 400 tokens:
+
+| Expert VRAM | Host RAM, kept once | Host RAM, copies of all | Decode, kept once | Decode, copies of all |
+| ---: | ---: | ---: | ---: | ---: |
+| 24000 MiB | **22217 MiB** | 44920 MiB | 57.6 tok/s | 58.8, 59.0 tok/s |
+| 24000 MiB, 2337-token prompt | **22217 MiB** | 44920 MiB | 49.1 tok/s | 48.8 tok/s |
+| 10500 MiB | **35670 MiB** | 44920 MiB | 35.9 tok/s | 37.0 tok/s |
+
+- 💾 **Half the host RAM at a 24 GB budget**, for 0–3 % of the decode speed. At 10500 MiB the logits of all 400 tokens are bit-identical. The 2337-token prompt takes 3.0 s instead
+  of 2.8 s. A first run, with a cold disk cache for the n-gram rows, decoded at 48.1 tok/s and is left out.
+- ↔️ The evicted experts cross PCIe the other way at the same time as the new ones come in. 64 spare
+  slots on each side (~1 % of the experts) hold the copies in flight.
+
+The measurements below are from the version that kept copies of all experts.
 
 L40S, 5090 budget (`--expert-vram 24000`), `.amaf` → `--hz`, `--chat` with *"Write a detailed technical
 explanation of how a CPU cache hierarchy works, with code examples in C."*, 400 tokens, 2 rounds,
@@ -337,13 +355,13 @@ project's README, then *"Summarize the document above in detail, section by sect
 
 - 🎯 **The cache warms up within ~100 tokens.** Replaying the routing trace: ~80 % hits in the first 100
   tokens, ~95 % after that. 5701 experts copied over the 400 tokens (~14 per token, ~60 MiB).
-- 💾 **The price is host RAM**: all 44920 MiB of experts stay in host RAM, 23.6 GB more than with the
-  static placement. That still fits a 64 GB machine.
+- 💾 **The price was host RAM**: 44920 MiB, 23.6 GB more than with the static placement. On CUDA it is now
+  22217 MiB, about the same as the static placement (table above).
 - ✅ **Same output**: placement only changes where the bytes are read from. The 400-token text is
   identical to the static run.
 - 🎛️ Tuning (env): `AMAF_EC_SWAPS` copies per token (32), `AMAF_EC_DECAY` per-token decay of the
   counts (0.95), `AMAF_EC_MARGIN` how much hotter a new expert must be than the evicted one (0.5).
-  `AMAF_Q4_ROUTES=file` writes the routing of every step.
+  `AMAF_EC_COPIES=1` keeps a copy of every expert in host RAM. `AMAF_Q4_ROUTES=file` writes the routing of every step.
 
 
 📥 Ready to download: [AmaLS367/Qwen4-35B-A3B-AmaFloat](https://huggingface.co/AmaLS367/Qwen4-35B-A3B-AmaFloat).

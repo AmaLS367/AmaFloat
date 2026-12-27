@@ -520,7 +520,7 @@ impl Pinned {
     }
 
     /// Copies of byte ranges at ascending offsets, the last one ending the buffer.
-    fn from_parts(parts: &[(usize, &[u8])]) -> Result<Self> {
+    pub(crate) fn from_parts(parts: &[(usize, &[u8])]) -> Result<Self> {
         let len = parts.iter().map(|(at, b)| at + b.len()).max().unwrap_or(0);
         let mut host = std::ptr::null_mut();
         // SAFETY: plain driver calls; the context is current (bound by the caller).

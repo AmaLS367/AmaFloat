@@ -353,7 +353,7 @@ amafloat run ./models/my-model --bit-split grid   # 34 % of the BF16 size, slowe
 
 **Qwen4-35B-A3B** (40 layers, 256 routed experts top-8, n-gram embeddings) takes **114 GB in BF16** (`76.3 GB` as `.amaf` on disk). AmaFloat keeps shared layers in VRAM, streams only the 8 active experts per layer from host RAM over PCIe, and with **`--hz`** compresses routed experts to **73%** (`61440 → 44920 MiB`) — cutting host RAM by **17 GiB** and boosting decode by **+45%** (`15.3 → 22.3 tok/s`) on a 32 GB GPU budget (`--expert-vram 24000`).
 
-Adding **`--expert-cache`** turns the expert VRAM budget into a dynamic hot-expert cache over DMA: **89.8%** of expert selections hit VRAM, pushing decode to **`57.1 tok/s` (×2.6)** with identical output. With all experts in host RAM, the model runs in just **`4129 MiB` VRAM** (`12.6 tok/s`).
+Adding **`--expert-cache`** turns the expert VRAM budget into a dynamic hot-expert cache over DMA: **89.8%** of expert selections hit VRAM, pushing decode to **`57.1 tok/s` (×2.6)** with identical output. On CUDA each expert is kept once, in VRAM or in host RAM: **`22217 MiB`** of host RAM at that budget instead of `44920 MiB`, for about 2% of the speed. With all experts in host RAM, the model runs in just **`4129 MiB` VRAM** (`12.6 tok/s`).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/qwen4-benchmarks-dark.svg">
@@ -657,7 +657,6 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 
 ### `--bit-split` on more fronts
 
-- [ ] **MoE** (Qwen4 first): draft with a grid of the experts, then fetch over PCIe only the exact bits of the experts a check uses
 - [ ] MoE larger than RAM: the exact bits of rarely used experts on the SSD
 - [ ] With `--offload`: some layers of the grid in host RAM too, for 7–8B dense models on 4 GB
 - [ ] With `--kvz`, for longer contexts in the same VRAM

@@ -730,28 +730,58 @@ struct XLayer {
     dn_rec: Vec<[u64; 6]>,
 }
 
-/// Expert cache (`--expert-cache`): VRAM slots holding copies of the experts used most of
-/// late (score = usage counts decayed per step). After each step the host reads the routing
-/// counters, repoints evicted experts at host memory and copies the new ones on a side
-/// stream, in batches of COPY_BATCH with an event each; an expert is used from VRAM once its
-/// batch has landed (checked at the next update, no waiting). Results do not depend on the
-/// placement.
+/// Room for one expert: device address, host address (0 = in VRAM) and bytes.
+#[derive(Clone, Copy)]
+struct Slot {
+    at: u64,
+    host: usize,
+    cap: usize,
+}
+
+/// Take the smallest free slot that holds `size` bytes.
+fn take_fit(free: &mut Vec<Slot>, size: usize) -> Option<Slot> {
+    let j = (0..free.len()).filter(|&j| free[j].cap >= size).min_by_key(|&j| free[j].cap)?;
+    Some(free.swap_remove(j))
+}
+
+/// Expert `i` on its way into VRAM slot `to`; `out`: the expert leaving VRAM and its new home.
+struct Move {
+    i: usize,
+    to: Slot,
+    out: Option<(usize, Slot)>,
+}
+
+/// Expert cache (`--expert-cache`): VRAM slots for the experts used most of late (score = usage
+/// counts decayed per step), the others in mapped host memory. An expert is in one place only:
+/// one that enters VRAM trades places with one that leaves it. After each step the host reads
+/// the routing counters and starts the copies of such pairs, both ways at once, on side streams
+/// into spare slots, in batches of COPY_BATCH with an event each. Both experts are read from
+/// where they were until their batch has landed (checked at the next update, no waiting); the
+/// slots they left are the next spares. Results do not depend on the placement.
+///
+/// AMAF_EC_COPIES=1: host memory keeps every expert, so nothing is written back (more RAM).
 struct ExpertCache {
     hz: bool,
     ne: usize,
     layers: Vec<XLayer>,
-    slot_bytes: usize,
-    _slots: CudaSlice<u8>,
-    slot_base: u64,
-    /// Slot of each (layer, expert) whose copy is ready; the copies in flight (batches and
-    /// their events, the batch being filled) and which experts they are.
-    slot: Vec<Option<u32>>,
-    pending: std::collections::VecDeque<(Vec<(usize, u32)>, CudaEvent)>,
-    batch: Vec<(usize, u32)>,
+    /// Host memory keeps every expert.
+    copies: bool,
+    /// Per (layer, expert): its VRAM slot once its copy has landed, its slot in host memory.
+    slot: Vec<Option<Slot>>,
+    home: Vec<Option<Slot>>,
+    /// Spare slots (none with `copies`).
+    free_dev: Vec<Slot>,
+    free_host: Vec<Slot>,
+    /// The copies in flight (batches and their events, the batch being filled) and the experts
+    /// they move.
+    pending: std::collections::VecDeque<(Vec<Move>, CudaEvent)>,
+    batch: Vec<Move>,
     busy: Vec<bool>,
-    /// AMAF_EC_BLOCK=1: wait for every copy in flight on the stream (A/B).
+    /// AMAF_EC_BLOCK=1: wait for every copy in flight (A/B).
     block: bool,
+    /// Copies into VRAM, copies out of it.
     side: Arc<CudaStream>,
+    back: Arc<CudaStream>,
     score: Vec<f32>,
     decay: f32,
     margin: f32,
@@ -761,77 +791,140 @@ struct ExpertCache {
 
 /// Expert cache copies per event.
 const COPY_BATCH: usize = 64;
+/// Spare slots in VRAM and in host memory: two steps' swaps.
+const SPARE: usize = 64;
 
 fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
+/// Where the expert cache puts every expert while the layers load.
+#[derive(Default)]
+struct Places {
+    slot: Vec<Option<Slot>>,
+    home: Vec<Option<Slot>>,
+    free_dev: Vec<Slot>,
+    free_host: Vec<Slot>,
+    /// Slot size: the largest expert so far. The spares come last, so they hold any expert.
+    stride: usize,
+    dev_bytes: usize,
+    host_bytes: usize,
+}
+
+impl Places {
+    /// Place a layer's experts, each once: an even share of the `budget` left in VRAM, the rest
+    /// in host memory. `left`: layers to go, with this one.
+    fn layer(&mut self, mem: &mut Mem, pack: &ExpertPack, budget: usize, left: usize) -> Result<()> {
+        let ne = pack.off.len();
+        self.stride = pack.size.iter().copied().max().unwrap_or(0).next_multiple_of(256).max(self.stride);
+        let n_dev = (budget.saturating_sub(self.dev_bytes) / left / self.stride.max(1)).min(ne);
+        // No spares when nothing is left outside VRAM.
+        let all_in = n_dev == ne && self.home.iter().all(|h| h.is_none());
+        let spare = if left == 1 && !all_in { n_dev.min(SPARE) } else { 0 };
+        let inside = n_dev - spare;
+        let one = |e: usize| &pack.buf[pack.off[e]..pack.off[e] + pack.size[e]];
+        let stride = self.stride;
+        if n_dev > 0 {
+            let s = mem.stream.clone();
+            let mut b = s.alloc_zeros::<u8>(n_dev * stride)?;
+            for e in 0..inside {
+                s.memcpy_htod(one(e), &mut b.slice_mut(e * stride..e * stride + pack.size[e]))?;
+            }
+            let at = b.device_ptr(&s).0;
+            let slots = (0..n_dev).map(|j| Slot { at: at + (j * stride) as u64, host: 0, cap: stride });
+            self.slot.extend(slots.clone().take(inside).map(Some));
+            self.free_dev.extend(slots.skip(inside));
+            self.dev_bytes += n_dev * stride;
+            mem.dev_bytes += n_dev * stride;
+            mem.keep.push(Buf::Dev(b));
+        }
+        self.slot.resize(self.home.len() + ne, None);
+        self.home.resize(self.home.len() + inside, None);
+        let n_host = ne - inside + spare;
+        if n_host > 0 {
+            let len = n_host * stride;
+            let mut parts: Vec<(usize, &[u8])> = (inside..ne).map(|e| ((e - inside) * stride, one(e))).collect();
+            parts.push((len, &[]));
+            let p = Pinned::from_parts(&parts)?;
+            let slots = (0..n_host).map(|j| Slot { at: p.dev + (j * stride) as u64, host: p.host_ptr() as usize + j * stride, cap: stride });
+            self.home.extend(slots.clone().take(ne - inside).map(Some));
+            self.free_host.extend(slots.skip(ne - inside));
+            self.host_bytes += len;
+            mem.host_bytes += len;
+            mem.keep.push(Buf::Host(p, len));
+        }
+        Ok(())
+    }
+
+    /// AMAF_EC_COPIES: every expert in host memory (`layers`), `budget` bytes of empty slots.
+    fn copies(mem: &mut Mem, layers: &[XLayer], budget: usize) -> Result<Self> {
+        let stride = layers.iter().flat_map(|l| l.pack.size.iter().copied()).max().unwrap_or(0).next_multiple_of(256).max(256);
+        let home: Vec<_> = layers
+            .iter()
+            .flat_map(|l| l.pack.off.iter().zip(&l.pack.size).map(|(&o, &n)| Some(Slot { at: l.base + o as u64, host: l.src + o, cap: n })))
+            .collect();
+        let n = (budget / stride).min(home.len());
+        let at = mem.zeros(n * stride, false)?.0;
+        Ok(Self {
+            slot: vec![None; home.len()],
+            free_dev: (0..n).map(|j| Slot { at: at + (j * stride) as u64, host: 0, cap: stride }).collect(),
+            stride,
+            dev_bytes: n * stride,
+            home,
+            ..Self::default()
+        })
+    }
+}
+
 impl ExpertCache {
-    fn new(stream: &Arc<CudaStream>, hz: bool, ne: usize, layers: Vec<XLayer>, budget: usize) -> Result<Self> {
-        let slot_bytes = layers.iter().flat_map(|l| l.pack.size.iter().copied()).max().unwrap_or(0).next_multiple_of(256).max(256);
-        let n = (budget / slot_bytes).min(layers.len() * ne);
-        let slots = stream.alloc_zeros::<u8>((n * slot_bytes).max(1))?;
-        let slot_base = slots.device_ptr(stream).0;
+    fn new(stream: &Arc<CudaStream>, hz: bool, ne: usize, layers: Vec<XLayer>, places: Places, copies: bool) -> Result<Self> {
+        let n = places.slot.len();
         let mut c = Self {
             hz,
             ne,
-            slot: vec![None; layers.len() * ne],
             layers,
-            slot_bytes,
-            _slots: slots,
-            slot_base,
+            copies,
+            slot: places.slot,
+            home: places.home,
+            free_dev: places.free_dev,
+            free_host: places.free_host,
             pending: Default::default(),
             batch: Vec::new(),
-            busy: Vec::new(),
+            busy: vec![false; n],
             block: env_or("AMAF_EC_BLOCK", 0u32) != 0,
             side: stream.fork()?,
-            score: Vec::new(),
+            back: stream.fork()?,
+            score: vec![0.0; n],
             decay: env_or("AMAF_EC_DECAY", 0.95),
             margin: env_or("AMAF_EC_MARGIN", 0.5),
             max_swaps: env_or("AMAF_EC_SWAPS", 32),
             swaps: 0,
         };
-        c.score = vec![0.0; c.slot.len()];
-        c.busy = vec![false; c.slot.len()];
-        // Start with the same number of experts in every layer.
-        let nl = c.layers.len();
-        for s in 0..n {
-            let i = (s % nl) * ne + s / nl;
-            c.copy_in(i, s as u32)?;
-            c.queue(i, s as u32)?;
+        if copies {
+            // Start with the same number of experts in every layer.
+            let nl = c.layers.len();
+            for (s, to) in std::mem::take(&mut c.free_dev).into_iter().enumerate() {
+                c.start(Move { i: (s % nl) * ne + s / nl, to, out: None })?;
+            }
+            c.settle(stream)?;
+            c.swaps = 0;
+        } else {
+            for i in 0..n {
+                c.point(stream, i)?;
+            }
+            stream.synchronize()?;
         }
-        c.close()?;
-        c.side.synchronize()?;
-        c.finish(stream)?;
-        c.swaps = 0;
         Ok(c)
     }
 
-    fn slots(&self) -> usize {
-        self.slot.iter().filter(|s| s.is_some()).count() + self.busy.iter().filter(|&&b| b).count()
+    fn size(&self, i: usize) -> usize {
+        self.layers[i / self.ne].pack.size[i % self.ne]
     }
 
-    /// Copy expert `i` (layer * E + expert) into slot `s` on the side stream.
-    fn copy_in(&mut self, i: usize, s: u32) -> Result<()> {
-        let l = &self.layers[i / self.ne];
-        let e = i % self.ne;
-        let dst = self.slot_base + s as u64 * self.slot_bytes as u64;
-        // SAFETY: the source is page-locked and lives as long as the model; the slot holds
-        // slot_bytes >= the expert's size; no step reads the slot (see `update`).
-        unsafe {
-            cu::cuMemcpyHtoDAsync_v2(dst, (l.src + l.pack.off[e]) as *const std::ffi::c_void, l.pack.size[e], self.side.cu_stream()).result()?;
-        }
-        self.swaps += 1;
-        Ok(())
-    }
-
-    /// Point expert `i`'s records at slot `s` (or at host memory), ordered on `stream`.
-    fn point(&mut self, stream: &CudaStream, i: usize, s: Option<u32>) -> Result<()> {
+    /// Point expert `i`'s records at where it is, ordered on `stream`.
+    fn point(&mut self, stream: &CudaStream, i: usize) -> Result<()> {
         let (hz, e) = (self.hz, i % self.ne);
-        let at = match s {
-            Some(s) => self.slot_base + s as u64 * self.slot_bytes as u64,
-            None => self.layers[i / self.ne].base + self.layers[i / self.ne].pack.off[e] as u64,
-        };
+        let at = self.slot[i].or(self.home[i]).context("an expert without a place")?.at;
         let l = &mut self.layers[i / self.ne];
         let (mut gu, mut dn) = (l.gu_rec[e], l.dn_rec[e]);
         l.pack.point(hz, e, at, &mut gu, &mut dn);
@@ -847,10 +940,25 @@ impl ExpertCache {
         Ok(())
     }
 
-    /// Expert `i` is being copied into slot `s`.
-    fn queue(&mut self, i: usize, s: u32) -> Result<()> {
-        self.busy[i] = true;
-        self.batch.push((i, s));
+    /// Start the copies of `m`.
+    fn start(&mut self, m: Move) -> Result<()> {
+        let from = self.home[m.i].context("an expert without a home")?;
+        // SAFETY: host slots are page-locked and live as long as the model; both slots hold
+        // the expert; no step reads the target slot (see `update`).
+        unsafe {
+            cu::cuMemcpyHtoDAsync_v2(m.to.at, from.host as *const std::ffi::c_void, self.size(m.i), self.side.cu_stream()).result()?;
+        }
+        self.busy[m.i] = true;
+        if let Some((v, h)) = m.out {
+            let from = self.slot[v].context("an expert without a slot")?;
+            // SAFETY: as above.
+            unsafe {
+                cu::cuMemcpyDtoHAsync_v2(h.host as *mut std::ffi::c_void, from.at, self.size(v), self.back.cu_stream()).result()?;
+            }
+            self.busy[v] = true;
+        }
+        self.swaps += 1;
+        self.batch.push(m);
         if self.batch.len() >= COPY_BATCH {
             self.close()?;
         }
@@ -859,6 +967,9 @@ impl ExpertCache {
 
     fn close(&mut self) -> Result<()> {
         if !self.batch.is_empty() {
+            if !self.copies {
+                self.side.join(&self.back)?;
+            }
             let ev = self.side.record_event(None)?;
             self.pending.push_back((std::mem::take(&mut self.batch), ev));
         }
@@ -869,59 +980,100 @@ impl ExpertCache {
     fn finish(&mut self, stream: &CudaStream) -> Result<()> {
         while let Some((_, ev)) = self.pending.front() {
             if self.block {
-                stream.wait(ev)?;
+                ev.synchronize()?;
             } else if !ev.try_is_complete()? {
                 break;
             }
             let (b, _) = self.pending.pop_front().unwrap();
-            for (i, s) in b {
-                self.point(stream, i, Some(s))?;
-                self.slot[i] = Some(s);
-                self.busy[i] = false;
+            for m in b {
+                self.slot[m.i] = Some(m.to);
+                self.busy[m.i] = false;
+                self.point(stream, m.i)?;
+                if !self.copies {
+                    self.free_host.extend(self.home[m.i].take());
+                }
+                if let Some((v, h)) = m.out {
+                    self.home[v] = Some(h);
+                    self.free_dev.extend(self.slot[v].take());
+                    self.busy[v] = false;
+                    self.point(stream, v)?;
+                }
             }
         }
         Ok(())
     }
 
+    /// Wait for every copy and point at it.
+    fn settle(&mut self, stream: &CudaStream) -> Result<()> {
+        self.close()?;
+        self.side.synchronize()?;
+        self.finish(stream)
+    }
+
     /// After `steps` steps (the GPU idle): `used` = selections per (layer, expert) since the
     /// last call. Swap the most used experts outside VRAM for the least used inside: up to
-    /// max_swaps copies per step, at most 4 steps' worth at once, but after a batched prompt
-    /// as many as updates every 16 of its tokens would have made.
+    /// max_swaps per step, at most 4 steps' worth at once, but after a batched prompt as many
+    /// as updates every 16 of its tokens would have made.
     fn update(&mut self, stream: &CudaStream, used: &[u32], steps: usize) -> Result<()> {
         self.finish(stream)?;
         let d = self.decay.powi(steps as i32);
         for (sc, &u) in self.score.iter_mut().zip(used) {
             *sc = *sc * d + u as f32;
         }
+        let mut k = self.max_swaps * steps.min(4).max(steps / 4);
+        loop {
+            let n = self.swap(stream, k)?;
+            k -= n;
+            // After a prompt: rounds of as many swaps as there are spares.
+            if self.copies || steps <= 16 || n == 0 || k == 0 {
+                return Ok(());
+            }
+            self.settle(stream)?;
+        }
+    }
+
+    /// Start up to `k` swaps; how many.
+    fn swap(&mut self, stream: &CudaStream, k: usize) -> Result<usize> {
+        let k = if self.copies { k } else { k.min(self.free_dev.len()).min(self.free_host.len()) };
         let sc = &self.score;
         let mut cand: Vec<usize> = (0..sc.len()).filter(|&i| self.slot[i].is_none() && !self.busy[i] && sc[i] > 0.0).collect();
-        if cand.is_empty() {
-            return Ok(());
+        let mut vict: Vec<usize> = (0..sc.len()).filter(|&i| self.slot[i].is_some() && !self.busy[i]).collect();
+        let k = k.min(cand.len()).min(vict.len());
+        if k == 0 {
+            return Ok(0);
         }
-        let k = (self.max_swaps * steps.min(4).max(steps / 4)).min(cand.len());
         cand.select_nth_unstable_by(k - 1, |a, b| sc[*b].total_cmp(&sc[*a]));
         cand.truncate(k);
         cand.sort_by(|a, b| sc[*b].total_cmp(&sc[*a]));
-        let mut vict: Vec<usize> = (0..sc.len()).filter(|&i| self.slot[i].is_some()).collect();
-        if vict.is_empty() {
-            return Ok(());
-        }
-        let k = k.min(vict.len());
         vict.select_nth_unstable_by(k - 1, |a, b| sc[*a].total_cmp(&sc[*b]));
         vict.truncate(k);
         vict.sort_by(|a, b| sc[*a].total_cmp(&sc[*b]));
+        let mut n = 0;
         for (&c, &v) in cand.iter().zip(&vict) {
             if self.score[c] <= self.score[v] + self.margin {
                 break;
             }
-            // v's copy is unused from the next step on (the record write is ordered before
-            // it on `stream`, and this step is done), so its slot can be overwritten now.
-            let s = self.slot[v].take().unwrap();
-            self.point(stream, v, None)?;
-            self.copy_in(c, s)?;
-            self.queue(c, s)?;
+            let m = if self.copies {
+                // v's copy is unused from the next step on (the record write is ordered before
+                // it on `stream`, and this step is done), so its slot can be overwritten now.
+                let to = self.slot[v].take().unwrap();
+                self.point(stream, v)?;
+                Move { i: c, to, out: None }
+            } else {
+                // The spares were left at a `finish` before this step's end: nothing reads them.
+                let (nc, nv) = (self.size(c), self.size(v));
+                let Some(to) = take_fit(&mut self.free_dev, nc) else { continue };
+                let Some(h) = take_fit(&mut self.free_host, nv) else {
+                    self.free_dev.push(to);
+                    continue;
+                };
+                Move { i: c, to, out: Some((v, h)) }
+            };
+            self.start(m)?;
+            n += 1;
         }
-        self.close()
+        self.close()?;
+        Ok(n)
     }
 }
 
@@ -1136,8 +1288,8 @@ pub enum ExpertMem {
 impl Q4Fast {
     /// `w`: the checkpoint's tensors (`model.language_model.*`, `lm_head.weight`).
     /// `ctx`: KV cache length; `kv_host`: KV cache in mapped host memory; `kvz`: lossless
-    /// compressed K / V caches (kvz.cuh); `cache`: all experts in host memory, the expert
-    /// VRAM budget used as a cache of the most used ones (`ExpertCache`).
+    /// compressed K / V caches (kvz.cuh); `cache`: the experts used most of late in the expert
+    /// VRAM budget, the others in host memory (`ExpertCache`).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         cfg: &Config,
@@ -1290,6 +1442,7 @@ impl Q4Fast {
         let trace = std::env::var_os("AMAF_Q4_ROUTES").map(std::fs::File::create).transpose()?.map(std::io::BufWriter::new);
         let counts = if cache || trace.is_some() { Some(stream.alloc_zeros::<u32>(nl * ne)?) } else { None };
         let counts_p = counts.as_ref().map_or(0, |s| s.device_ptr(&stream).0);
+        let (copies, mut places) = (env_or("AMAF_EC_COPIES", 0u32) != 0, Places::default());
         let mut layers = Vec::with_capacity(nl);
         for i in range.clone() {
             let l = format!("{p}.layers.{i}");
@@ -1413,12 +1566,16 @@ impl Q4Fast {
                 (pack, vec![[0u64; 6]; ne], vec![[0u64; 6]; ne], mem.u16s(&sh_dn, false)?)
             };
             let bytes = pack.buf.len();
-            // Static placement: the whole layer in VRAM or in host memory. Expert cache: all in
-            // host memory, copies of the hot experts in the cache's VRAM slots.
+            // Static placement: the whole layer in VRAM or in host memory. Expert cache: every
+            // expert on its own (AMAF_EC_COPIES: all in host memory, the cache's slots empty).
             let host = cache || expert_used + bytes > expert_budget;
-            let base = mem.put(&pack.buf, host)?;
+            let moves = cache && !copies;
+            if moves {
+                places.layer(&mut mem, &pack, expert_budget, range.end - i)?;
+            }
+            let base = if moves { 0 } else { mem.put(&pack.buf, host)? };
             let src = match (host, mem.keep.last()) {
-                (true, Some(Buf::Host(pin, _))) => pin.host_ptr() as usize,
+                (true, Some(Buf::Host(pin, _))) if !moves => pin.host_ptr() as usize,
                 _ => 0,
             };
             for e in 0..ne {
@@ -1428,7 +1585,9 @@ impl Q4Fast {
             let flat = |r: &[[u64; 6]]| r.iter().flat_map(|x| x[..rl].to_vec()).collect::<Vec<u64>>();
             let gate_up = mem.put(bytemuck::cast_slice(&flat(&gu_rec)), false)?;
             let down = mem.put(bytemuck::cast_slice(&flat(&dn_rec)), false)?;
-            if host {
+            if moves {
+                experts_host = places.host_bytes;
+            } else if host {
                 experts_host += bytes;
             } else {
                 expert_used += bytes;
@@ -1440,10 +1599,11 @@ impl Q4Fast {
             layers.push(Layer { ple, attn_hc, mixer, mlp_hc, moe });
         }
         let ecache = if cache {
-            let ec = ExpertCache::new(&stream, hz, ne, std::mem::take(&mut xls), expert_budget)?;
-            experts_dev = ec.slots() * ec.slot_bytes;
-            mem.dev_bytes += experts_dev;
-            Some(ec)
+            if copies {
+                places = Places::copies(&mut mem, &xls, expert_budget)?;
+            }
+            experts_dev = places.dev_bytes;
+            Some(ExpertCache::new(&stream, hz, ne, std::mem::take(&mut xls), places, copies)?)
         } else {
             None
         };
@@ -1836,19 +1996,18 @@ impl Q4Fast {
             let mut ranges: Ranges = Vec::new();
             if (0..ne).any(|e| !resident(e)) {
                 let region = pf.regions[plan.len() % pf.regions.len()].device_ptr(&self.stream).0;
-                let mut prev = false;
-                for e in 0..ne {
-                    if resident(e) {
-                        prev = false;
-                        continue;
-                    }
+                for e in (0..ne).filter(|&e| !resident(e)) {
                     let (off, size) = (l.pack.off[e], l.pack.size[e]);
                     l.pack.point(hz, e, region + off as u64, &mut gu[e], &mut dn[e]);
+                    let src = match &self.cache {
+                        Some(c) => c.home[li * ne + e].expect("an expert outside VRAM has a home").host,
+                        None => l.src + off,
+                    };
+                    // One copy for neighbours on both sides (with their padding).
                     match ranges.last_mut() {
-                        Some(r) if prev => r.2 = off + size - r.1 as usize,
-                        _ => ranges.push((l.src + off, off as u64, size)),
+                        Some(r) if e > 0 && !resident(e - 1) && src.wrapping_sub(r.0) == off - r.1 as usize => r.2 = off + size - r.1 as usize,
+                        _ => ranges.push((src, off as u64, size)),
                     }
-                    prev = true;
                 }
                 plan.push((li, ranges));
             }

@@ -129,8 +129,8 @@ pub struct EngineArgs {
     /// --reserve); the rest stay in host RAM, read over PCIe.
     #[arg(long)]
     pub expert_vram: Option<usize>,
-    /// Qwen4 fast engine: keep every routed expert in host RAM and use the expert VRAM as a
-    /// cache of the most used ones (more host RAM, more of the reads from VRAM).
+    /// Qwen4 fast engine: use the expert VRAM as a cache of the most used routed experts, the
+    /// others in host RAM (Vulkan, Metal: host RAM keeps all of them).
     #[arg(long)]
     pub expert_cache: bool,
     /// Qwen4 fast engine: VRAM to leave free when placing the experts, MiB.

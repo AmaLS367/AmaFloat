@@ -7,6 +7,10 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+- **`--expert-cache` on CUDA takes half the host RAM:** every routed expert of Qwen4 MoE is now kept once, in VRAM or in
+  host RAM. Qwen4-35B-A3B with 24000 MiB of expert VRAM needs 22217 MiB of host RAM instead of 44920 MiB and decodes at
+  57.6 tok/s against 58.9 ([docs](docs/model-benchmarks.md#-expert-cache---expert-cache)). `AMAF_EC_COPIES=1` brings the
+  copies back.
 - Accept valid safetensors files with empty tensors placed after nonempty tensors sharing the same data offset in the header.
 - Preserve byte-exact delta roundtrips when identical target tensors have different or missing base tensors.
 
