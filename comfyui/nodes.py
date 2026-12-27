@@ -607,7 +607,7 @@ def _load_rest(model, cm, rest, keys, assign):
             e.set_weight(torch.empty(e.shape, dtype=e.dtype, device="meta"))
 
 
-def _load_amaf(path, budget_mb, reserve_mb):
+def _load_amaf(path, budget_mb, reserve_mb, host_streaming="auto"):
     """`load_compressed` for a `.amaf` file (`amafloat compress` of a BF16 checkpoint): the
     tensors are decoded on the CPU one at a time and re-encoded for the GPU."""
     f = amafloat.AmafFile(path)
@@ -630,7 +630,8 @@ def _load_amaf(path, budget_mb, reserve_mb):
             weights[name] = source[id(t)]
     try:
         cm = amafloat.compress_from(dm, {n: functools.partial(f.tensor, k) for n, k in weights.items()},
-                                    device=load_device, offloaded=True)
+                                    device=load_device, offloaded=True,
+                                    host_streaming=_host_streaming(host_streaming), **_pin_args())
     except ValueError:
         raise RuntimeError(f"AmaFloat: {path} has no compressible weights (BF16, FP16, int8, or BF16/FP16 values in F32)")
     done = {source_name for e in cm.entries for n in [e.name] + [t for t, _ in e.tied] if (source_name := weights.get(n))}
@@ -649,7 +650,7 @@ def load_compressed(path, budget_mb=0, reserve_mb=1024, host_streaming="auto"):
     """Build a ComfyUI MODEL from a file written by AmaFloat Save, without ever holding the
     BF16 weights."""
     if path.endswith(AMAF_SUFFIX):
-        return _load_amaf(path, budget_mb, reserve_mb)
+        return _load_amaf(path, budget_mb, reserve_mb, host_streaming)
     from safetensors import safe_open
 
     with safe_open(path, framework="pt", device="cpu") as f:
