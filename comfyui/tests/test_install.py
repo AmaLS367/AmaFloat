@@ -1,10 +1,12 @@
-"""Tests for installer discovery without installing or importing PyTorch."""
+"""Installer tests without installing or importing PyTorch."""
 
 import importlib.util
+import io
 import os
+import tempfile
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 
 spec = importlib.util.spec_from_file_location("amafloat_install", Path(__file__).resolve().parents[1] / "install.py")
@@ -61,6 +63,44 @@ class FindPythonTests(unittest.TestCase):
     def test_no_pytorch_keeps_existing_no_pytorch_error(self):
         with self.assertRaisesRegex(SystemExit, "no Python with PyTorch found"):
             self.select({self.venv: None})
+
+
+class NodeFilesTests(unittest.TestCase):
+    def test_checkout_reads_sibling_files_without_network(self):
+        with tempfile.TemporaryDirectory() as temp:
+            checkout = Path(temp)
+            script = checkout / "install.py"
+            script.touch()
+            expected = {name: name.encode() for name in installer.FILES}
+            for name, data in expected.items():
+                (checkout / name).write_bytes(data)
+            with (
+                patch.object(installer, "__file__", str(script)),
+                patch.object(installer.urllib.request, "urlopen", side_effect=AssertionError("unexpected download")) as fetch,
+            ):
+                self.assertEqual(installer.node_files(), expected)
+                fetch.assert_not_called()
+
+    def test_without_checkout_uses_master_fallback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            script = Path(temp) / "install.py"
+            expected = {name: name.encode() for name in installer.FILES}
+            with (
+                patch.object(installer, "__file__", str(script)),
+                patch.object(
+                    installer.urllib.request,
+                    "urlopen",
+                    side_effect=lambda url, timeout: io.BytesIO(expected[url.rsplit("/", 1)[-1]]),
+                ) as fetch,
+            ):
+                self.assertEqual(installer.node_files(), expected)
+                self.assertEqual(
+                    fetch.call_args_list,
+                    [
+                        call("https://raw.githubusercontent.com/AmaLS367/AmaFloat/master/comfyui/" + name, timeout=60)
+                        for name in installer.FILES
+                    ],
+                )
 
 
 if __name__ == "__main__":
