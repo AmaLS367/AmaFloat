@@ -7,6 +7,8 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+- Preserve byte-exact delta roundtrips when identical target tensors have different or missing base tensors.
+
 - **`--bit-split` (CUDA):** about 44 % of the BF16 weight size in VRAM, with the same greedy output. The low 4 bits of every
   weight move to host RAM; the truncated model drafts and the exact one checks every token. Qwen3-0.6B decodes at 80.7 tok/s
   in 1206 MiB, against 36.3 tok/s for `--offload` over PCIe in the same VRAM. It moves bits to host RAM, it does not compress
