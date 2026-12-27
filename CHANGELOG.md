@@ -15,6 +15,7 @@ Benchmark numbers come from the commits that introduced them; current results li
 - **`--bit-split grid` and `grid-small` (CUDA):** about 34 % and 30–31 % of the BF16 weight size in VRAM, same exact output.
   VRAM holds a coarse grid of the weights, host RAM the rest: more RAM than `--bit-split 3`, and 15–18 % slower with `grid`
   ([docs](docs/cli.md#smaller-still---bit-split-grid)).
+- Stop sequences in split-reasoning responses now preserve the same leading-newline handling regardless of how decoded text is chunked.
 - ComfyUI nodes 0.3.1: the original model works again after *AmaFloat Compress Model* in the same session, on its own, with
   LoRAs or in the same workflow. It failed with *Cannot copy out of meta tensor*. It now runs from the compressed
   weights, with the same images.
