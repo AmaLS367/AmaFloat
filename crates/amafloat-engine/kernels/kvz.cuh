@@ -14,6 +14,15 @@
 // Size per row: 1.5 hd + 8 bytes (hd 128: 0.78x of bf16, 64: 0.81x, 256: 0.77x).
 #pragma once
 
+// Ring caches: a layer with an attention window can have fewer rows than the context (op.N); the
+// row of position p is p % n. (Plain caches only: KVZ ones always hold the whole context.)
+// ring_base(j0, n) once, then ring_row(j, base, n) for the positions j0 <= j < j0 + n.
+static __device__ __forceinline__ int ring_base(int j0, int n) { return j0 - j0 % n; }
+static __device__ __forceinline__ int ring_row(int j, int base, int n) {
+    j -= base;
+    return j >= n ? j - n : j;
+}
+
 __device__ uint4* g_kvz_pool;
 __device__ unsigned g_kvz_cap;  // uint4 units
 __device__ unsigned g_kvz_cnt;

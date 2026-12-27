@@ -799,7 +799,7 @@ impl DoryFast {
         }
         let (s, l, mut kv) = (&self.stream, self.kv_layout(), Vec::new());
         for c in &self.kv {
-            save_rows(s, l, self.host_pos, None, &mut kv, |r, b| Ok(s.memcpy_dtoh(&c.slice(r.start / 2..r.end / 2), b)?))?;
+            save_rows(s, l, 0..self.host_pos, None, &mut kv, |r, b| Ok(s.memcpy_dtoh(&c.slice(r.start / 2..r.end / 2), b)?))?;
         }
         let state = self.state.iter().map(|b| Ok(StateBuf::pack(s.clone_dtoh(b)?))).collect::<Result<_>>()?;
         Ok(Snapshot::new(self.host_pos, kv, state))

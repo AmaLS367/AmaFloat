@@ -11,6 +11,8 @@ use anyhow::Result;
 #[cfg_attr(not(any(feature = "cuda", feature = "gpu")), allow(dead_code))]
 pub struct Snapshot {
     pub(crate) pos: usize,
+    /// Restored, the model can rewind to this position and those after it (`rewind_floor`).
+    pub(crate) floor: usize,
     pub(crate) kv: Vec<KvRows>,
     pub(crate) state: Vec<StateBuf>,
     /// The mock engine's whole state; Qwen4: the last tokens, which its n-gram embedding reads.
@@ -19,7 +21,8 @@ pub struct Snapshot {
     packed: Option<Packed>,
 }
 
-/// KV cache rows: heads of `pos` rows of `hd` values, one after the other.
+/// KV cache rows of one head, `hd` values each: of the last positions before `pos` (all, but in a
+/// ring).
 pub(crate) struct KvRows {
     pub(crate) hd: usize,
     pub(crate) data: Vec<u16>,
@@ -43,7 +46,12 @@ enum Place {
 impl Snapshot {
     #[cfg_attr(not(any(feature = "cuda", feature = "gpu")), allow(dead_code))]
     pub(crate) fn new(pos: usize, kv: Vec<KvRows>, state: Vec<StateBuf>) -> Self {
-        Snapshot { pos, kv, state, tokens: Vec::new(), packed: None }
+        Snapshot { pos, floor: 0, kv, state, tokens: Vec::new(), packed: None }
+    }
+
+    /// The first position a model with this state can rewind to (0: any), if it can rewind.
+    pub fn rewind_floor(&self) -> usize {
+        self.floor
     }
 
     /// Host memory it takes.
@@ -74,7 +82,7 @@ impl Snapshot {
             return None;
         }
         let raw = self.plain_bytes() - self.tokens.len() * 4;
-        let mut rows: Vec<Rows> = self.kv.iter().map(|k| Rows { data: &k.data, rows: self.pos, channels: k.hd }).collect();
+        let mut rows: Vec<Rows> = self.kv.iter().map(|k| Rows { data: &k.data, rows: k.data.len() / k.hd, channels: k.hd }).collect();
         let (mut full, mut state) = (Vec::new(), Vec::new());
         for s in &self.state {
             match s {
@@ -95,7 +103,7 @@ impl Snapshot {
             return None; // a tiny state: smaller than the tables
         }
         let packed = Some(Packed { z, kv: self.kv.len(), state, raw });
-        Some(Snapshot { pos: self.pos, kv: Vec::new(), state: Vec::new(), tokens: self.tokens.clone(), packed })
+        Some(Snapshot { pos: self.pos, floor: self.floor, kv: Vec::new(), state: Vec::new(), tokens: self.tokens.clone(), packed })
     }
 
     /// Reads the buffers, compressed or not.
@@ -120,11 +128,11 @@ impl Snapshot {
     pub fn synthetic(pos: usize) -> Self {
         let hd = 64;
         let data = (0..2 * pos * hd).map(|i| 0x3e00 + (i % hd) as u16 * 8 + ((i as u32).wrapping_mul(2654435761) >> 26) as u16).collect();
-        Snapshot { pos, kv: vec![KvRows { hd, data }], state: Vec::new(), tokens: Vec::new(), packed: None }
+        Snapshot { pos, floor: 0, kv: vec![KvRows { hd, data }], state: Vec::new(), tokens: Vec::new(), packed: None }
     }
 
     pub(crate) fn of_tokens(tokens: Vec<u32>) -> Self {
-        Snapshot { pos: tokens.len(), kv: Vec::new(), state: Vec::new(), tokens, packed: None }
+        Snapshot { pos: tokens.len(), floor: 0, kv: Vec::new(), state: Vec::new(), tokens, packed: None }
     }
 
     pub(crate) fn tokens(&self) -> &[u32] {

@@ -84,7 +84,7 @@ __device__ void fa(const Op* ops, const float* qbuf, int T, bf16* sm) {
     }
     __syncthreads();
     // Rows are token-major: lo and hi never decrease with the row.
-    const int jmin = jlo[0], jmax = jhi[nq - 1];
+    const int jmin = jlo[0], jmax = jhi[nq - 1], rb = ring_base(jmin, maxt);
     const int r0 = w * 16 + (lane >> 2);
     const int lo[2] = {jlo[r0], jlo[r0 + 8]}, hi[2] = {jhi[r0], jhi[r0 + 8]};
     const bool wany = w * 16 < nq;
@@ -117,13 +117,13 @@ __device__ void fa(const Op* ops, const float* qbuf, int T, bf16* sm) {
             for (int i = t; i < KT * HD / 8; i += FA_NT) {
                 const int r = i / (HD / 8), c = i % (HD / 8), j = j0 + r;
                 const bool ok = j < jmax;
-                cp16(sptr(ks + r * ST + 8 * c), Kc + (size_t)(ok ? j : j0) * HD + 8 * c, ok);
+                cp16(sptr(ks + r * ST + 8 * c), Kc + (size_t)ring_row(ok ? j : j0, rb, maxt) * HD + 8 * c, ok);
             }
             cp_commit();
             for (int i = t; i < KT * HD / 8; i += FA_NT) {
                 const int r = i / (HD / 8), c = i % (HD / 8), j = j0 + r;
                 const bool ok = j < jmax;
-                cp16(sptr(vs + r * ST + 8 * c), Vc + (size_t)(ok ? j : j0) * HD + 8 * c, ok);
+                cp16(sptr(vs + r * ST + 8 * c), Vc + (size_t)ring_row(ok ? j : j0, rb, maxt) * HD + 8 * c, ok);
             }
             cp_commit();
         }

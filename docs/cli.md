@@ -345,6 +345,29 @@ Measured on the same laptop, all modes interleaved, mean of 3 prompts. Host RAM 
 - 📈 **RAM while loading:** the process peaked at 1.2 GiB for Qwen3-0.6B, 3.2 GiB for Gemma 4 E2B and 5.6 GiB for Gemma 4 E4B (`grid`), without the mapped model file.
 - 🧮 **Check buffers:** 117 MiB of VRAM for Qwen3-0.6B, 136 MiB for Gemma 4 E2B, 187 MiB for Gemma 4 E4B, included in the peak.
 
+<a id="kv-rings"></a>
+
+### 🛟 Longer contexts: KV rings
+
+Layers with sliding-window attention only read the last tokens (512 in Gemma 4 E4B). On CUDA their KV cache is a ring: it holds the window and one prompt chunk, whatever `--ctx` is. It is on by default, with any weight format, for Gemma 4, Muse Glimmer, LFM3 and Mistral models with a window.
+
+**Gemma 4 E4B**, `--bit-split`, RTX 3050 4 GB:
+
+| `--ctx` | KV cache, whole | KV cache, rings | Peak VRAM with rings |
+| ---: | ---: | ---: | ---: |
+| 4096 | 224 MiB | **96.5 MiB** | 3439 MiB (`grid`) |
+| 8192 | 448 MiB, does not fit | **170.5 MiB** | 3503 MiB (`grid`) |
+| 20480 | 1120 MiB, does not fit | **362.5 MiB** | 3681 MiB (`grid`) |
+| 36864 | 2016 MiB, does not fit | **618.5 MiB** | 3631 MiB (`grid-small`) |
+
+**Reading the numbers**
+
+- 🎯 **Same output.** Tokens and logits are bit-identical to the whole cache at the same prompt chunk length (`AMAF_PREFILL_T`), checked on E4B past the ring's end and on synthetic models of all four families.
+- 🚀 **Same speed:** Gemma 4 E2B `--hz` decodes at 37.1 tok/s with rings and 37.0 without.
+- 🐢 **Long prompts are slow when VRAM is nearly full.** The prompt chunk shrinks with the free VRAM, and `--bit-split` copies the weights once per chunk: E4B with `grid` reads a prompt at 124 tok/s with `--ctx 4096` and chunks of at most 64, and at 33 tok/s with chunks of 16. The 20480 and 36864 rows were run with a short prompt: they show that the context fits, not the speed of filling it.
+- 🗜️ **`--kvz` turns the rings off.** It keeps the whole context compressed, which takes more VRAM than rings on these models once the context is much longer than the window.
+- 🔧 `AMAF_KV_RING=0` brings the whole caches back. Rings are not used with `--gpus`, Vulkan or Metal.
+
 <a id="bit-split-recurrent"></a>
 
 ### 🔁 Recurrent and looped models

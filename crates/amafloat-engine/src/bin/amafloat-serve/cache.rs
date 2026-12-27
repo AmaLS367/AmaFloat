@@ -133,15 +133,15 @@ impl Cache {
         sh.count(&st);
     }
 
-    /// The most that `score` gives the tokens of a state of these weights.
-    pub fn best(&self, variant: Option<usize>, score: impl Fn(&[u32]) -> usize) -> Option<usize> {
-        self.shared.lock().slots.iter().filter(|s| s.variant == variant).map(|s| score(&s.tokens)).max()
+    /// The most that `score` gives the tokens and `rewind_floor` of a state of these weights.
+    pub fn best(&self, variant: Option<usize>, score: impl Fn(&[u32], usize) -> usize) -> Option<usize> {
+        self.shared.lock().slots.iter().filter(|s| s.variant == variant).map(|s| score(&s.tokens, s.snap.rewind_floor())).max()
     }
 
     /// The first state of these weights that `ok` accepts; keeps it fresh.
-    pub fn find(&self, variant: Option<usize>, ok: impl Fn(&[u32]) -> bool) -> Option<Hit> {
+    pub fn find(&self, variant: Option<usize>, ok: impl Fn(&[u32], usize) -> bool) -> Option<Hit> {
         let mut st = self.shared.lock();
-        let s = st.slots.iter_mut().find(|s| s.variant == variant && ok(&s.tokens))?;
+        let s = st.slots.iter_mut().find(|s| s.variant == variant && ok(&s.tokens, s.snap.rewind_floor()))?;
         s.used = Instant::now();
         Some(Hit { id: s.id, tokens: s.tokens.clone(), snap: s.snap.clone() })
     }
@@ -255,9 +255,9 @@ mod tests {
     fn compressed_in_the_background() {
         let c = cache(8, 1 << 30);
         c.save(vec![1, 2], None, snap().0);
-        let hit = c.find(None, |_| true).expect("usable at once");
+        let hit = c.find(None, |_, _| true).expect("usable at once");
         assert_eq!(c.tokens(), [[1, 2]]);
-        let later = c.find(None, |_| true).unwrap();
+        let later = c.find(None, |_, _| true).unwrap();
         assert_eq!((later.id, later.snap.bytes()), (hit.id, small()));
         let want = bytes(&snap().0);
         assert!(bytes(&hit.snap) == want && bytes(&later.snap) == want, "same state before and after");
@@ -301,7 +301,7 @@ mod tests {
         c.pause(true);
         c.save(vec![0], None, snap().0);
         std::thread::sleep(std::time::Duration::from_millis(50));
-        assert_eq!(c.find(None, |_| true).unwrap().snap.bytes(), snap().1, "not started");
+        assert_eq!(c.find(None, |_, _| true).unwrap().snap.bytes(), snap().1, "not started");
         for t in 1..5 {
             c.save(vec![t], None, snap().0);
         }
@@ -321,6 +321,6 @@ mod tests {
         let mut t = c.tokens();
         t.sort();
         assert_eq!(t, [[2], [3]]);
-        assert_eq!(c.find(None, |_| true).unwrap().snap.bytes(), b);
+        assert_eq!(c.find(None, |_, _| true).unwrap().snap.bytes(), b);
     }
 }

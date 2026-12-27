@@ -299,7 +299,7 @@ impl Worker {
             .filter(|&l| act.iter().all(|a| a.lane != l))
             .max_by_key(|&l| {
                 let fed = if l == self.live { &self.fed } else { &self.parked[l] };
-                let n = Self::usable(fed, prompt, rw);
+                let n = Self::usable(fed, prompt, rw.then(|| self.r.rewind_floor(l)));
                 // (A shared template header is not worth evicting a conversation.)
                 (if n > MIN_SAVE / 2 { n } else { 0 }, fed.is_empty(), std::cmp::Reverse(self.given[l]))
             })
@@ -420,10 +420,10 @@ impl Worker {
     }
 
     /// How many leading tokens of `prompt` a state holding `have` can keep (at least one
-    /// prompt token is always fed, for the logits).
-    fn usable(have: &[u32], prompt: &[u32], rewind: bool) -> usize {
+    /// prompt token is always fed, for the logits). `rewind`: the first position it can go back to.
+    fn usable(have: &[u32], prompt: &[u32], rewind: Option<usize>) -> usize {
         let lcp = have.iter().zip(prompt).take_while(|(a, b)| a == b).count().min(prompt.len().saturating_sub(1));
-        if rewind || lcp == have.len() { lcp } else { 0 }
+        if rewind.is_some_and(|floor| lcp >= floor) || lcp == have.len() { lcp } else { 0 }
     }
 
     /// Save the live state as a slot (if it is worth it and fits). `advance`: a
@@ -454,9 +454,9 @@ impl Worker {
 
     fn switch(&mut self, prompt: &[u32]) -> Result<usize> {
         let rw = self.r.can_rewind();
-        let live = Self::usable(&self.fed, prompt, rw);
+        let live = Self::usable(&self.fed, prompt, rw.then(|| self.r.rewind_floor(self.live)));
         let v = self.variant;
-        let best = self.cache.best(v, |t| Self::usable(t, prompt, rw));
+        let best = self.cache.best(v, |t, floor| Self::usable(t, prompt, rw.then_some(floor)));
         if let Some(n) = best
             && n > live + MIN_SAVE / 2
         {
@@ -464,7 +464,7 @@ impl Worker {
                 self.stash(false)?;
             }
             // The stash may have evicted entries: find the slot again.
-            if let Some(hit) = self.cache.find(v, |t| Self::usable(t, prompt, rw) == n) {
+            if let Some(hit) = self.cache.find(v, |t, floor| Self::usable(t, prompt, rw.then_some(floor)) == n) {
                 if let Err(e) = self.r.restore(&hit.snap) {
                     // The model's state may be half replaced: drop the entry, run the prompt anew.
                     eprintln!("saved conversation dropped: {e:#}");
@@ -519,10 +519,11 @@ impl Worker {
             if a.i == 0 {
                 self.metrics.cached_tokens.fetch_add(reuse as u64, Ordering::Relaxed);
             }
-            // An engine that cannot rewind: save the state where the next turn (or another
-            // choice, or a regenerated answer) will start from.
+            // An engine that cannot rewind, or not over a long answer: save the state where the
+            // next turn (or another choice, or a regenerated answer) will start from.
             let at = job.save_at.unwrap_or(job.prompt.len() - 1);
-            let save = !self.r.can_rewind() && self.r.can_snapshot() && at > reuse && at >= MIN_SAVE;
+            let far = !self.r.can_rewind() || self.r.rewind_reach().is_some_and(|n| at > n);
+            let save = far && self.r.can_snapshot() && at > reuse && at >= MIN_SAVE;
             if score {
                 let next = self.score(job, save.then_some(at))?;
                 let Some(next) = next else { return Ok(Flow::Gone) };
@@ -1037,12 +1038,14 @@ mod cache_tests {
 
     #[test]
     fn usable_prefix() {
-        assert_eq!(Worker::usable(&[1, 2, 3], &[1, 2, 3, 4], false), 3);
-        assert_eq!(Worker::usable(&[1, 2, 3], &[1, 2, 3], true), 2, "one prompt token is always fed");
-        assert_eq!(Worker::usable(&[1, 2, 3], &[1, 2, 3], false), 0, "... which needs a rewind");
-        assert_eq!(Worker::usable(&[1, 2, 9], &[1, 2, 3], true), 2, "rewind to the common prefix");
-        assert_eq!(Worker::usable(&[1, 2, 9], &[1, 2, 3], false), 0, "no rewind: all or nothing");
-        assert_eq!(Worker::usable(&[], &[1], true), 0);
+        assert_eq!(Worker::usable(&[1, 2, 3], &[1, 2, 3, 4], None), 3);
+        assert_eq!(Worker::usable(&[1, 2, 3], &[1, 2, 3], Some(0)), 2, "one prompt token is always fed");
+        assert_eq!(Worker::usable(&[1, 2, 3], &[1, 2, 3], None), 0, "... which needs a rewind");
+        assert_eq!(Worker::usable(&[1, 2, 9], &[1, 2, 3], Some(2)), 2, "rewind to the common prefix");
+        assert_eq!(Worker::usable(&[1, 2, 9], &[1, 2, 3], Some(3)), 0, "too far back");
+        assert_eq!(Worker::usable(&[1, 2, 3], &[1, 2, 3, 4], Some(9)), 3, "no rewind needed");
+        assert_eq!(Worker::usable(&[1, 2, 9], &[1, 2, 3], None), 0, "no rewind: all or nothing");
+        assert_eq!(Worker::usable(&[], &[1], Some(0)), 0);
     }
 
     #[test]

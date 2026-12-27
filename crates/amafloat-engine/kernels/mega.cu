@@ -2385,7 +2385,7 @@ void attn_op(const Op& op, float* sm, float* red) {
 // Phi-3 RoPE, rotate-half on the first rd dims only (inv_freq rd / 2, cos / sin times
 // inv_freq[hd / 2], longrope's attention factor); hd 96: a key on 16 lanes (12 used); i4: output gate,
 // 1: per head (LFM3: out = bf16(bf16(o) * bf16(sigmoid(gate)))), 2: per channel (Muse Glimmer,
-// gate rows nh * hd); N = max context; K = window
+// gate rows nh * hd); N = max context (rows of a ring cache: kvz.cuh); K = window
 // (0: none); f0 = eps, f1 = scale.
 // ---------------------------------------------------------------------------
 __device__ float norm_rope(float x, const float* w, float eps, int t, int hd, const float* inv_freq, int pos, float* buf, float* red,
@@ -2453,7 +2453,7 @@ __device__ __forceinline__ void attn_std_head(const Op& op, float* sm, float* re
                 kvz_store(kvz_at(kc, nkv, maxt, hd), row, f2bf(kr));
                 kvz_store(kvz_at(vc, nkv, maxt, hd), row, vx);
             } else if (t < hd) {
-                size_t o = ((size_t)kh * maxt + pos) * hd + t;
+                size_t o = ((size_t)kh * maxt + pos % maxt) * hd + t;
                 kc[o] = f2bf(kr);
                 vc[o] = vx;
             }
@@ -2467,6 +2467,7 @@ __device__ __forceinline__ void attn_std_head(const Op& op, float* sm, float* re
         const bf16* Kc = kc + (size_t)kh * maxt * hd + d0;
         const bf16* Vc = vc + (size_t)kh * maxt * hd + d0;
         const bool z = Z;
+        const int rb = ring_base(jw, maxt);
         const Kvz kz = kvz_at(kc, nkv, maxt, hd), vz = kvz_at(vc, nkv, maxt, hd);
         float m = -INFINITY, s = 0.0f, acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         // KVZ: the next key's raw words are loaded while this one is decoded.
@@ -2492,8 +2493,8 @@ __device__ __forceinline__ void attn_std_head(const Op& op, float* sm, float* re
                     kk = kvz_unpack(ck, d0);
                     vv = kvz_unpack(cv, d0);
                 } else {
-                    kk = __ldcg(reinterpret_cast<const uint4*>(Kc + (size_t)j * hd));
-                    vv = __ldcg(reinterpret_cast<const uint4*>(Vc + (size_t)j * hd));
+                    kk = __ldcg(reinterpret_cast<const uint4*>(Kc + (size_t)ring_row(j, rb, maxt) * hd));
+                    vv = __ldcg(reinterpret_cast<const uint4*>(Vc + (size_t)ring_row(j, rb, maxt) * hd));
                 }
                 sc = dot8(kk, qf);
             }
@@ -2812,6 +2813,7 @@ __device__ __noinline__ void attn_g_op(const Op& op, float* sm, float* red) {
     bf16* kc = (bf16*)op.p[4];
     bf16* vc = (bf16*)op.p[5];
     const float* inv_freq = (const float*)op.p[2];
+    const int rb = ring_base(jw, maxt);
     for (int it = blockIdx.x; it < nh * NS; it += gridDim.x) {
         const int h = it % nh, S = it / nh, kh = h / (nh / nkv);
         const int j0 = min(pos + 1, jw + S * share), T = min(pos + 1, j0 + share);  // keys j0 .. T - 1
@@ -2838,7 +2840,7 @@ __device__ __noinline__ void attn_g_op(const Op& op, float* sm, float* red) {
                     kvz_store(kvz_cache(kc, nkv, maxt, hd), r, f2bf(k[c]));
                     kvz_store(kvz_cache(vc, nkv, maxt, hd), r, f2bf(v[c]));
                 } else {
-                    const size_t o = ((size_t)kh * maxt + pos) * hd + t + c * NT;
+                    const size_t o = ((size_t)kh * maxt + pos % maxt) * hd + t + c * NT;
                     kc[o] = f2bf(k[c]);
                     vc[o] = f2bf(v[c]);
                 }
@@ -2865,8 +2867,9 @@ __device__ __noinline__ void attn_g_op(const Op& op, float* sm, float* red) {
                     kk[c] = kvz_load8(kz, r, (d0 + 8 * c) % 256);
                     vv[c] = kvz_load8(vz, r, (d0 + 8 * c) % 256);
                 } else {
-                    kk[c] = __ldcg(reinterpret_cast<const uint4*>(Kc + (size_t)j * hd) + c);
-                    vv[c] = __ldcg(reinterpret_cast<const uint4*>(Vc + (size_t)j * hd) + c);
+                    const int r = ring_row(j, rb, maxt);
+                    kk[c] = __ldcg(reinterpret_cast<const uint4*>(Kc + (size_t)r * hd) + c);
+                    vv[c] = __ldcg(reinterpret_cast<const uint4*>(Vc + (size_t)r * hd) + c);
                 }
                 sc += dot8(kk[c], qf + 8 * c);
             }
@@ -3972,7 +3975,7 @@ __device__ void pf_flash(const Op* ops, const float* qbuf, int T, float* sm) {
         hi[e] = qi < nq ? jhi[qi] : 0;
     }
     const bool any = w * QW < nq;
-    const int jmin = jlo[0], jmax = jhi[nq - 1];
+    const int jmin = jlo[0], jmax = jhi[nq - 1], rb = ring_base(jmin, maxt);
     const bf16* Kc = (const bf16*)op0.p[4] + (size_t)kh * maxt * HD;
     const bf16* Vc = (const bf16*)op0.p[5] + (size_t)kh * maxt * HD;
     float m[QW], ssum[QW], acc[QW][DPL];
@@ -3995,8 +3998,9 @@ __device__ void pf_flash(const Op* ops, const float* qbuf, int T, float* sm) {
                     kv = kvz_load8(kz, sr, 8 * c % kz.hd);
                     vv = kvz_load8(vz, sr, 8 * c % kz.hd);
                 } else {
-                    kv = __ldcg(reinterpret_cast<const uint4*>(Kc + (size_t)j * HD) + c);
-                    vv = __ldcg(reinterpret_cast<const uint4*>(Vc + (size_t)j * HD) + c);
+                    const int jr = ring_row(j, rb, maxt);
+                    kv = __ldcg(reinterpret_cast<const uint4*>(Kc + (size_t)jr * HD) + c);
+                    vv = __ldcg(reinterpret_cast<const uint4*>(Vc + (size_t)jr * HD) + c);
                 }
             }
             reinterpret_cast<uint2*>(ks + r * KW)[2 * c] = make_uint2(kv.x, kv.y);
@@ -4136,7 +4140,7 @@ __device__ void pf_kq_g(const Op& op, float* sm, float* red, float* qbuf) {
                 kvz_store(kvz_cache(op.p[4], nkv, op.N, hd), r, f2bf(k[c]));
                 kvz_store(kvz_cache(op.p[5], nkv, op.N, hd), r, f2bf(v[c]));
             } else {
-                const size_t o = ((size_t)kh * op.N + pos) * hd + t + c * NT;
+                const size_t o = ((size_t)kh * op.N + pos % op.N) * hd + t + c * NT;
                 ((bf16*)op.p[4])[o] = f2bf(k[c]);
                 ((bf16*)op.p[5])[o] = f2bf(v[c]);
             }

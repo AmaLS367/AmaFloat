@@ -469,6 +469,8 @@ struct StdAttnLayer {
     gate: i32,
     /// head_dim of this layer (Gemma 4: global layers differ).
     hd: usize,
+    /// Rows per head of kc / vc: the context, or fewer in a ring (`ring_rows`).
+    rows: usize,
     /// Gemma 4: KV of this earlier layer (w_in = q only; kc / vc unused).
     donor: Option<usize>,
     /// KV caches of the later passes (Nanbeige loops): pass p > 0 uses kv_loops[p - 1].
@@ -780,6 +782,7 @@ pub struct FastModel {
     kvz_on: bool,
     kvz: Option<KvzPool>,
     host_pos: usize,
+    ring_pos: RingPos,
     sms: u32,
     /// Warps the slice counts are sized for, and the split-K factor (0: off).
     nw: usize,
@@ -1017,6 +1020,34 @@ fn kv_len(nkv: usize, ctx: usize, hd: usize, kvz: bool) -> usize {
     if kvz { nkv * sub * ctx * (hd / sub * 3 / 2 + 8) / 2 } else { nkv * ctx * hd }
 }
 
+/// Positions written past `host_pos` at most: drafts under check and the tokens that fill a pass.
+const RING_SLACK: usize = 64;
+
+/// Tokens per prefill chunk. `decode`: every matrix is decoded or copied once per chunk, so longer
+/// chunks amortize it (BF16 in VRAM gains nothing).
+fn prefill_len(decode: bool) -> usize {
+    std::env::var("AMAF_PREFILL_T").ok().and_then(|v| v.parse().ok()).unwrap_or(if decode { 1024 } else { 512 }).max(1)
+}
+
+/// KV rows per head of a layer with this attention window (0: none). A windowed layer keeps the
+/// position p in row p % rows (kvz.cuh): the window, a prefill chunk (its K / V are all written
+/// before its first token attends) and `RING_SLACK`. `chunk` None: no rings.
+fn ring_rows(window: usize, ctx: usize, chunk: Option<usize>) -> usize {
+    match chunk {
+        Some(t) if window > 0 => ctx.min(window + t + RING_SLACK),
+        _ => ctx,
+    }
+}
+
+/// What the KV rings of a sequence hold, besides its position.
+#[derive(Clone, Copy, Default)]
+struct RingPos {
+    /// The oldest position restored from a snapshot.
+    from: usize,
+    /// The highest position before a rewind.
+    high: usize,
+}
+
 /// KVZ overflow pool (rows with more than three escapes, stored raw; kvz.cuh) and the modules
 /// whose globals point at it. The kernels bump-allocate it. Decode: the host keeps an upper
 /// bound of the use (`used`) and grows the pool before a step could exceed it. Prefill chunks
@@ -1159,23 +1190,29 @@ impl KvzPool {
     }
 }
 
-/// The byte ranges of the first `p` rows of head `h` of a K or V cache.
-fn row_ranges(l: Layout, h: usize, p: usize, kvz: bool) -> Vec<(usize, usize)> {
-    if kvz { l.ranges(h, p).to_vec() } else { vec![(h * l.ctx * l.hd * 2, p * l.hd * 2)] }
+/// The byte ranges of positions `p` of head `h` of a K or V cache (KVZ: from 0), in order. Two
+/// where they wrap around a ring (`l.ctx` rows).
+fn row_ranges(l: Layout, h: usize, p: std::ops::Range<usize>, kvz: bool) -> Vec<(usize, usize)> {
+    if kvz {
+        return l.ranges(h, p.end).to_vec();
+    }
+    let (row, at) = (l.hd * 2, p.start % l.ctx);
+    let first = p.len().min(l.ctx - at);
+    vec![((h * l.ctx + at) * row, first * row), (h * l.ctx * row, (p.len() - first) * row)]
 }
 
-/// Append the first `p` rows of every head of a K or V cache to `out`, KVZ ones (`pool`: their
-/// overflow rows) as plain rows. `copy` reads a byte range of the cache.
+/// Append the rows of positions `p` of every head of a K or V cache to `out`, KVZ ones (`pool`:
+/// their overflow rows) as plain rows. `copy` reads a byte range of the cache.
 pub(crate) fn save_rows(
     stream: &CudaStream,
     l: Layout,
-    p: usize,
+    p: std::ops::Range<usize>,
     pool: Option<&[u16]>,
     out: &mut Vec<KvRows>,
     mut copy: impl FnMut(std::ops::Range<usize>, &mut [u16]) -> Result<()>,
 ) -> Result<()> {
     for h in 0..l.heads {
-        let ranges = row_ranges(l, h, p, pool.is_some());
+        let ranges = row_ranges(l, h, p.clone(), pool.is_some());
         let mut buf = vec![0u16; ranges.iter().map(|r| r.1 / 2).sum()];
         let mut rest = &mut buf[..];
         for (at, n) in ranges {
@@ -1196,7 +1233,8 @@ pub(crate) fn save_rows(
 }
 
 /// Write the KV buffers `s[*i..]` back to a cache (`save_rows`). `pool`: a KVZ cache, its
-/// overflow rows are appended. `copy` writes a byte range of the cache.
+/// overflow rows are appended. `copy` writes a byte range of the cache. Returns the first position
+/// they hold.
 pub(crate) fn restore_rows(
     stream: &CudaStream,
     l: Layout,
@@ -1204,11 +1242,15 @@ pub(crate) fn restore_rows(
     i: &mut usize,
     mut pool: Option<&mut Vec<u16>>,
     mut copy: impl FnMut(std::ops::Range<usize>, &[u16]) -> Result<()>,
-) -> Result<()> {
+) -> Result<usize> {
+    let mut from = 0;
     for h in 0..l.heads {
         let mut rows = s.kv(*i)?;
         *i += 1;
-        let ranges = row_ranges(l, h, s.pos(), pool.is_some());
+        let n = rows.len() / l.hd;
+        ensure!(n <= s.pos() && n <= l.ctx, "snapshot: {n} KV rows at position {}", s.pos());
+        from = s.pos() - n;
+        let ranges = row_ranges(l, h, from..s.pos(), pool.is_some());
         if let Some(pool) = pool.as_deref_mut() {
             rows = l.encode(&rows, pool).into();
         }
@@ -1223,7 +1265,7 @@ pub(crate) fn restore_rows(
         // The copies read `rows`.
         stream.synchronize()?;
     }
-    Ok(())
+    Ok(from)
 }
 
 struct Mega {
@@ -1524,6 +1566,15 @@ impl FastModel {
         let lay = MatLayout { hz, hz2, compact, nw, gps, split, host: None, bits };
         // Set for each layer in turn; what is loaded after the layers goes to VRAM.
         let place = std::cell::Cell::new(None);
+        // KV rings for layers with an attention window. AMAF_KV_RING=0: the whole context (A/B).
+        let ring = (!kvz && !shard.split() && std::env::var("AMAF_KV_RING").map_or(true, |v| v != "0")).then(|| prefill_len(hz || off.is_some()));
+        let rows_of = |i: usize| match arch {
+            Arch::Llama(c) => match c.layers.get(i) {
+                Some(&LayerKind::Attn { window, .. }) => ring_rows(window, d.ctx, ring),
+                _ => d.ctx,
+            },
+            _ => d.ctx,
+        };
         let mut placer = offload::Placer::new(off, arch, w, hz, |i| match arch {
             Arch::Qwen4(_) | Arch::Dory(_) => 0,
             Arch::Qwen35 { cfg, .. } if cfg.layer_types[i] == "linear_attention" => d.nvh * 128 * 128 * 4 + (2 * d.nkh + d.nvh) * 128 * 7 * 4,
@@ -1531,8 +1582,8 @@ impl FastModel {
             Arch::Llama(c) => match (&c.layers.get(i), &c.gemma) {
                 (Some(LayerKind::Conv), _) => 0,
                 (_, Some(g)) if g.kv_donor[i].is_some() => 0,
-                (_, Some(g)) => kv_len(d.nkv, d.ctx, g.layer_hd[i], kvz) * 4,
-                _ => kv_len(d.nkv, d.ctx, d.hd, kvz) * 4 * d.loops,
+                (_, Some(g)) => kv_len(d.nkv, rows_of(i), g.layer_hd[i], kvz) * 4,
+                _ => kv_len(d.nkv, rows_of(i), d.hd, kvz) * 4 * d.loops,
             },
         })?;
         let from_bf16 = |v: Vec<u16>, kd: usize, rows: bool| MatLayout { host: place.get(), ..lay }.upload(&stream, v, kd, rows);
@@ -1787,7 +1838,9 @@ impl FastModel {
                     }
                     let (w_in, n_in) = load_mat_k(&names, d.hidden, hp, false, None)?;
                     let (w_out, _) = load_mat_k(&[format!("{a}.o_proj.weight")], nh * lhd, nh * lhd, false, None)?;
-                    let kv = if donor.is_none() { kv_len(nkv, d.ctx, lhd, kvz) } else { 8 };
+                    let rows = rows_of(i);
+                    ensure!(donor.is_none_or(|dn| rows_of(dn) == rows), "Gemma 4: layer {i} shares the KV of a layer with another window");
+                    let kv = if donor.is_none() { kv_len(nkv, rows, lhd, kvz) } else { 8 };
                     let mixer = Mixer::Std(StdAttnLayer {
                         w_in,
                         w_out,
@@ -1801,6 +1854,7 @@ impl FastModel {
                         rope,
                         gate: 0,
                         hd: lhd,
+                        rows,
                         donor,
                         kv_loops: Vec::new(),
                     });
@@ -1957,16 +2011,17 @@ impl FastModel {
                                 bias,
                                 q_norm: qk("q")?,
                                 k_norm: qk("k")?,
-                                kc: stream.alloc_zeros(kv_len(nkv, d.ctx, hd, kvz))?,
-                                vc: stream.alloc_zeros(kv_len(nkv, d.ctx, hd, kvz))?,
+                                kc: stream.alloc_zeros(kv_len(nkv, rows_of(i), hd, kvz))?,
+                                vc: stream.alloc_zeros(kv_len(nkv, rows_of(i), hd, kvz))?,
                                 n_in: n_in as i32,
                                 window,
                                 rope,
                                 gate: if muse { 2 } else { lfm as i32 },
                                 hd,
+                                rows: rows_of(i),
                                 donor: None,
                                 kv_loops: (1..d.loops)
-                                    .map(|_| Ok((stream.alloc_zeros(kv_len(nkv, d.ctx, hd, kvz))?, stream.alloc_zeros(kv_len(nkv, d.ctx, hd, kvz))?)))
+                                    .map(|_| Ok((stream.alloc_zeros(kv_len(nkv, rows_of(i), hd, kvz))?, stream.alloc_zeros(kv_len(nkv, rows_of(i), hd, kvz))?)))
                                     .collect::<Result<_>>()?,
                             })
                         }
@@ -2078,6 +2133,7 @@ impl FastModel {
             kvz_on: kvz,
             kvz: None,
             host_pos: 0,
+            ring_pos: RingPos::default(),
             sms,
             nw,
             split,
@@ -2517,7 +2573,7 @@ impl FastModel {
                 let flags = 1 | 2 | if at.donor.is_some() { 4 } else { 0 };
                 ops.push(Op {
                     ty: OP_ATTN_G,
-                    n: c.ctx as i32,
+                    n: at.rows as i32,
                     k: at.window as i32,
                     i0: nh,
                     i1: nkv,
@@ -2790,7 +2846,7 @@ impl FastModel {
                     Mixer::Std(at) => {
                         ops.push(Op {
                             ty: OP_ATTN_STD,
-                            n: c.ctx as i32,
+                            n: at.rows as i32,
                             k: at.window as i32,
                             i0: nh,
                             i1: nkv,
@@ -4010,10 +4066,48 @@ impl FastModel {
         self.can_snapshot() && self.layers.iter().all(|l| matches!(l.mixer, Mixer::Std(_) | Mixer::Attn(_)))
     }
 
-    /// Go back to position `p` (≤ the current one): the KV rows after it are overwritten
-    /// by the next tokens fed.
+    /// Rows and window of the layers whose KV cache is a ring shorter than the context.
+    fn ring(&self) -> Option<(usize, usize)> {
+        self.layers.iter().find_map(|l| match &l.mixer {
+            Mixer::Std(a) if a.rows < self.d.ctx => Some((a.rows, a.window)),
+            _ => None,
+        })
+    }
+
+    /// The oldest position whose rows a ring still holds, for a sequence at `pos` (0: all).
+    fn ring_from(&self, r: RingPos, pos: usize) -> usize {
+        self.ring().map_or(0, |(rows, _)| r.from.max((r.high.max(pos) + RING_SLACK).saturating_sub(rows)))
+    }
+
+    /// The first position `rewind` can go back to: the next token needs a whole window.
+    fn floor(&self, r: RingPos, pos: usize) -> usize {
+        match (self.ring_from(r, pos), self.ring()) {
+            (from, Some((_, window))) if from > 0 => from + window - 1,
+            _ => 0,
+        }
+    }
+
+    /// The first position of `lane` that `rewind` can go back to (0: any), if `can_rewind`. The
+    /// current one is always fine.
+    pub fn rewind_floor(&self, lane: usize) -> usize {
+        match &self.lanes {
+            Some(l) if l.live() != lane => self.floor(l.ring[lane], l.pos[lane]),
+            _ => self.floor(self.ring_pos, self.host_pos),
+        }
+    }
+
+    /// Tokens `rewind` can always go back (None: any number).
+    pub fn rewind_reach(&self) -> Option<usize> {
+        self.ring().map(|(rows, window)| rows - window - RING_SLACK)
+    }
+
+    /// Go back to position `p` (≤ the current one, ≥ `rewind_floor`): the KV rows after it are
+    /// overwritten by the next tokens fed.
     pub fn rewind(&mut self, p: usize) -> Result<()> {
         ensure!(self.can_rewind() && p <= self.host_pos, "rewind not possible");
+        let floor = self.floor(self.ring_pos, self.host_pos);
+        ensure!(p >= floor || p == self.host_pos, "rewind to {p}: the attention windows are kept from {floor} on");
+        self.ring_pos.high = self.ring_pos.high.max(self.host_pos);
         self.split_clear();
         self.stream.memcpy_htod(&[p as i32], &mut self.pos)?;
         self.host_pos = p;
@@ -4038,12 +4132,12 @@ impl FastModel {
     fn kv_views(&mut self) -> Vec<(&mut CudaSlice<u16>, &mut CudaSlice<u16>, Layout)> {
         let kvz = self.kvz_on;
         let at = |k: &CudaSlice<u16>, ctx: usize, hd: usize| Layout { heads: k.len() / kv_len(1, ctx, hd, kvz), ctx, hd };
-        let (ctx, hd) = (self.d.ctx, self.d.hd);
+        let hd = self.d.hd;
         let mut v = Vec::new();
         for l in &mut self.layers {
             match &mut l.mixer {
                 Mixer::Std(a) if a.donor.is_none() => {
-                    let l = at(&a.kc, ctx, a.hd);
+                    let l = at(&a.kc, a.rows, a.hd);
                     v.push((&mut a.kc, &mut a.vc, l));
                     for (k, vv) in &mut a.kv_loops {
                         v.push((k, vv, l));
@@ -4074,12 +4168,15 @@ impl FastModel {
         ensure!(self.can_snapshot(), "snapshots need the megakernel");
         self.split_settle()?;
         let p = self.host_pos;
+        let (ctx, from) = (self.d.ctx, self.ring_from(self.ring_pos, p));
+        let floor = self.floor(self.ring_pos, p);
         let stream = self.stream.clone();
         let mut kv = Vec::new();
         let pool = self.kvz.as_ref().map(|k| k.read(&stream)).transpose()?;
         for (k, vv, l) in self.kv_views() {
+            let from = if l.ctx < ctx { from } else { 0 };
             for c in [&*k, &*vv] {
-                save_rows(&stream, l, p, pool.as_deref(), &mut kv, |r, b| Ok(stream.memcpy_dtoh(&c.slice(r.start / 2..r.end / 2), b)?))?;
+                save_rows(&stream, l, from..p, pool.as_deref(), &mut kv, |r, b| Ok(stream.memcpy_dtoh(&c.slice(r.start / 2..r.end / 2), b)?))?;
             }
         }
         let mut st = Vec::new();
@@ -4087,7 +4184,9 @@ impl FastModel {
             st.push(stream.clone_dtoh(&*s)?);
         }
         stream.synchronize()?;
-        Ok(Snapshot::new(p, kv, st.into_iter().map(StateBuf::pack).collect()))
+        let mut s = Snapshot::new(p, kv, st.into_iter().map(StateBuf::pack).collect());
+        s.floor = floor;
+        Ok(s)
     }
 
     /// Load a state saved by `save` on this model.
@@ -4101,9 +4200,11 @@ impl FastModel {
         let stream = self.stream.clone();
         let mut i = *kv;
         let mut pool = self.kvz.is_some().then(Vec::new);
+        let mut from = 0;
         for (k, vv, l) in self.kv_views() {
             for c in [k, vv] {
-                restore_rows(&stream, l, s, &mut i, pool.as_mut(), |r, b| Ok(stream.memcpy_htod(b, &mut c.slice_mut(r.start / 2..r.end / 2))?))?;
+                let first = restore_rows(&stream, l, s, &mut i, pool.as_mut(), |r, b| Ok(stream.memcpy_htod(b, &mut c.slice_mut(r.start / 2..r.end / 2))?))?;
+                from = from.max(first);
             }
         }
         *kv = i;
@@ -4116,6 +4217,7 @@ impl FastModel {
         }
         stream.memcpy_htod(&[s.pos() as i32], &mut self.pos)?;
         self.host_pos = s.pos();
+        self.ring_pos = RingPos { from, high: 0 };
         stream.synchronize()?;
         if let Some(d) = self.dflash.as_mut() {
             // The snapshot has no draft context: no drafts until the next reset.
@@ -4149,6 +4251,7 @@ impl FastModel {
             d.truncate(0);
         }
         self.host_pos = 0;
+        self.ring_pos = RingPos::default();
         Ok(())
     }
 
@@ -4208,7 +4311,7 @@ impl FastModel {
         Ok(self.stream.clone_dtoh(&self.tok)?[0])
     }
 
-    /// Set up batched prefill: chunks of `AMAF_PREFILL_T` tokens (default 512, --hz 1024; halved while
+    /// Set up batched prefill: chunks of `AMAF_PREFILL_T` tokens (`prefill_len`; halved while
     /// its buffers would take more than half the free VRAM). Leaves `prefill` unset when the
     /// model has matrices it cannot GEMM (8-bit).
     fn prefill_setup(&mut self) -> Result<()> {
@@ -4289,10 +4392,8 @@ impl FastModel {
         // The last bits of a chunk's GEMMs follow its length: with KVZ caches take the chunk the
         // plain ones would leave room for.
         let free_plain = free.saturating_sub(self.kvz_saved_bytes());
-        // --hz decodes every matrix once per chunk: longer chunks amortize it (BF16 gains nothing).
-        // Bit-split weights: the BF16 model's chunk.
-        let t0 = if self.split_bits.is_none() && mats.values().any(|m| m.shape().is_some()) { 1024 } else { 512 };
-        let mut t: usize = std::env::var("AMAF_PREFILL_T").ok().and_then(|v| v.parse().ok()).unwrap_or(t0).max(1);
+        // Bit-split weights: the BF16 model's chunk. No longer than the KV rings have room for.
+        let mut t = prefill_len(self.split_bits.is_none() && mats.values().any(|m| m.shape().is_some())).min(self.rewind_reach().unwrap_or(usize::MAX));
         // + cuBLAS workspace and kernels.
         while t > 16 && t * per_tok + wmax * 2 + (64 << 20) > free_plain / 2 {
             t /= 2;

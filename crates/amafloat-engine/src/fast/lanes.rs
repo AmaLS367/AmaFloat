@@ -14,8 +14,9 @@ pub(super) struct Lanes {
     /// `[lane][cache]` device addresses, and the cache an address is.
     addr: Vec<Vec<u64>>,
     index: HashMap<u64, usize>,
-    /// Positions (the live lane's: `host_pos`).
-    pos: Vec<usize>,
+    /// Positions (the live lane's: `host_pos`) and what the KV rings hold (`ring_pos`).
+    pub(super) pos: Vec<usize>,
+    pub(super) ring: Vec<RingPos>,
     live: usize,
     /// The 2-token build (None: not for this model or GPU, two lanes take the 4-token one).
     two: Option<Spec>,
@@ -96,7 +97,18 @@ impl FastModel {
             addr.push(kv[l].iter().map(|b| b.device_ptr(&s).0).chain(rings[l].iter().map(|b| b.device_ptr(&s).0)).collect());
         }
         let index = addr.iter().flat_map(|a| a.iter().enumerate().map(|(i, &p)| (p, i))).collect();
-        self.lanes = Some(Lanes { kv, rings, addr, index, pos: vec![0; n], live: 0, two: None, tables: HashMap::new(), last: (false, Vec::new()) });
+        self.lanes = Some(Lanes {
+            kv,
+            rings,
+            addr,
+            index,
+            pos: vec![0; n],
+            ring: vec![RingPos::default(); n],
+            live: 0,
+            two: None,
+            tables: HashMap::new(),
+            last: (false, Vec::new()),
+        });
         let t = self.spec_tokens();
         if t < n {
             self.lanes = None;
@@ -134,9 +146,9 @@ impl FastModel {
             std::mem::swap(r, new);
         }
         (l.kv[l.live], l.rings[l.live]) = (kv, rings);
-        l.pos[l.live] = self.host_pos;
+        (l.pos[l.live], l.ring[l.live]) = (self.host_pos, self.ring_pos);
         l.live = lane;
-        self.host_pos = l.pos[lane];
+        (self.host_pos, self.ring_pos) = (l.pos[lane], l.ring[lane]);
         let m = self.mega.as_mut().unwrap();
         for (host, dev) in [(&mut m.host.0, &mut m.ops), (&mut m.host.1, &mut m.pre_ops)] {
             l.repoint(host, lane);

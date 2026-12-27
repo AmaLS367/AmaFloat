@@ -2786,7 +2786,7 @@ impl Q4Fast {
         for &(i, part) in &self.state {
             let b = &self.mem.keep[i];
             match part {
-                Q4Part::Kv => save_rows(&s, l, p, pool.as_deref(), &mut kv, |r, out| b.read(&s, r, bytemuck::cast_slice_mut(out)))?,
+                Q4Part::Kv => save_rows(&s, l, 0..p, pool.as_deref(), &mut kv, |r, out| b.read(&s, r, bytemuck::cast_slice_mut(out)))?,
                 Q4Part::Index | Q4Part::Tail => {
                     let mut v = vec![0u16; self.net.d.index_len(part, p)];
                     b.read(&s, 0..v.len() * 2, bytemuck::cast_slice_mut(&mut v))?;

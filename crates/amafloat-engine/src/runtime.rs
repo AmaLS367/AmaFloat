@@ -1014,6 +1014,26 @@ impl Runner {
         matches!(self, Runner::Mock(_))
     }
 
+    /// The first position of `lane` that `rewind` can go back to (0: any), if `can_rewind`: KV
+    /// rings (attention windows) drop old rows.
+    #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+    pub fn rewind_floor(&self, lane: usize) -> usize {
+        #[cfg(feature = "cuda")]
+        if let Runner::Fast(m) = self {
+            return m.rewind_floor(lane);
+        }
+        0
+    }
+
+    /// Tokens `rewind` can always go back (None: any number), if `can_rewind`.
+    pub fn rewind_reach(&self) -> Option<usize> {
+        #[cfg(feature = "cuda")]
+        if let Runner::Fast(m) = self {
+            return m.rewind_reach();
+        }
+        None
+    }
+
     pub fn rewind(&mut self, p: usize) -> Result<()> {
         match self {
             #[cfg(feature = "cuda")]

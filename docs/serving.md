@@ -685,7 +685,9 @@ msg = client.messages.create(model="x", max_tokens=512,
   model state (the KV rows in use, plus DeltaNet and convolution states) to host RAM, up to
   `--cache-slots` conversations and `--cache-ram` MiB, the least recently used dropped
   first. Coming back to a conversation copies its state back instead of processing it
-  again. For Qwen3.5, Qwen4, LFM3 and Dory 2.0, whose state cannot go back, the server also saves the state
+  again. For Qwen3.5, Qwen4, LFM3 and Dory 2.0, whose state cannot go back, and on CUDA for models with
+  sliding-window attention (Gemma 4, Muse Glimmer), which can go back about one prompt chunk
+  ([KV rings](cli.md#kv-rings)), the server also saves the state
   at the end of each conversation before the assistant's turn: the next turn, a
   regenerated answer and `n` all start from there, although Qwen3.5's template rewrites
   earlier assistant turns. Works with `--kvz` and, for Qwen4, with `--expert-cache`,

@@ -7,6 +7,10 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+- **KV rings for sliding-window attention (CUDA):** layers with an attention window keep the window and a prompt chunk
+  instead of the whole context, with bit-identical logits. Gemma 4 E4B needs 170.5 MiB of KV cache instead of 448 at
+  `--ctx 8192`, and `--bit-split grid` now loads with `--ctx 20480` on 4 GB. Also Muse Glimmer, LFM3 and windowed Mistral
+  models; not with `--kvz` or `--gpus` ([docs](docs/cli.md#kv-rings)).
 - **`--expert-cache` on CUDA takes half the host RAM:** every routed expert of Qwen4 MoE is now kept once, in VRAM or in
   host RAM. Qwen4-35B-A3B with 24000 MiB of expert VRAM needs 22217 MiB of host RAM instead of 44920 MiB and decodes at
   57.6 tok/s against 58.9 ([docs](docs/model-benchmarks.md#-expert-cache---expert-cache)). `AMAF_EC_COPIES=1` brings the
