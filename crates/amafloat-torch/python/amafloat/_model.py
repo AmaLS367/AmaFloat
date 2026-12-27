@@ -300,20 +300,34 @@ class CompressedModel:
         """Bytes of one scratch slot for streamed weights of these sizes (as `_build` sizes it)."""
         if not sizes:
             return 0
-        return min(max(2 * self.unit_elems, max(sizes)), max(max(sizes), sum(sizes) // 8))
+        return self._slot_bytes_from_stats(max(sizes), sum(sizes))
+
+    def _slot_bytes_from_stats(self, largest, total):
+        return min(max(2 * self.unit_elems, largest), max(largest, total // 8))
 
     def _pin_large(self):
         """Keep the largest weights decoded (*pinned*) when streaming them costs more VRAM
         (their share of the scratch slots) than their compression saves: e.g. a large tied
         embedding in a small model. Picks the size threshold with the least total VRAM."""
-        by_size = sorted(self.entries, key=lambda e: -e.nbytes())
+        by_size = sorted(((e.nbytes(), e.blob.numel() + e.exc_bytes(), e) for e in self.entries),
+                         key=lambda item: -item[0])
+        streamed_bytes = sum(size for size, _, _ in by_size)
+        compressed_bytes = sum(compressed for _, compressed, _ in by_size)
+        pinned_bytes = 0
         best, best_k = None, 0
         for k in range(len(by_size) + 1):
-            pinned, streamed = by_size[:k], by_size[k:]
-            v = sum(e.nbytes() for e in pinned) + sum(e.blob.numel() + e.exc_bytes() for e in streamed) + self.nslots * self._slot_bytes([e.nbytes() for e in streamed])
+            # The suffix is sorted by descending decoded size, so its largest
+            # entry and remaining totals determine the scratch cost in O(1).
+            scratch = self._slot_bytes_from_stats(by_size[k][0], streamed_bytes) if k < len(by_size) else 0
+            v = pinned_bytes + compressed_bytes + self.nslots * scratch
             if best is None or v < best:
                 best, best_k = v, k
-        for e in by_size[:best_k]:
+            if k < len(by_size):
+                size, compressed, _ = by_size[k]
+                pinned_bytes += size
+                streamed_bytes -= size
+                compressed_bytes -= compressed
+        for _, _, e in by_size[:best_k]:
             e.pin = e.keep = True
 
     def _build(self):
