@@ -310,8 +310,7 @@ fn stats(r: &Runner) -> Result<()> {
     {
         println!("KVZ    : {:.2} MiB of raw rows in the overflow pool", b as f64 / (1 << 20) as f64);
     }
-    if let Runner::Fast(m) = r
-        && let Some(s) = m.split_stats()
+    if let Some(s) = r.split_stats()
         && s.checks > 0
     {
         let c = s.checks as f64;

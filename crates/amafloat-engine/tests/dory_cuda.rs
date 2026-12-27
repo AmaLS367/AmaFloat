@@ -8,77 +8,11 @@ use common::*;
 
 use amafloat_engine::runtime::{self, EngineArgs, Runner};
 use clap::Parser;
-use serde_json::json;
 
 #[derive(Parser)]
 struct Args {
     #[command(flatten)]
     engine: EngineArgs,
-}
-
-/// Input: GDP. Recurrent (2 passes): GDP, attention, MLP. Output: MLP. The GDP shape is the
-/// released model's (the kernels are built for it).
-fn dory() -> tempfile::TempDir {
-    let (h, f, r, cond) = (3072, 1024, 256, 256);
-    let (nh, nkv, hd) = (24, 8, 128);
-    let types = ["linear_attention", "linear_attention", "full_attention", "mlp", "mlp"];
-    let mut g = Rng(11);
-    let mut st = St::default();
-    st.bf(&mut g, "model.embed_tokens.weight", &[VOCAB, h], 1.0, 0.0);
-    st.bf(&mut g, "lm_head.weight", &[VOCAB, h], 1.0, 0.0);
-    st.f32(&mut g, "model.norm_f.weight", &[h], 0.1, 1.0);
-    let head = |st: &mut St, g: &mut Rng, name: String, n: usize, mean: f32| {
-        st.bf(g, &format!("{name}.weight"), &[n, cond], 0.3, 0.0);
-        st.f32(g, &format!("{name}.bias"), &[n], 0.1, mean);
-    };
-    for (i, t) in types.iter().enumerate() {
-        let (p, m) = (format!("model.layers.{i}"), format!("model.layers.{i}.mixer"));
-        st.f32(&mut g, &format!("{p}.norm.weight"), &[h], 0.1, 1.0);
-        let mats: &[(&str, usize, usize)] = match *t {
-            "linear_attention" => {
-                st.f32(&mut g, &format!("{m}.A_log"), &[96], 0.5, 0.0);
-                st.f32(&mut g, &format!("{m}.dt_bias"), &[96], 0.5, -3.0);
-                st.f32(&mut g, &format!("{m}.conv1d.weight"), &[11264, 1, 4], 0.4, 0.2);
-                st.f32(&mut g, &format!("{m}.norm.weight"), &[h], 0.1, 1.0);
-                &[("q", 512, 3072), ("k", 1536, 3072), ("v", 9216, 3072), ("z", 3072, 3072), ("a", 96, 3072), ("b", 288, 3072), ("out", 3072, 3072)]
-            }
-            "full_attention" => &[("q", 3072, 3072), ("k", 1024, 3072), ("v", 1024, 3072), ("o", 3072, 3072)],
-            _ => &[("up", 1024, 3072), ("down", 3072, 1024)],
-        };
-        for (n, rows, k) in mats {
-            st.bf(&mut g, &format!("{m}.{n}_proj.weight"), &[*rows, *k], 1.0, 0.0);
-        }
-        if i > 0 {
-            let l = format!("{p}.loop_conditioning");
-            for (n, size) in [("gamma_head", h), ("beta_head", h), ("gate_head", h), ("adapter_gate", r)] {
-                head(&mut st, &mut g, format!("{l}.{n}"), size, 0.0);
-            }
-            st.bf(&mut g, &format!("{l}.down_proj.weight"), &[r, h], 1.0, 0.0);
-            st.bf(&mut g, &format!("{l}.up_proj.weight"), &[h, r], 1.0, 0.0);
-        }
-    }
-    st.bf(&mut g, "model.loop_conditioner.mlp.0.weight", &[cond, 2 * cond], 1.0, 0.0);
-    st.f32(&mut g, "model.loop_conditioner.mlp.0.bias", &[cond], 0.1, 0.0);
-    st.bf(&mut g, "model.loop_conditioner.mlp.2.weight", &[cond, cond], 1.0, 0.0);
-    st.f32(&mut g, "model.loop_conditioner.mlp.2.bias", &[cond], 0.1, 0.0);
-    for (n, mean) in [("entry_gamma", 0.0), ("entry_beta", 0.0), ("exit_gate", 0.5), ("input_mix", 0.5)] {
-        head(&mut st, &mut g, format!("model.loop_seam.{n}"), h, mean);
-    }
-    st.f32(&mut g, "model.loop_seam.entry_norm.weight", &[h], 0.1, 1.0);
-    st.bf(&mut g, "model.state_update.proj.weight", &[h, h], 1.0, 0.0);
-    st.f32(&mut g, "model.state_update.proj.bias", &[h], 0.1, 0.0);
-    st.f32(&mut g, "model.state_update.base_alpha_raw", &[h], 0.1, 0.5);
-    let cfg = json!({
-        "model_type": "dory2", "vocab_size": VOCAB, "hidden_size": h, "num_hidden_layers": types.len(),
-        "num_attention_heads": nh, "num_key_value_heads": nkv, "head_dim": hd, "intermediate_size": f,
-        "rms_norm_eps": 1e-5, "hidden_act": "relu2", "tie_word_embeddings": false,
-        "linear_num_value_heads": 96, "linear_value_head_dim": 32, "linear_num_key_heads": 8, "linear_key_head_dim": 64,
-        "linear_conv_kernel_dim": 4, "linear_num_householder": 3,
-        "n_input_layers": 1, "n_recurrent_layers": 3, "n_output_layers": 1, "n_recurrent_loops": 2,
-        "loop_conditioning_hidden_size": cond, "loop_conditioning_max_loops": 4, "loop_adapter_rank": r,
-        "loop_input_mixing": true, "layer_types": types,
-    });
-    model_dir(cfg, &st)
 }
 
 fn load(dir: &std::path::Path, extra: &[&str]) -> Runner {
@@ -113,7 +47,7 @@ fn matches_the_reference() {
         eprintln!("no CUDA device: skipped");
         return;
     }
-    let dir = dory();
+    let dir = dory_like();
     let ids: Vec<u32> = (0..70).map(|i| (i * 37 + 5) % VOCAB as u32).collect();
     let (prompt, rest) = ids.split_at(60);
     let want = run(&mut load(dir.path(), &["--engine", "candle", "--cpu"]), prompt, rest);

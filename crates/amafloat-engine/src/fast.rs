@@ -1311,6 +1311,19 @@ pub enum CapBuf {
     Prefill,
 }
 
+/// `FastModel::state_views`.
+fn states_of(layers: &mut [Layer]) -> Vec<&mut CudaSlice<f32>> {
+    let mut v = Vec::new();
+    for l in layers {
+        match &mut l.mixer {
+            Mixer::Delta(d) => v.extend([&mut d.ring, &mut d.state]),
+            Mixer::Conv(c) => v.push(&mut c.ring),
+            _ => {}
+        }
+    }
+    v
+}
+
 fn grid(n: i32, sms: u32) -> LaunchConfig {
     let blocks = (n as u32).div_ceil(ROWS_PER_BLOCK).min(sms * 64);
     LaunchConfig { grid_dim: (blocks, 1, 1), block_dim: (BLOCK, 1, 1), shared_mem_bytes: 0 }
@@ -4053,15 +4066,7 @@ impl FastModel {
     /// The recurrent states (DeltaNet, short convolution), whole. `conv_state` is left out:
     /// only the non-megakernel path uses it, and snapshots need the megakernel.
     fn state_views(&mut self) -> Vec<&mut CudaSlice<f32>> {
-        let mut v = Vec::new();
-        for l in &mut self.layers {
-            match &mut l.mixer {
-                Mixer::Delta(d) => v.extend([&mut d.ring, &mut d.state]),
-                Mixer::Conv(c) => v.push(&mut c.ring),
-                _ => {}
-            }
-        }
-        v
+        states_of(&mut self.layers)
     }
 
     /// Copy the state (KV rows up to the position, recurrent states) to host memory.

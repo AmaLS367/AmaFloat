@@ -204,6 +204,8 @@ struct Chunk {
 
 /// The exact model over up to `groups * SPEC_T` tokens.
 struct Exact {
+    /// Barrier counter of its launches.
+    bar: (CudaSlice<u64>, u64),
     /// The BF16 verify build; its table (one group) is the template of `tables`.
     spec: Spec,
     groups: usize,
@@ -239,11 +241,14 @@ struct Exact {
 struct Replay {
     /// The states before the last draft, in the order of `state_views`.
     base: Vec<CudaSlice<f32>>,
-    /// Per layer: its op for every token of a check.
-    ops: Vec<(CudaSlice<u8>, Op)>,
+    /// Per layer: its op for every token of a check, and the prefill kernels that run them.
+    ops: Vec<(CudaSlice<u8>, Vec<Launch>)>,
     /// DeltaNet rings after each group of a check.
     _rings: Option<CudaSlice<f32>>,
 }
+
+/// A prefill kernel over a layer's ops: function, blocks, threads per block.
+pub(super) type Launch = (CudaFunction, u32, u32);
 
 /// Gemma's per-layer embedding table left in its file (4.5 GB in E2B), read a token's row at a
 /// time into page-locked memory.
@@ -290,10 +295,41 @@ pub struct SplitStats {
     pub ms: f64,
 }
 
+/// A decode megakernel over the bits in VRAM.
+pub(super) struct Draft {
+    pub func: CudaFunction,
+    pub ops: CudaSlice<u8>,
+    pub nops: i32,
+    pub grid: u32,
+    pub smem: u32,
+    pub bar: (CudaSlice<u64>, u64),
+    pub cnts: CudaSlice<u32>,
+    /// The lm_head's argmax partials.
+    pub _argmax: (CudaSlice<f32>, CudaSlice<i32>, CudaSlice<u32>),
+}
+
+/// The parts of an engine that drafts and checks work on: `Split` serves `FastModel` and Dory 2.0.
+pub(super) struct Live<'a> {
+    pub s: Arc<CudaStream>,
+    pub ctx: usize,
+    pub hp: usize,
+    pub vocab: usize,
+    pub embed: &'a SplitMat,
+    pub host_pos: &'a mut usize,
+    /// The decode table's token, position and logits.
+    pub tok: &'a mut CudaSlice<u32>,
+    pub pos: &'a mut CudaSlice<i32>,
+    pub logits: &'a CudaSlice<f32>,
+    /// Recurrent states, always in the same order.
+    pub states: Vec<&'a mut CudaSlice<f32>>,
+    /// Gemma: its per-layer table, and the rows in use.
+    pub ple: Option<(&'a PleFile, &'a mut Pinned)>,
+}
+
 pub(super) struct Split {
     pub opt: BitSplit,
     /// The truncated model's decode megakernel.
-    draft: Mega,
+    draft: Draft,
     join: CudaFunction,
     embed: CudaFunction,
     embed_smem: u32,
@@ -342,61 +378,95 @@ fn launch_table(
     Ok(())
 }
 
-impl FastModel {
-    /// After `enable_mega` (the BF16 build): the draft's megakernel and the exact pass.
-    pub(super) fn split_setup(&mut self, opt: BitSplit) -> Result<()> {
-        let (draft, module) = self.build_mega(Some(opt.mode), None)?;
-        let s = self.stream.clone();
-        let embed = module.load_function("bs_embed")?;
-        // hz_row: the row, its stream words, the Huffman table.
-        let embed_smem = (self.d.hp * 2 + 32 * 4 * ((4 * self.d.hp / 8).div_ceil(32) * 2 + 5) + opt.mode.lut_bytes()) as u32;
-        embed.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, embed_smem as i32)?;
-        self.split_bits = Some(Box::new(Split {
-            opt,
-            draft,
-            join: module.load_function("bs_join")?,
-            embed,
-            embed_smem,
-            argmax: module.load_function("bs_argmax")?,
-            exact: None,
-            toks: s.alloc_zeros(opt.draft + 1)?,
-            guess: Vec::new(),
-            out: Vec::new(),
-            row: 0,
-            last: 0,
-            dirty: false,
-            ms: 0.0,
-            pf_rows: None,
-            stats: SplitStats::default(),
-        }));
-        let exact = self.exact_build((opt.draft + 1) / SPEC_T)?;
-        self.split_bits.as_mut().unwrap().exact = Some(exact);
-        self.prime()
-    }
-
-    fn split_mats(&self) -> HashMap<u64, &SplitMat> {
-        let s = &self.stream;
-        let mut v: Vec<&Mat> = self.embed.iter().chain(&self.lm_head).collect();
-        for l in &self.layers {
-            let (a, b, _) = l.mixer.mats();
-            v.extend([a, b, &l.w_gate_up, &l.w_down]);
-            v.extend(l.ple.iter().flat_map(|p| [&p.gate, &p.proj]));
+impl Replay {
+    /// `spec`: the check's build, `region` and `pos` the activations and positions of all its
+    /// tokens, `states` the lengths of `Live::states`. Also where a check's DeltaNet rings go.
+    fn new(
+        s: &Arc<CudaStream>,
+        spec: &Spec,
+        groups: usize,
+        (region, pos): (u64, u64),
+        states: &[usize],
+        launches: impl Fn(&Op) -> Vec<Launch>,
+    ) -> Result<(Self, Rings)> {
+        let (t, ts) = (spec.t, spec.ts as u64);
+        let (old, opos) = (spec._region.device_ptr(s).0, spec.pos.device_ptr(s).0);
+        let mut r = Self { base: states.iter().map(|&n| s.alloc_zeros(n)).collect::<Result<_, _>>()?, ..Default::default() };
+        let (mut deltas, mut ring) = (0, 0);
+        // The first token's ops (a DeltaNet op holds a whole group's).
+        for o in spec.host.iter().filter(|o| (old..old + ts).contains(&o.x)) {
+            let f = launches(o);
+            if f.is_empty() {
+                continue;
+            }
+            if o.ty == OP_DELTA {
+                (deltas, ring) = (deltas + 1, ((2 * o.i1 + o.i0) * 128 * 4) as usize);
+            }
+            let ops: Vec<Op> = (0..(groups * t) as u64)
+                .map(|i| {
+                    let mut o = Op { ts: 0, ..*o };
+                    shift(&mut o.x, old, ts, region + i * ts);
+                    shift(&mut o.y, old, ts, region + i * ts);
+                    shift(&mut o.p[4], opos, 4, pos + 4 * i);
+                    o
+                })
+                .collect();
+            // SAFETY: Op is repr(C) plain data.
+            let bytes = unsafe { std::slice::from_raw_parts(ops.as_ptr().cast::<u8>(), std::mem::size_of_val(ops.as_slice())) };
+            r.ops.push((s.clone_htod(bytes)?, f));
         }
-        v.extend(self.gemma.iter().filter_map(|g| g.proj.as_ref()));
-        v.into_iter().filter_map(|m| if let Mat::Split(x) = m.inner() { Some((m.ptr(s), &**x)) } else { None }).collect()
+        let slots = deltas * groups + t - 1;
+        r._rings = if deltas > 0 { Some(s.alloc_zeros::<f32>(slots * ring)?) } else { None };
+        let base = r._rings.as_ref().map_or(0, |b| b.device_ptr(s).0);
+        Ok((r, Rings { base, size: ring as u64 * 4, top: slots as u64, t: t as u64, last: HashMap::new() }))
     }
 
-    fn exact_build(&mut self, groups: usize) -> Result<Exact> {
-        let spec = self.spec_build(SPEC_T)?;
-        let s = self.stream.clone();
-        let (t, ts, k) = (spec.t, spec.ts, self.d.hp);
+    /// Keep the states as they are now.
+    fn hold(&mut self, l: &Live) -> Result<()> {
+        for (b, v) in self.base.iter_mut().zip(&l.states) {
+            l.s.memcpy_dtod(&**v, b)?;
+        }
+        Ok(())
+    }
+
+    /// The states after the first `n` tokens of the last check (0: before it).
+    fn go(&self, l: &mut Live, n: usize) -> Result<()> {
+        for (b, v) in self.base.iter().zip(&mut l.states) {
+            l.s.memcpy_dtod(b, &mut **v)?;
+        }
+        let nt = n as i32;
+        for (ops, f) in self.ops.iter().filter(|_| n > 0) {
+            for (f, grid, block) in f {
+                let cfg = LaunchConfig { grid_dim: (*grid, 1, 1), block_dim: (*block, 1, 1), shared_mem_bytes: 0 };
+                // SAFETY: these kernels take a layer's ops, one per token, and their count; the
+                // buffers live in the model.
+                unsafe { l.s.launch_builder(f).arg(ops).arg(&nt).launch(cfg)? };
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Exact {
+    /// The check of `groups * spec.t` tokens. `mats` by their address in `spec`'s table, `embed`
+    /// the embedding's.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        s: &Arc<CudaStream>,
+        spec: Spec,
+        groups: usize,
+        mats: &HashMap<u64, &SplitMat>,
+        embed: u64,
+        hp: usize,
+        states: &[usize],
+        launches: impl Fn(&Op) -> Vec<Launch>,
+    ) -> Result<Self> {
+        let (t, ts, k) = (spec.t, spec.ts, hp);
         let all = groups * t;
         let region = s.alloc_zeros::<u8>(all * ts)?;
         let (pos, sink) = (s.alloc_zeros::<i32>(all)?, s.alloc_zeros::<u32>(2 * t)?);
         let rows = s.alloc_zeros::<u16>(all * k)?;
         let iota = s.clone_htod(&(0..all as u32).collect::<Vec<_>>())?;
-        let mats = self.split_mats();
-        let embed = self.embed.as_ref().unwrap().ptr(&s);
 
         // Chunks: consecutive ops whose matrices fit the scratch buffer.
         let host = &spec.host;
@@ -442,7 +512,7 @@ impl FastModel {
                 if at + len > cap {
                     close!();
                 }
-                let p = Part { w_at: at, low_at: low, ..m.part(&s, r0, r1) };
+                let p = Part { w_at: at, low_at: low, ..m.part(s, r0, r1) };
                 ops.push((i, at, r0, r1 - r0));
                 low += p.low_len.next_multiple_of(256);
                 at += len;
@@ -455,16 +525,21 @@ impl FastModel {
         let low = [s.alloc_zeros(low_max)?, s.alloc_zeros(low_max)?];
 
         // The template's ops with every pointer of its token region moved to group g's.
-        let old = (spec._region.device_ptr(&s).0, (t * ts) as u64);
-        let (otok, opos) = (spec.tok.device_ptr(&s).0, spec.pos.device_ptr(&s).0);
-        let (wp, rp, pp, ip, kp) = (w.device_ptr(&s).0, region.device_ptr(&s).0, pos.device_ptr(&s).0, iota.device_ptr(&s).0, sink.device_ptr(&s).0);
+        let old = (spec._region.device_ptr(s).0, (t * ts) as u64);
+        let (otok, opos) = (spec.tok.device_ptr(s).0, spec.pos.device_ptr(s).0);
+        let (wp, rp, pp, ip, kp) = (w.device_ptr(s).0, region.device_ptr(s).0, pos.device_ptr(s).0, iota.device_ptr(s).0, sink.device_ptr(s).0);
         let op_for = |g: usize, &(i, w_at, r0, n): &(usize, usize, usize, usize)| -> Op {
             let mut o = host[i];
             let four = 4 * (g * t) as u64;
             let (head, emb) = (is_head(&o), o.ty == OP_GEMV && o.in_mode == IN_EMBED);
+            if o.ty == dory::OP_EMBED {
+                // An op per token: the shift below makes its token id an index.
+                debug_assert_eq!(o.w, embed);
+                o.w = rows.device_ptr(s).0;
+            }
             if emb {
                 debug_assert_eq!(o.x, embed);
-                o.x = rows.device_ptr(&s).0;
+                o.x = rows.device_ptr(s).0;
                 o.p[0] = ip + four;
             }
             if head {
@@ -486,7 +561,7 @@ impl FastModel {
             }
             o
         };
-        let (replay, rings) = self.replay_build(&spec, groups, region.device_ptr(&s).0, pos.device_ptr(&s).0)?;
+        let (replay, rings) = Replay::new(s, &spec, groups, (region.device_ptr(s).0, pos.device_ptr(s).0), states, launches)?;
         let mut tables = Vec::new();
         let mut longest = 0;
         for g in 1..=groups {
@@ -496,11 +571,12 @@ impl FastModel {
                 let mut flat: Vec<Op> = (0..g).flat_map(|g| c.iter().map(move |o| (g, o))).map(|(g, o)| op_for(g, o)).collect();
                 flat.iter_mut().filter(|o| o.ty == OP_DELTA).for_each(|o| rings.place(o));
                 longest = longest.max(flat.len() + 1);
-                per.extend(pipeline::phases(&s, &flat, &[flat.len()])?);
+                per.extend(pipeline::phases(s, &flat, &[flat.len()])?);
             }
             tables.push(per);
         }
         Ok(Exact {
+            bar: (s.alloc_zeros(1)?, 0),
             groups,
             chunks,
             tables,
@@ -515,114 +591,81 @@ impl FastModel {
             w,
             low,
             primed: Vec::new(),
-            copy: self._ctx.new_stream()?,
+            copy: s.context().new_stream()?,
             spec,
         })
     }
+}
 
-    /// What `split_replay` runs, and where a check's DeltaNet rings go.
-    fn replay_build(&self, spec: &Spec, groups: usize, region: u64, pos: u64) -> Result<(Replay, Rings)> {
-        let s = &self.stream;
-        let (t, ts) = (spec.t, spec.ts as u64);
-        let (old, opos) = (spec._region.device_ptr(s).0, spec.pos.device_ptr(s).0);
-        let mut r = Replay::default();
-        let (mut deltas, mut ring) = (0, 0);
-        for l in &self.layers {
-            match &l.mixer {
-                Mixer::Delta(d) => {
-                    (deltas, ring) = (deltas + 1, d.ring.len());
-                    r.base.extend([s.alloc_zeros(d.ring.len())?, s.alloc_zeros(d.state.len())?]);
-                }
-                Mixer::Conv(c) => r.base.push(s.alloc_zeros(c.ring.len())?),
-                _ => {}
-            }
-        }
-        // The first token's ops (a DeltaNet op holds a whole group's).
-        for o in spec.host.iter().filter(|o| matches!(o.ty, OP_DELTA | OP_CONV) && o.x < old + ts) {
-            let ops: Vec<Op> = (0..(groups * t) as u64)
-                .map(|i| {
-                    let mut o = Op { ts: 0, ..*o };
-                    shift(&mut o.x, old, ts, region + i * ts);
-                    shift(&mut o.y, old, ts, region + i * ts);
-                    shift(&mut o.p[4], opos, 4, pos + 4 * i);
-                    o
-                })
-                .collect();
-            // SAFETY: Op is repr(C) plain data.
-            let bytes = unsafe { std::slice::from_raw_parts(ops.as_ptr().cast::<u8>(), std::mem::size_of_val(ops.as_slice())) };
-            r.ops.push((s.clone_htod(bytes)?, ops[0]));
-        }
-        let slots = deltas * groups + t - 1;
-        let buf = if deltas > 0 { Some(s.alloc_zeros::<f32>(slots * ring)?) } else { None };
-        let rings = Rings { base: buf.as_ref().map_or(0, |b| b.device_ptr(s).0), size: ring as u64 * 4, top: slots as u64, t: t as u64, last: HashMap::new() };
-        r._rings = buf;
-        Ok((r, rings))
+impl Split {
+    /// `module`: the draft's build; `embed` as in `exact`.
+    pub fn new(s: &Arc<CudaStream>, opt: BitSplit, draft: Draft, module: &Arc<CudaModule>, hp: usize) -> Result<Self> {
+        let embed = module.load_function("bs_embed")?;
+        // hz_row: the row, its stream words, the Huffman table.
+        let embed_smem = (hp * 2 + 32 * 4 * ((4 * hp / 8).div_ceil(32) * 2 + 5) + opt.mode.lut_bytes()) as u32;
+        embed.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, embed_smem as i32)?;
+        Ok(Self {
+            opt,
+            draft,
+            join: module.load_function("bs_join")?,
+            embed,
+            embed_smem,
+            argmax: module.load_function("bs_argmax")?,
+            exact: None,
+            toks: s.alloc_zeros(opt.draft + 1)?,
+            guess: Vec::new(),
+            out: Vec::new(),
+            row: 0,
+            last: 0,
+            dirty: false,
+            ms: 0.0,
+            pf_rows: None,
+            stats: SplitStats::default(),
+        })
     }
 
-    /// Keep the recurrent states as they are now.
-    fn split_hold(&mut self) -> Result<()> {
-        let mut base = std::mem::take(&mut self.split_bits.as_mut().unwrap().exact.as_mut().unwrap().replay.base);
-        let s = self.stream.clone();
-        for (b, v) in base.iter_mut().zip(self.state_views()) {
-            s.memcpy_dtod(&*v, b)?;
-        }
-        self.split_bits.as_mut().unwrap().exact.as_mut().unwrap().replay.base = base;
-        Ok(())
-    }
-
-    /// The recurrent states after the first `n` tokens of the last check (0: before it).
-    fn split_replay(&mut self, n: usize) -> Result<()> {
-        let base = std::mem::take(&mut self.split_bits.as_mut().unwrap().exact.as_mut().unwrap().replay.base);
-        let s = self.stream.clone();
-        for (b, v) in base.iter().zip(self.state_views()) {
-            s.memcpy_dtod(b, v)?;
-        }
-        let r = &mut self.split_bits.as_mut().unwrap().exact.as_mut().unwrap().replay;
-        r.base = base;
-        if n == 0 {
-            return Ok(());
-        }
-        let (_, _, _, delta, _, _, conv) = &self.mega.as_ref().unwrap().pf;
-        let nt = n as i32;
-        let run = |f: &CudaFunction, ops: &CudaSlice<u8>, grid: u32, block: u32| -> Result<()> {
-            let cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (block, 1, 1), shared_mem_bytes: 0 };
-            // SAFETY: pf_delta, pf_delta_ring and pf_conv take a layer's ops, one per token, and
-            // their count; the buffers live in self.
-            unsafe { s.launch_builder(f).arg(ops).arg(&nt).launch(cfg)? };
-            Ok(())
-        };
-        for (ops, o) in &r.ops {
-            if o.ty == OP_DELTA {
-                let (f, ring) = delta.as_ref().context("no pf_delta in this build")?;
-                run(f, ops, (o.i0 * 4) as u32, 256)?;
-                run(ring, ops, (((2 * o.i1 + o.i0) * 128) as u32).div_ceil(256), 256)?;
-            } else {
-                run(conv.as_ref().context("no pf_conv in this build")?, ops, (o.i0 as u32).div_ceil(128), 128)?;
-            }
-        }
-        Ok(())
+    /// Set up the check with the verify build `spec`. `states`: lengths of `Live::states`;
+    /// `launches`: the prefill kernels that run a recurrent op (none for the others).
+    pub fn set_exact(
+        &mut self,
+        s: &Arc<CudaStream>,
+        spec: Spec,
+        mats: &HashMap<u64, &SplitMat>,
+        embed: u64,
+        hp: usize,
+        states: &[usize],
+        launches: impl Fn(&Op) -> Vec<Launch>,
+    ) -> Result<()> {
+        self.exact = Some(Exact::new(s, spec, (self.opt.draft + 1) / SPEC_T, mats, embed, hp, states, launches)?);
+        self.prime(s)
     }
 
     /// Bring the recurrent states to the position.
-    pub(super) fn split_settle(&mut self) -> Result<()> {
-        let Some(sp) = self.split_bits.as_mut().filter(|sp| sp.dirty) else { return Ok(()) };
-        sp.dirty = false;
-        let n = sp.row + 1;
-        self.split_replay(n)
+    pub fn settle(&mut self, l: &mut Live) -> Result<()> {
+        if !std::mem::take(&mut self.dirty) {
+            return Ok(());
+        }
+        self.exact.as_ref().unwrap().replay.go(l, self.row + 1)
     }
 
     /// Before tokens are fed on their own: the states at the position, the last check forgotten.
-    pub(super) fn split_leave(&mut self) -> Result<()> {
-        self.split_settle()?;
-        self.split_clear();
+    pub fn leave(&mut self, l: &mut Live) -> Result<()> {
+        self.settle(l)?;
+        self.clear();
         Ok(())
     }
 
+    /// Forget the last check. The recurrent states are the caller's (`leave` else).
+    pub fn clear(&mut self) {
+        self.guess.clear();
+        self.dirty = false;
+    }
+
     /// Start the copies of the next check's first chunks.
-    fn prime(&mut self) -> Result<()> {
-        let e = self.split_bits.as_mut().unwrap().exact.as_mut().unwrap();
+    fn prime(&mut self, s: &Arc<CudaStream>) -> Result<()> {
+        let e = self.exact.as_mut().unwrap();
         // Checks enqueued before read the buffers.
-        e.copy.join(&self.stream)?;
+        e.copy.join(s)?;
         for c in 0..e.chunks.len().min(2) {
             let ev = copy_low(&e.copy, &e.chunks[c].parts, &mut e.low[c])?;
             e.primed.push(ev);
@@ -630,14 +673,13 @@ impl FastModel {
         Ok(())
     }
 
-    /// Run the exact model over the `n` tokens `Split::toks` holds at positions `host_pos ..`:
+    /// Run the exact model over the `n` tokens `toks` holds at positions `host_pos ..`:
     /// KV rows, logits, and the greedy tokens in `Exact::out`. Enqueued, not waited for.
     /// `ids`: the same tokens on the host, for Gemma's per-layer rows.
-    fn exact_run(&mut self, n: usize, ids: &[u32]) -> Result<()> {
-        self.ple_rows(ids)?;
-        let (s, p0, ctx, hp, vocab) = (self.stream.clone(), self.host_pos, self.d.ctx, self.d.hp, self.d.vocab);
-        let sp = self.split_bits.as_mut().unwrap();
-        let e = sp.exact.as_mut().unwrap();
+    fn check(&mut self, l: &mut Live, n: usize, ids: &[u32]) -> Result<()> {
+        l.ple_rows(ids)?;
+        let (s, p0, ctx) = (l.s.clone(), *l.host_pos, l.ctx);
+        let e = self.exact.as_mut().unwrap();
         let t = e.spec.t;
         let g = n.div_ceil(t);
         ensure!(n > 0 && g <= e.groups && p0 + n <= ctx, "bit split: {n} tokens at {p0}");
@@ -645,9 +687,7 @@ impl FastModel {
         // last position, whose own token is done with it by then.
         let pos: Vec<i32> = (0..g * t).map(|i| (p0 + i).min(ctx - 1) as i32).collect();
         s.memcpy_htod(&pos, &mut e.pos.slice_mut(0..g * t))?;
-        let Mat::Split(emb) = self.embed.as_ref().unwrap().inner() else { unreachable!() };
-        embed_rows(&s, (&sp.embed, sp.embed_smem), emb, hp, sp.toks.device_ptr(&s).0, g * t, e.rows.device_ptr(&s).0)?;
-        let m = self.mega.as_mut().unwrap();
+        embed_rows(&s, (&self.embed, self.embed_smem), l.embed, l.hp, self.toks.device_ptr(&s).0, g * t, e.rows.device_ptr(&s).0)?;
         let mut done: [Option<CudaEvent>; 2] = [None, None];
         let primed = std::mem::take(&mut e.primed);
         // AMAF_SPLIT_PROF=2: every part on its own, one after another (copies, joins, passes).
@@ -680,67 +720,63 @@ impl FastModel {
             }
             lap(0, &e.copy, &mut t)?;
             for p in &chunk.parts {
-                join(&s, &sp.join, p, e.low[b].device_ptr(&s).0 + p.low_at as u64, e.w.device_ptr(&s).0 + p.w_at as u64)?;
+                join(&s, &self.join, p, e.low[b].device_ptr(&s).0 + p.low_at as u64, e.w.device_ptr(&s).0 + p.w_at as u64)?;
             }
             lap(1, &s, &mut t)?;
             done[b] = Some(s.record_event(None)?);
             let ph = &e.tables[g - 1][c];
-            launch_table(&s, &e.spec.func, (&ph.ops, ph.len), (e.spec.grid, e.spec.smem), (&mut m.bar, &mut m.bar_base), &mut e.cnts)?;
+            launch_table(&s, &e.spec.func, (&ph.ops, ph.len), (e.spec.grid, e.spec.smem), (&mut e.bar.0, &mut e.bar.1), &mut e.cnts)?;
             lap(2, &s, &mut t)?;
         }
         if alone {
             let mib: usize = e.chunks.iter().flat_map(|c| &c.parts).map(|p| p.low_len).sum::<usize>() >> 20;
             eprintln!("bit split: copies {:.2} ms ({mib} MiB), joins {:.2} ms, passes {:.2} ms", took[0], took[1], took[2]);
         }
-        let (logits, stride, nv, out) = (e.region.device_ptr(&s).0 + e.spec.logits as u64, e.spec.ts as i64, vocab as i32, e.out.device_ptr(&s).0);
+        let (logits, stride, nv, out) = (e.region.device_ptr(&s).0 + e.spec.logits as u64, e.spec.ts as i64, l.vocab as i32, e.out.device_ptr(&s).0);
         let cfg = LaunchConfig { grid_dim: (n as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         // SAFETY: bs_argmax(logits, stride, n, out) over n rows of the region.
-        unsafe { s.launch_builder(&sp.argmax).arg(&logits).arg(&stride).arg(&nv).arg(&out).launch(cfg)? };
-        self.prime()
+        unsafe { s.launch_builder(&self.argmax).arg(&logits).arg(&stride).arg(&nv).arg(&out).launch(cfg)? };
+        self.prime(&s)
     }
 
-    /// Draft from token `last` at `host_pos` (`most` tokens with it) and check: refills `Split::guess` and `out`.
-    fn split_round(&mut self, last: u32, most: usize, mut choose: Option<Choose>) -> Result<()> {
-        let (s, p0) = (self.stream.clone(), self.host_pos);
-        ensure!(p0 < self.d.ctx, "context limit {} reached", self.d.ctx);
-        let sp = self.split_bits.as_mut().unwrap();
-        if sp.guess.len() > 1 {
+    /// Draft from token `last` at `host_pos` (`most` tokens with it) and check: refills `guess` and `out`.
+    fn round(&mut self, l: &mut Live, last: u32, most: usize, mut choose: Option<Choose>) -> Result<()> {
+        let (s, p0) = (l.s.clone(), *l.host_pos);
+        ensure!(p0 < l.ctx, "context limit {} reached", l.ctx);
+        if self.guess.len() > 1 {
             // The previous check is used up: its rows reached are the drafts accepted.
-            sp.stats.checks += 1;
-            sp.stats.drafted += sp.guess.len() - 1;
-            sp.stats.accepted += sp.row;
-            sp.stats.ms += sp.ms;
+            self.stats.checks += 1;
+            self.stats.drafted += self.guess.len() - 1;
+            self.stats.accepted += self.row;
+            self.stats.ms += self.ms;
         }
-        sp.guess.clear();
-        self.split_settle()?;
-        self.split_hold()?;
-        let sp = self.split_bits.as_mut().unwrap();
-        let mut n = (sp.opt.draft + 1).min(self.d.ctx - p0).min(most.max(1));
+        self.guess.clear();
+        self.settle(l)?;
+        self.exact.as_mut().unwrap().replay.hold(l)?;
+        let mut n = (self.opt.draft + 1).min(l.ctx - p0).min(most.max(1));
         let t0 = std::time::Instant::now();
-        s.memcpy_htod(&[last], &mut self.tok)?;
-        s.memcpy_htod(&[p0 as i32], &mut self.pos)?;
-        s.memcpy_dtod(&self.tok, &mut sp.toks.slice_mut(0..1))?;
-        let per_layer = self.gemma.is_some();
+        s.memcpy_htod(&[last], l.tok)?;
+        s.memcpy_htod(&[p0 as i32], l.pos)?;
+        s.memcpy_dtod(&*l.tok, &mut self.toks.slice_mut(0..1))?;
+        let per_layer = l.ple.is_some();
         let mut guess = vec![last];
         for i in 1..n {
             if per_layer {
-                self.ple_rows(&guess[i - 1..])?;
+                l.ple_rows(&guess[i - 1..])?;
             }
-            let sp = self.split_bits.as_mut().unwrap();
-            let d = &mut sp.draft;
-            launch_table(&s, &d.func, (&d.ops, d.nops), (d.grid, d.smem), (&mut d.bar, &mut d.bar_base), &mut d.cnts)?;
+            let d = &mut self.draft;
+            launch_table(&s, &d.func, (&d.ops, d.nops), (d.grid, d.smem), (&mut d.bar.0, &mut d.bar.1), &mut d.cnts)?;
             if let Some(choose) = choose.as_mut() {
                 // The draft's logits, read the way the caller will read the exact ones.
-                let Some(t) = choose(&mut s.clone_dtoh(&self.logits)?) else {
+                let Some(t) = choose(&mut s.clone_dtoh(l.logits)?) else {
                     n = i;
                     break;
                 };
-                s.memcpy_htod(&[t], &mut self.tok)?;
+                s.memcpy_htod(&[t], l.tok)?;
             }
-            let sp = self.split_bits.as_mut().unwrap();
-            s.memcpy_dtod(&self.tok, &mut sp.toks.slice_mut(i..i + 1))?;
+            s.memcpy_dtod(&*l.tok, &mut self.toks.slice_mut(i..i + 1))?;
             if per_layer {
-                guess.push(s.clone_dtoh(&self.tok)?[0]);
+                guess.push(s.clone_dtoh(&*l.tok)?[0]);
             }
         }
         let timing = std::env::var_os("AMAF_SPLIT_PROF").is_some();
@@ -748,16 +784,15 @@ impl FastModel {
             s.synchronize()?; // else the draft is only enqueued here
         }
         let t1 = std::time::Instant::now();
-        if n > 1 {
-            self.split_replay(0)?;
-        }
-        self.exact_run(n, &guess)?;
-        let sp = self.split_bits.as_mut().unwrap();
-        sp.dirty = true;
-        sp.out = s.clone_dtoh(&sp.exact.as_ref().unwrap().out)?;
-        sp.guess = s.clone_dtoh(&sp.toks)?;
-        sp.guess.truncate(n);
-        sp.ms = t0.elapsed().as_secs_f64() * 1e3;
+        // The draft changed the recurrent states, even one that stopped at once.
+        self.exact.as_ref().unwrap().replay.go(l, 0)?;
+        self.check(l, n, &guess)?;
+        self.dirty = true;
+        self.row = 0;
+        self.out = s.clone_dtoh(&self.exact.as_ref().unwrap().out)?;
+        self.guess = s.clone_dtoh(&self.toks)?;
+        self.guess.truncate(n);
+        self.ms = t0.elapsed().as_secs_f64() * 1e3;
         if timing {
             let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
             eprintln!("bit split: {} drafts {:.2} ms, check {:.2} ms", n - 1, ms(t1 - t0), ms(t1.elapsed()));
@@ -765,39 +800,199 @@ impl FastModel {
         Ok(())
     }
 
-    /// `step` with bit-split weights: `Some` is a token fed on its own, `None` the greedy one.
-    pub(super) fn split_step(&mut self, token: Option<u32>) -> Result<u32> {
+    /// An engine's `step`: `Some` is a token fed on its own, `None` the greedy one.
+    pub fn step(&mut self, l: &mut Live, token: Option<u32>) -> Result<u32> {
         match token {
             Some(t) => {
-                self.split_leave()?;
-                self.split_next(t, 1, None)
+                self.leave(l)?;
+                self.advance(l, t, 1, None)
             }
-            None => self.split_next(self.split_bits.as_ref().unwrap().last, usize::MAX, None),
+            None => self.advance(l, self.last, usize::MAX, None),
         }
     }
 
     /// Feed `t`, chosen from the last logits in any way; returns the greedy next token. A row of
     /// the last check stands for it when the draft guessed `t`: that row saw exactly the tokens
-    /// fed so far. Else it drafts and checks again from `t`.
-    fn split_next(&mut self, t: u32, most: usize, choose: Option<Choose>) -> Result<u32> {
-        let sp = self.split_bits.as_mut().unwrap();
-        if sp.guess.get(sp.row + 1) == Some(&t) {
-            sp.row += 1;
-            sp.dirty = true;
+    /// fed so far. Else it drafts and checks again from `t`. (`Runner::advance`: afterwards
+    /// `logits` are the exact model's after `t`.)
+    pub fn advance(&mut self, l: &mut Live, t: u32, most: usize, choose: Option<Choose>) -> Result<u32> {
+        ensure!(*l.host_pos < l.ctx, "context limit {} reached", l.ctx);
+        if self.guess.get(self.row + 1) == Some(&t) {
+            self.row += 1;
+            self.dirty = true;
         } else {
-            self.split_round(t, most, choose)?;
-            self.split_bits.as_mut().unwrap().row = 0;
+            self.round(l, t, most, choose)?;
         }
-        let sp = self.split_bits.as_mut().unwrap();
-        sp.last = sp.out[sp.row];
-        self.host_pos += 1;
-        Ok(sp.last)
+        self.last = self.out[self.row];
+        *l.host_pos += 1;
+        Ok(self.last)
     }
 
-    /// `Runner::advance`: afterwards `logits` are the exact model's after `t`.
+    /// Prompt tokens without batched prefill, through the exact pass.
+    pub fn feed(&mut self, l: &mut Live, ids: &[u32]) -> Result<u32> {
+        self.leave(l)?;
+        let (head, last) = ids.split_at(ids.len() - 1);
+        for c in head.chunks(self.toks.len()) {
+            l.s.memcpy_htod(c, &mut self.toks.slice_mut(0..c.len()))?;
+            self.exact.as_mut().unwrap().replay.hold(l)?;
+            self.check(l, c.len(), c)?;
+            self.exact.as_ref().unwrap().replay.go(l, c.len())?;
+            *l.host_pos += c.len();
+        }
+        self.step(l, Some(last[0]))
+    }
+
+    /// The exact logits of the last token returned.
+    pub fn logits(&self, s: &Arc<CudaStream>, vocab: usize) -> Result<Vec<f32>> {
+        let e = self.exact.as_ref().unwrap();
+        let at = self.row * e.spec.ts + e.spec.logits;
+        let b = s.clone_dtoh(&e.region.slice(at..at + 4 * vocab))?;
+        Ok(b.as_chunks::<4>().0.iter().map(|x| f32::from_le_bytes(*x)).collect())
+    }
+
+    /// Prefill: point the embedding lookups of a chunk's tables (one per token) at exact rows
+    /// (`pf_embed`).
+    pub fn pf_tables<'a>(&mut self, s: &Arc<CudaStream>, hp: usize, tables: impl ExactSizeIterator<Item = &'a mut [Op]>, ple: Option<&PleFile>) -> Result<()> {
+        let n = tables.len();
+        let rows = s.alloc_zeros::<u16>(n * hp)?;
+        let iota = s.clone_htod(&(0..n as u32).collect::<Vec<_>>())?;
+        let ple = ple.map(|f| f.rows(n)).transpose()?;
+        for (i, tb) in tables.enumerate() {
+            let (rows, id) = (rows.device_ptr(s).0, iota.device_ptr(s).0 + 4 * i as u64);
+            for o in tb {
+                match (o.ty, &ple) {
+                    (OP_GEMV, _) if o.in_mode == IN_EMBED => (o.x, o.p[0]) = (rows, id),
+                    (dory::OP_EMBED, _) => (o.w, o.p[0]) = (rows, id),
+                    (OP_PLE, Some(b)) => (o.p[0], o.p[1]) = (b.dev, id),
+                    _ => {}
+                }
+            }
+        }
+        self.pf_rows = Some((rows, iota, ple));
+        Ok(())
+    }
+
+    /// Prefill: the exact embedding rows of a chunk's `n` tokens.
+    pub fn pf_embed(&self, s: &Arc<CudaStream>, embed: &SplitMat, hp: usize, toks: u64, n: usize) -> Result<()> {
+        let rows = self.pf_rows.as_ref().unwrap().0.device_ptr(s).0;
+        embed_rows(s, (&self.embed, self.embed_smem), embed, hp, toks, n, rows)
+    }
+
+    /// `pf_embed` of ids on the host.
+    pub fn pf_embed_ids(&self, s: &Arc<CudaStream>, embed: &SplitMat, hp: usize, ids: &[u32]) -> Result<()> {
+        let toks = s.clone_htod(ids)?;
+        self.pf_embed(s, embed, hp, toks.device_ptr(s).0, ids.len())?;
+        // `toks` is freed after the launch that reads it.
+        s.synchronize()?;
+        Ok(())
+    }
+
+    /// VRAM of the scratch, staging and activation buffers of the exact pass.
+    pub fn buffer_bytes(&self) -> usize {
+        self.exact.as_ref().map_or(0, |e| {
+            let states: usize = e.replay.base.iter().chain(&e.replay._rings).chain(e.spec.snaps.iter().map(|s| &s.1)).map(|b| b.len() * 4).sum();
+            e.w.len() * 2 + e.low.iter().map(|l| l.len()).sum::<usize>() + e.region.len() + states
+        })
+    }
+}
+
+impl Live<'_> {
+    /// Gemma: the per-layer rows of `ids` where the draft (the first) and the check look them up.
+    fn ple_rows(&mut self, ids: &[u32]) -> Result<()> {
+        let Some((file, table)) = self.ple.as_mut() else { return Ok(()) };
+        self.s.synchronize()?;
+        file.fill(ids, crate::bitsplit::MAX_CHECK, table)
+    }
+}
+
+impl FastModel {
+    /// After `enable_mega` (the BF16 build): the draft's megakernel and the exact pass.
+    pub(super) fn split_setup(&mut self, opt: BitSplit) -> Result<()> {
+        let (m, module) = self.build_mega(Some(opt.mode), None)?;
+        let s = self.stream.clone();
+        let draft =
+            Draft { func: m.func, ops: m.ops, nops: m.nops, grid: m.grid, smem: m.smem, bar: (m.bar, 0), cnts: m.cnts, _argmax: (m._pv, m._pi, m._done) };
+        self.split_bits = Some(Box::new(Split::new(&s, opt, draft, &module, self.d.hp)?));
+        let spec = self.spec_build(SPEC_T)?;
+        let states: Vec<usize> = self.state_views().iter().map(|v| v.len()).collect();
+        let pf = &self.mega.as_ref().unwrap().pf;
+        let launches = |o: &Op| match (o.ty, &pf.3, &pf.6) {
+            (OP_DELTA, Some((f, ring)), _) => {
+                vec![(f.clone(), (o.i0 * 4) as u32, 256), (ring.clone(), (((2 * o.i1 + o.i0) * 128) as u32).div_ceil(256), 256)]
+            }
+            (OP_CONV, _, Some(f)) => vec![(f.clone(), (o.i0 as u32).div_ceil(128), 128)],
+            _ => Vec::new(),
+        };
+        let mut sp = self.split_bits.take().unwrap();
+        sp.set_exact(&s, spec, &self.split_mats(), self.embed.as_ref().unwrap().ptr(&s), self.d.hp, &states, launches)?;
+        self.split_bits = Some(sp);
+        Ok(())
+    }
+
+    fn split_mats(&self) -> HashMap<u64, &SplitMat> {
+        let s = &self.stream;
+        let mut v: Vec<&Mat> = self.embed.iter().chain(&self.lm_head).collect();
+        for l in &self.layers {
+            let (a, b, _) = l.mixer.mats();
+            v.extend([a, b, &l.w_gate_up, &l.w_down]);
+            v.extend(l.ple.iter().flat_map(|p| [&p.gate, &p.proj]));
+        }
+        v.extend(self.gemma.iter().filter_map(|g| g.proj.as_ref()));
+        v.into_iter().filter_map(|m| if let Mat::Split(x) = m.inner() { Some((m.ptr(s), &**x)) } else { None }).collect()
+    }
+
+    /// The bit-split state and what it works on.
+    fn split_live(&mut self) -> (&mut Split, Live<'_>) {
+        let Mat::Split(embed) = self.embed.as_ref().unwrap().inner() else { unreachable!() };
+        let live = Live {
+            s: self.stream.clone(),
+            ctx: self.d.ctx,
+            hp: self.d.hp,
+            vocab: self.d.vocab,
+            embed,
+            host_pos: &mut self.host_pos,
+            tok: &mut self.tok,
+            pos: &mut self.pos,
+            logits: &self.logits,
+            states: states_of(&mut self.layers),
+            ple: self.gemma.as_mut().and_then(|g| Some((g.ple_file.as_ref()?, g.table.as_mut()?))),
+        };
+        (self.split_bits.as_mut().unwrap(), live)
+    }
+
+    /// Bring the recurrent states to the position.
+    pub(super) fn split_settle(&mut self) -> Result<()> {
+        if self.split_bits.is_none() {
+            return Ok(());
+        }
+        let (sp, mut l) = self.split_live();
+        sp.settle(&mut l)
+    }
+
+    /// Before tokens are fed on their own: the states at the position, the last check forgotten.
+    pub(super) fn split_leave(&mut self) -> Result<()> {
+        self.split_settle()?;
+        self.split_clear();
+        Ok(())
+    }
+
+    /// Forget the last check. The recurrent states are the caller's (`split_leave` else).
+    pub(super) fn split_clear(&mut self) {
+        if let Some(sp) = self.split_bits.as_mut() {
+            sp.clear();
+        }
+    }
+
+    /// `step` with bit-split weights: `Some` is a token fed on its own, `None` the greedy one.
+    pub(super) fn split_step(&mut self, token: Option<u32>) -> Result<u32> {
+        let (sp, mut l) = self.split_live();
+        sp.step(&mut l, token)
+    }
+
+    /// `Runner::advance`.
     pub fn split_advance(&mut self, t: u32, most: usize, choose: Option<Choose>) -> Result<u32> {
-        ensure!(self.host_pos < self.d.ctx, "context limit {} reached", self.d.ctx);
-        self.split_next(t, most, choose)
+        let (sp, mut l) = self.split_live();
+        sp.advance(&mut l, t, most, choose)
     }
 
     pub fn is_split(&self) -> bool {
@@ -806,79 +1001,30 @@ impl FastModel {
 
     /// Prompt tokens without batched prefill, through the exact pass.
     pub(super) fn split_feed(&mut self, ids: &[u32]) -> Result<u32> {
-        let most = self.split_bits.as_ref().unwrap().toks.len();
-        let (head, last) = ids.split_at(ids.len() - 1);
-        for c in head.chunks(most) {
-            let s = self.stream.clone();
-            s.memcpy_htod(c, &mut self.split_bits.as_mut().unwrap().toks.slice_mut(0..c.len()))?;
-            self.split_hold()?;
-            self.exact_run(c.len(), c)?;
-            self.split_replay(c.len())?;
-            self.host_pos += c.len();
-        }
-        self.split_step(Some(last[0]))
+        let (sp, mut l) = self.split_live();
+        sp.feed(&mut l, ids)
     }
 
     /// The exact logits of the last token returned.
     pub(super) fn split_logits(&self) -> Result<Vec<f32>> {
-        let sp = self.split_bits.as_ref().unwrap();
-        let e = sp.exact.as_ref().unwrap();
-        let at = sp.row * e.spec.ts + e.spec.logits;
-        let b = self.stream.clone_dtoh(&e.region.slice(at..at + 4 * self.d.vocab))?;
-        Ok(b.as_chunks::<4>().0.iter().map(|x| f32::from_le_bytes(*x)).collect())
-    }
-
-    /// Forget the last check. The recurrent states are the caller's (`split_leave` else).
-    pub(super) fn split_clear(&mut self) {
-        if let Some(sp) = self.split_bits.as_mut() {
-            sp.guess.clear();
-            sp.dirty = false;
-        }
+        self.split_bits.as_ref().unwrap().logits(&self.stream, self.d.vocab)
     }
 
     /// Prefill: point a chunk's embedding lookups at exact rows (`split_pf_embed`).
     pub(super) fn split_pf_tables(&mut self, tables: &mut [Vec<Op>]) -> Result<()> {
-        let s = self.stream.clone();
-        let rows = s.alloc_zeros::<u16>(tables.len() * self.d.hp)?;
-        let iota = s.clone_htod(&(0..tables.len() as u32).collect::<Vec<_>>())?;
-        for (i, tb) in tables.iter_mut().enumerate() {
-            for o in tb.iter_mut().filter(|o| o.ty == OP_GEMV && o.in_mode == IN_EMBED) {
-                o.x = rows.device_ptr(&s).0;
-                o.p[0] = iota.device_ptr(&s).0 + 4 * i as u64;
-            }
-        }
-        let ple = self.gemma.as_ref().and_then(|g| g.ple_file.as_ref()).map(|f| f.rows(tables.len())).transpose()?;
-        if let Some(b) = &ple {
-            for (i, tb) in tables.iter_mut().enumerate() {
-                for o in tb.iter_mut().filter(|o| o.ty == OP_PLE) {
-                    o.p[0] = b.dev;
-                    o.p[1] = iota.device_ptr(&s).0 + 4 * i as u64;
-                }
-            }
-        }
-        self.split_bits.as_mut().unwrap().pf_rows = Some((rows, iota, ple));
-        Ok(())
-    }
-
-    /// Gemma: the per-layer rows of `ids` where the draft (the first) and the check look them up.
-    fn ple_rows(&mut self, ids: &[u32]) -> Result<()> {
-        let Some(g) = self.gemma.as_mut() else { return Ok(()) };
-        self.stream.synchronize()?;
-        g.ple_file.as_ref().unwrap().fill(ids, crate::bitsplit::MAX_CHECK, g.table.as_mut().unwrap())
+        let ple = self.gemma.as_ref().and_then(|g| g.ple_file.as_ref());
+        self.split_bits.as_mut().unwrap().pf_tables(&self.stream, self.d.hp, tables.iter_mut().map(|t| &mut t[..]), ple)
     }
 
     /// Prefill: the exact embedding rows (and Gemma's per-layer rows) of the chunk's tokens.
     pub(super) fn split_pf_embed(&mut self, toks: u64, ids: &[u32]) -> Result<()> {
-        let n = ids.len();
         if let Some(f) = self.gemma.as_ref().and_then(|g| g.ple_file.as_ref()) {
             self.stream.synchronize()?;
             let cap = self.prefill.as_ref().unwrap().t;
             f.fill(ids, cap, self.split_bits.as_mut().unwrap().pf_rows.as_mut().unwrap().2.as_mut().unwrap())?;
         }
-        let sp = self.split_bits.as_ref().unwrap();
-        let Mat::Split(emb) = self.embed.as_ref().unwrap().inner() else { unreachable!() };
-        let rows = sp.pf_rows.as_ref().unwrap().0.device_ptr(&self.stream).0;
-        embed_rows(&self.stream, (&sp.embed, sp.embed_smem), emb, self.d.hp, toks, n, rows)
+        let Mat::Split(embed) = self.embed.as_ref().unwrap().inner() else { unreachable!() };
+        self.split_bits.as_ref().unwrap().pf_embed(&self.stream, embed, self.d.hp, toks, ids.len())
     }
 
     pub fn split_stats(&self) -> Option<SplitStats> {
@@ -887,15 +1033,12 @@ impl FastModel {
 
     /// Page-locked host RAM of the weights.
     pub fn split_host_bytes(&self) -> usize {
-        self.split_mats().values().map(|m| m.low_len).sum()
+        self.split_mats().values().map(|m| m.host_bytes()).sum()
     }
 
     /// VRAM of the scratch, staging and activation buffers of the exact pass.
     pub fn split_buffer_bytes(&self) -> usize {
-        self.split_bits.as_ref().and_then(|s| s.exact.as_ref()).map_or(0, |e| {
-            let states: usize = e.replay.base.iter().chain(&e.replay._rings).chain(e.spec.snaps.iter().map(|s| &s.1)).map(|b| b.len() * 4).sum();
-            e.w.len() * 2 + e.low.iter().map(|l| l.len()).sum::<usize>() + e.region.len() + states
-        })
+        self.split_bits.as_ref().map_or(0, |s| s.buffer_bytes())
     }
 }
 
@@ -914,6 +1057,11 @@ impl Split {
 }
 
 impl SplitMat {
+    /// Page-locked host RAM.
+    pub fn host_bytes(&self) -> usize {
+        self.low_len
+    }
+
     pub fn whole(&self, s: &CudaStream) -> Part {
         self.part(s, 0, self.hz.n)
     }

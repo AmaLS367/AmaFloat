@@ -491,7 +491,7 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                 !a.no_mega && !a.kvz && !a.mtp && a.dflash.is_none() && a.gpus.is_empty() && variants.is_empty() && offload.is_none(),
                 "dory2: not with --no-mega, --kvz, --mtp, --dflash, --gpus, --offload or --variant yet"
             );
-            let m = crate::fast::dory::DoryFast::new(cfg, a.hz, a.ctx.unwrap_or(crate::DEFAULT_CONTEXT), &loader::load_raw(&weights, prefix)?)?;
+            let m = crate::fast::dory::DoryFast::new(cfg, a.hz, a.ctx.unwrap_or(crate::DEFAULT_CONTEXT), &loader::load_raw(&weights, prefix)?, bit_split)?;
             let (grid, nops) = m.mega_info();
             let mib = |b: usize| b as f64 / (1 << 20) as f64;
             status!("GEMV weights in VRAM: {:.1} MiB", mib(m.weight_bytes()));
@@ -501,6 +501,16 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                 m.context(),
                 mib(m.cache_bytes())
             );
+            if let Some(o) = bit_split {
+                let (host, buf) = m.split_bytes();
+                status!(
+                    "bit split: {} in VRAM, {:.1} MiB in host RAM, {:.1} MiB of check buffers in VRAM, {} drafts per check",
+                    o.mode,
+                    mib(host),
+                    mib(buf),
+                    o.draft
+                );
+            }
             Runner::Dory(Box::new(m))
         }
         #[cfg(feature = "cuda")]
@@ -730,7 +740,19 @@ impl Runner {
         match self {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) if m.is_split() => m.split_advance(t, most, choose),
+            #[cfg(feature = "cuda")]
+            Runner::Dory(m) if m.is_split() => m.split_advance(t, most, choose),
             _ => self.feed(&[t]),
+        }
+    }
+
+    /// How the drafts of `--bit-split` did (None: other modes).
+    #[cfg(feature = "cuda")]
+    pub fn split_stats(&self) -> Option<crate::fast::SplitStats> {
+        match self {
+            Runner::Fast(m) => m.split_stats(),
+            Runner::Dory(m) => m.split_stats(),
+            _ => None,
         }
     }
 

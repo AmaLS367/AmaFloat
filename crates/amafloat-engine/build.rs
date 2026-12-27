@@ -132,6 +132,11 @@ fn main() {
         ("mega_hz2_sw_bg", "mega", "-DHZ -DHZ2 -DSW -DBG"),
         ("mega_hz2_pk_bg", "mega", "-DHZ -DHZ2 -DSWIGLU_PK -DBG"),
         ("mega_hz2_anyk_pk_bg", "mega", "-DHZ -DHZ2 -DHZ_ANYK -DSWIGLU_PK -DBG"),
+        ("mega_hz2_dory_bs3", "mega", "-DHZ -DHZ2 -DDORY -DBS=3"),
+        ("mega_hz2_dory_bs4", "mega", "-DHZ -DHZ2 -DDORY -DBS=4"),
+        ("mega_hz2_dory_bg", "mega", "-DHZ -DHZ2 -DDORY -DBG"),
+        // The check of those drafts.
+        ("mega_dory_spec", "mega", "-DDORY -DSPLIT -DSPEC=4 -DSPEC_XG"),
         ("hgemv", "hgemv", ""),
         // DFlash 2 draft models (dflash.rs).
         ("dflash", "dflash", ""),
@@ -142,7 +147,7 @@ fn main() {
     // several sequences at once, Dory and --bit-split do not take them.
     let kvz: Vec<(String, &str, String)> = builds
         .iter()
-        .filter(|b| b.1 == "mega" && !b.0.ends_with("_spec2") && !b.0.ends_with("_dory") && !b.0.contains("_bs") && !b.0.contains("_bg"))
+        .filter(|b| b.1 == "mega" && !b.0.ends_with("_spec2") && !b.0.contains("_dory") && !b.0.contains("_bs") && !b.0.contains("_bg"))
         .map(|&(name, src, defs)| (format!("{name}_kvz"), src, format!("{defs} -DKVZ")))
         .collect();
     let builds: Vec<(String, &str, String)> = builds.iter().map(|&(n, s, d)| (n.to_string(), s, d.to_string())).chain(kvz).collect();

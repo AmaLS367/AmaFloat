@@ -958,7 +958,7 @@ __device__ void stage_x(const Op& op, float* xs, float* red, int tk = 0) {
                 if (op.s[1]) {  // the pass's shift; the row also goes to s2 (the adapter adds to it)
 #pragma unroll
                     for (int e = 0; e < 8; e++) v[e] = bfr(f[e] * iv * w1[c * 8 + e] + ((const float*)op.s[1])[c * 8 + e]);
-                    if (ALL || blockIdx.x == 0) put8<true>((float*)op.s[2], c, v);
+                    if (ALL || blockIdx.x == 0) put8<true>(TOKP(float*, op.s[2], tk), c, v);
                 }
 #endif
                 put8<PACKED(IN)>(xs, c, v);
@@ -1445,15 +1445,15 @@ __device__ __forceinline__ float* xtok(const Op& op, float* xs, int t) {
 // XG (IN_PLAIN / IN_SWIGLU only): some tokens staged in global memory (xtok).
 template <int IN, bool XG = false>
 __device__ __forceinline__ void stage_all(const Op& op, float* xs, float* red) {
-    static_assert(!XG || IN == IN_PLAIN || IN == IN_SWIGLU, "global staging: IN_PLAIN / IN_SWIGLU only");
+    static_assert(!XG || IN == IN_PLAIN || IN == IN_SWIGLU || IS_RELU2(IN), "global staging: IN_PLAIN / IN_SWIGLU / IN_RELU2 only");
     const int K = op.K, kc = K >> 3, t = threadIdx.x, xst = K >> 1;
-    const bool batched = IN == IN_PLAIN || IN == IN_SWIGLU || IN == IN_GATED || (IN == IN_RMS && (op.i1 >> 8) <= 1 && kc <= NT * XCH);
+    const bool batched = IN == IN_PLAIN || IN == IN_SWIGLU || IS_RELU2(IN) || IN == IN_GATED || (IN == IN_RMS && (op.i1 >> 8) <= 1 && kc <= NT * XCH);
     if (!batched) {
 #pragma unroll 1
         for (int tk = 0; tk < SPEC_T; tk++) stage_x<IN>(op, xs + tk * xst, red, tk);
         return;
     }
-    if (IN == IN_PLAIN || IN == IN_SWIGLU) {
+    if (IN == IN_PLAIN || IN == IN_SWIGLU || IS_RELU2(IN)) {
         for (int c = t; c < kc; c += NT) {
             uint4 a[SPEC_T], b[SPEC_T];
 #pragma unroll
@@ -1471,6 +1471,14 @@ __device__ __forceinline__ void stage_all(const Op& op, float* xs, float* red) {
 #pragma unroll
                     for (int e = 0; e < 8; e++) f[e] = bfr(bfr(silu(f[e])) * u[e]);
                 }
+#ifdef DORY  // as stage_x
+                if (IN == IN_PLAIN && op.p[2])
+#pragma unroll
+                    for (int e = 0; e < 8; e++) f[e] = bfr(f[e] * ((const float*)op.p[2])[c * 8 + e]);
+                if (IS_RELU2(IN))
+#pragma unroll
+                    for (int e = 0; e < 8; e++) f[e] = f[e] > 0.0f ? bfr(f[e] * f[e]) : 0.0f;
+#endif
                 put8<true>(xtok<XG>(op, xs, tk), c, f);
             }
         }
@@ -1552,6 +1560,13 @@ __device__ __forceinline__ void stage_all(const Op& op, float* xs, float* red) {
                 unpack8(reinterpret_cast<const uint4*>(xs + tk * xst)[c], f);
 #pragma unroll
                 for (int e = 0; e < 8; e++) v[e] = rw ? bfr(bfr(f[e] * inv) * w1[c * 8 + e]) : bfr(f[e] * inv * w1[c * 8 + e]);
+#ifdef DORY  // as stage_x
+                if (op.s[1]) {
+#pragma unroll
+                    for (int e = 0; e < 8; e++) v[e] = bfr(f[e] * inv * w1[c * 8 + e] + ((const float*)op.s[1])[c * 8 + e]);
+                    if (blockIdx.x == 0) put8<true>(TOKP(float*, op.s[2], tk), c, v);
+                }
+#endif
                 put8<true>(xs + tk * xst, c, v);
             }
         }
@@ -3334,11 +3349,16 @@ extern "C" __global__ void __launch_bounds__(NT, SPEC_MINB) mega_step(const Op* 
     }
 #endif
 #if defined(SPEC) && defined(SPEC_XG) && !defined(SW) && !defined(Q4)
-// Global staging (op.xg, the _xg verify builds): only the MLP down projection (IN_SWIGLU,
-// OUT_RES) uses it; the other builds leave op.xg unread.
+// Global staging (op.xg, the _xg verify builds): only the MLP down projection (IN_SWIGLU or
+// Dory's IN_RELU2, OUT_RES) uses it; the other builds leave op.xg unread.
+#ifdef DORY
+#define IN_DOWN IN_RELU2
+#else
+#define IN_DOWN IN_SWIGLU
+#endif
 #define XG_CASE(F)                                                                    \
     if (op.xg) {                                                                      \
-        if (op.in_mode == IN_SWIGLU && op.out_mode == OUT_RES) F<IN_SWIGLU, OUT_RES, true>(op, sm, red, cnts + i); \
+        if (op.in_mode == IN_DOWN && op.out_mode == OUT_RES) F<IN_DOWN, OUT_RES, true>(op, sm, red, cnts + i); \
         else __trap();                                                                \
     } else
 #else

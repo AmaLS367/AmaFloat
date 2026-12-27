@@ -89,11 +89,10 @@ fn prompt(n: u32) -> Vec<u32> {
 }
 
 fn stats(r: &Runner) -> amafloat_engine::fast::SplitStats {
-    let Runner::Fast(m) = r else { panic!("not the fast engine") };
-    m.split_stats().unwrap()
+    r.split_stats().unwrap()
 }
 
-const MODELS: [&str; 7] = ["qwen3", "muse", "gemma4", "nanbeige", "lfm3", "qwen35", "sensenova"];
+const MODELS: [&str; 8] = ["qwen3", "muse", "gemma4", "nanbeige", "lfm3", "qwen35", "sensenova", "dory"];
 
 fn model(name: &str) -> tempfile::TempDir {
     match name {
@@ -103,6 +102,7 @@ fn model(name: &str) -> tempfile::TempDir {
         "lfm3" => lfm3_like(),
         "qwen35" => qwen35_like(),
         "sensenova" => sensenova_loop_like(),
+        "dory" => dory_like(),
         _ => gemma4_like(),
     }
 }
@@ -117,13 +117,13 @@ macro_rules! per_model {
 per_model! {
     same_tokens_and_logits_with_wrong_drafts:
         same_tokens_qwen3 = "qwen3", same_tokens_muse = "muse", same_tokens_gemma4 = "gemma4", same_tokens_nanbeige = "nanbeige",
-        same_tokens_lfm3 = "lfm3", same_tokens_qwen35 = "qwen35", same_tokens_sensenova = "sensenova";
+        same_tokens_lfm3 = "lfm3", same_tokens_qwen35 = "qwen35", same_tokens_sensenova = "sensenova", same_tokens_dory = "dory";
     sampling_is_the_same_whatever_the_draft_picks:
         sampling_qwen3 = "qwen3", sampling_muse = "muse", sampling_gemma4 = "gemma4", sampling_nanbeige = "nanbeige",
-        sampling_lfm3 = "lfm3", sampling_qwen35 = "qwen35", sampling_sensenova = "sensenova";
+        sampling_lfm3 = "lfm3", sampling_qwen35 = "qwen35", sampling_sensenova = "sensenova", sampling_dory = "dory";
     snapshots_and_other_tokens:
         snapshots_qwen3 = "qwen3", snapshots_nanbeige = "nanbeige", snapshots_lfm3 = "lfm3", snapshots_qwen35 = "qwen35",
-        snapshots_sensenova = "sensenova";
+        snapshots_sensenova = "sensenova", snapshots_dory = "dory";
 }
 
 fn same_tokens_and_logits_with_wrong_drafts(name: &str) {
