@@ -133,6 +133,7 @@ It depends on the format of the checkpoint, not on the kind of model:
 | **BF16** | **about 31 %** | ✅ The best case: Wan2.1, MOSS Image and most recent models released in BF16 |
 | **FP16** | about 12 % | 🟡 A small gain: Stable Diffusion 1.5 and other older checkpoints |
 | **F32** that holds BF16 or FP16 values | from about 45 % | ✅ Detected automatically |
+| **int8** in ComfyUI's `int8_tensorwise` format | about 11 % | 🟡 Compressed on top of the quantization (`amafloat-torch` 0.3.0) |
 | FP8, GGUF, NF4 | none | ❌ Already quantized, not supported |
 
 Measured on an RTX 3050 Laptop GPU with 4 GB:

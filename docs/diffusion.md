@@ -29,14 +29,25 @@ DiTs, UNets and video models need no per-architecture code.
 
 ## 🧨 diffusers
 
+Prebuilt wheels for Windows and Linux x86-64 (glibc 2.28+), NVIDIA driver 550 or newer, nothing to compile. PyTorch must be a CUDA build:
+
+```bash
+pip install amafloat-torch torch diffusers transformers accelerate
+```
+
+<details>
+<summary><b>Build from source</b></summary>
+
 The package lives in [`crates/amafloat-torch`](../crates/amafloat-torch) and is built with maturin
-(needs `nvcc`, CUDA 12 or 13):
+(needs Rust and `nvcc`, CUDA 12 or 13):
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install maturin torch diffusers transformers accelerate
 cd crates/amafloat-torch && maturin develop --release
 ```
+
+</details>
 
 ```python
 import torch, amafloat
@@ -267,7 +278,7 @@ paid as memory traffic, wherever it is scheduled. Pick the point on the line tha
 ## ⚙️ How it works
 
 1. **Encode once, on the CPU.** Each large BF16 weight is padded to rows of 256 values and stored in the
-   same layout as AmaFloat's GEMV path: the high byte (sign, exponent, top mantissa bit) is Huffman-coded
+   same layout as AmaFloat's GEMV path: the high byte (sign and the top 7 exponent bits) is Huffman-coded
    per tensor, the low byte stays raw. Small weights (< 65536 values) stay BF16.
 2. **Decode per group of layers.** Consecutive layers are grouped into *units* of up to 16 M values. A
    forward pre-hook decodes a unit into one of two scratch slots in a single kernel launch
@@ -331,9 +342,10 @@ What was tried on the 3050:
 
 ## ⚠️ Limitations
 
-- 🔤 **FP16 & F32-padded weights.** Native `BF16` and `FP16` weights are always compressed; `F32`
+- 🔤 **Weight formats.** Native `BF16` and `FP16` weights are always compressed; `F32`
   weights holding `BF16` or `FP16` values (≤1% exceptions) are decoded straight back to `F32`, while
-  genuine `F32` weights are left untouched. Pre-quantized grids require row-major contiguous tensors.
+  genuine `F32` weights are left untouched. In ComfyUI, `int8_tensorwise` layers are compressed too;
+  other quantized files are not. Pre-quantized grids require row-major contiguous tensors.
 - 🧩 **ComfyUI's legacy patcher** (`--disable-dynamic-vram`) converts BF16 checkpoints to FP16 at load
   on GPUs where it computes in FP16: start it with `--bf16-unet` then. The default dynamic VRAM mode
   needs nothing.

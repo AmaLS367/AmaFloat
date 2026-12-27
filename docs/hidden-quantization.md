@@ -45,7 +45,7 @@ LFM3-1.7B and Qwen3.5-0.8B are unchanged, and the `F32` decoder of taesd is left
 | **Gemma 4 E2B-it** | audio tower int2 / int4 per row, vision tower int8 per row (232 tensors) | 10.246 GB | 6.868 GB (33.0%) | **6.494 GB** | **36.6%** | bit-identical |
 | **EdgeDiffusion UNet** (SD-Turbo, GPTQ) | 107 int8 + 45 int4 layers, group 128 with zero points: all 152 found | 1.284 GB | 0.867 GB (32.5%) | **0.805 GB** | **37.3%** | bit-identical |
 | **Z-Image-Turbo** transformer, shard 3/3 | `BF16` stored as `F32` (98 tensors, low halves 100% zero) | 4.672 GB | 1.585 GB (66.1%) | **1.585 GB** | **66.1%** | bit-identical, 98/98 |
-| LFM3-1.7B | nothing (control) | 3.458 GB | 2.324 GB | 2.324 GB | 32.8% | — |
+| LFM3-1.7B | nothing (control) | 3.458 GB | 2.325 GB | 2.325 GB | 32.8% | — |
 | Qwen3.5-0.8B | nothing (control) | 1.747 GB | 1.177 GB | 1.177 GB | 32.6% | — |
 
 ### Single tensors from fully quantized checkpoints
@@ -107,13 +107,13 @@ Outputs are bit-identical to the `BF16` layer in every row of both tables.
 **Reading the numbers**
 
 - 🎯 **Diffusion runs GEMMs, and there the decode hides.** At 4096 tokens a decode costs
-  0.12–0.19 ms against a 4–5 ms GEMM: **1.00–1.03×** the plain layer (Huffman: 0.98–1.04×), while the grid weight takes **3× less VRAM than `BF16`** and up to 2.3× less than
+  0.12–0.19 ms against a 4–5 ms GEMM: **1.01–1.03×** the plain layer (Huffman: 0.98–1.04×), while the grid weight takes **3× less VRAM than `BF16`** and up to 2.3× less than
   Huffman.
 - 🧮 **`F32` models get the biggest VRAM cut.** CLIP-L keeps computing in `F32` with 46% less weight
   memory. For Z-Image-Turbo (24.6 GB of `F32` weights) this means roughly 8.4 GB in VRAM (not yet
   run end to end).
 - 🐢 **One token at a time is not the target yet.** Decoding a whole weight before a single-token
-  GEMV costs 2.4–2.9×. LLM decoding needs the codes read inside the GEMV itself (the engine's
+  GEMV costs 2.4–2.6×. LLM decoding needs the codes read inside the GEMV itself (the engine's
   megakernel does this for Huffman weights); a fused grid GEMV is the next step.
 
 <a id="under-the-hood"></a>
@@ -156,7 +156,8 @@ for asymmetric GPTQ groups), or an entry of a float codebook (FP8 E4M3: 256 patt
 New payloads `row_int` / `col_int` / `group_int` / `tile_int`, `row_e4m3` / `tile_e4m3`,
 `group_e2m1` / `tile_e2m1` and `f32_wide` (an `F32` tensor whose high halves are an inner `BF16`
 payload, plus low-half exceptions). A file is written as v4 only when it uses one of them;
-otherwise it stays v3, readable by older builds.
+otherwise it stays v3, readable by older builds. (v5 and v6 add deltas against a base model and
+per-group tables for packed quantized weights.)
 
 ### `amafloat-torch`
 

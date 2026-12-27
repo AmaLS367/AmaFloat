@@ -70,7 +70,7 @@ Decode is the mean of 3 rounds, min–max in brackets.
 
 The CUDA megakernel supports T-token verification (`SPEC_T = 4`, BF16, `--hz`, `--kvz`, and split-K)
 with **byte-identical greedy output** to plain decoding: `--spec` drafts via prompt lookup from context
-on every supported model, and `--mtp` (Qwen3.5 only, implies `--spec`, not with `--kvz`) drafts with
+on every supported model but Dory 2.0, and `--mtp` (Qwen3.5 and SenseNova-Loop, implies `--spec`, not with `--kvz`) drafts with
 the model's built-in `mtp.*` head.
 
 | Model &amp; Mode | Workload | Plain | Speculative | Speedup |
@@ -119,7 +119,7 @@ same weights fit with room to spare and decode at **42.5 tok/s**.
 | :--- | ---: | :--- | ---: | ---: | :--- | ---: |
 | **Qwen2.5-7B-Instruct** | 14525 MiB | **does not fit** | 9990 MiB | **10344 MiB** | **16.7** (16.5–16.9) | 5.6715 |
 | **Qwen3-8B** | ~15620 MiB | **does not fit** (out of memory) | 10834 MiB | **11528 MiB** | **15.4** (15.35–15.36) | 6.9200 |
-| **Qwen3.5-9B** | ~17400 MiB | **does not fit** (out of memory) | 11681 MiB | **12104 MiB** | **15.2** (one run) | 5.5244 |
+| **Qwen3.5-9B** | ~17076 MiB | **does not fit** (out of memory) | 11681 MiB | **12104 MiB** | **15.2** (one run) | 5.5244 |
 | **SenseNova-Loop-9B** ³ | ~17076 MiB | **does not fit** | 11549 MiB | **12754 MiB** | **8.3** (one run) | — |
 
 BF16 GEMV sizes marked ~ are computed from the shapes: the BF16 run stops before printing them.
@@ -135,7 +135,7 @@ the model's own `transformers` code (BF16) the engine picks the same greedy toke
   one from the `.amaf`, so a model larger than RAM still loads.
 - 🐢 **Where BF16 fits, `--hz` is about 10 % slower on a T4** (Qwen3-0.6B: 171 → 153 tok/s; Qwen3.5-0.8B:
   144 → 132). The T4 has little compute per byte of bandwidth, so decoding the Huffman stream, not reading
-  memory, becomes the limit. On the RTX 3050 the same kernels are 7–20 % faster than BF16. On a T4 the
+  memory, becomes the limit. On the RTX 3050 the same kernels are 3–23 % faster than BF16. On a T4 the
   gain is memory: 7–9B models that do not fit otherwise.
 
 <a id="nanbeige43-3b-looped-layers"></a>
@@ -154,7 +154,7 @@ passes. Every token streams the layers twice, so per token it reads about as muc
 
 - 💾 **`--hz` saves 2.2 GB of VRAM** (GEMV weights −31 %). Decode is 20 % slower on the T4: each weight is
   decoded twice per token, and the T4 is compute-bound on the Huffman stream (see above). On GPUs with more
-  compute per byte the same kernels beat BF16 on other models (RTX 3050: +7–20 %); this 3B model does not
+  compute per byte the same kernels beat BF16 on other models (RTX 3050: +3–23 %); this 3B model does not
   fit in 4 GB even with `--hz` (6.7 GB), so it was measured on the T4 only.
 - 🧾 **`transformers` on the same T4** (BF16, eager attention): the same top-5 next tokens for the default
   prompt (the 4th and 5th swapped), logits within 0.83 (mean 0.19) at a top logit of 26.9, perplexity
@@ -221,7 +221,8 @@ RoPE on 96 of its 128 head dims and a 200k vocabulary with a tied embedding.
 | | `.amaf` → `--hz` | 48–53 s | **6930 MiB** | 4977 MiB | 29.8 (29.70–29.92) | −13.7 % | 4.4566 | identical |
 | | `.amaf` → `--hz --kvz` | 48 s | **6642 MiB** | 4977 MiB | 29.0 (one run) | | | identical |
 
-¹ The KVZ decode attention splits the keys in another order (logits within 0.25); the cache itself is lossless.
+¹ Measured before 0.3.0, when `--kvz` split the attention keys differently (logits within 0.25). Since 0.3.0 both use the
+same split and the logits are bit-identical ([changelog](../CHANGELOG.md)).
 
 - 💾 **`--hz` saves 2.1 GB of VRAM** on both (GEMV weights −31 %); `--kvz` shrinks the KV cache at context 4096
   `512 → 406 MiB` (Phi-4-mini) and `1536 → 1222 MiB` (Phi-3.5-mini). Decode is 13–14 % slower on the T4, as for
@@ -256,8 +257,9 @@ to 35 % between rounds. Decode: binary `95f6fc7`; perplexity re-measured on `wik
 - 📦 **The overflow pool stays nearly empty** on all five models (at most 0.67 MiB, < 0.1 % of the cache):
   their K/V rows fit the fixed-stride format. Llama 3.2 and Qwen2.5-7B (7 q heads per KV head, so one
   head of each group runs unpaired) are new families for KVZ.
-- 🎯 **Perplexity within 0.2 %**: the cache itself is bit-exact; the difference is the summation order of
-  the split decode attention (see [README](../README.md)).
+- 🎯 **Perplexity within 0.2 %**: the cache itself is bit-exact; the difference was the summation order of
+  the split decode attention. Since 0.3.0 `--kvz` uses the same split as the plain cache, so the logits are bit-identical
+  (see [README](../README.md#kvz)).
 
 Decode: median of 4 rounds, BF16 and `--kvz` interleaved. Perplexity: WikiText-2 test, the first 1024
 tokens prefilled, the next 1024 scored (`--ppl-tokens 2048 --ppl-prefill 1024`), so not comparable with
@@ -442,7 +444,7 @@ byte for byte.
 | Qwen3-0.6B | 1503.3 MB | 1015.0 MB | 67.5 % | 1.39 s |
 | Qwen3.5-0.8B | 1746.9 MB | 1177.3 MB | 67.4 % | 0.81 s |
 | LFM3-1.7B | 3457.6 MB | 2324.7 MB | 67.2 % | 1.70 s |
-| Gemma-4-E2B-it | 10246.6 MB | 6869.1 MB | 67.0 % | 12.19 s |
+| Gemma-4-E2B-it ³ | 10246.6 MB | 6869.1 MB | 67.0 % | 12.19 s |
 | Qwen2.5-7B-Instruct | 15.231 GB | 10.257 GB | 67.3 % | |
 | Qwen3-8B | 16.382 GB | 11.088 GB | 67.7 % | |
 | Qwen3.5-9B | 19.306 GB | 12.938 GB | 67.0 % | |
@@ -456,6 +458,9 @@ byte for byte.
 | Muse-Glimmer-1.5-30B (12 shards) | 59.553 GB | 40.126 GB | 67.4 % | 9.9 s ² |
 
 ¹ On the Colab T4 VM (2 CPU cores); ² on Modal (16 vCPU); the other times are from the laptop.
+
+³ Before [hidden quantization](hidden-quantization.md) was detected: its audio and vision towers are quantized, and
+`compress` now writes 6.494 GB (63.4 %).
 
 The Gemma 4 file includes the vision and audio towers, the Muse Glimmer shards the perception encoder; the megakernel loads only the text decoder from it.
 

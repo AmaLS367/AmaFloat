@@ -27,7 +27,7 @@ the `openai`, `ollama` and `anthropic` Python packages, `curl`, and others.
 
 **Quickest path (no CUDA toolkit or Rust needed):** install the PyPI package (`pip install amafloat`) or download a ZIP from [GitHub Releases](https://github.com/AmaLS367/AmaFloat/releases/latest) (Windows x64 and Linux x86-64 glibc 2.39+, Vulkan 1.2 driver on AMD / Intel / NVIDIA, plus `curl`) and run `amafloat serve owner/model` — see [the CLI guide](cli.md).
 
-**For source builds** (required for the CUDA megakernel, `--spec` / `--mtp`, or Metal on macOS):
+**For source builds** (required for the CUDA megakernel, `--mtp`, or Metal on macOS):
 
 - **CUDA (NVIDIA):** Turing or newer (`sm_75+`: T4, RTX 20xx–50xx, A10, A100, L4, H100, ...), CUDA toolkit (12.x or 13.x) with a matching driver (`nvidia-smi`), Linux or Windows. GTX 10xx and P100: see [Older NVIDIA GPUs](older-gpus.md).
 - **Vulkan (AMD / Intel / NVIDIA):** Vulkan 1.2 driver and `glslc` (shaderc / Vulkan SDK).
@@ -52,7 +52,7 @@ This builds three binaries in `target/release/`:
 
 | Binary | Purpose |
 | :--- | :--- |
-| `amafloat` | Compress `.safetensors` to `.amaf` and verify the result |
+| `amafloat` | Chat, download models, start the server, compress `.safetensors` to `.amaf` ([guide](cli.md)) |
 | `amafloat-run` | Run one prompt from the command line (speed, VRAM, perplexity) |
 | `amafloat-serve` | The server (OpenAI, Ollama and Anthropic APIs) |
 
@@ -90,6 +90,7 @@ hf download AmaLS367/Qwen3.5-0.8B-AmaFloat --local-dir models/Qwen3.5-0.8B-AmaFl
 - `AmaLS367/Qwen3.5-9B-AmaFloat`
 - `AmaLS367/SenseNova-Loop-9B-AmaFloat` (needs AmaFloat 0.3.0)
 - `AmaLS367/NVIDIA-Nemotron-Labs-Dory2.0-4B-AmaFloat` (needs AmaFloat 0.3.0 built from source with CUDA)
+- `AmaLS367/Muse-Glimmer-1.5-30B-AmaFloat` (about 38 GB of VRAM)
 - `AmaLS367/Qwen4-35B-A3B-AmaFloat` (MoE, 76 GB: experts that do not fit in VRAM run from host RAM)
 
 With `--hz` the weights take about 2/3 of their BF16 size, roughly 1.35 GB of VRAM per
@@ -113,7 +114,7 @@ hf download Qwen/Qwen3.5-0.8B --local-dir models/qwen3.5-0.8B
 A directory compresses to a directory of `.amaf` shards, one per `.safetensors` file. Keep the original directory:
 the server reads `config.json`, `tokenizer.json` and the chat template from it.
 
-**Supported architectures:** Qwen3.5, Qwen4 MoE, and Llama-like models (Llama,
+**Supported architectures:** Qwen3.5, SenseNova-Loop, Qwen4 MoE, Dory 2.0 (CUDA only), Muse Glimmer 1.5, and Llama-like models (Llama,
 Mistral, Qwen2/2.5, Qwen3, K2 Horizon, Phi-3 / Phi-3.5 / Phi-4-mini, LFM3, Gemma 4, Nanbeige 4.3). The weights must be BF16.
 
 <a id="4-start-the-server"></a>
@@ -149,9 +150,9 @@ prefill and decode speed.
 | `--model <dir>` | required | Directory with `config.json`, `tokenizer.json` and the tokenizer config |
 | `--weights <path>...` | the model's `*.safetensors` | `.amaf` files, or a directory of `.amaf` shards |
 | `--hz` | off | Keep the weights compressed in VRAM (recommended). Without it the weights are BF16 in VRAM |
-| `--kvz` | off | Lossless compressed KV cache (`~0.77–0.81×` KV VRAM) on Llama-like, LFM3, Qwen3.5, Gemma 4, and Qwen4 |
+| `--kvz` | off | Lossless compressed KV cache (`~0.77–0.81×` KV VRAM) on Llama-like, LFM3, Qwen3.5, SenseNova-Loop, Gemma 4, Muse Glimmer, and Qwen4; not Dory 2.0 |
 | `--spec` | off | Speculative decoding of greedy requests with prompt-lookup drafts (CUDA megakernel; Vulkan for attention-only Llama-like models and Qwen4 without `--kvz`; byte-identical output) |
-| `--mtp` | off | Qwen3.5 only (CUDA megakernel, implies `--spec`, not with `--kvz`): draft with the `mtp.*` head |
+| `--mtp` | off | Qwen3.5 and SenseNova-Loop only (CUDA megakernel, implies `--spec`, not with `--kvz`): draft with the `mtp.*` head |
 | `--dflash <dir>` | off | DFlash 2 draft model (`config.json` + `.amaf` or `.safetensors`) for Llama-like targets such as Nanbeige 4.3, and Muse Glimmer / Qwen4 on one GPU (CUDA megakernel or Vulkan, implies `--spec`, not with `--kvz` / `--mtp`) |
 | `--backend <api>` | `cuda` (if built), else `metal` / `vulkan` | GPU backend: `cuda`, `vulkan`, or `metal` |
 | `--device <n>` | first discrete GPU | Vulkan device index (in `gpu-bench list` order, or `AMAF_VK_DEVICE`) |
@@ -172,6 +173,8 @@ prefill and decode speed.
 | `--cache-slots <n>` | 8 | Earlier conversations kept in host RAM ([Conversation cache](#conversation-cache)); 0 turns it off |
 | `--cache-ram <MiB>` | 4096 | Host RAM for those conversations |
 | `--cachez` | off | Compress them without loss to about ⅔ of the RAM ([Conversation cache](#conversation-cache)) |
+| `--gpus <ids>` | one GPU | CUDA: split the layers over several GPUs, e.g. `0,1`; `--gpu-layers 10,18` sets the layers per GPU ([details](cli.md#several-gpus)) |
+| `--variant <name=path>` | none | LFM3, CUDA: serve edited copies of the model next to it ([Model variants](#model-variants)) |
 | `--offload [N]` | off | Dense models, CUDA: the last N layers in host RAM; without a number, as many as do not fit in VRAM ([details](cli.md#models-larger-than-vram)) |
 | `--offload-mode <mode>` | `pcie` | `pcie`: the GPU reads them over PCIe; `cpu` / `cpu-hz`: the CPU computes on BF16 / compressed weights |
 | `--bit-split [MODE]` | off | Attention-only models, CUDA: about 44 % of the BF16 weights in VRAM (34 % with `grid`), the other bits in host RAM, the same answers as BF16. Not with `--hz`, `--parallel` or `--spec` ([details](cli.md#half-the-vram-for-the-weights---bit-split)) |
@@ -180,7 +183,7 @@ prefill and decode speed.
 | `--reserve <MiB>` | 1024 | Qwen4 only: VRAM to leave free when placing the experts |
 | `--kv-host` | off | Qwen4 only: KV cache in host RAM (long contexts) |
 
-<a id="config-file"></a>
+<a id="model-variants"></a>
 
 ### Model variants
 
@@ -191,6 +194,8 @@ amafloat-serve --model models/lfm3-1.7b --hz --variant heretic=heretic.amaf
 ```
 
 A request whose `model` is `heretic` runs those weights; any other name runs the base. `/v1/models` and `/api/tags` list both. Switching takes tens of milliseconds, and each model keeps its own entries in the conversation cache. LFM3 on the CUDA megakernel only; not with `--parallel`, `--spec`, `--kvz`, `--mtp`, `--dflash` or `--gpus`.
+
+<a id="config-file"></a>
 
 ### Config file
 
@@ -293,7 +298,7 @@ open the **AmaFloat** tab and pick the model. Studio's sampling settings (temper
 top-p, top-k, min-p, penalties, max tokens) are passed to the server.
 
 Studio's **Search** and **Tools** buttons use tool calls, which the server supports for
-the Qwen and Gemma 4 models (see [Tool calls](#tool-calls)).
+the Qwen, Gemma 4 and Muse Glimmer models (see [Tool calls](#tool-calls)).
 
 <a id="7-other-clients"></a>
 
@@ -480,7 +485,7 @@ options:
 | Method | Path | Description |
 | :--- | :--- | :--- |
 | `GET` | `/health` | `{"status":"ok"}` once the model is loaded |
-| `GET` | `/v1/models` | One model; `meta.n_ctx` is the context length |
+| `GET` | `/v1/models` | The model and its `--variant` copies; `meta.n_ctx` is the context length |
 | `POST` | `/v1/chat/completions` | Chat; `stream` for SSE |
 | `POST` | `/v1/completions` | Raw text completion; `stream` for SSE |
 | `POST` | `/apply-template` | Returns `{"prompt": ...}`: the chat prompt the model would see |
@@ -551,13 +556,14 @@ OpenAI API.
 | `<tool_call>{"name": ..., "arguments": ...}</tool_call>` | Qwen2.5, Qwen3 |
 | `<tool_call><function=...><parameter=...>` | Qwen3.5, Qwen4 |
 | `<\|tool_call>call:name{...}<tool_call\|>` | Gemma 4 |
+| `<atem:function_calls><atem:invoke name="...">` | Muse Glimmer 1.5 |
 
 - **Streaming:** the text before a call streams as usual. The call itself arrives in one
   chunk once the model has finished it, with the whole `arguments` string.
 - **`tool_choice`:** `"auto"` (the default) lets the model decide; a malformed call is
   then returned as plain `content`. `"required"` or `{"type": "function", "function":
   {"name": ...}}` makes the answer a call, with a grammar: in the JSON format the arguments
-  follow the tool's schema; in the other two formats the grammar fixes the function name
+  follow the tool's schema; in the other formats the grammar fixes the function name
   and the call's structure, not the argument types. `"none"` leaves the tools out of the
   prompt.
 - Other models (SmolLM2, LFM3 without a chat template, ...) get the tools in the
@@ -600,7 +606,8 @@ returns one object. Supported: `messages` (with `tool_calls`, `tool_name`, `thin
 `tools`, `format` (`"json"` or a schema), `think`, `system`, `raw`, and in `options`:
 `temperature`, `top_p`, `top_k`, `min_p`, `num_predict`, `stop`, `seed`,
 `repeat_penalty`, `presence_penalty`, `frequency_penalty`. `/api/tags`, `/api/ps` and
-`/api/show` describe the one loaded model; the `model` field of a request is ignored.
+`/api/show` describe the loaded model. The `model` field of a request only matters with
+[`--variant`](#model-variants); any other name runs the loaded model.
 
 ```bash
 curl http://127.0.0.1:8080/api/chat -d '{"model": "x", "stream": false,
@@ -745,7 +752,7 @@ uv run scripts/test_serve.py            # -k <name> for one test, --model <dir> 
 - Structured output needs a byte-level or byte-fallback BPE tokenizer (every supported
   model has one).
 - Text only: no images or audio.
-- At most four requests are generated at a time (`--parallel`), and not with Qwen4, `--kvz`, `--mtp`, `--dflash` or `--gpus`: there requests run one by one. The `n` choices of a request run one after the other.
+- At most four requests are generated at a time (`--parallel`), and not with Qwen4, Dory 2.0, `--kvz`, `--mtp`, `--dflash` or `--gpus`: there requests run one by one. The `n` choices of a request run one after the other.
 - Prompt scoring (`echo` with `logprobs`) makes the other requests wait until the prompt is scored.
 - Speculative decoding is supported for greedy requests: `--spec` / `--mtp` / `--dflash` on the CUDA megakernel; `--spec` / `--dflash` also on Vulkan (attention-only Llama-like models, Muse Glimmer for `--dflash`, and Qwen4; without `--kvz`; a 4-token verify costs about 1.4–1.5 steps on an RTX 3050). With `--dflash`, a conversation restored from the RAM cache (engines that cannot rewind) decodes without drafts until the next new conversation.
 - Metal (`--backend metal`) is verified in CPU emulation and `aarch64-apple-darwin` builds, not yet tuned on Apple Silicon hardware. `--engine candle --cpu` runs on the CPU, but it is a slow reference implementation.

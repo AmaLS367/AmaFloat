@@ -26,7 +26,7 @@ JSON attached. Curated maintainer runs: [model-benchmarks.md](model-benchmarks.m
 - **4B–7B models in VRAM (RTX 5080 16 GB):** `--hz` speeds up decode by **+16.8% to +27.2%** (`Qwen3-4B` +21.0%, `Gemma 4 E4B` +16.8%, `Mistral-7B-v0.2` +27.2%) while saving **2.0–3.7 GiB** VRAM.
 - **8B–9B models on 16 GB cards:** BF16 weights + KV cache spill into host RAM on Windows WDDM (`2.6–5.3 tok/s`); `--hz` keeps everything in VRAM for **70.6–79.4 tok/s** (**×15.0 to ×27.1** faster).
 - **19 GB model on 16 GB:** `SenseNova-Loop-9B` in BF16 does not load (out of memory); `--hz` runs it at **41.4 tok/s** ([#11](#11-nvidia-geforce-rtx-5080)).
-- **Tiny 0.6B models & CPUs:** on `Qwen3-0.6B`, fixed kernel / Huffman overhead dominates on fast or low-ALU GPUs (`+15.9%` on RTX 3050 ref, `+2.0%` on RTX 4080 Laptop, `−8.3%` on RTX 5080, `−34.8%` on RTX 2050). On CPU GEMV, AmaFloat trades speed (`−79% to −84%`) for `~31%` RAM savings. Every run verified bit-identical `.amaf` compression (`67.0–67.7%` of BF16 size).
+- **Tiny 0.6B models & CPUs:** on `Qwen3-0.6B`, fixed kernel / Huffman overhead dominates on fast or low-ALU GPUs (`+15.9%` on RTX 3050 ref, `+2.0%` on RTX 4080 Laptop, `−8.3%` on RTX 5080, `−34.8%` on RTX 2050). On CPU GEMV, AmaFloat trades speed (`−79% to −84%`) for `~31%` RAM savings. Every run verified bit-identical `.amaf` compression (`66.9–67.7%` of BF16 size).
 
 <a id="gpu-results"></a>
 
@@ -446,7 +446,7 @@ the binaries, runs every suite the machine supports (5–10 min on a laptop, mos
 | `--no-build` | Reuse the binaries already in `target/release`. |
 
 Results are comparable only on the same model, so please run the default model first; other models are
-welcome as extra runs. Supported architectures: Qwen3.5, Llama / Mistral / Qwen2 / Qwen2.5 / Qwen3, LFM3,
+welcome as extra runs. Supported architectures: Qwen3.5, SenseNova-Loop, Llama / Mistral / Qwen2 / Qwen2.5 / Qwen3, LFM3,
 Gemma 4, Nanbeige 4.3, Phi-3 / Phi-3.5 / Phi-4-mini (GPU suite); the codec and CPU suites accept any BF16 `.safetensors` checkpoint.
 
 <a id="what-is-measured"></a>
