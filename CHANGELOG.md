@@ -12,6 +12,7 @@ Benchmark numbers come from the commits that introduced them; current results li
   in 1206 MiB, against 36.3 tok/s for `--offload` over PCIe in the same VRAM. It moves bits to host RAM, it does not compress
   better than `--hz`. `amafloat-serve` supports it too, sampling and structured output included, with the answers of the
   BF16 server ([docs](docs/cli.md#half-the-vram-for-the-weights---bit-split)).
+- The initial large-weight placement search now reuses running size totals instead of rescanning every candidate split.
 - **`--bit-split grid` and `grid-small` (CUDA):** about 34 % and 30–31 % of the BF16 weight size in VRAM, same exact output.
   VRAM holds a coarse grid of the weights, host RAM the rest: more RAM than `--bit-split 3`, and 15–18 % slower with `grid`
   ([docs](docs/cli.md#smaller-still---bit-split-grid)).
