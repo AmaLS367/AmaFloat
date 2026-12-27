@@ -116,6 +116,7 @@ fn finding(m: &Model, h: Hit, total: u64) -> Finding {
     let view = match h.detector {
         "shared_dict" => "exp_value",
         "lo_given_hi" => "raw_byte_value",
+        "block_huffman" | "block_rans" if h.category == "bit_plane" => "raw_byte_value",
         _ => "native_code_value",
     };
     let mut target = json!({ "tensorName": first, "viewMode": { "kind": view }, "row": 0, "col": 0 });
@@ -208,10 +209,16 @@ fn tied_copy(m: &Model) -> Option<Finding> {
 
 pub(crate) fn build(m: &Model, hits: Vec<Hit>, patterns: Option<Aggregate>, started: Instant) -> ScanReport {
     let total = m.vram_model_bytes();
+    let depth = if patterns.is_some() { "deep" } else { "codecs" };
     let skipped: Vec<_> = (0..m.tensors.len())
         .filter(|&i| !m.is_tied_copy(i))
         .map(|i| &m.tensors[i])
-        .filter(|t| !crate::patterns::scans(&t.dtype) && t.dtype != crate::LOW_BYTE_ENCODING)
+        .filter(|t| {
+            crate::kind_of(&t.dtype).is_none()
+                && t.dtype != "F32"
+                && t.dtype != crate::LOW_BYTE_ENCODING
+                && !(patterns.is_some() && crate::patterns::scans(&t.dtype))
+        })
         .collect();
     let skipped_bytes: u64 = skipped.iter().map(|t| t.stored_bytes).sum();
     let mut findings: Vec<Finding> = hits.into_iter().map(|h| finding(m, h, total)).collect();
@@ -281,7 +288,7 @@ pub(crate) fn build(m: &Model, hits: Vec<Hit>, patterns: Option<Aggregate>, star
             Format::Safetensors => "Safetensors",
             Format::Amaf => "AMAF",
         },
-        depth: "deep",
+        depth,
         tensors_scanned: m.tensors.len() - skipped.len() - usize::from(m.tied.is_some()),
         tensors_skipped: skipped.len(),
         skipped_stored_bytes: skipped_bytes,
@@ -290,9 +297,9 @@ pub(crate) fn build(m: &Model, hits: Vec<Hit>, patterns: Option<Aggregate>, star
         duration_ms: started.elapsed().as_millis() as u64,
         peak_tracked_ram_bytes: m.tensors.iter().map(|t| t.stored_bytes).max().unwrap_or(0),
         total_findings_unfiltered: findings.len(),
-        detector_config: json!({ "depth": "deep", "maxChunkBytes": 0, "maxSampleBytesPerTensor": "all", "maxFindings": "unlimited", "minZThreshold": 0,
+        detector_config: json!({ "depth": depth, "maxChunkBytes": 0, "maxSampleBytesPerTensor": "all", "maxFindings": "unlimited", "minZThreshold": 0,
             "ransInefficiencyBitsPerSym": 0, "framingBytesPer64KB": 0, "minNetBytes": 1, "nativeCodeMaxBlocksPerTensor": 0, "hashTableMaxEntries": 0,
-            "scaleLags": [], "codeLags": [], "signLags": [], "interTensorMaxCandidatePairs": 0, "enabledDetectors": ["shared_dict", "block_huffman", "lo_given_hi"] }),
+            "scaleLags": [], "codeLags": [], "signLags": [], "interTensorMaxCandidatePairs": 0, "enabledDetectors": ["shared_dict", "block_huffman", "block_rans", "lo_given_hi"] }),
         overlap_accounting,
         summary,
         findings,

@@ -2,7 +2,7 @@
 //! `cargo test --release -p amafloat-torch --no-default-features --test gguf_gpu -- --ignored`
 
 use _amafloat::gguf::Gpu;
-use amafloat_core::blockcodec::{Kind, STREAM_BLOCKS};
+use amafloat_core::blockcodec::Kind;
 
 fn rng(seed: u64) -> impl FnMut() -> u64 {
     let mut s = seed | 1;
@@ -44,9 +44,9 @@ fn tq1(r: &mut impl FnMut() -> u64, blocks: usize) -> Vec<u8> {
 fn block_decoders_match_the_input_window_by_window() {
     let gpu = Gpu::new().unwrap();
     let mut r = rng(11);
-    for kind in [Kind::Tq1, Kind::Q2K, Kind::Q3K] {
-        // A short last stream, and more streams than one window holds.
-        let t: Vec<Vec<u8>> = [3 * STREAM_BLOCKS + 5, 4000]
+    for kind in [Kind::Tq1, Kind::Q2K, Kind::Q3K, Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q4_0, Kind::Q5_0, Kind::Q8_0, Kind::Half, Kind::Byte] {
+        // A short last stream and a second independently coded tensor.
+        let t: Vec<Vec<u8>> = [3 * kind.stream_blocks() + 5, 4000]
             .iter()
             .map(|&n| match kind {
                 Kind::Tq1 => tq1(&mut r, n),
@@ -55,6 +55,10 @@ fn block_decoders_match_the_input_window_by_window() {
             .collect();
         let refs: Vec<&[u8]> = t.iter().map(Vec::as_slice).collect();
         let m = gpu.measure_blocks(kind, &refs, 100_000).unwrap();
+        if !matches!(kind, Kind::Tq1 | Kind::Q2K | Kind::Q3K) {
+            let ans = gpu.measure_rans(kind, &refs, 100_000, false).unwrap();
+            assert_eq!(ans.decoded_bytes, m.decoded_bytes);
+        }
         assert_eq!(m.tensors, 2, "{kind:?}");
         assert_eq!(m.decoded_bytes, (t[0].len() + t[1].len()) as u64);
     }

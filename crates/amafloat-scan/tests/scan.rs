@@ -187,3 +187,59 @@ fn tied_lm_head_is_a_disk_saving_only() {
     assert!(r.findings.iter().all(|f| f.status == "disk" || (f.tensor_name != "lm_head.weight" && f.detector != "inter_tensor_duplicate")));
     assert_eq!(r.summary["vramNetBytes"], 0);
 }
+
+#[test]
+fn mixed_gguf_uses_one_window_and_counts_only_verified_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    zero_gguf(&path, &[("a", 12, 144, 200), ("b", 13, 176, 200), ("c", 14, 210, 200)]);
+    let r = amafloat_scan::scan_codecs(&path).unwrap();
+    assert_eq!(r.findings.len(), 3);
+    assert_eq!(r.tensors_scanned, 3);
+    let mut cost = 210 * 200;
+    for f in &r.findings {
+        assert_eq!(f.status, "encoded");
+        cost += f.metrics["dataBytes"].as_u64().unwrap() + f.metrics["tableBytes"].as_u64().unwrap();
+    }
+    assert_eq!(r.summary["vramNetBytes"], r.total_model_bytes - cost);
+}
+
+#[test]
+fn conditional_low_bytes_save_space_even_when_both_planes_look_uniform() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.safetensors");
+    let words: Vec<u8> = (0..32768u32).flat_map(|i| [((i & 15) | ((i >> 4) & 240)) as u8, i as u8]).collect();
+    let tensors = (0..6).map(|i| (format!("w.{i}"), "BF16", words.clone())).collect::<Vec<_>>();
+    safetensors(&path, &tensors);
+    let r = amafloat_scan::scan_codecs(&path).unwrap();
+    assert_eq!(r.findings.len(), 1);
+    assert_eq!(r.findings[0].member_count, 6);
+    assert_eq!(r.findings[0].category, "bit_plane");
+    assert!(r.summary["vramNetBytes"].as_u64().unwrap() > 20000);
+
+    // All possible values equally frequent. No false saving from the tables.
+    let uniform: Vec<u8> = (0..=u16::MAX).flat_map(u16::to_le_bytes).collect();
+    safetensors(&path, &[("a".into(), "BF16", uniform.clone()), ("b".into(), "BF16", uniform)]);
+    assert!(amafloat_scan::scan_codecs(&path).unwrap().findings.is_empty());
+}
+
+#[test]
+fn local_magnitude_classes_win_over_one_shared_histogram() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.safetensors");
+    let mut data = Vec::new();
+    for i in 0..4096u32 {
+        let exp = 80 + ((i / 64 + i) % 16) as u16;
+        for value in 0..256u16 {
+            data.extend(((exp << 7) | (value & 127) | ((value & 128) << 8)).to_le_bytes());
+        }
+    }
+    let tensors = (0..3).map(|i| (format!("w.{i}"), "BF16", data.clone())).collect::<Vec<_>>();
+    safetensors(&path, &tensors);
+    let report = amafloat_scan::scan_codecs(&path).unwrap();
+    assert_eq!(report.findings.len(), 1);
+    let f = &report.findings[0];
+    assert_eq!(f.detector, "block_rans");
+    assert!(f.metrics["huffmanBytes"].as_u64().unwrap() > f.metrics["ransBytes"].as_u64().unwrap() + 500000);
+    assert_eq!(f.vram_bytes, f.metrics["ransBytes"].as_u64().unwrap() + f.metrics["scratchBytes"].as_u64().unwrap());
+}

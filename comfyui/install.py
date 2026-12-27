@@ -84,11 +84,19 @@ def find_python(root, given):
                 p = Path(os.environ[var])
                 candidates += [p / exe, p / "python.exe"]
         candidates.append(Path(sys.executable))
+    first_cpu = None
     for c in candidates:
         if c.is_file():
             info = torch_cuda(c)
             if info:
-                return c, info
+                # An explicit --python is authoritative. Auto-detection skips CPU-only
+                # PyTorch but retains it for the existing diagnostic if no CUDA build exists.
+                if given or info[1] != "None":
+                    return c, info
+                if first_cpu is None:
+                    first_cpu = (c, info)
+    if first_cpu is not None:
+        return first_cpu
     fail("no Python with PyTorch found for this ComfyUI. Activate ComfyUI's environment first, "
          "or add: --python /path/to/its/python")
 
