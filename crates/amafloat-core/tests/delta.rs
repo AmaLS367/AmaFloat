@@ -173,3 +173,47 @@ fn truncated_or_flipped_is_an_error() {
         }
     }
 }
+
+#[test]
+fn duplicate_target_tensors_with_distinct_or_missing_bases() {
+    let dir = std::env::temp_dir().join(format!("amaf_delta_duplicate_same_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (base_path, target_path, amaf_path, out) =
+        (dir.join("base.safetensors"), dir.join("target.safetensors"), dir.join("d.amaf"), dir.join("out.safetensors"));
+    let a = [0x3f80u16, 0x4000];
+    let b = [0x4040u16, 0x4080];
+    write_st(&base_path, &[("a", &[2], &a), ("b", &[2], &b)]);
+    write_st(&target_path, &[("a", &[2], &a), ("b", &[2], &a), ("c", &[2], &a)]);
+    let base = SafeTensorsFile::open(&base_path).unwrap();
+    let target = SafeTensorsFile::open(&target_path).unwrap();
+    container::compress_delta(&target, &base, &amaf_path, DEFAULT_BLOCK_SIZE).unwrap();
+    let file = AmafFile::open(&amaf_path).unwrap();
+    assert_eq!(file.verify_against_with(&target, Some(&base)).unwrap(), 3);
+    let t = &file.manifest.tensors;
+    assert_eq!(t[0].encoding(), "same");
+    assert!(t[1].shares_storage(&t[2]));
+    file.decompress_with(&base, &out).unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(&target_path).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn duplicate_target_tensor_does_not_reuse_named_delta() {
+    let dir = std::env::temp_dir().join(format!("amaf_delta_duplicate_edit_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (base_path, target_path, amaf_path, out) =
+        (dir.join("base.safetensors"), dir.join("target.safetensors"), dir.join("d.amaf"), dir.join("out.safetensors"));
+    let a = weights(N * K, 12);
+    let a2 = edited(&a, N, K);
+    write_st(&base_path, &[("a", &[N, K], &a)]);
+    write_st(&target_path, &[("a", &[N, K], &a2), ("b", &[N, K], &a2)]);
+    let base = SafeTensorsFile::open(&base_path).unwrap();
+    let target = SafeTensorsFile::open(&target_path).unwrap();
+    container::compress_delta(&target, &base, &amaf_path, DEFAULT_BLOCK_SIZE).unwrap();
+    let file = AmafFile::open(&amaf_path).unwrap();
+    assert_eq!(file.manifest.tensors[0].encoding(), "delta");
+    assert_eq!(file.verify_against_with(&target, Some(&base)).unwrap(), 2);
+    file.decompress_with(&base, &out).unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(&target_path).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
