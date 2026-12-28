@@ -68,6 +68,45 @@ fn run(r: &mut Runner) -> anyhow::Result<Vec<Vec<u32>>> {
     Ok(out)
 }
 
+/// Copy a Qwen4 model dir into a new temp dir, optionally dropping all `.experts.` tensors and/or
+/// mutating one non-expert weight to simulate a different model with the same config and shapes.
+fn copy_model(src: &Path, strip_experts: bool, mutate_weight: bool) -> tempfile::TempDir {
+    let dst = tempfile::tempdir().unwrap();
+    for name in ["config.json", "tokenizer.json"] {
+        std::fs::copy(src.join(name), dst.path().join(name)).unwrap();
+    }
+    let files = amafloat_core::safetensors::find_files(src).unwrap();
+    let tensors = amafloat_engine::loader::load_raw(&files, "").unwrap();
+    let mut names: Vec<_> = tensors.keys().cloned().collect();
+    names.sort();
+    let mut hdr = serde_json::Map::new();
+    let mut data = Vec::new();
+    let mut mutated = false;
+    for name in names {
+        if strip_experts && name.contains(".experts.") {
+            continue;
+        }
+        let t = &tensors[&name];
+        let mut bytes = t.data().unwrap().into_owned();
+        if mutate_weight && !mutated && !name.contains(".experts.") && !name.contains("ngram_embedding") && t.dtype == "BF16" && bytes.len() >= 2 {
+            bytes[0] ^= 1;
+            mutated = true;
+        }
+        let start = data.len();
+        data.extend_from_slice(&bytes);
+        let end = data.len();
+        hdr.insert(name, serde_json::json!({"dtype": t.dtype, "shape": t.shape, "data_offsets": [start, end]}));
+    }
+    assert!(!mutate_weight || mutated, "failed to mutate a non-expert weight");
+    let mut h = serde_json::Value::Object(hdr).to_string().into_bytes();
+    h.resize(h.len().next_multiple_of(8), b' ');
+    let mut out = (h.len() as u64).to_le_bytes().to_vec();
+    out.extend(h);
+    out.extend(data);
+    std::fs::write(dst.path().join("model.safetensors"), out).unwrap();
+    dst
+}
+
 #[test]
 fn experts_from_the_ssd() {
     if !cudarc::driver::CudaContext::device_count().is_ok_and(|n| n > 0) {
@@ -104,6 +143,36 @@ fn experts_from_the_ssd() {
                 s.guesses
             );
             assert_eq!(s.guesses > 0, guess == "1");
+        }
+    }
+    // Stripped checkpoint (no `.experts.` tensors) works with a ready expert file (BF16 and --hz,
+    // single-token and batched) and yields bit-identical logits.
+    let stripped = copy_model(dir, true, false);
+    let other_full = copy_model(dir, false, true);
+    let other_stripped = copy_model(dir, true, true);
+    for (hz, batched) in [(false, false), (true, false), (false, true), (true, true)] {
+        let want = run(&mut load(dir, hz, false, batched, None).unwrap()).unwrap();
+        let file = tmp.path().join(if hz { "hz" } else { "bf16" });
+        // SAFETY: as in `load`.
+        unsafe { std::env::set_var("AMAF_Q4_SSD_GUESS", "1") };
+        let mut r = load(stripped.path(), hz, false, batched, Some((&file, &ram))).unwrap();
+        let got = run(&mut r).unwrap();
+        assert!(got == want, "stripped hz {hz}, batched {batched}: other logits");
+        // Missing expert file with stripped checkpoint fails cleanly and leaves no file behind.
+        let missing = tmp.path().join(format!("missing_{hz}_{batched}"));
+        let err = match load(stripped.path(), hz, false, batched, Some((&missing, &ram))) {
+            Ok(_) => panic!("stripped checkpoint without expert file must fail"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("missing tensor"), "{err}");
+        assert!(!missing.exists(), "missing file must not be created");
+        // Expert file from another model (same config/shapes) is rejected whether full or stripped.
+        for other in [other_full.path(), other_stripped.path()] {
+            let err = match load(other, hz, false, batched, Some((&file, &ram))) {
+                Ok(_) => panic!("expert file from another model must be rejected"),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(err.contains("another checkpoint"), "{err}");
         }
     }
     // Another layout's file is refused; damaged experts are an error, not a hang.

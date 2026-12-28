@@ -802,14 +802,23 @@ fn open_expert_file(path: &Path, w: &HashMap<String, RawTensor>, enc: &Enc, c: &
     let names: Vec<[String; 2]> =
         (0..c.num_hidden_layers).map(|i| ["gate_up_proj", "down_proj"].map(|n| format!("model.language_model.layers.{i}.mlp.experts.{n}"))).collect();
     let get = |n: &String| w.get(n).with_context(|| format!("missing tensor {n}"));
+    let mut other: Vec<&String> = w.keys().filter(|n| !n.contains(".experts.") && !n.contains("ngram_embedding")).collect();
+    other.sort();
+    ensure!(!other.is_empty(), "checkpoint has no model weights");
     let mut sum = 0u64;
-    for n in names.iter().flatten() {
-        sum = sum.rotate_left(7).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ get(n)?.fingerprint()? as u64;
+    for n in other {
+        let id = ((crc32fast::hash(n.as_bytes()) as u64) << 32) | w[n].fingerprint()? as u64;
+        sum = sum.rotate_left(7).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ id;
     }
     let layout = if enc.hz { format!("hz {HZ_ROWS} {HZ_LB} {} {}", u.0, u.1) } else { "bf16".into() };
     let key = format!("qwen4 {}x{ne} {h}x{im} {sum:016x} {layout}", names.len());
     if path.exists() {
-        return ExpertFile::open(path, &key);
+        let file = ExpertFile::open(path, &key)?;
+        ensure!(file.layers() == names.len() && file.entries().len() == names.len() * ne, "{}: expert count mismatch", path.display());
+        return Ok(file);
+    }
+    for n in names.iter().flatten() {
+        get(n)?;
     }
     crate::runtime::note!("writing the experts to {} (once)", path.display());
     let mut out = Writer::create(path, &key, ne)?;
@@ -1696,8 +1705,13 @@ impl Q4Fast {
                 v.extend(bf(tk(&format!("{m}.{n}.weight"))?)?);
             }
             let w1 = enc.mat(&mut mem, v, h, false)?;
-            let (gu_t, dn_t) = (tk(&format!("{m}.experts.gate_up_proj"))?, tk(&format!("{m}.experts.down_proj"))?);
-            let (gu_t, dn_t) = if ssd.is_some() { Default::default() } else { (bf(gu_t)?, bf(dn_t)?) };
+            let (gu_t, dn_t) = if ssd.is_some() {
+                let _ = tk(&format!("{m}.experts.gate_up_proj"));
+                let _ = tk(&format!("{m}.experts.down_proj"));
+                Default::default()
+            } else {
+                (bf(tk(&format!("{m}.experts.gate_up_proj"))?)?, bf(tk(&format!("{m}.experts.down_proj"))?)?)
+            };
             ensure!(ssd.is_some() || gu_t.len() == ne * 2 * im * h && dn_t.len() == ne * h * im, "{m}: expert sizes");
             let sh_dn = bf(tk(&format!("{m}.shared_expert.down_proj.weight"))?)?;
             // The experts packed one after the other (each one copy for the expert cache), and
