@@ -82,6 +82,8 @@ struct Index {
     experts: usize,
     entries: Vec<Entry>,
     small: Vec<Blob>,
+    /// Fingerprints of the tensors the experts were taken from.
+    sources: Vec<u32>,
 }
 
 static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
@@ -99,6 +101,7 @@ pub struct Writer {
 impl Writer {
     pub fn create(path: &Path, key: &str, experts: usize) -> Result<Self> {
         ensure!(experts > 0, "an expert file needs experts");
+        remove_stale(path);
         let (tmp, file) = loop {
             let mut tmp = path.as_os_str().to_owned();
             tmp.push(format!(".tmp.{}.{}", std::process::id(), NEXT_TMP.fetch_add(1, Ordering::Relaxed)));
@@ -110,7 +113,7 @@ impl Writer {
             }
         };
         let out = BufWriter::with_capacity(8 << 20, file);
-        let index = Index { key: key.into(), experts, entries: Vec::new(), small: Vec::new() };
+        let index = Index { key: key.into(), experts, entries: Vec::new(), small: Vec::new(), sources: Vec::new() };
         Ok(Self { out, at: 0, path: path.into(), tmp, index, done: false })
     }
 
@@ -129,6 +132,11 @@ impl Writer {
         let offset = self.put(b)?;
         self.index.entries.push(Entry { offset, len: b.len(), crc: crc32fast::hash(b), parts });
         Ok(())
+    }
+
+    /// Record the fingerprint of the next tensor the experts are taken from.
+    pub fn source(&mut self, fingerprint: u32) {
+        self.index.sources.push(fingerprint);
     }
 
     /// All experts of the layer are written: its `small` blob.
@@ -164,6 +172,26 @@ impl Drop for Writer {
             let _ = std::fs::remove_file(&self.tmp);
         }
     }
+}
+
+/// Delete the unfinished files of writers that were killed: each can be as large as the model.
+fn remove_stale(path: &Path) {
+    #[cfg(target_os = "linux")]
+    if let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+        let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        let prefix = format!("{name}.tmp.");
+        for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let file = f.file_name();
+            let ids = file.to_str().and_then(|n| n.strip_prefix(&prefix)).and_then(|r| r.split_once('.'));
+            if let Some((Ok(pid), Ok(_))) = ids.map(|(p, n)| (p.parse::<u32>(), n.parse::<u64>()))
+                && !Path::new("/proc").join(pid.to_string()).exists()
+            {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
 }
 
 /// Whether `a` and `b` refer to the same inode (guarding against rename between opens).
@@ -231,6 +259,11 @@ impl ExpertFile {
 
     pub fn entries(&self) -> &[Entry] {
         &self.index.entries
+    }
+
+    /// As given to `Writer::source`.
+    pub fn sources(&self) -> &[u32] {
+        &self.index.sources
     }
 
     pub fn layers(&self) -> usize {
@@ -530,6 +563,20 @@ mod tests {
         }
         let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(entries.len(), 1, "leftover temp files: {entries:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unfinished_files_of_dead_writers_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("x.experts");
+        // No process has this id: above the kernel's largest pid_max (2^22).
+        let dead = dir.path().join("x.experts.tmp.4294967295.0");
+        let keep = ["x.experts.tmp.1.0", "x.experts.tmp.note", "y.experts.tmp.4294967295.0"].map(|n| dir.path().join(n));
+        std::fs::write(&dead, "x").unwrap();
+        keep.iter().for_each(|k| std::fs::write(k, "x").unwrap());
+        make(&p);
+        assert!(!dead.exists() && p.exists() && keep.iter().all(|k| k.exists()));
     }
 
     #[test]

@@ -107,6 +107,19 @@ fn copy_model(src: &Path, strip_experts: bool, mutate_weight: bool) -> tempfile:
     dst
 }
 
+/// A copy of the model with one bit of its last expert tensor changed.
+fn copy_experts_changed(dir: &Path) -> tempfile::TempDir {
+    let d = copy_model(dir, false, false);
+    let p = d.path().join("model.safetensors");
+    let mut b = std::fs::read(&p).unwrap();
+    let n = 8 + u64::from_le_bytes(b[..8].try_into().unwrap()) as usize;
+    let h: serde_json::Value = serde_json::from_slice(&b[8..n]).unwrap();
+    let at = h.as_object().unwrap().iter().filter(|(k, _)| k.contains(".experts.")).map(|(_, v)| v["data_offsets"][0].as_u64().unwrap()).max().unwrap();
+    b[n + at as usize] ^= 1;
+    std::fs::write(&p, b).unwrap();
+    d
+}
+
 #[test]
 fn experts_from_the_ssd() {
     if !cudarc::driver::CudaContext::device_count().is_ok_and(|n| n > 0) {
@@ -150,6 +163,8 @@ fn experts_from_the_ssd() {
     let stripped = copy_model(dir, true, false);
     let other_full = copy_model(dir, false, true);
     let other_stripped = copy_model(dir, true, true);
+    // Only one weight of one expert differs (as after tuning the experts alone).
+    let other_experts = copy_experts_changed(dir);
     for (hz, batched) in [(false, false), (true, false), (false, true), (true, true)] {
         let want = run(&mut load(dir, hz, false, batched, None).unwrap()).unwrap();
         let file = tmp.path().join(if hz { "hz" } else { "bf16" });
@@ -167,7 +182,7 @@ fn experts_from_the_ssd() {
         assert!(err.contains("missing tensor"), "{err}");
         assert!(!missing.exists(), "missing file must not be created");
         // Expert file from another model (same config/shapes) is rejected whether full or stripped.
-        for other in [other_full.path(), other_stripped.path()] {
+        for other in [other_full.path(), other_stripped.path(), other_experts.path()] {
             let err = match load(other, hz, false, batched, Some((&file, &ram))) {
                 Ok(_) => panic!("expert file from another model must be rejected"),
                 Err(e) => format!("{e:#}"),

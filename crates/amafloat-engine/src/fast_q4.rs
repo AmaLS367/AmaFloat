@@ -815,6 +815,13 @@ fn open_expert_file(path: &Path, w: &HashMap<String, RawTensor>, enc: &Enc, c: &
     if path.exists() {
         let file = ExpertFile::open(path, &key)?;
         ensure!(file.layers() == names.len() && file.entries().len() == names.len() * ne, "{}: expert count mismatch", path.display());
+        // The key covers the other tensors: a checkpoint may come without its experts, but those
+        // it has must be the ones in the file.
+        for (j, n) in names.iter().flatten().enumerate() {
+            if let Some(t) = w.get(n) {
+                ensure!(file.sources().get(j) == Some(&t.fingerprint()?), "{}: made from another checkpoint ({n} differs)", path.display());
+            }
+        }
         return Ok(file);
     }
     for n in names.iter().flatten() {
@@ -822,6 +829,9 @@ fn open_expert_file(path: &Path, w: &HashMap<String, RawTensor>, enc: &Enc, c: &
     }
     crate::runtime::note!("writing the experts to {} (once)", path.display());
     let mut out = Writer::create(path, &key, ne)?;
+    for n in names.iter().flatten() {
+        out.source(get(n)?.fingerprint()?);
+    }
     for [gu, dn] in &names {
         let (gu, dn) = (get(gu)?.bf16()?, get(dn)?.bf16()?);
         let (sg, sd) = (2 * im * h, h * im);
