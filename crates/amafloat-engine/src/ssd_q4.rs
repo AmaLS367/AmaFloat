@@ -31,6 +31,7 @@ pub(crate) struct SsdExperts {
     // Dropped first: its threads write to the slots.
     reader: Reader,
     slots: Pinned,
+    slots_off: usize,
     stride: usize,
     /// Per expert its slot, per slot its expert (NONE: none).
     slot: Vec<u32>,
@@ -73,18 +74,29 @@ pub struct SsdStats {
 impl SsdExperts {
     /// `ram`: bytes of slots (at least one token's experts and the reads in flight, at most all).
     pub(crate) fn new(file: Arc<ExpertFile>, ram: usize, topk: usize, ne: usize, guesses: bool) -> Result<Self> {
+        let threads = crate::fast_q4::env_or("AMAF_Q4_SSD_THREADS", 4usize).max(1);
+        Self::new_with_threads(file, ram, topk, ne, guesses, threads)
+    }
+
+    pub(crate) fn new_with_threads(file: Arc<ExpertFile>, ram: usize, topk: usize, ne: usize, guesses: bool, threads: usize) -> Result<Self> {
         ensure!(topk <= 16, "at most 16 experts per token");
         let all = file.entries().len();
         let stride = file.entries().iter().map(|e| e.read_len()).max().context("no experts")?;
-        let threads = crate::fast_q4::env_or("AMAF_Q4_SSD_THREADS", 4usize).max(1);
+        let threads = threads.max(1);
         let least = (file.layers() * topk + if guesses { topk + threads } else { 0 }).min(all);
         ensure!(ram / stride >= least, "expert streaming needs at least {} MiB of host memory", (least * stride).div_ceil(1 << 20));
         let n = (ram / stride).min(all);
-        let slots = Pinned::zeroed(n * stride)?;
-        ensure!((slots.host_ptr() as usize).is_multiple_of(crate::expert_file::ALIGN), "page-locked memory is not page aligned");
+        let slots = Pinned::zeroed(n * stride + crate::expert_file::ALIGN)?;
+        let slots_off = (slots.host_ptr() as *const u8).align_offset(crate::expert_file::ALIGN);
+        ensure!(slots_off <= crate::expert_file::ALIGN, "page-locked memory cannot be page aligned");
+        ensure!(
+            (slots.host_ptr() as usize + slots_off).is_multiple_of(crate::expert_file::ALIGN) && (slots.dev + slots_off as u64).is_multiple_of(256),
+            "page-locked memory is not aligned"
+        );
         Ok(Self {
             reader: Reader::new(file, threads)?,
             slots,
+            slots_off,
             stride,
             slot: vec![NONE; all],
             who: vec![NONE; n],
@@ -133,8 +145,11 @@ impl SsdExperts {
             // Read before the answer: the kernel's next bell overwrites it.
             let next = if self.guesses && l + 1 < layers { self.routing(NEXT, l + 1) } else { Ok(Vec::new()) };
             if let Err(e) = self.layer(l) {
-                // The kernel stops with a trap: without an answer it would wait forever.
+                // The kernel stops with a trap: without an answer it would wait forever. Wait for
+                // the stream so the kernel has stopped touching `mail` and `slots` before `self`
+                // can be dropped.
                 self.word(ANSWER).store(ABORT, Ordering::Release);
+                let _ = s.synchronize();
                 return Err(e.context("streaming experts from the SSD"));
             }
             self.word(ANSWER).store(self.seq, Ordering::Release);
@@ -180,7 +195,7 @@ impl SsdExperts {
 
     /// Device and host address of expert `e` of layer `l`, which has a slot.
     pub(crate) fn place(&self, l: usize, e: usize) -> (u64, *const u8) {
-        let at = self.slot[l * self.ne + e] as usize * self.stride;
+        let at = self.slots_off + self.slot[l * self.ne + e] as usize * self.stride;
         // SAFETY: inside the slots.
         (self.slots.dev + at as u64, unsafe { (self.slots.host_ptr() as *const u8).add(at) })
     }
@@ -224,7 +239,7 @@ impl SsdExperts {
             self.wait(i)?;
         }
         for (j, &i) in sel.iter().enumerate() {
-            let at = self.slots.dev + self.slot[i] as u64 * self.stride as u64;
+            let at = self.slots.dev + (self.slots_off + self.slot[i] as usize * self.stride) as u64;
             for (k, p) in self.reader.file().entries()[i].parts.iter().enumerate() {
                 self.word(ADDR + 4 * j + k).store(at + p, Ordering::Relaxed);
             }
@@ -282,16 +297,17 @@ impl SsdExperts {
         // SAFETY: slots are page aligned, hold any expert and outlive the reader. The GPU reads
         // this one only after `wait_for`; until the read has ended the slot is not given to
         // another expert (`flying`).
-        let t = unsafe { self.reader.submit(i, (self.slots.host_ptr() as *mut u8).add(self.slot[i] as usize * self.stride), guess) };
+        let at = self.slots_off + self.slot[i] as usize * self.stride;
+        let t = unsafe { self.reader.submit(i, (self.slots.host_ptr() as *mut u8).add(at), guess) };
         self.flying.push((i, t, guess));
     }
 
     /// The step uses these experts (and how much each counts): give each a slot and start the
     /// reads that are missing.
     fn want(&mut self, sel: &[(usize, f64)]) -> Result<()> {
-        self.settle();
         let wanted = |i: usize| sel.iter().any(|x| x.0 == i);
-        // Guesses that were wrong and have not started: not worth reading any more.
+        // Cancel unwanted guesses before settling so any that finished just before `cancel`
+        // returned false are immediately retired and their slots can be reused.
         for f in std::mem::take(&mut self.flying) {
             if f.2 && !wanted(f.0) && self.reader.cancel(&f.1) {
                 self.stats.bytes -= self.reader.file().entries()[f.0].read_len() as u64;
@@ -300,6 +316,7 @@ impl SsdExperts {
                 self.flying.push(f);
             }
         }
+        self.settle();
         self.stats.reads += sel.len() as u64;
         // Those already here first, so that none of them is evicted for another.
         for &(i, weight) in sel {
@@ -309,12 +326,25 @@ impl SsdExperts {
                 self.stats.hits += !self.flying.iter().any(|f| f.0 == i) as u64;
             }
         }
-        for f in self.flying.iter().filter(|f| f.2 && wanted(f.0)) {
+        for f in self.flying.iter_mut().filter(|f| f.2 && wanted(f.0)) {
             self.reader.promote(&f.1);
+            f.2 = false;
         }
         for &(i, _) in sel {
             if self.slot[i] == NONE {
-                self.load(i, &[], false).context("no free slot")?;
+                while self.load(i, &[], false).is_none() {
+                    let Some(p) = self.flying.iter().position(|f| !wanted(f.0)) else {
+                        bail!("no free slot");
+                    };
+                    let (e, t, _) = self.flying.swap_remove(p);
+                    let t0 = Instant::now();
+                    let res = t.wait();
+                    self.stats.wait += t0.elapsed();
+                    if res.is_err() {
+                        self.clear(e);
+                    }
+                    self.settle();
+                }
                 self.used[self.slot[i] as usize] = self.now;
             }
         }
@@ -361,6 +391,88 @@ impl SsdExperts {
             // Without a free slot the layer reads the expert itself.
             if self.slot[i] == NONE && self.load(i, sel, true).is_none() {
                 break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expert_file::Writer;
+    use cudarc::driver::CudaContext;
+
+    fn expert_bytes(i: usize) -> Vec<u8> {
+        (0..5000).map(|j| ((j * 37 + i * 13 + (j >> 7)) & 0xff) as u8).collect()
+    }
+
+    #[test]
+    fn want_waits_for_flying_guesses_when_slots_are_tight() {
+        if !CudaContext::device_count().is_ok_and(|n| n > 0) {
+            eprintln!("no CUDA device: skipped");
+            return;
+        }
+        let ctx = CudaContext::new(0).unwrap();
+        ctx.bind_to_thread().unwrap();
+
+        let (layers, ne, topk, threads) = (3usize, 16usize, 2usize, 8usize);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tight.experts");
+        let mut w = Writer::create(&path, "k", ne).unwrap();
+        for l in 0..layers {
+            for e in 0..ne {
+                w.expert(&expert_bytes(l * ne + e), [0; 4]).unwrap();
+            }
+            w.end_layer(&[]).unwrap();
+        }
+        w.finish().unwrap();
+
+        let file = Arc::new(ExpertFile::open(&path, "k").unwrap());
+        let stride = file.entries()[0].read_len();
+        // Exactly holds_a_layer() (ne + topk = 18) with threads = 8 > topk = 2.
+        let mut ssd = SsdExperts::new_with_threads(file.clone(), (ne + topk) * stride, topk, ne, true, threads).unwrap();
+        assert!(ssd.holds_a_layer());
+
+        for round in 0..25 {
+            // Queue 12 experts of layer 0 (4 * 12 >= 3 * 16 triggers read_ahead of layer 1's 16
+            // experts into the remaining 6 slots).
+            let used0: Vec<_> = (0..12).map(|e| ((e + round) % ne, 1)).collect();
+            ssd.start_layer(0, &used0, 12).unwrap();
+            for &(e, _) in &used0 {
+                ssd.wait_for(0, e).unwrap();
+                let (_, host) = ssd.place(0, e);
+                // SAFETY: slot is live and wait_for completed.
+                let got = unsafe { std::slice::from_raw_parts(host, 5000) };
+                assert_eq!(got, expert_bytes(e).as_slice(), "round {round} layer 0 expert {e}");
+            }
+            // Now request all 16 experts of layer 1 while read_ahead guesses may still be flying
+            // on worker threads.
+            let used1: Vec<_> = (0..ne).map(|e| (e, 1)).collect();
+            ssd.start_layer(1, &used1, ne).unwrap();
+            for &(e, _) in &used1 {
+                ssd.wait_for(1, e).unwrap();
+                let (_, host) = ssd.place(1, e);
+                // SAFETY: slot is live and wait_for completed.
+                let got = unsafe { std::slice::from_raw_parts(host, 5000) };
+                assert_eq!(got, expert_bytes(ne + e).as_slice(), "round {round} layer 1 expert {e}");
+            }
+        }
+
+        // Also test direct want() when guesses occupy more slots than remain free for wanted
+        // experts (18 slots, 10 wanted experts of layer 2 + 8 flying guesses from layer 0/1).
+        let mut tight = SsdExperts::new_with_threads(file, (ne + topk) * stride, topk, ne, true, threads).unwrap();
+        for round in 0..25 {
+            let guesses: Vec<_> = (0..10).map(|e| (e + round) % ne).collect();
+            tight.read_ahead(&guesses);
+            let want: Vec<_> = (0..ne).map(|e| (2 * ne + e, 1.0)).collect();
+            tight.now += 1;
+            tight.want(&want).unwrap();
+            for &(idx, _) in &want {
+                tight.wait(idx).unwrap();
+                let (_, host) = tight.place(idx / ne, idx % ne);
+                // SAFETY: slot is live and wait completed.
+                let got = unsafe { std::slice::from_raw_parts(host, 5000) };
+                assert_eq!(got, expert_bytes(idx).as_slice(), "direct round {round} expert {idx}");
             }
         }
     }

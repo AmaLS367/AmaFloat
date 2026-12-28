@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -84,7 +84,9 @@ struct Index {
     small: Vec<Blob>,
 }
 
-/// Writes `<path>.tmp`, renamed to `path` by `finish`: a file at `path` is complete.
+static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
+/// Writes `<path>.tmp.<pid>.<n>`, renamed to `path` by `finish`: a file at `path` is complete.
 pub struct Writer {
     out: BufWriter<File>,
     at: u64,
@@ -97,10 +99,17 @@ pub struct Writer {
 impl Writer {
     pub fn create(path: &Path, key: &str, experts: usize) -> Result<Self> {
         ensure!(experts > 0, "an expert file needs experts");
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        let out = BufWriter::with_capacity(8 << 20, File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?);
+        let (tmp, file) = loop {
+            let mut tmp = path.as_os_str().to_owned();
+            tmp.push(format!(".tmp.{}.{}", std::process::id(), NEXT_TMP.fetch_add(1, Ordering::Relaxed)));
+            let tmp = PathBuf::from(tmp);
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(f) => break (tmp, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).with_context(|| format!("create {}", tmp.display())),
+            }
+        };
+        let out = BufWriter::with_capacity(8 << 20, file);
         let index = Index { key: key.into(), experts, entries: Vec::new(), small: Vec::new() };
         Ok(Self { out, at: 0, path: path.into(), tmp, index, done: false })
     }
@@ -157,6 +166,23 @@ impl Drop for Writer {
     }
 }
 
+/// Whether `a` and `b` refer to the same inode (guarding against rename between opens).
+fn same_file(a: &File, b: &File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (a.metadata(), b.metadata()) {
+            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
 /// An open expert file. Experts are numbered `layer * experts + expert`.
 pub struct ExpertFile {
     file: File,
@@ -186,10 +212,19 @@ impl ExpertFile {
         ensure!(index.key == key, "{name}: made from another checkpoint or for another GPU layout");
         ensure!(index.experts > 0 && index.entries.len() == index.experts * index.small.len(), "{name}: bad index");
         for e in &index.entries {
-            let end = e.offset.checked_add(e.read_len() as u64);
+            let read_len = e.len.checked_next_multiple_of(ALIGN).with_context(|| format!("{name}: bad expert length"))?;
+            let end = e.offset.checked_add(read_len as u64);
             ensure!(e.len > 0 && e.offset.is_multiple_of(ALIGN as u64) && end.is_some_and(|x| x <= size), "{name}: bad expert offset");
         }
-        let (file, direct) = open_direct(path).map_or((plain, false), |f| (f, true));
+        for b in &index.small {
+            let read_len = b.len.checked_next_multiple_of(ALIGN).with_context(|| format!("{name}: bad small blob length"))?;
+            let end = b.offset.checked_add(read_len as u64);
+            ensure!(b.offset.is_multiple_of(ALIGN as u64) && end.is_some_and(|x| x <= size), "{name}: bad small blob offset");
+        }
+        let (file, direct) = match open_direct(path) {
+            Some(f) if same_file(&plain, &f) => (f, true),
+            _ => (plain, false),
+        };
         let checked = index.entries.iter().map(|_| AtomicBool::new(false)).collect();
         Ok(Self { file, direct, index, checked })
     }
@@ -452,6 +487,124 @@ mod tests {
             let t = unsafe { r.submit(i, b.ptr(), false) };
             assert_eq!(t.wait().is_ok(), i != 6);
         }
+    }
+
+    #[test]
+    fn concurrent_writers_do_not_clobber() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("x.experts");
+        let n_threads = 6;
+        let rounds = 8;
+        std::thread::scope(|s| {
+            for id in 0..n_threads {
+                let p = &p;
+                s.spawn(move || {
+                    for r in 0..rounds {
+                        let mut w = Writer::create(p, "key", 5).unwrap();
+                        for l in 0..3 {
+                            for e in 0..5 {
+                                w.expert(&bytes(l * 5 + e), [0, e as u64, 2, 3]).unwrap();
+                            }
+                            w.end_layer(&[l as u8; 5000]).unwrap();
+                        }
+                        if (id + r) % 3 == 0 {
+                            drop(w);
+                        } else {
+                            w.finish().unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        let f = Arc::new(ExpertFile::open(&p, "key").unwrap());
+        assert_eq!((f.layers(), f.entries().len()), (3, 15));
+        assert_eq!(f.small(2).unwrap(), vec![2u8; 5000]);
+        let r = Reader::new(f.clone(), 4).unwrap();
+        for i in 0..15 {
+            let mut b = Buf::new(f.entries()[i].read_len());
+            // SAFETY: aligned, large enough, outlives wait.
+            let t = unsafe { r.submit(i, b.ptr(), false) };
+            t.wait().unwrap();
+            let want = bytes(i);
+            assert!(b.0[b.1..b.1 + want.len()] == want, "expert {i}");
+        }
+        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(entries.len(), 1, "leftover temp files: {entries:?}");
+    }
+
+    #[test]
+    fn bad_small_offsets_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("x.experts");
+        make(&p);
+        let good = std::fs::read(&p).unwrap();
+        let size = good.len();
+        let t = &good[size - TRAILER..];
+        let at = u64::from_le_bytes(t[..8].try_into().unwrap()) as usize;
+        let len = u64::from_le_bytes(t[8..16].try_into().unwrap()) as usize;
+        let orig_index: Index = serde_json::from_slice(&good[at..at + len]).unwrap();
+
+        let rewrite = |idx: &Index, out: &Path| {
+            let json = serde_json::to_vec(idx).unwrap();
+            let mut buf = good[..at].to_vec();
+            buf.extend_from_slice(&json);
+            let end = (at + json.len() + TRAILER).next_multiple_of(ALIGN) - TRAILER;
+            buf.resize(end, 0);
+            buf.extend_from_slice(&(at as u64).to_le_bytes());
+            buf.extend_from_slice(&(json.len() as u64).to_le_bytes());
+            buf.extend_from_slice(&crc32fast::hash(&json).to_le_bytes());
+            buf.extend_from_slice(&[0u8; 4]);
+            buf.extend_from_slice(MAGIC);
+            std::fs::write(out, buf).unwrap();
+        };
+
+        // Unaligned small blob offset.
+        let mut idx: Index = serde_json::from_slice(&serde_json::to_vec(&orig_index).unwrap()).unwrap();
+        idx.small[0].offset += 1;
+        let bad = dir.path().join("unaligned.experts");
+        rewrite(&idx, &bad);
+        assert!(ExpertFile::open(&bad, "key").is_err());
+
+        // Out-of-bounds small blob offset/length.
+        let mut idx: Index = serde_json::from_slice(&serde_json::to_vec(&orig_index).unwrap()).unwrap();
+        idx.small[0].offset = size as u64;
+        let bad = dir.path().join("oob.experts");
+        rewrite(&idx, &bad);
+        assert!(ExpertFile::open(&bad, "key").is_err());
+
+        // Concurrent rename while opening must never fail CRC due to fd/index mismatch.
+        let p_alt = dir.path().join("alt.experts");
+        let mut w = Writer::create(&p_alt, "key", 5).unwrap();
+        for l in 0..3 {
+            for e in 0..5 {
+                w.expert(&bytes(100 + l * 5 + e), [0, e as u64, 2, 3]).unwrap();
+            }
+            w.end_layer(&[(l + 10) as u8; 5000]).unwrap();
+        }
+        w.finish().unwrap();
+        let src_a = std::fs::read(&p).unwrap();
+        let src_b = std::fs::read(&p_alt).unwrap();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let (p, stop, src_a, src_b) = (&p, &stop, &src_a, &src_b);
+            let writer = s.spawn(move || {
+                for r in 0..80 {
+                    let tmp = p.with_extension(format!("swap.{r}"));
+                    std::fs::write(&tmp, if r % 2 == 0 { src_a } else { src_b }).unwrap();
+                    std::fs::rename(&tmp, p).unwrap();
+                }
+                stop.store(true, Ordering::Release);
+            });
+            while !stop.load(Ordering::Acquire) {
+                let f = ExpertFile::open(p, "key").unwrap();
+                let mut b = Buf::new(f.entries()[0].read_len());
+                f.read(0, &mut b.0[b.1..b.1 + f.entries()[0].read_len()]).unwrap();
+                let s0 = f.small(0).unwrap();
+                let is_a = s0[0] == 0;
+                assert_eq!(s0, vec![if is_a { 0u8 } else { 10u8 }; 5000]);
+            }
+            writer.join().unwrap();
+        });
     }
 
     /// AMAF_BENCH_DIR=<dir on the SSD>: cold reads of 4.4 MiB experts, GB/s per thread count.

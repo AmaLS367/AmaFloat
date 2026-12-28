@@ -191,9 +191,9 @@ __device__ __forceinline__ void bf_group(const bf16* W, int K, int g, const floa
 template <class F>
 __device__ __forceinline__ void hz_slice(const HMat* mp, int K, int s, const float* xs, const unsigned short* lut, F store) {
     const int lane = threadIdx.x & 31, nu = K >> 8;
-    const unsigned* stream = (const unsigned*)__ldg((const unsigned long long*)&mp->stream);
+    const unsigned* stream = (const unsigned*)__ldcg((const unsigned long long*)&mp->stream);
     const unsigned* off = (const unsigned*)__ldg((const unsigned long long*)&mp->off);
-    const unsigned char* lo = (const unsigned char*)__ldg((const unsigned long long*)&mp->lo);
+    const unsigned char* lo = (const unsigned char*)__ldcg((const unsigned long long*)&mp->lo);
     const int G = __ldg(&mp->N) / HR, S = __ldg(&mp->S);
     const int g0 = hz_g0(s, G, S), total = (hz_g0(s + 1, G, S) - g0) * nu;
     const unsigned* sb = stream + __ldg(off + s) + lane;
@@ -305,7 +305,7 @@ __device__ void q4_route(const bf16* lg, int E, int k, bool norm, int* sel, floa
                 const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
                 if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
             }
-            if (lane == 0) { tv[q] = bv; ti[q] = bi; pr[bi] = -2.0f; }
+            if (lane == 0) { tv[q] = bv; ti[q] = bi; if (bi < E) pr[bi] = -2.0f; }
             __syncwarp();
         }
         if (lane == 0) {
@@ -345,7 +345,7 @@ __device__ void moe_up_op(const Op& op, float* sm, float* red) {
 #ifdef HZ
     multi_gemv(op, k, N, K, xs, 0, [&](int j) { return (const void*)((const HMat*)op.W + sel[j]); }, (unsigned short*)(sm + K));
 #else
-    multi_gemv(op, k, N, K, xs, 0, [&](int j) { return (const void*)__ldg((const unsigned long long*)op.W + sel[j]); }, nullptr);
+    multi_gemv(op, k, N, K, xs, 0, [&](int j) { return (const void*)__ldcg((const unsigned long long*)op.W + sel[j]); }, nullptr);
 #endif
 }
 
@@ -354,8 +354,9 @@ __device__ void moe_up_op(const Op& op, float* sm, float* red) {
 // k = i1 experts to the mailbox p1 (mapped host memory, u64 words: [0] bell, [16] int sel[16],
 // [24] int next[16]: the routing of p3, the next layer's logits as far as they can be told (0: none),
 // [32] answer, [48] addresses [16][4]), rings the bell and waits for the host's answer; then
-// it points the experts' records (W: gate_up, p2: down) at where the host put them. Nobody
-// reads those records earlier in this launch, so no cache holds old ones.
+// it points the experts' records (W: gate_up, p2: down) at where the host put them. moe_up_op,
+// moe_down_op and hz_slice read those updated pointers with __ldcg so no stale read-only cache
+// entry is observed within the same launch.
 __device__ void ask_op(const Op& op, float* sm) {
     if (blockIdx.x != 0) return;
     int* sel = (int*)sm;
@@ -373,6 +374,7 @@ __device__ void ask_op(const Op& op, float* sm) {
     __syncthreads();
     if (t == 0) {
         const unsigned long long seq = m[0] + 1ULL, t0 = gtime();
+#ifdef BARRIER_FENCE
         m[0] = seq;
         __threadfence_system();
         unsigned long long a;
@@ -381,10 +383,23 @@ __device__ void ask_op(const Op& op, float* sm) {
             if (a == ~0ULL || gtime() - t0 > 60000000000ULL) __trap();  // failed, or the host is gone
         } while (a != seq);
         __threadfence_system();
+#else
+        asm volatile("st.release.sys.global.u64 [%0], %1;" ::"l"(m), "l"(seq) : "memory");
+        unsigned long long a;
+        do {
+            asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(a) : "l"(m + 32) : "memory");
+            if (a == ~0ULL || gtime() - t0 > 60000000000ULL) __trap();  // failed, or the host is gone
+        } while (a != seq);
+#endif
     }
     __syncthreads();
     if (t < 4 * k) {
+#ifdef BARRIER_FENCE
         const unsigned long long at = m[48 + t];
+#else
+        unsigned long long at;
+        asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(at) : "l"(m + 48 + t) : "memory");
+#endif
         const int e = sel[t >> 2], q = t & 3;
 #ifdef HZ  // stream and lo of gate_up, then of down
         HMat* r = (HMat*)(q < 2 ? (unsigned long long)op.W : (unsigned long long)op.p[2]) + e;
@@ -415,7 +430,7 @@ __device__ void moe_down_op(const Op& op, float* sm, float* red) {
     multi_gemv(op, k + 1, N, K, xs, K, [&](int j) { return j < k ? (const void*)((const HMat*)op.W + sel[j]) : (const void*)op.s[0]; },
                (unsigned short*)(sm + (k + 1) * K));
 #else
-    multi_gemv(op, k + 1, N, K, xs, K, [&](int j) { return j < k ? (const void*)__ldg((const unsigned long long*)op.W + sel[j]) : (const void*)op.s[0]; },
+    multi_gemv(op, k + 1, N, K, xs, K, [&](int j) { return j < k ? (const void*)__ldcg((const unsigned long long*)op.W + sel[j]) : (const void*)op.s[0]; },
                nullptr);
 #endif
 }
