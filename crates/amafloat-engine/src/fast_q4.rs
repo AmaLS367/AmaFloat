@@ -204,18 +204,23 @@ impl Enc {
         Ok(p)
     }
 
-    /// One matrix: the BF16 data or its HMat descriptor.
-    fn mat(&self, mem: &mut Mem, mut v: Vec<u16>, k: usize, embed: bool) -> Result<u64> {
+    /// One matrix: the BF16 data or its HMat descriptor (`host`: in mapped host memory).
+    fn mat_in(&self, mem: &mut Mem, mut v: Vec<u16>, k: usize, embed: bool, host: bool) -> Result<u64> {
         pad4(&mut v, k);
         let n = v.len() / k;
         if !self.hz {
-            return mem.u16s(&v, false);
+            return mem.u16s(&v, host);
         }
         let (l, go) = Self::encode(&v, n, k, self.slices(n), if embed { HZ_EVERY } else { 0 })?;
-        let d = Self::desc(mem, &l, &go, n, false)?;
+        let d = Self::desc(mem, &l, &go, n, host)?;
         let p = mem.put(bytemuck::cast_slice(&d), false)?;
         self.info.borrow_mut().insert(p, (l.slices, n, k, false));
         Ok(p)
+    }
+
+    /// One matrix: the BF16 data or its HMat descriptor.
+    fn mat(&self, mem: &mut Mem, v: Vec<u16>, k: usize, embed: bool) -> Result<u64> {
+        self.mat_in(mem, v, k, embed, false)
     }
 }
 
@@ -1471,6 +1476,7 @@ impl Q4Fast {
         ensure!(c.ple_conv_kernel_size == 4, "qwen4 fast: PLE conv kernel 4 only");
         ensure!(c.linear_conv_kernel_dim == 4, "qwen4 fast: linear conv kernel 4 only");
         let embed_host = env_or("AMAF_Q4_EMBED_HOST", 0u32) != 0;
+        let head_host = env_or("AMAF_Q4_HEAD_HOST", 0u32) != 0;
         let maxt = ctx.next_multiple_of(ratio);
         let (budget_g, eps) = (c.indexer_budget / ratio, c.rms_norm_eps as f32);
         let nw = sms as usize * 16;
@@ -1497,6 +1503,8 @@ impl Q4Fast {
                             suffix.split('.').next().and_then(|v| v.parse::<usize>().ok()).is_some_and(|i| range.contains(&i))
                         } else if name.ends_with("embed_tokens.weight") {
                             first && !embed_host
+                        } else if name.as_str() == "lm_head.weight" {
+                            last && !head_host
                         } else {
                             last
                         }
@@ -1783,7 +1791,7 @@ impl Q4Fast {
             Some(t) => (enc.mat(&mut mem, bf(t)?, h, true)?, None),
             None => (0, None),
         };
-        let lm_head = if last { enc.mat(&mut mem, bf(rm(w, "lm_head.weight")?)?, h, false)? } else { 0 };
+        let lm_head = if last { enc.mat_in(&mut mem, bf(rm(w, "lm_head.weight")?)?, h, false, head_host)? } else { 0 };
         let mix = if last {
             hc(&mut mem, w, &format!("{p}.hyper_connection_mixer"), false)?
         } else {
