@@ -277,4 +277,25 @@ mod tests {
         tiny.compress();
         assert_eq!((tiny.bytes(), tiny.kv.len()), (128, 1), "kept as it is");
     }
+
+    #[test]
+    fn compressed_ring_round_trip() {
+        let (pos, floor, hd, retained) = (512, 319, 128, 256);
+        // A full-context head and a wrapped sliding-window head retaining only its last rows.
+        let kv =
+            |rows: usize, base: u16| (0..rows * hd).map(|i| base + (i % hd % 16) as u16 * 128 + ((i / hd * 17 + i % hd * 7) % 64) as u16).collect::<Vec<_>>();
+        let mut plain = Snapshot::new(pos, vec![KvRows { hd, data: kv(pos, 0x3e80) }, KvRows { hd, data: kv(retained, 0xbe80) }], Vec::new());
+        plain.floor = floor;
+        let z = plain.compressed().expect("the fixture must exercise the packed path");
+        assert!(z.bytes() < plain.bytes());
+        assert_eq!(z.raw_bytes(), plain.bytes());
+        assert_eq!(z.rewind_floor(), floor);
+        let r = z.reader();
+        assert_eq!((r.pos(), r.len()), (pos, (2, 0)));
+        for (i, rows) in [pos, retained].into_iter().enumerate() {
+            let data = r.kv(i).unwrap();
+            assert_eq!(data.len(), rows * hd);
+            assert!(data.as_ref() == plain.kv[i].data.as_slice(), "KV buffer {i} changed");
+        }
+    }
 }
