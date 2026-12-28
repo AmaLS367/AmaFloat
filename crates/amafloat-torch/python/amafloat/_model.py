@@ -1,4 +1,5 @@
 import json
+import mmap
 import os
 import struct
 import warnings
@@ -206,7 +207,7 @@ def _encode(e, w, gps, device, grid=True):
             return False
         e.src, flat, idx, val = nar
         if idx.numel():
-            e.exc_idx, e.exc_val = idx.to(device), val.to(device)
+            e.exc_idx, e.exc_val = _hip.upload(idx, device), _hip.upload(val, device)
     else:
         e.src = {torch.bfloat16: "bf16", torch.float16: "f16", torch.int8: "i8"}[w.dtype]
     e.dtype = SRC_DTYPE[e.src]
@@ -216,7 +217,7 @@ def _encode(e, w, gps, device, grid=True):
     if e.src == "i8":
         # rows = runs of 256 weights, slices = decoder warps
         blob, e.rows, e.slices, e.offsets = _C.encode_bytes(flat.data_ptr(), flat.numel(), gps)
-        e.blob = torch.frombuffer(bytearray(blob), dtype=torch.uint8).to(device)
+        e.blob = _hip.upload(torch.frombuffer(bytearray(blob), dtype=torch.uint8), device)
         return True
     blob, e.rows, e.slices, e.offsets = _C.encode(flat.data_ptr(), flat.numel(), gps)
     # Pre-quantized BF16 weights (codes times shared scales): a grid is smaller than the
@@ -248,7 +249,7 @@ def _encode(e, w, gps, device, grid=True):
                     keep = ~torch.isin(g_idx, e.exc_idx)
                     e.exc_idx = torch.cat([e.exc_idx, g_idx[keep]])
                     e.exc_val = torch.cat([e.exc_val, g_val[keep]])
-    e.blob = torch.frombuffer(bytearray(blob), dtype=torch.uint8).to(device)
+    e.blob = _hip.upload(torch.frombuffer(bytearray(blob), dtype=torch.uint8), device)
     return True
 
 
@@ -461,7 +462,7 @@ class CompressedModel:
         if e.exc_idx is not None:
             idx, val = e.exc_for(out.dtype)
             with torch.cuda.stream(stream):
-                out.view(torch.int32 if out.dtype == torch.float32 else torch.int16).index_copy_(0, idx.to(self.device), val.to(self.device))
+                out.view(torch.int32 if out.dtype == torch.float32 else torch.int16).index_copy_(0, _hip.upload(idx, self.device), _hip.upload(val, self.device))
         if self.weight_transform is not None and not isinstance(e, _Factor):
             with torch.cuda.stream(stream):
                 self.weight_transform(e, out.as_strided(e.shape, e.stride))
@@ -542,10 +543,10 @@ class CompressedModel:
         for f in fs:
             if f.raw is not None:
                 if f.view is None:
-                    f.view = f.slot_view = f.raw.to(self.device)
+                    f.view = f.slot_view = _hip.upload(f.raw, self.device)
             elif decode:
                 if f.dense is None:
-                    f.blob = f.host.to(self.device)
+                    f.blob = _hip.upload(f.host, self.device)
                     f.dense = torch.empty(f.padded(), dtype=f.dtype, device=self.device)
                     self._decode_one(f, f.dense, stream)
                     f.blob = f.host
@@ -553,7 +554,7 @@ class CompressedModel:
             else:
                 f.dense = None
                 if not self.host_streaming and f.blob.device.type == "cpu":
-                    f.blob = f.host.to(self.device, non_blocking=True)
+                    f.blob = _hip.upload(f.host, self.device, non_blocking=True)
 
     def _cost(self, e):
         """Extra VRAM of keeping `e` resident: its decoded copy minus the compressed blob."""
@@ -624,12 +625,15 @@ class CompressedModel:
     def _pin_host(self):
         """Move the blobs into one page-locked buffer, for fast copies while streaming.
         Not `Tensor.pin_memory()`: PyTorch rounds every block up to a power of two and never
-        gives freed blocks back."""
+        gives freed blocks back. The buffer has its pages for itself: pinning heap memory would
+        also pin its neighbours (suspected of breaking later copies on AMD GPUs, #45)."""
         offsets, size = [], 0
         for e in self.entries:
             offsets.append(size)
             size += (e.blob.numel() + 255) // 256 * 256
-        buf = torch.empty(size, dtype=torch.uint8)
+        size = max(1, (size + mmap.PAGESIZE - 1) // mmap.PAGESIZE) * mmap.PAGESIZE
+        private = {} if os.name == "nt" else {"flags": mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS}
+        buf = torch.frombuffer(mmap.mmap(-1, size, **private), dtype=torch.uint8)
         for e, o in zip(self.entries, offsets):
             view = buf[o : o + e.blob.numel()]
             view.copy_(e.blob)
@@ -664,19 +668,19 @@ class CompressedModel:
             self._load_factors([f for f in factors if not f.merge], cs, e.keep)
             if e.keep:
                 if e.dense is None:
-                    blob = e.blob.to(self.device, non_blocking=True)
+                    blob = _hip.upload(e.blob, self.device, non_blocking=True)
                     e.blob, keep_cpu = blob, e.blob
                     e.dense = torch.empty(e.padded(), dtype=e.dtype, device=self.device)
                     if not self.host_streaming and e.exc_idx is not None and e.exc_idx.device != self.device:
-                        e.exc_idx, e.exc_val = e.exc_idx.to(self.device), e.exc_val.to(self.device)
+                        e.exc_idx, e.exc_val = _hip.upload(e.exc_idx, self.device), _hip.upload(e.exc_val, self.device)
                     self._decode_one(e, e.dense, cs)
                     e.blob = keep_cpu if keep_cpu.device.type == "cpu" else e.host if e.host is not None else blob.to("cpu")
                 for f in merged:
                     f.deactivate()
             elif not self.host_streaming and e.blob.device.type == "cpu":
-                e.blob = e.blob.to(self.device, non_blocking=True)
+                e.blob = _hip.upload(e.blob, self.device, non_blocking=True)
             if not self.host_streaming and e.exc_idx is not None and e.exc_idx.device.type == "cpu":
-                e.exc_idx, e.exc_val = e.exc_idx.to(self.device), e.exc_val.to(self.device)
+                e.exc_idx, e.exc_val = _hip.upload(e.exc_idx, self.device), _hip.upload(e.exc_val, self.device)
         self.on_gpu = True
         self._build()
 
@@ -715,7 +719,7 @@ class CompressedModel:
         if self.host_streaming:
             with torch.cuda.stream(stream):
                 for e, offset in zip(self.units[u], self.staging_offsets[u]):
-                    self.staging[slot][offset : offset + e.blob.numel()].copy_(e.blob, non_blocking=True)
+                    _hip.upload_into(self.staging[slot][offset : offset + e.blob.numel()], e.blob)
         if nd:
             _C.launch(p, nd, blocks, self.block, grid, stream.cuda_stream)
         if byte_nd:
@@ -726,7 +730,7 @@ class CompressedModel:
         if fix:  # values off the grid / neither BF16 nor FP16 values: written over the decode
             with torch.cuda.stream(stream):
                 for flat, idx, val in fix:
-                    flat.index_copy_(0, idx.to(self.device, non_blocking=True), val.to(self.device, non_blocking=True))
+                    flat.index_copy_(0, _hip.upload(idx, self.device, non_blocking=True), _hip.upload(val, self.device, non_blocking=True))
         if self.weight_transform is not None:
             pairs = list(zip(self.units[u], self.views[u][slot]))
             for f, view in pairs:
@@ -984,13 +988,13 @@ def load(module, path, device="cuda", offloaded=False, state=True, **kw):
         e.src = md.get("src", "bf16")
         e.grid = md.get("grid")
         e.dtype = SRC_DTYPE[e.src]
-        e.blob = blobs[name] if offloaded or kw.get("host_streaming") else blobs[name].to(device)
+        e.blob = blobs[name] if offloaded or kw.get("host_streaming") else _hip.upload(blobs[name], device)
         if e.blob is blobs[name] and e.blob.device.type == "cpu":
             e.host = e.blob
         e.exc_idx = e.exc_val = None
         if name in exc:
             idx, val = exc[name]
-            e.exc_idx, e.exc_val = (idx, val) if offloaded or kw.get("host_streaming") else (idx.to(device), val.to(device))
+            e.exc_idx, e.exc_val = (idx, val) if offloaded or kw.get("host_streaming") else (_hip.upload(idx, device), _hip.upload(val, device))
         # A placeholder, so lazy-init loaders do not allocate the missing weight.
         ph = nn.Parameter(torch.empty(e.shape, dtype=e.dtype, device="meta"), requires_grad=False)
         for m in e.mods():

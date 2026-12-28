@@ -2,6 +2,7 @@
 import os
 import re
 import sys
+import threading
 from pathlib import Path
 
 import torch
@@ -81,3 +82,45 @@ def host_unregister(ptr):
         _C.hip_host_unregister(ptr)
     else:
         torch.cuda.cudart().cudaHostUnregister(ptr)
+
+
+def _staged():
+    return bool(getattr(torch.version, "hip", None))
+
+
+CHUNK = 4 << 20
+_lock = threading.Lock()
+_rings = {}  # device index -> [next chunk, [(pinned buffer, event of its last copy)]]
+
+
+def upload(t, device, non_blocking=False):
+    """`t.to(device)`, and on AMD GPUs never straight from pageable memory: HIP pins its pages for
+    writing, which turns those of a mapped file into private copies."""
+    device = torch.device(device)
+    if not _staged() or device.type != "cuda" or t.device.type != "cpu" or t.is_pinned():
+        return t.to(device, non_blocking=non_blocking)
+    out = torch.empty(t.shape, dtype=t.dtype, device=device)
+    upload_into(out, t)
+    return out
+
+
+def upload_into(out, t):
+    """`out.copy_(t, non_blocking=True)` on the current stream, see `upload`. `out` is contiguous
+    and has the dtype of `t`."""
+    if not _staged() or t.device.type != "cpu" or t.is_pinned():
+        out.copy_(t, non_blocking=True)
+        return
+    src, dst = t.reshape(-1).view(torch.uint8), out.view(-1).view(torch.uint8)
+    with _lock:
+        ring = _rings.get(out.device.index)
+        if ring is None:
+            ring = _rings[out.device.index] = [0, [(torch.empty(CHUNK, dtype=torch.uint8, pin_memory=True), torch.cuda.Event()) for _ in range(4)]]
+        stream = torch.cuda.current_stream(out.device)
+        for a in range(0, src.numel(), CHUNK):
+            buf, event = ring[1][ring[0]]
+            ring[0] = (ring[0] + 1) % len(ring[1])
+            event.synchronize()  # its last copy is done
+            part = src[a : a + CHUNK]
+            buf[: part.numel()].copy_(part)
+            dst[a : a + CHUNK].copy_(buf[: part.numel()], non_blocking=True)
+            event.record(stream)

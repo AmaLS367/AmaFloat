@@ -447,6 +447,34 @@ def test_host_streaming_pins_one_buffer(tmp_path, pin):
     assert not blob.is_pinned()  # unregistered with the model
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+def test_staged_uploads(tmp_path, monkeypatch, streaming):
+    """The uploads of AMD GPUs, through small pinned buffers, on any GPU."""
+    from amafloat import _hip
+
+    monkeypatch.setattr(_hip, "_staged", lambda: True)
+    monkeypatch.setattr(_hip, "CHUNK", 5000)
+    monkeypatch.setattr(_hip, "_rings", {})
+    t = torch.randn(3, 7001)
+    for x in [t, t.T, t[:0], t[0, 0]]:
+        assert torch.equal(_hip.upload(x, "cuda").cpu(), x)
+    ref = quantized_model().cuda()
+    x = torch.randn(2, 8, 256, device="cuda", dtype=torch.bfloat16)
+    want = run(ref, x)
+    m = copy.deepcopy(ref).cpu()
+    amafloat.compress(m, min_numel=1024)
+    path = tmp_path / "m.amaf.safetensors"
+    amafloat.save(m, path)
+    m = copy.deepcopy(ref).cpu()
+    cm = amafloat.load(m, path, host_streaming=streaming, pin_memory=False, unit_elems=1 << 16)
+    m.cuda()
+    for budget in [0, 10**9, 0]:
+        cm.set_budget(budget)
+        for a, b in zip(want, run(m, x)):
+            assert torch.equal(a, b)
+    assert _hip._rings
+
+
 def test_grid_weights_decode_exactly(tmp_path):
     ref = quantized_model().cuda()
     x = torch.randn(3, 256, device="cuda", dtype=torch.bfloat16)
