@@ -908,7 +908,9 @@ impl Live<'_> {
 impl FastModel {
     /// After `enable_mega` (the BF16 build): the draft's megakernel and the exact pass.
     pub(super) fn split_setup(&mut self, opt: BitSplit) -> Result<()> {
-        let (m, module) = self.build_mega(Some(opt.mode), None)?;
+        // AMAF_DRAFT_PTX: an alternative build of the draft's megakernel (A/B tests).
+        let alt = std::env::var("AMAF_DRAFT_PTX").ok().map(std::fs::read_to_string).transpose()?;
+        let (m, module) = self.build_mega(Some(opt.mode), alt.as_deref())?;
         let s = self.stream.clone();
         let draft =
             Draft { func: m.func, ops: m.ops, nops: m.nops, grid: m.grid, smem: m.smem, bar: (m.bar, 0), cnts: m.cnts, _argmax: (m._pv, m._pi, m._done) };

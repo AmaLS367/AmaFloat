@@ -7,6 +7,8 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+- `--bit-split grid` puts the exact weights together 20 % faster. Where PCIe copies are the limit (Gemma 4 E4B on 4 GB)
+  this gives only about 2 %.
 - **AMD GPUs in `amafloat-torch` and the ComfyUI nodes (experimental):** with PyTorch for ROCm the decoder is compiled by
   HIPRTC for the card at hand, so the same wheel serves NVIDIA and AMD. Covers BF16, FP16, F32, grid and int8 weights,
   LoRA, prefetching and host streaming. The kernels compile for Vega, Instinct and RDNA 1-4, and their logic is checked on

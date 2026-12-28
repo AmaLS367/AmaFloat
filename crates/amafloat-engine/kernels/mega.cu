@@ -3654,26 +3654,44 @@ __device__ __forceinline__ void bg_exceptions(const unsigned* w, unsigned n, bf1
     }
 }
 
+// bs_join's table entry of level b: bits 16.. the bits of its correction, below them the weight at
+// step exponent 1 with a zero correction, a cell next to zero counted as the binade below cell 1.
+__device__ __forceinline__ unsigned bg_join_entry(int b) {
+    const int x = b - BG_HALF, a = x ^ (x >> 31);
+    const unsigned fl = __float_as_uint((float)a);
+    const unsigned mag = a ? (fl >> 16) - (126u << 7) : 0u, nb = a ? 134u - (fl >> 23) : 10u;
+    return nb << 16 | (x < 0 ? 0x8000u : 0u) | mag;
+}
+
 // Exact rows [r0, r1) of a grid matrix, BF16 row-major from W on; low: their correction, from row
-// r0 on. 32 * HR threads per slice, from slice s0: a warp decodes the levels of one row of every
-// group of its slice, 32 chunks side by side. A level gives the length of its correction, a scan
-// over the warp the place of every chunk's.
-extern "C" __global__ void bs_join(const HMat* mp, int K, int split, bf16* W, const unsigned* low, int s0, long long r0, long long r1) {
-    const int gid = blockIdx.x * blockDim.x + threadIdx.x, nc = 32 * HR;
-    const int s = s0 + gid / nc, r = gid % nc / 32, lane = gid % 32, kc = K / 8;
+// r0 on. A block of 32 * HR threads per slice, from slice s0: a warp decodes the levels of one row
+// of every group of its slice, 32 chunks side by side. A level gives the length of its correction,
+// a scan over the warp the place of every chunk's.
+extern "C" __global__ void __launch_bounds__(32 * HR) bs_join(const HMat* mp, int K, int split, bf16* W, const unsigned* low, int s0, long long r0, long long r1) {
+    __shared__ unsigned lut[1 << HLB];       // code -> length | symbol << 10 (a level's high bits, << 8)
+    __shared__ unsigned lev[2 * BG_HALF];    // bg_join_entry
+    const int nc = 32 * HR;
+    const int s = s0 + blockIdx.x, r = threadIdx.x / 32, lane = threadIdx.x % 32, kc = K / 8;
     const int S = mp->S, G = mp->N / HR;
     if (s >= S) return;
+    const unsigned short* glut = mp->lut;
+    for (int i = threadIdx.x; i < (1 << HLB); i += nc) {
+        const unsigned t = __ldg(glut + i);
+        lut[i] = (t & 0xffu) | (t & 0xff00u) << 2;
+    }
+    for (int i = threadIdx.x; i < 2 * BG_HALF; i += nc) lev[i] = bg_join_entry(i);
+    __syncthreads();
     const unsigned char* lo = mp->lo;
-    const unsigned short* lut = mp->lut;
     const unsigned* roff = mp->roff;
     unsigned i0[HR];
     hz2_start(mp->off, s, lane, i0);
     const unsigned ib = r == 0 ? i0[0] : r == 1 ? i0[1] : r == 2 ? i0[2] : i0[3];
-    const int sd = (r & 1) ? -32 : 32;
+    const bool back = r & 1;
+    const long long sd = back ? -32 : 32;
     const unsigned* sw = mp->stream + ib;
-    auto wd = [&](int j) { const unsigned v = sw[(long long)j * sd]; return (r & 1) ? __brev(v) : v; };
-    unsigned long long buf = (unsigned long long)wd(0) << 32 | wd(1);
-    int cnt = 64, next = 2;
+    auto wd = [&]() { const unsigned v = __ldg(sw); sw += sd; return back ? __brev(v) : v; };
+    unsigned hi = wd(), nx = wd();
+    int cnt = 64;  // valid bits of hi:nx
     // The slice's chunks [js, je), group-major, in windows of 32 (lane = chunk % 32); before js
     // the first window holds dummy chunks.
     const long long V = (long long)G * (kc / 32);
@@ -3682,59 +3700,126 @@ extern "C" __global__ void bs_join(const HMat* mp, int K, int split, bf16* W, co
     int g = (int)(js / kc);  // the row being decoded: row r of group g, its chunks from `from` on
     int from = (int)(js % kc);
     unsigned pos = split && from ? roff[mp->N + 1 + s * HR + r] : 0u;  // its bit at this window
-    for (long long jw = js & ~31LL; jw < je; jw += 32) {
-        const long long j = jw + lane;
-        const long long end = min((long long)(g + 1) * kc, je);  // end of the row, or of the slice's part
-        const bool mine = j >= js && j < je, nxt = j >= end;     // nxt: the chunk belongs to the next row
-        unsigned b[8], a[8], nb[8], tot = 0;
-        const long long row = (long long)(g + nxt) * HR + r;
-        const int c = (int)(j - (long long)(g + nxt) * kc);
-        if (j < je) {
+    // Chunk numbers from the start of group g on: c0 = this window's lane 0, ce = the slice's end.
+    int c0 = (int)((js & ~31LL) - (long long)g * kc), ce = (int)(je - (long long)g * kc);
+    int cs = from;
+    // Of the row's group and the next one: correction, step, output.
+    const unsigned *cw0 = nullptr, *cw1 = nullptr;
+    unsigned reb0 = 0, reb1 = 0;
+    bf16 *out0 = W, *out1 = W;
+    auto rows = [&](int gg, const unsigned*& cw, unsigned& reb, bf16*& out) {
+        const long long row = (long long)gg * HR + r;
+        const bool in = row >= r0 && row < r1;
+        cw = in ? low + (roff[row] - roff[r0]) : nullptr;
+        reb = in ? ((unsigned)__ldg(mp->step + row) - 1u) << 7 : 0u;
+        out = W + (row - r0) * K;
+    };
+    rows(g, cw0, reb0, out0);
+    rows(g + 1, cw1, reb1, out1);
+    for (; c0 < ce; c0 += 32) {
+        const int j = c0 + lane;
+        const int end = min(kc, ce);
+        const bool nxt = j >= end;  // the chunk belongs to the next row
+        unsigned t[8], tot = 0;
+#pragma unroll
+        for (int e = 0; e < 8; e++) t[e] = 0;
+        const int c = nxt ? j - kc : j;
+        const bool mine = j >= cs && j < ce;
+        if (j < ce) {
             unsigned v[8];
 #pragma unroll
             for (int h = 0; h < 2; h++) {
-                if (cnt < 32) {
-                    buf |= (unsigned long long)wd(next++) << (32 - cnt);
-                    cnt += 32;
-                }
+                // 4 codes take at most 32 bits: all of them are in hi, and hi is full here.
+                unsigned at = HLB + 2;
 #pragma unroll
                 for (int e = 0; e < 4; e++) {
-                    const unsigned ent = lut[buf >> (64 - HLB)];
-                    buf <<= ent & 0xff;
-                    cnt -= ent & 0xff;
-                    v[h * 4 + e] = ent >> 8;
+                    const unsigned ent = *(const unsigned*)((const char*)lut + (__funnelshift_l(hi, hi, at) & (((1u << HLB) - 1) << 2)));
+                    at += ent;
+                    v[h * 4 + e] = ent;
+                }
+                const unsigned used = (at - (HLB + 2)) & 63u;
+                cnt -= used;
+                const unsigned long long b2 = ((unsigned long long)hi << 32 | nx) << used;
+                hi = (unsigned)(b2 >> 32), nx = (unsigned)b2;
+                if (cnt < 32) {
+                    const unsigned w = wd();
+                    hi |= __funnelshift_rc(w, 0u, cnt);
+                    nx = __funnelshift_lc(0u, w, 32 - cnt);
+                    cnt += 32;
                 }
             }
             if (mine) {
-                const LowC lc = low_ld(lo + LO_AT(row * K + c * 8));
+                const LowC lc = low_ld(lo + LO_AT(((long long)(g + nxt) * HR + r) * K + c * 8));
+                const unsigned l0 = low_w0(lc), l1 = low_w1(lc);
 #pragma unroll
-                for (int e = 0; e < 8; e++) b[e] = bg_level(v[e], e < 4 ? low_w0(lc) : low_w1(lc), e & 3);
-                tot = bg_fields(b, a, nb);
+                for (int e = 0; e < 8; e++) {
+                    const unsigned b = (v[e] >> 8 & 0x1fcu) | ((e < 4 ? l0 : l1) >> (8 * (e & 3) + 6) & 3u);
+                    t[e] = lev[b];
+                    tot += t[e] >> 16;
+                }
             }
         }
         unsigned sum = tot;
 #pragma unroll
         for (int k = 1; k < 32; k <<= 1) {
-            const unsigned t = __shfl_up_sync(0xffffffffu, sum, k);
-            if (lane >= k) sum += t;
+            const unsigned x = __shfl_up_sync(0xffffffffu, sum, k);
+            if (lane >= k) sum += x;
         }
         // Bits of this window that belong to the row.
-        const int last = (int)min(end - jw, 32LL) - 1;
+        const int last = min(end - c0, 32) - 1;
         const unsigned mid = __shfl_sync(0xffffffffu, sum, last), all = __shfl_sync(0xffffffffu, sum, 31);
-        if (mine && row >= r0 && row < r1) {
-            const unsigned at = nxt ? sum - tot - mid : pos + sum - tot;
-            reinterpret_cast<uint4*>(W + (row - r0) * K)[c] = bg_weights(b, a, nb, low + (roff[row] - roff[r0]), at, mp->step[row]);
+        const unsigned* cp = nxt ? cw1 : cw0;
+        if (mine && cp) {
+            const unsigned at = nxt ? sum - tot - mid : pos + sum - tot, rebase = nxt ? reb1 : reb0;
+            const unsigned* p = cp + (at >> 5);
+            unsigned w0 = p[0], w1 = p[1], w2 = p[2], w3 = p[3];  // at most 80 bits, from any bit on
+            w0 = __funnelshift_r(w0, w1, at), w1 = __funnelshift_r(w1, w2, at), w2 = __funnelshift_r(w2, w3, at);
+            unsigned o[8], f[8], top = 0;
+#pragma unroll
+            for (int h = 0; h < 8; h += 4) {  // 4 fields: at most 40 bits, the last one from bit 30 on
+                unsigned sh = 0;
+#pragma unroll
+                for (int i = h; i < h + 4; i++) {
+                    const unsigned nb = t[i] >> 16;
+                    f[i] = (i == h ? w0 : __funnelshift_r(w0, w1, sh)) & ((1u << nb) - 1);
+                    sh += nb;
+                    // Next to zero, bits 7.. of the field count binades down.
+                    o[i] = t[i] + rebase + f[i] - ((f[i] & 0x380u) << 1);
+                    top = max(top, f[i]);
+                }
+                if (h == 0) {
+                    const bool far = sh >= 32;
+                    const unsigned u0 = far ? w1 : w0, u1 = far ? w2 : w1, u2 = far ? 0u : w2;
+                    w0 = __funnelshift_r(u0, u1, sh), w1 = __funnelshift_r(u1, u2, sh);
+                }
+            }
+            if (top >= 0x380u || rebase < (7u << 7)) {  // rare: exponents that end at 0
+#pragma unroll
+                for (int i = 0; i < 8; i++)
+                    if (t[i] >> 16 == 10u) {
+                        const int d = f[i] >> 7;
+                        o[i] = (t[i] & 0x8000u) | (d == 7 ? 0u : (unsigned)max((int)(rebase >> 7) - d, 0) << 7) | (f[i] & 127u);
+                    }
+            }
+#pragma unroll
+            for (int i = 0; i < 4; i++) o[i] = __byte_perm(o[2 * i], o[2 * i + 1], 0x5410);
+            reinterpret_cast<uint4*>(nxt ? out1 : out0)[c] = make_uint4(o[0], o[1], o[2], o[3]);
         }
-        if (end > jw + 32) {
+        if (end > c0 + 32) {
             pos += all;
             continue;
         }
-        const long long done = (long long)g * HR + r;
-        if (done >= r0 && done < r1)
-            bg_exceptions(low + (roff[done] - roff[r0]), roff[done + 1] - roff[done], W + (done - r0) * K, from * 8, (unsigned)(end - (long long)g * kc) * 8);
+        if (cw0) {
+            const long long row = (long long)g * HR + r;
+            bg_exceptions(cw0, roff[row + 1] - roff[row], out0, cs * 8, (unsigned)end * 8);
+        }
         pos = all - mid;
-        from = 0;
+        cs = 0;
         g++;
+        c0 -= kc, ce -= kc;
+        if (c0 + 32 >= ce) break;
+        cw0 = cw1, reb0 = reb1, out0 = out1;
+        if (ce > kc) rows(g + 1, cw1, reb1, out1);
     }
 }
 
