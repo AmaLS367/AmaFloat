@@ -475,6 +475,40 @@ pub fn gemma4_like() -> tempfile::TempDir {
     model_dir(cfg, &st)
 }
 
+/// An assistant (`--assistant`) for `gemma4_like`.
+pub fn assistant_like() -> tempfile::TempDir {
+    let (mut st, mut r) = (St::default(), Rng(7));
+    let (h, f, clusters) = (256, 512, 64);
+    st.bf(&mut r, "pre_projection.weight", &[h, 2 * h], 1., 0.);
+    st.bf(&mut r, "post_projection.weight", &[h, h], 1., 0.);
+    st.bf(&mut r, "model.norm.weight", &[h], 0.1, 1.);
+    st.bf(&mut r, "model.embed_tokens.weight", &[VOCAB, h], 1., 0.);
+    st.bf(&mut r, "masked_embedding.centroids.weight", &[clusters, h], 1., 0.);
+    let order: Vec<i64> = (0..VOCAB as i64).map(|i| (i * 37 + 5) % VOCAB as i64).collect();
+    st.i64("masked_embedding.token_ordering", &order);
+    for i in 0..4 {
+        let l = format!("model.layers.{i}");
+        let q = if i == 3 { 512 } else { 256 };
+        for name in ["input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"] {
+            st.bf(&mut r, &format!("{l}.{name}.weight"), &[h], 0.1, 1.);
+        }
+        st.bf(&mut r, &format!("{l}.layer_scalar"), &[1], 0.1, 1.);
+        st.bf(&mut r, &format!("{l}.self_attn.q_proj.weight"), &[q, h], 1., 0.);
+        st.bf(&mut r, &format!("{l}.self_attn.q_norm.weight"), &[q], 0.1, 1.);
+        st.bf(&mut r, &format!("{l}.self_attn.o_proj.weight"), &[h, q], 1., 0.);
+        for name in ["gate", "up"] {
+            st.bf(&mut r, &format!("{l}.mlp.{name}_proj.weight"), &[f, h], 1., 0.);
+        }
+        st.bf(&mut r, &format!("{l}.mlp.down_proj.weight"), &[h, f], 1., 0.);
+    }
+    let cfg = serde_json::json!({"model_type":"gemma4_assistant","backbone_hidden_size":h,"num_centroids":clusters,
+        "centroid_intermediate_top_k":32,"use_ordered_embeddings":true,"text_config":{
+        "hidden_size":h,"intermediate_size":f,"num_attention_heads":1,"head_dim":256,"global_head_dim":512,
+        "vocab_size":VOCAB,"rms_norm_eps":1e-6,"num_kv_shared_layers":4,
+        "layer_types":["sliding_attention","sliding_attention","sliding_attention","full_attention"]}});
+    model_dir(cfg, &st)
+}
+
 /// Dory 2.0. Input: GDP. Recurrent (2 passes): GDP, attention, MLP. Output: MLP. The GDP shape is the
 /// released model's (the kernels are built for it).
 pub fn dory_like() -> tempfile::TempDir {

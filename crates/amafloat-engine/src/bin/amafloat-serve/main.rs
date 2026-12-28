@@ -204,7 +204,7 @@ fn main() -> Result<()> {
     let model_dir = engine.model.clone();
     let worker_dir = model_dir.clone();
     let wm = metrics.clone();
-    let (slots, slot_ram, spec) = (a.cache_slots, a.cache_ram << 20, a.spec || engine.mtp || engine.dflash.is_some());
+    let (slots, slot_ram, spec) = (a.cache_slots, a.cache_ram << 20, a.spec || engine.mtp || engine.dflash.is_some() || engine.assistant.is_some());
     let (parallel, cachez) = (a.parallel as usize, a.cachez);
     ensure!(engine.bit_split.bit_split.is_none() || (parallel == 1 && !spec), "--bit-split: not with --parallel or --spec");
     ensure!(engine.variants.is_empty() || (parallel == 1 && !spec), "--variant: not with --parallel or --spec");

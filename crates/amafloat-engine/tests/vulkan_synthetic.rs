@@ -104,6 +104,7 @@ fn args(model: &Path, engine: Engine, hz: bool) -> EngineArgs {
         bit_split: Default::default(),
         mtp: false,
         dflash: None,
+        assistant: None,
         offload: Default::default(),
     }
 }

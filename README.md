@@ -286,6 +286,7 @@ The CUDA megakernel includes a **T-token verify path (`SPEC_T = 4`)** across Lla
 - **`--spec` (Prompt Lookup)**: zero-overhead n-gram drafting from the current context with automatic EMA backoff on low acceptance. Works on every supported model but Dory 2.0.
 - **`--mtp` (Multi-Token Prediction, Qwen3.5 and SenseNova-Loop)**: loads the model's built-in `mtp.*` head (implied `--spec`; BF16 and `--hz`, not `--kvz`) to draft multi-token continuations across free text, summaries, and code.
 - **`--dflash <dir>` (DFlash 2 draft model)**: runs, on CUDA or `--backend vulkan`, a [DFlash 2](https://github.com/z-lab/dflash) block-diffusion drafter (e.g. [Nanbeige4.3-3B-Dflash2](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2), as `.amaf` or `.safetensors`) next to a Llama-like, Muse Glimmer or Qwen4 target (e.g. [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), [Muse-Glimmer-1.5-30B-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant); these two on one GPU, with about 3 GB and 11 GB more VRAM for the drafter and copies of the embedding and `lm_head`); it reads the target's hidden states from the megakernel and drafts a block of 7 tokens, of which the 4-token verify checks 3 (implied `--spec`; BF16 and `--hz`, not `--kvz`).
+- **`--assistant <dir>` (Gemma 4 assistant)**: Google's small draft model ([E2B](https://huggingface.co/google/gemma-4-E2B-it-assistant), [E4B](https://huggingface.co/google/gemma-4-E4B-it-assistant)) next to Gemma 4 on one CUDA GPU. It attends to the target's own KV cache, takes about 0.4 ms per draft, and its confidence decides whether a step checks 0, 1 or 3 drafts (implied `--spec`; BF16 and `--hz`, not `--kvz` or `--bit-split`).
 
 Measured on **RTX 3050 Laptop (4 GB)**, greedy decoding, **byte-identical output**:
 
@@ -298,6 +299,7 @@ Measured on **RTX 3050 Laptop (4 GB)**, greedy decoding, **byte-identical output
 | **Qwen3.5-0.8B** (`--hz --spec`) | Code edit | `121 tok/s` | **`246 tok/s`** | **×2.04** |
 | **Qwen3.5-0.8B** (`BF16 --mtp`, 400 tok) | Story / Summary / Code / Code edit | `102 tok/s` | **`129 / 133 / 189 / 253 tok/s`** | **×1.27 – ×2.49** |
 | **Qwen3.5-0.8B** (`--hz --mtp`, 400 tok) | Story / Summary / Code / Code edit | `121 tok/s` | `116 / 121 /` **`171 / 229 tok/s`** | **up to ×1.90** |
+| **Gemma-4-E2B-it** (`--hz --assistant`, 256 tok) | Story / Explanation / Code | `42 / 42 / 43 tok/s` | **`44 / 55 / 59 tok/s`** | **×1.05 – ×1.37** |
 
 **Nanbeige4.3-3B on a T4** (`.amaf`, 400 tokens), prompt lookup and DFlash 2 measured separately against plain decoding:
 

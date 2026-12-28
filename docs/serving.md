@@ -156,6 +156,7 @@ prefill and decode speed.
 | `--spec` | off | Speculative decoding of greedy requests with prompt-lookup drafts (CUDA megakernel; Vulkan for attention-only Llama-like models and Qwen4 without `--kvz`; byte-identical output) |
 | `--mtp` | off | Qwen3.5 and SenseNova-Loop only (CUDA megakernel, implies `--spec`, not with `--kvz`): draft with the `mtp.*` head |
 | `--dflash <dir>` | off | DFlash 2 draft model (`config.json` + `.amaf` or `.safetensors`) for Llama-like targets such as Nanbeige 4.3, and Muse Glimmer / Qwen4 on one GPU (CUDA megakernel or Vulkan, implies `--spec`, not with `--kvz` / `--mtp`) |
+| `--assistant <dir>` | off | Google's Gemma 4 assistant (`google/gemma-4-E2B-it-assistant` / `-E4B-`) as the draft model for the Gemma 4 it belongs to (CUDA megakernel on one GPU, implies `--spec`, not with `--kvz` / `--bit-split` / `--parallel`) |
 | `--backend <api>` | `cuda` (if built), else `metal` / `vulkan` | GPU backend: `cuda`, `vulkan`, or `metal` |
 | `--device <n>` | first discrete GPU | Vulkan device index (in `gpu-bench list` order, or `AMAF_VK_DEVICE`) |
 | `--engine <name>` | `fast` | `fast`, `candle` (CPU reference with `--cpu`), or `mock` ([GPU-free client testing](#mock-engine)) |

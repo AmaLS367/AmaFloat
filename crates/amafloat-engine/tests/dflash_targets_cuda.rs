@@ -33,6 +33,7 @@ fn args(model: &Path, hz: bool) -> EngineArgs {
         bit_split: Default::default(),
         mtp: false,
         dflash: None,
+        assistant: None,
         offload: Default::default(),
     }
 }

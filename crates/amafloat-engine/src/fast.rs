@@ -769,6 +769,12 @@ pub struct FastModel {
     cap_pf: Option<CudaSlice<u16>>,
     /// DFlash draft model fed the captures (`attach_dflash`).
     dflash: Option<Box<crate::dflash::Dflash>>,
+    /// Gemma 4 assistant (`attach_assistant`), and where the last step or verify left the hidden
+    /// state it starts from, with the position after it.
+    assist: Option<Box<crate::assist::Assistant>>,
+    assist_src: Option<(u64, usize)>,
+    /// With the assistant: the 2-token verify build, for a single draft.
+    spec_pair: Option<Spec>,
     /// Staged GEMV inputs a verify keeps in shared memory at most (`set_spec_xcap`).
     spec_xcap: Option<usize>,
     /// Speculative verify (`verify`), set up on first use (`spec_tried`).
@@ -975,6 +981,11 @@ fn split_slices(n: usize, k: usize, warps: usize, factor: usize) -> usize {
         return 0;
     }
     warps.saturating_mul(factor).min(g * nu / minv.max(1)).max(g)
+}
+
+/// hz_embed (mega.cu hz_row): the row, its stream words, the Huffman table.
+pub(crate) fn hz_row_smem(k: usize) -> u32 {
+    (k * 2 + 32 * 4 * ((4 * k / 8).div_ceil(32) * 2 + 5) + 512) as u32
 }
 
 /// fa_* (fattn.cu): dynamic shared memory of 64 query rows + K and V tiles of `kt` keys.
@@ -1291,6 +1302,8 @@ struct Mega {
     /// Prefill table: the same ops, but lm_head replaced by OP_FEED (`feed` = prompt ids by position).
     pre_ops: CudaSlice<u8>,
     pre_nops: i32,
+    /// `hz_embed`: a row of a compressed embedding.
+    embed_row: Option<CudaFunction>,
     /// `ops` and `pre_ops` on the host (lanes repoint their caches).
     host: (Vec<Op>, Vec<Op>),
     feed: CudaSlice<u32>,
@@ -2124,6 +2137,9 @@ impl FastModel {
             cap_step: None,
             cap_pf: None,
             dflash: None,
+            assist: None,
+            assist_src: None,
+            spec_pair: None,
             spec_xcap: None,
             spec: None,
             spec_tried: false,
@@ -3177,6 +3193,7 @@ impl FastModel {
         let pre_bytes = unsafe { std::slice::from_raw_parts(pre.as_ptr() as *const u8, std::mem::size_of_val(pre.as_slice())) };
         let mega = Mega {
             passes,
+            embed_row: m.load_function("hz_embed").ok(),
             build: name.clone(),
             func,
             ops: s.clone_htod(bytes)?,
@@ -3327,6 +3344,7 @@ impl FastModel {
         self.pf_tried = false;
         self.graph = None;
         self.spec = None;
+        self.spec_pair = None;
         self.reset()
     }
 
@@ -3515,6 +3533,65 @@ impl FastModel {
         Ok(())
     }
 
+    /// Load the Gemma 4 assistant in `dir`: `assist_drafts` drafts with it.
+    pub fn attach_assistant(&mut self, dir: &std::path::Path) -> Result<()> {
+        use crate::assist::{Assistant, Embed, Kv, Target};
+        let g = self.gemma.as_ref().context("the assistant is a draft model for Gemma 4")?;
+        ensure!(!self.shard.split() && !self.kvz_on && self.lanes.is_none(), "the assistant: one GPU, no --kvz, no --parallel");
+        let m = self.mega.as_ref().context("the assistant needs the megakernel")?;
+        let s = self.stream.clone();
+        // The last layer of each kind (its cache may be an earlier layer's).
+        let kv = |global: bool| -> Result<Kv> {
+            let o = m.host.0.iter().rev().find(|o| o.ty == OP_ATTN_G && (o.k == 0) == global).context("the assistant needs sliding and global layers")?;
+            Ok(Kv { k: o.p[4], v: o.p[5], heads: o.i1 as usize, hd: o.i2 as usize, rows: o.n as usize, window: o.k as usize, inv_freq: o.p[2] })
+        };
+        let head = m.host.0.iter().find(|o| o.ty == OP_GEMV && o.out_mode == OUT_LOGITS).context("no lm_head op")?;
+        let k = self.d.hp;
+        let embed = match self.embed.as_ref().context("no embedding")?.inner() {
+            Mat::Bf(w) => Embed::Bf16 { w: w.device_ptr(&s).0, k },
+            Mat::Hz(h) => {
+                let f = m.embed_row.clone().context("no hz_embed in this megakernel build")?;
+                f.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, hz_row_smem(k) as i32)?;
+                Embed::Hz { desc: h.desc.device_ptr(&s).0, k, f }
+            }
+            _ => anyhow::bail!("the assistant: weights in BF16 or --hz only"),
+        };
+        let t = Target {
+            hidden: self.d.hidden,
+            vocab: self.d.vocab,
+            ctx: self.d.ctx,
+            eps: head.f0,
+            final_norm: head.p[2],
+            embed_scale: g.embed_scale,
+            embed,
+            sliding: kv(false)?,
+            global: kv(true)?,
+        };
+        self.assist = Some(Box::new(Assistant::load(&self._ctx, &s, dir, t)?));
+        self.assist_src = None;
+        Ok(())
+    }
+
+    /// Whether `verify` of one draft takes a 2-token pass.
+    pub fn has_pair_verify(&self) -> bool {
+        self.spec_pair.is_some()
+    }
+
+    pub fn has_assistant(&self) -> bool {
+        self.assist.is_some()
+    }
+
+    /// Drafts `from .. n` after `prev` (the token the last step / verify returned) from the
+    /// assistant, with their probabilities (`from` > 0: go on after the last call's); none if the
+    /// context changed since.
+    pub fn assist_drafts(&mut self, prev: u32, from: usize, n: usize) -> Result<Vec<(u32, f32)>> {
+        let (Some(a), Some((h, pos))) = (self.assist.as_mut(), self.assist_src) else { return Ok(Vec::new()) };
+        if pos != self.host_pos {
+            return Ok(Vec::new());
+        }
+        a.drafts(prev, pos, h, from, n)
+    }
+
     pub fn dflash(&self) -> Option<&crate::dflash::Dflash> {
         self.dflash.as_deref()
     }
@@ -3604,6 +3681,8 @@ impl FastModel {
 
     fn spec_setup(&mut self) -> Result<()> {
         self.spec = Some(self.spec_build(SPEC_T)?);
+        // Only a speed-up: without it a single draft takes the full verify.
+        self.spec_pair = if self.assist.is_some() { self.spec_build(2).ok() } else { None };
         Ok(())
     }
 
@@ -3875,6 +3954,16 @@ impl FastModel {
     /// Identical to as many `step` calls. The position advances by the returned count and
     /// `step(None)` continues from the last returned token.
     pub fn verify(&mut self, prev: u32, drafts: &[u32]) -> Result<Vec<u32>> {
+        if self.spec_pair.as_ref().is_some_and(|p| drafts.len() < p.t) && self.spec_tokens() > 0 {
+            std::mem::swap(&mut self.spec, &mut self.spec_pair);
+            let out = self.verify_t(prev, drafts);
+            std::mem::swap(&mut self.spec, &mut self.spec_pair);
+            return out;
+        }
+        self.verify_t(prev, drafts)
+    }
+
+    fn verify_t(&mut self, prev: u32, drafts: &[u32]) -> Result<Vec<u32>> {
         ensure!(self.spec_tokens() > 0, "speculative verify not available for this model");
         let sp = self.spec.as_mut().unwrap();
         let t = sp.t;
@@ -3979,11 +4068,23 @@ impl FastModel {
             m.src = Some((src, a - 1));
         }
         self.df_append(CapBuf::Step, a, p0)?;
+        let sp = self.spec.as_ref().unwrap();
+        if self.assist.is_some()
+            && let Some(o) = sp.host.iter().find(|o| o.ty == OP_GEMV && o.out_mode == OUT_LOGITS)
+        {
+            self.assist_src = Some((o.s[1] + ((a - 1) * sp.ts) as u64, self.host_pos));
+        }
         Ok(())
     }
 
-    /// A decode step's table ran: its MTP draft is mtok[0], its residual in tmp.
+    /// A decode step's table ran, `host_pos` is after it: its MTP draft is mtok[0], its residual
+    /// in tmp; the assistant starts from the residual lm_head stored.
     fn mtp_after_step(&mut self) {
+        if self.assist.is_some()
+            && let Some(o) = self.mega.as_ref().and_then(|m| m.host.0.iter().find(|o| o.ty == OP_GEMV && o.out_mode == OUT_LOGITS))
+        {
+            self.assist_src = Some((o.s[1], self.host_pos));
+        }
         let tmp = self.tmp.device_ptr(&self.stream).0;
         if let Some(m) = self.mtp.as_mut() {
             m.src = Some((tmp, 0));
@@ -4109,6 +4210,7 @@ impl FastModel {
         ensure!(p >= floor || p == self.host_pos, "rewind to {p}: the attention windows are kept from {floor} on");
         self.ring_pos.high = self.ring_pos.high.max(self.host_pos);
         self.split_clear();
+        self.assist_src = None;
         self.stream.memcpy_htod(&[p as i32], &mut self.pos)?;
         self.host_pos = p;
         if let Some(d) = self.dflash.as_mut() {
@@ -4218,6 +4320,7 @@ impl FastModel {
         stream.memcpy_htod(&[s.pos() as i32], &mut self.pos)?;
         self.host_pos = s.pos();
         self.ring_pos = RingPos { from, high: 0 };
+        self.assist_src = None;
         stream.synchronize()?;
         if let Some(d) = self.dflash.as_mut() {
             // The snapshot has no draft context: no drafts until the next reset.
@@ -4232,6 +4335,7 @@ impl FastModel {
     /// Clear recurrent state and KV position.
     pub fn reset(&mut self) -> Result<()> {
         self.split_clear();
+        self.assist_src = None;
         for l in &mut self.layers {
             match &mut l.mixer {
                 Mixer::Delta(d) => {

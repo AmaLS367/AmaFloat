@@ -195,7 +195,7 @@ fn main() -> Result<()> {
         return profile(&mut r, next);
     }
 
-    let spec = a.spec || a.engine.mtp || a.engine.dflash.is_some();
+    let spec = a.spec || a.engine.mtp || a.engine.dflash.is_some() || a.engine.assistant.is_some();
     ensure!(!(spec && a.dump_trace.is_some()), "--dump-trace does not work with --spec / --mtp / --dflash");
     let mut trace = a.dump_trace.map(std::fs::File::create).transpose()?;
     let mut record = |r: &Runner, token: u32| -> Result<()> {
@@ -216,6 +216,7 @@ fn main() -> Result<()> {
     sd.max_n = a.spec_ngram;
     sd.mtp = a.engine.mtp;
     sd.dflash = r.has_dflash();
+    sd.assist = r.has_assistant();
     sd.push(next);
     let t2 = Instant::now();
     'decode: while out.len() < a.max_tokens && (a.ignore_eos || !eos.contains(&next)) {
@@ -251,6 +252,8 @@ fn main() -> Result<()> {
     if sd.verifies > 0 {
         let src = if sd.dflash {
             " (dflash drafts)"
+        } else if sd.assist {
+            " (assistant drafts)"
         } else if sd.mtp {
             " (mtp drafts)"
         } else {

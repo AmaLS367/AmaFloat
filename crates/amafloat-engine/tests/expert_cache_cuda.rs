@@ -32,6 +32,7 @@ fn load(dir: &Path, hz: bool, cache: Option<usize>) -> Runner {
         bit_split: Default::default(),
         mtp: false,
         dflash: None,
+        assistant: None,
         offload: Default::default(),
     };
     runtime::load(&args).unwrap().runner

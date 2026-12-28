@@ -439,7 +439,7 @@ SenseNova-Loop, LFM3, Muse Glimmer, Gemma 4 and Qwen4 MoE.
 target/release/amafloat-run --model /path/to/model --gpus 0,1 --hz --spec
 ```
 
-Qwen3.5 and SenseNova-Loop models with MTP weights can use `--mtp`. Compatible pre-norm Llama-like models, plus Muse Glimmer and Qwen4 (one GPU), can use `--dflash /path/to/draft` (CUDA or `--backend vulkan`; not Metal). Both draft methods use the first GPU and require `--kvz` to be off. Looped models and MTP process prompts token by token on multiple GPUs.
+Qwen3.5 and SenseNova-Loop models with MTP weights can use `--mtp`. Compatible pre-norm Llama-like models, plus Muse Glimmer and Qwen4 (one GPU), can use `--dflash /path/to/draft` (CUDA or `--backend vulkan`; not Metal). Both draft methods use the first GPU and require `--kvz` to be off. Gemma 4 has a draft model of its own, `--assistant /path/to/gemma-4-E2B-it-assistant` (CUDA, one GPU; BF16 or `--hz`). Looped models and MTP process prompts token by token on multiple GPUs.
 
 Multi-GPU execution excludes 8-bit weights, per-op profiling and `--no-mega`.
 

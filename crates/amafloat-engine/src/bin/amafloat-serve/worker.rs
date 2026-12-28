@@ -609,6 +609,7 @@ impl Worker {
             sd.push(next);
             sd.mtp = self.r.has_mtp();
             sd.dflash = self.r.has_dflash();
+            sd.assist = self.r.has_assistant();
         }
         a.stage = Stage::Decode(Box::new(Decode {
             t0,

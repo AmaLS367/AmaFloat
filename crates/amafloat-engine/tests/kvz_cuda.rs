@@ -35,6 +35,7 @@ fn diff(name: &str, dir: &Path, hz: bool, steps: usize, vocab: u32) -> usize {
             bit_split: Default::default(),
             mtp: false,
             dflash: None,
+            assistant: None,
             offload: Default::default(),
         };
         let mut r = runtime::load(&args).unwrap().runner;

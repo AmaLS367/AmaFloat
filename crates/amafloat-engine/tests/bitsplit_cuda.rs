@@ -62,6 +62,7 @@ fn args(model: &Path, split: Option<(SplitMode, usize)>) -> EngineArgs {
         kv_host: false,
         mtp: false,
         dflash: None,
+        assistant: None,
     }
 }
 

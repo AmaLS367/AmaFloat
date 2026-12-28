@@ -3901,6 +3901,16 @@ extern "C" __global__ void __launch_bounds__(NT) bs_argmax(const float* logits, 
     out[blockIdx.x] = (unsigned)bi;
 }
 #else
+#ifdef HZ
+// Row *tok of a compressed embedding, exact BF16 (a draft model's input: assist.rs).
+extern "C" __global__ void __launch_bounds__(NT) hz_embed(const HMat* mp, int K, const unsigned* tok, bf16* out) {
+    extern __shared__ float sm[];
+    hz_row(mp, K, *tok, (bf16*)sm);
+    __syncthreads();
+    for (int c = threadIdx.x; c < K / 8; c += NT) reinterpret_cast<uint4*>(out)[c] = reinterpret_cast<const uint4*>(sm)[c];
+}
+
+#endif
 extern "C" __global__ void pf_dequant(const HMat* mp, int K, int split, bf16* W) {
     dequant_hmat(mp, K, split, W, blockIdx.x * blockDim.x + threadIdx.x);
 }

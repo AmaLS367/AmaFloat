@@ -44,12 +44,66 @@ pub struct SpecDecoder {
     pub mtp: bool,
     /// Draft with the DFlash draft model (`Runner::dflash_drafts`) instead of prompt lookup.
     pub dflash: bool,
+    /// Draft with the Gemma 4 assistant (`Runner::assist_drafts`) instead of prompt lookup.
+    pub assist: bool,
+    pick: Pick,
+    /// Accepted drafts the assistant promised for this verify.
+    hoped: f64,
     /// AMAF_DFLASH_DUMP: a JSON line per DFlash verify (pos, anchor, drafts, accepted), and
     /// one with the whole sequence when dropped (`tokens`).
     dump: Option<std::fs::File>,
     /// AMAF_SPEC_TIME: summed ms of drafting, verifies and plain steps, and the step count;
     /// printed when dropped.
     time: Option<[f64; 4]>,
+}
+
+/// How many of the assistant's drafts to check: the pass (plain step, 2-token verify, full verify)
+/// with the best expected `tokens - rate * ms`, `rate` being the tokens per ms of late.
+#[derive(Default)]
+struct Pick {
+    /// EMA of ms per pass, once measured.
+    ms: [Option<f64>; 3],
+    /// Recent tokens and ms (decaying sums).
+    tokens: f64,
+    spent: f64,
+    /// Drafts accepted of late, and how many the draft model's probabilities promised.
+    hits: f64,
+    hoped: f64,
+}
+
+/// Cost of the passes in plain steps until measured (Gemma 4 E2B --hz, RTX 3050).
+const PASS_COST: [f64; 3] = [1.0, 1.35, 1.9];
+
+impl Pick {
+    fn cost(&self, i: usize) -> f64 {
+        self.ms[i].unwrap_or_else(|| {
+            let known = (0..3).find_map(|j| self.ms[j].map(|m| m / PASS_COST[j]));
+            known.unwrap_or(1.0) * PASS_COST[i]
+        })
+    }
+
+    /// Accepted drafts per promised one: the assistant is too sure of itself on free text.
+    fn trust(&self) -> f64 {
+        ((self.hits + 5.0) / (self.hoped + 5.0)).min(1.0)
+    }
+
+    fn checked(&mut self, hits: usize, hoped: f64) {
+        self.hits = self.hits * 0.95 + hits as f64;
+        self.hoped = self.hoped * 0.95 + hoped;
+    }
+
+    /// The pass to run given its expected tokens each (0: not available).
+    fn best(&self, tokens: [f64; 3]) -> usize {
+        let rate = if self.spent > 0.0 { self.tokens / self.spent } else { 1.0 / self.cost(0) };
+        let score = |i: usize| tokens[i] - rate * self.cost(i);
+        (1..3).filter(|&i| tokens[i] > 0.0).fold(0, |b, i| if score(i) > score(b) { i } else { b })
+    }
+
+    fn ran(&mut self, i: usize, tokens: usize, ms: f64) {
+        self.ms[i] = Some(self.ms[i].map_or(ms, |e| e + EMA * (ms - e)));
+        self.tokens = self.tokens * 0.95 + tokens as f64;
+        self.spent = self.spent * 0.95 + ms;
+    }
 }
 
 const EMA: f64 = 0.15;
@@ -72,6 +126,9 @@ impl SpecDecoder {
             verified: 0,
             mtp: false,
             dflash: false,
+            assist: false,
+            pick: Pick::default(),
+            hoped: 0.0,
             dump: std::env::var_os("AMAF_DFLASH_DUMP").and_then(|p| std::fs::File::create(p).ok()),
             time: std::env::var_os("AMAF_SPEC_TIME").map(|_| [0.0; 4]),
         }
@@ -80,6 +137,35 @@ impl SpecDecoder {
     /// Record tokens that entered the context outside `next` (e.g. the first sampled token).
     pub fn push(&mut self, t: u32) {
         self.hist.push(t);
+    }
+
+    /// The assistant's drafts worth checking, most likely tokens first drafted one at a time.
+    fn assist(&mut self, r: &mut crate::runtime::Runner, prev: u32) -> anyhow::Result<Vec<u32>> {
+        let pair = r.has_pair_verify() && self.t > 2;
+        let mut d = r.assist_drafts(prev, 0, 1)?;
+        let Some(p) = d.first().map(|x| x.1 as f64) else { return Ok(Vec::new()) };
+        let trust = self.pick.trust();
+        let two = if pair { 1.0 + p * trust } else { 0.0 };
+        // Would the full verify pay if the later drafts were sure?
+        let mut pass = self.pick.best([1.0, two, 1.0 + p * trust * (self.t - 1) as f64]);
+        if pass == 2 && self.t > 2 {
+            d.extend(r.assist_drafts(prev, 1, self.t - 1)?);
+            let mut q = 1.0;
+            let sum: f64 = d
+                .iter()
+                .map(|x| {
+                    q *= x.1 as f64;
+                    q
+                })
+                .sum();
+            pass = self.pick.best([1.0, two, 1.0 + sum * trust]);
+            self.hoped = sum;
+        }
+        if pass == 1 || d.len() == 1 {
+            self.hoped = p;
+        }
+        d.truncate([0, 1, self.t - 1][pass]);
+        Ok(d.into_iter().map(|x| x.0).collect())
     }
 
     /// The tokens after `prev` (already in the context via `push`): one, or more when drafts
@@ -92,6 +178,8 @@ impl SpecDecoder {
             let mut d = r.dflash_drafts(prev)?;
             d.truncate(self.t - 1);
             d
+        } else if self.assist {
+            self.assist(r, prev)?
         } else if self.mtp {
             // (Prompt lookup first when it matches was worse even on code edits: the head
             // attends to the prompt too.)
@@ -109,6 +197,9 @@ impl SpecDecoder {
             }
             self.step_ms = Some(self.step_ms.map_or(ms, |e| e + EMA * (ms - e)));
             self.skip = self.skip.saturating_sub(1);
+            if self.assist {
+                self.pick.ran(0, 1, ms);
+            }
             vec![n]
         } else {
             let g = r.verify(prev, &drafts)?;
@@ -125,6 +216,13 @@ impl SpecDecoder {
                 use std::io::Write;
                 let line = serde_json::json!({"pos": self.hist.len() - 1, "anchor": prev, "drafts": drafts, "accepted": g.len() - 1});
                 writeln!(f, "{line}")?;
+            }
+            if self.assist {
+                // `Pick` weighs every verify by itself: no pauses.
+                self.hist.extend_from_slice(&g);
+                self.pick.checked(g.len() - 1, self.hoped);
+                self.pick.ran(if drafts.len() == 1 && r.has_pair_verify() { 1 } else { 2 }, g.len(), ms);
+                return Ok(g);
             }
             // Plain steps (assumed 1.4x cheaper until measured) would be faster: back off.
             let step = self.step_ms.unwrap_or(self.verify_ms.unwrap() / 1.4);
@@ -166,7 +264,38 @@ impl Drop for SpecDecoder {
 
 #[cfg(test)]
 mod tests {
-    use super::prompt_lookup;
+    use super::{PASS_COST, Pick, prompt_lookup};
+
+    #[test]
+    fn assistant_checks_only_likely_drafts() {
+        let mut p = Pick::default();
+        assert_eq!(p.best([1.0, 1.1, 1.12]), 0);
+        assert_eq!(p.best([1.0, 1.9, 2.0]), 1);
+        assert_eq!(p.best([1.0, 1.95, 3.7]), 2);
+        // No 2-token pass.
+        assert_eq!(p.best([1.0, 0.0, 2.5]), 2);
+        // Costs not measured yet follow the measured one.
+        p.ran(0, 1, 20.0);
+        assert!((p.cost(2) - 20.0 * PASS_COST[2]).abs() < 1e-9);
+        assert_eq!(p.best([1.0, 1.1, 1.12]), 0);
+        // A verify that turns out slow is no longer worth it.
+        p.ran(2, 1, 200.0);
+        p.ran(0, 1, 20.0);
+        for _ in 0..200 {
+            p.ran(0, 1, 20.0);
+        }
+        assert_eq!(p.best([1.0, 0.0, 3.0]), 0);
+        // Broken promises lower the trust, kept ones restore it.
+        assert_eq!(p.trust(), 1.0);
+        for _ in 0..50 {
+            p.checked(1, 2.0);
+        }
+        assert!((0.5..0.65).contains(&p.trust()));
+        for _ in 0..200 {
+            p.checked(2, 2.0);
+        }
+        assert!(p.trust() > 0.99);
+    }
 
     #[test]
     fn finds_latest_longest_match() {

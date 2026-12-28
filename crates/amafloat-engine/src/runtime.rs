@@ -148,6 +148,11 @@ pub struct EngineArgs {
     /// targets such as Nanbeige 4.3; not with --kvz / --mtp).
     #[arg(long)]
     pub dflash: Option<PathBuf>,
+    /// Gemma 4 on CUDA: the directory of its assistant (google/gemma-4-*-it-assistant), a small
+    /// draft model for speculative decoding (implies --spec; greedy; not with --kvz, --gpus,
+    /// --bit-split or --parallel).
+    #[arg(long, value_name = "DIR")]
+    pub assistant: Option<PathBuf>,
     /// NAME=PATH (repeatable): more weights to serve under NAME, sharing the tensors equal to
     /// the model's own. PATH: a delta .amaf (`compress --base`), .amaf / .safetensors, or a
     /// directory. CUDA megakernel, LFM3; not with --kvz / --mtp / --dflash / --gpus.
@@ -300,6 +305,19 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
             o.mode == crate::offload::OffloadMode::Pcie || (!a.mtp && a.dflash.is_none() && o.lanes <= 1),
             "--offload-mode cpu / cpu-hz: not with --mtp, --dflash or --parallel (use pcie)"
         );
+    }
+    if a.assistant.is_some() {
+        anyhow::ensure!(fast && backend == Backend::Cuda && !a.no_mega, "--assistant needs the fast CUDA megakernel");
+        for (on, flag) in [
+            (a.kvz, "--kvz"),
+            (!a.gpus.is_empty(), "--gpus"),
+            (!a.variants.is_empty(), "--variant"),
+            (a.mtp, "--mtp"),
+            (a.dflash.is_some(), "--dflash"),
+            (a.bit_split.bit_split.is_some(), "--bit-split"),
+        ] {
+            anyhow::ensure!(!on, "--assistant: not with {flag}");
+        }
     }
     let bit_split = a.bit_split.parse()?;
     if bit_split.is_some() {
@@ -596,6 +614,11 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                 }
                 Runner::Fast(Box::new(m))
             };
+            if let Some(dir) = &a.assistant {
+                let Runner::Fast(m) = &mut runner else { anyhow::bail!("--assistant: Gemma 4 on one GPU only") };
+                m.attach_assistant(dir).context("--assistant")?;
+                status!("assistant: {}", dir.display());
+            }
             if let Some(draft) = dflash {
                 let m = match &mut runner {
                     Runner::Fast(m) => m.as_mut(),
@@ -876,6 +899,37 @@ impl Runner {
             #[cfg(feature = "gpu")]
             Runner::VkQ4(m) => m.has_dflash(),
             _ => false,
+        }
+    }
+
+    /// Whether `assist_drafts` drafts (a Gemma 4 assistant is loaded: `--assistant`).
+    pub fn has_assistant(&self) -> bool {
+        match self {
+            #[cfg(feature = "cuda")]
+            Runner::Fast(m) => m.has_assistant(),
+            _ => false,
+        }
+    }
+
+    /// Whether `verify` of a single draft is cheaper than a full one (with the assistant).
+    pub fn has_pair_verify(&self) -> bool {
+        match self {
+            #[cfg(feature = "cuda")]
+            Runner::Fast(m) => m.has_pair_verify(),
+            _ => false,
+        }
+    }
+
+    /// Drafts `from .. n` after `prev` from the Gemma 4 assistant, with their probabilities (empty
+    /// without one). `from` > 0 goes on after the last call's drafts.
+    pub fn assist_drafts(&mut self, prev: u32, from: usize, n: usize) -> Result<Vec<(u32, f32)>> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Runner::Fast(m) => m.assist_drafts(prev, from, n),
+            _ => {
+                let _ = (prev, from, n);
+                Ok(Vec::new())
+            }
         }
     }
 
@@ -1221,6 +1275,7 @@ mod tests {
             bit_split: Default::default(),
             mtp: false,
             dflash: None,
+            assistant: None,
             offload: Default::default(),
         }
     }

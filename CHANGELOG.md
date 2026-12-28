@@ -7,6 +7,11 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+- **Gemma 4 assistant drafts (CUDA):** `--assistant <dir>` (`amafloat-run`, `amafloat-serve`) speeds up greedy decoding with
+  Google's draft model for Gemma 4. Output stays byte-identical. Gemma 4 E2B `--hz` on an RTX 3050 decodes a story at
+  44 tok/s, an explanation at 55 and code at 59, against 42-43. The draft model's confidence, corrected by how often it
+  was right of late, picks a plain step, a 2-token or a 4-token verify. One GPU; not with `--kvz`, `--bit-split` or
+  `--parallel` ([README](README.md#speculative-decoding)).
 - `--bit-split grid` puts the exact weights together 20 % faster. Where PCIe copies are the limit (Gemma 4 E4B on 4 GB)
   this gives only about 2 %.
 - **AMD GPUs in `amafloat-torch` and the ComfyUI nodes (experimental):** with PyTorch for ROCm the decoder is compiled by

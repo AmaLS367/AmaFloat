@@ -24,6 +24,7 @@ fn main() {
         "kernels/dory.cuh",
         "kernels/kvz.cuh",
         "kernels/dflash.cu",
+        "kernels/assist.cu",
     ] {
         println!("cargo:rerun-if-changed={f}");
     }
@@ -140,6 +141,8 @@ fn main() {
         ("hgemv", "hgemv", ""),
         // DFlash 2 draft models (dflash.rs).
         ("dflash", "dflash", ""),
+        // The Gemma 4 assistant (assist.rs).
+        ("assist", "assist", ""),
         // Prefill attention on tensor cores (bf16 mma): sm_80+, loaded only on such GPUs.
         ("fattn", "fattn", ""),
     ];

@@ -301,6 +301,7 @@ fn engine_args(model: &Path, hz: bool, ctx: usize, dflash: bool) -> runtime::Eng
         bit_split: Default::default(),
         mtp: false,
         dflash: dflash.then(|| fixture().join("draft")),
+        assistant: None,
         offload: Default::default(),
     }
 }
