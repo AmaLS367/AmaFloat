@@ -1,5 +1,7 @@
 # 🌍 Community benchmarks
 
+🌐 **English** · [Русский](i18n/ru/community-benchmarks.md) · [简体中文](i18n/zh-CN/community-benchmarks.md) · [日本語](i18n/ja/community-benchmarks.md) · [한국어](i18n/ko/community-benchmarks.md) · [Español](i18n/es/community-benchmarks.md) · [Português (Brasil)](i18n/pt-BR/community-benchmarks.md) · [Français](i18n/fr/community-benchmarks.md) · [Deutsch](i18n/de/community-benchmarks.md) · [Italiano](i18n/it/community-benchmarks.md) · [Türkçe](i18n/tr/community-benchmarks.md)
+
 Community measurements and maintainer reference runs. Each independent result comes from
 [`scripts/benchmark.py`](../scripts/benchmark.py) and a
 [benchmark issue](https://github.com/AmaLS367/AmaFloat/issues/new?template=benchmark.yml) with the full

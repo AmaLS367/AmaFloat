@@ -1,5 +1,7 @@
 # 🧩 AmaFloat nodes for ComfyUI
 
+🌐 **English** · [Русский](https://github.com/AmaLS367/AmaFloat/blob/master/docs/i18n/ru/comfyui.md) · [简体中文](https://github.com/AmaLS367/AmaFloat/blob/master/docs/i18n/zh-CN/comfyui.md) · [日本語](https://github.com/AmaLS367/AmaFloat/blob/master/docs/i18n/ja/comfyui.md) · [한국어](https://github.com/AmaLS367/AmaFloat/blob/master/docs/i18n/ko/comfyui.md) · [Español](https://github.com/AmaLS367/AmaFloat/blob/master/docs/i18n/es/comfyui.md) · [Português (Brasil)](https://github.com/AmaLS367/AmaFloat/blob/master/docs/i18n/pt-BR/comfyui.md) · [Français](https://github.com/AmaLS367/AmaFloat/blob/master/docs/i18n/fr/comfyui.md) · [Deutsch](https://github.com/AmaLS367/AmaFloat/blob/master/docs/i18n/de/comfyui.md) · [Italiano](https://github.com/AmaLS367/AmaFloat/blob/master/docs/i18n/it/comfyui.md) · [Türkçe](https://github.com/AmaLS367/AmaFloat/blob/master/docs/i18n/tr/comfyui.md)
+
 **The same images from less VRAM.** AmaFloat keeps the large layers of a diffusion model compressed on the
 GPU and decodes each one right before it runs. The compression is lossless: nothing is quantized, and
 the result matches the original model **pixel for pixel**.

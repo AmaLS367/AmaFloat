@@ -1,5 +1,7 @@
 # 🔢 Any bit width, and 8-bit inference
 
+🌐 **English** · [Русский](i18n/ru/varbit-and-8bit.md) · [简体中文](i18n/zh-CN/varbit-and-8bit.md) · [日本語](i18n/ja/varbit-and-8bit.md) · [한국어](i18n/ko/varbit-and-8bit.md) · [Español](i18n/es/varbit-and-8bit.md) · [Português (Brasil)](i18n/pt-BR/varbit-and-8bit.md) · [Français](i18n/fr/varbit-and-8bit.md) · [Deutsch](i18n/de/varbit-and-8bit.md) · [Italiano](i18n/it/varbit-and-8bit.md) · [Türkçe](i18n/tr/varbit-and-8bit.md)
+
 AmaFloat's lossless entropy coding is not limited to 16-bit `BF16`: it handles **any bit width from 1 to 64**
 (`4`, `8`, `12`, `16`, `24`, `32`, `64`, ...). The `.amaf` container compresses all of them, and the CPU
 and CUDA GEMVs decode on the fly 8-bit (`FP8 E4M3`, `FP8 E5M2`, `INT8`, `UINT8`), 16-bit (`BF16`, `F16`)

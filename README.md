@@ -4,6 +4,18 @@
 
 <h1 align="center">AmaFloat</h1>
 
+<p align="center">🌐 <strong>English</strong> ·
+  <a href="docs/i18n/ru/README.md">Русский</a> ·
+  <a href="docs/i18n/zh-CN/README.md">简体中文</a> ·
+  <a href="docs/i18n/ja/README.md">日本語</a> ·
+  <a href="docs/i18n/ko/README.md">한국어</a> ·
+  <a href="docs/i18n/es/README.md">Español</a> ·
+  <a href="docs/i18n/pt-BR/README.md">Português (Brasil)</a> ·
+  <a href="docs/i18n/fr/README.md">Français</a> ·
+  <a href="docs/i18n/de/README.md">Deutsch</a> ·
+  <a href="docs/i18n/it/README.md">Italiano</a> ·
+  <a href="docs/i18n/tr/README.md">Türkçe</a></p>
+
 <p align="center"><strong>Lossless BF16 weight compression &amp; inference runtime — bit-exact weights, ~33% less VRAM, faster decode</strong></p>
 
 <p align="center">

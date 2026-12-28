@@ -1,5 +1,7 @@
 # 🎨 Diffusion models: diffusers and ComfyUI
 
+🌐 **English** · [Русский](i18n/ru/diffusion.md) · [简体中文](i18n/zh-CN/diffusion.md) · [日本語](i18n/ja/diffusion.md) · [한국어](i18n/ko/diffusion.md) · [Español](i18n/es/diffusion.md) · [Português (Brasil)](i18n/pt-BR/diffusion.md) · [Français](i18n/fr/diffusion.md) · [Deutsch](i18n/de/diffusion.md) · [Italiano](i18n/it/diffusion.md) · [Türkçe](i18n/tr/diffusion.md)
+
 AmaFloat keeps the weights of an image or video diffusion model **Huffman-coded in VRAM, at about 2/3
 of their BF16 size**, and decodes each group of layers right before it runs. The decode is exact, so the
 generated latents and images are **identical to BF16, bit for bit**. It works with any PyTorch model:

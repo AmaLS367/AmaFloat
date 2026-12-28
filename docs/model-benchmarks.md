@@ -1,5 +1,7 @@
 # 📊 Model benchmarks
 
+🌐 **English** · [Русский](i18n/ru/model-benchmarks.md) · [简体中文](i18n/zh-CN/model-benchmarks.md) · [日本語](i18n/ja/model-benchmarks.md) · [한국어](i18n/ko/model-benchmarks.md) · [Español](i18n/es/model-benchmarks.md) · [Português (Brasil)](i18n/pt-BR/model-benchmarks.md) · [Français](i18n/fr/model-benchmarks.md) · [Deutsch](i18n/de/model-benchmarks.md) · [Italiano](i18n/it/model-benchmarks.md) · [Türkçe](i18n/tr/model-benchmarks.md)
+
 The standalone megakernel (`amafloat-run`) runs every model below in three ways, from the same weights.
 These are measured results for these models and GPUs, not a general speedup claim.
 

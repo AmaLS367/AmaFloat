@@ -1,5 +1,7 @@
 # 🕵️ Hidden quantization: quantized weights shipped as BF16 / F32
 
+🌐 **English** · [Русский](i18n/ru/hidden-quantization.md) · [简体中文](i18n/zh-CN/hidden-quantization.md) · [日本語](i18n/ja/hidden-quantization.md) · [한국어](i18n/ko/hidden-quantization.md) · [Español](i18n/es/hidden-quantization.md) · [Português (Brasil)](i18n/pt-BR/hidden-quantization.md) · [Français](i18n/fr/hidden-quantization.md) · [Deutsch](i18n/de/hidden-quantization.md) · [Italiano](i18n/it/hidden-quantization.md) · [Türkçe](i18n/tr/hidden-quantization.md)
+
 Many checkpoints on the Hub look like plain `BF16` or `F32` but are not: they were quantized
 (GPTQ, QAT, FP8, MXFP4) and then **dequantized back** to a wide dtype before upload, or a `BF16`
 model was saved as `F32`. Every value is still exactly `bf16(code × scale)` or a `BF16` value padded

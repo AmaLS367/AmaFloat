@@ -1,5 +1,7 @@
 # 🛰️ Serving AmaFloat models over OpenAI, Ollama and Anthropic APIs
 
+🌐 **English** · [Русский](i18n/ru/serving.md) · [简体中文](i18n/zh-CN/serving.md) · [日本語](i18n/ja/serving.md) · [한국어](i18n/ko/serving.md) · [Español](i18n/es/serving.md) · [Português (Brasil)](i18n/pt-BR/serving.md) · [Français](i18n/fr/serving.md) · [Deutsch](i18n/de/serving.md) · [Italiano](i18n/it/serving.md) · [Türkçe](i18n/tr/serving.md)
+
 `amafloat-serve` runs a model on the AmaFloat engine (CUDA megakernel, Vulkan, or Metal) and serves it over HTTP with
 three APIs at once: OpenAI (`/v1/chat/completions`), Ollama (`/api/chat`) and Anthropic
 (`/v1/messages`). Any client that talks one of them can use it: Unsloth Studio, Open WebUI,

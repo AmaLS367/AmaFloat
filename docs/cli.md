@@ -1,5 +1,7 @@
 # 💻 The AmaFloat command line: chat, serve and compress
 
+🌐 **English** · [Русский](i18n/ru/cli.md) · [简体中文](i18n/zh-CN/cli.md) · [日本語](i18n/ja/cli.md) · [한국어](i18n/ko/cli.md) · [Español](i18n/es/cli.md) · [Português (Brasil)](i18n/pt-BR/cli.md) · [Français](i18n/fr/cli.md) · [Deutsch](i18n/de/cli.md) · [Italiano](i18n/it/cli.md) · [Türkçe](i18n/tr/cli.md)
+
 **One `pip install`, one command, and a full-precision model answers in your terminal.** `amafloat` downloads models,
 chats, serves an API and compresses weights. Nothing is quantized: the weights stay losslessly compressed on the GPU and
 decode to the original BF16 bits.

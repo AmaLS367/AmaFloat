@@ -1,5 +1,7 @@
 # 🕰️ Old GPU, full-precision weights: GTX 10xx, P100 and friends
 
+🌐 **English** · [Русский](i18n/ru/older-gpus.md) · [简体中文](i18n/zh-CN/older-gpus.md) · [日本語](i18n/ja/older-gpus.md) · [한국어](i18n/ko/older-gpus.md) · [Español](i18n/es/older-gpus.md) · [Português (Brasil)](i18n/pt-BR/older-gpus.md) · [Français](i18n/fr/older-gpus.md) · [Deutsch](i18n/de/older-gpus.md) · [Italiano](i18n/it/older-gpus.md) · [Türkçe](i18n/tr/older-gpus.md)
+
 **Your GTX 1060 is not done yet.** On a card with 3, 6 or 8 GB, a third less VRAM is the difference between
 *out of memory* and a model that runs. AmaFloat gives you that third back **without quantizing anything**: the weights
 stay losslessly compressed on the GPU, and the answers are the same as BF16, bit for bit.
