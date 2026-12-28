@@ -41,6 +41,9 @@ touch ComfyUI's PyTorch.
 
 > [!IMPORTANT]
 > Needs an NVIDIA GPU with driver 550 or newer, on Windows or Linux x86-64 (glibc 2.28+).
+> AMD GPUs: experimental, with PyTorch for ROCm. Until the next `amafloat-torch` release they need the test wheel
+> linked in #45 (`install.py --wheel <file>`). The decoder is compiled for your card on first use; not tested on real AMD hardware yet, please report results in [#45](https://github.com/AmaLS367/AmaFloat/issues/45).
+>
 > GTX 10xx: with a PyTorch build that still supports Pascal (CUDA 12.6); not tested on one yet.
 
 <details>
@@ -238,7 +241,7 @@ ComfyUI's own **Load LoRA (Model Only)** works too, and both can be mixed:
 
 ## ⚠️ Limitations
 
-- NVIDIA GPUs only, on Windows and Linux.
+- NVIDIA GPUs on Windows and Linux. AMD GPUs through ROCm are experimental.
 - Checkpoints in BF16, FP16, F32 that holds such values, or int8 in ComfyUI's `int8_tensorwise` format. Other quantized
   files are not supported.
 - With `--disable-dynamic-vram`, ComfyUI converts BF16 checkpoints to FP16 at load on some GPUs, and most of

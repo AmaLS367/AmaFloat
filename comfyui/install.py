@@ -64,8 +64,9 @@ def find_comfyui(given):
 
 
 def torch_cuda(python):
-    """'<torch version> <CUDA version or None> <GPU available>' or None without torch."""
-    code = "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())"
+    """'<torch version> <CUDA or HIP version or None> <GPU available>' or None without torch."""
+    code = ("import torch; v = torch.version; "
+            "print(torch.__version__, v.cuda or getattr(v, 'hip', None), torch.cuda.is_available())")
     try:
         r = subprocess.run([str(python), "-c", code], capture_output=True, text=True)
     except OSError:
@@ -90,7 +91,7 @@ def find_python(root, given):
             info = torch_cuda(c)
             if info:
                 # An explicit --python is authoritative. Auto-detection skips CPU-only
-                # PyTorch but retains it for the existing diagnostic if no CUDA build exists.
+                # PyTorch but retains it for the existing diagnostic if no GPU build exists.
                 if given or info[1] != "None":
                     return c, info
                 if first_cpu is None:
@@ -135,12 +136,12 @@ def main():
     args = ap.parse_args()
 
     if sys.platform not in ("linux", "win32") or platform.machine().lower() not in ("x86_64", "amd64"):
-        fail("the nodes need Linux or Windows on x86-64 with an NVIDIA GPU")
+        fail("the nodes need Linux or Windows on x86-64 with an NVIDIA or AMD GPU")
     root = find_comfyui(args.comfyui)
     python, (torch_version, cuda, available) = find_python(root, args.python)
     print(f"ComfyUI: {root}\nPython:  {python} (PyTorch {torch_version})", flush=True)
     if cuda == "None":
-        fail("this PyTorch has no CUDA support, and the nodes need an NVIDIA GPU")
+        fail("this PyTorch has neither CUDA nor ROCm support, and the nodes need an NVIDIA or AMD GPU")
 
     files = node_files()
     with tempfile.TemporaryDirectory() as tmp:
@@ -162,11 +163,11 @@ def main():
             (dest / f).write_bytes(data)
 
     if available != "True":
-        print("\nInstalled, but PyTorch sees no NVIDIA GPU right now: check the driver.")
+        print("\nInstalled, but PyTorch sees no GPU right now: check the driver.")
         return
     r = subprocess.run([str(python), "-c", CHECK], capture_output=True, text=True)
     if r.returncode != 0:
-        sys.exit(f"\nInstalled, but the GPU check failed (NVIDIA driver older than 550?):\n{r.stderr[-1500:]}")
+        sys.exit(f"\nInstalled, but the GPU check failed (NVIDIA driver older than 550? On AMD, please report it: https://github.com/AmaLS367/AmaFloat/issues/45):\n{r.stderr[-1500:]}")
     print("\nDone, the GPU check passed. Restart ComfyUI: the nodes are in the AmaFloat category.")
 
 

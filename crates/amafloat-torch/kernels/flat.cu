@@ -7,7 +7,28 @@
 // dummy chunks. One thread decodes one stream (slice s, row r of the group, lane): its
 // chunk of row r of every group of the slice. A warp writes 512 contiguous bytes per group.
 
+//
+// Compiled by nvcc for NVIDIA GPUs (build.rs), and as HIP on the user's machine for AMD GPUs
+// (HIPRTC, src/driver.rs): waves of 32 or 64 lanes.
+
+#ifdef __HIP__
+__device__ __forceinline__ unsigned half_to_float(unsigned h) {
+    const union { unsigned short u; _Float16 f; } v = {(unsigned short)h};
+    return __float_as_uint((float)v.f);
+}
+__device__ __forceinline__ unsigned float_to_half(unsigned f) {  // to nearest even
+    union { _Float16 f; unsigned short u; } v;
+    v.f = (_Float16)__uint_as_float(f);
+    return v.u;
+}
+// The predicate over the 32 threads of a queue: a whole wave, or either half of one of 64 lanes.
+__device__ __forceinline__ unsigned ballot32(bool p) { return (unsigned)((unsigned long long)__ballot(p) >> (__lane_id() & 32)); }
+#else
 #include <cuda_fp16.h>
+__device__ __forceinline__ unsigned half_to_float(unsigned h) { return __float_as_uint(__half2float(__ushort_as_half((unsigned short)h))); }
+__device__ __forceinline__ unsigned float_to_half(unsigned f) { return __half_as_ushort(__float2half_rn(__uint_as_float(f))); }
+__device__ __forceinline__ unsigned ballot32(bool p) { return __ballot_sync(0xffffffffu, p); }
+#endif
 
 #define HR 4
 #define NC (32 * HR)  // streams per slice
@@ -115,8 +136,8 @@ __device__ __forceinline__ void decode_block(const Desc& d, int vb, const unsign
                     f[2 * e] = o[e] << 16;
                     f[2 * e + 1] = o[e] & 0xffff0000u;
                 } else {
-                    f[2 * e] = __float_as_uint(__half2float(__ushort_as_half((unsigned short)(o[e] & 0xffff))));
-                    f[2 * e + 1] = __float_as_uint(__half2float(__ushort_as_half((unsigned short)(o[e] >> 16))));
+                    f[2 * e] = half_to_float(o[e] & 0xffff);
+                    f[2 * e + 1] = half_to_float(o[e] >> 16);
                 }
             }
             uint4* dst = (uint4*)((unsigned*)d.out + base);
@@ -127,9 +148,7 @@ __device__ __forceinline__ void decode_block(const Desc& d, int vb, const unsign
         if (d.fmt == 1) {
 #pragma unroll
             for (int e = 0; e < 4; e++) {
-                const __half lo = __float2half_rn(__uint_as_float(o[e] << 16));
-                const __half hi = __float2half_rn(__uint_as_float(o[e] & 0xffff0000u));
-                o[e] = (unsigned)__half_as_ushort(lo) | (unsigned)__half_as_ushort(hi) << 16;
+                o[e] = float_to_half(o[e] << 16) | float_to_half(o[e] & 0xffff0000u) << 16;
             }
         }
         *(uint4*)((unsigned short*)d.out + base) = make_uint4(o[0], o[1], o[2], o[3]);
@@ -158,7 +177,7 @@ __device__ __forceinline__ void decode_bytes(const Desc& d, int vb, const unsign
 #pragma unroll
         for (int e = 0; e < 8; e += 2) {
             const bool need = cnt < 2 * BYTE_LB;
-            const unsigned m = __ballot_sync(0xffffffffu, need);
+            const unsigned m = ballot32(need);
             if (need) {
                 const unsigned x = __ldg(p + __popc(m & below));
                 hi |= x >> cnt;
@@ -253,7 +272,7 @@ __device__ __forceinline__ void grid_run(const GridDesc& d, const float* table) 
     }
     if (d.fmt == 1) {
 #pragma unroll
-        for (int k = 0; k < PER; k++) o[k] = __half_as_ushort(__float2half_rn(__uint_as_float(o[k] << 16)));
+        for (int k = 0; k < PER; k++) o[k] = float_to_half(o[k] << 16);
     }
     if (PER == 8) {
         *(uint4*)((unsigned short*)d.out + i0) = make_uint4(o[0] | o[1] << 16, o[2] | o[3] << 16, o[4] | o[5] << 16, o[6] | o[7] << 16);

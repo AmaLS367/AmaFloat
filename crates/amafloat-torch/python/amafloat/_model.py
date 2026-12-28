@@ -8,6 +8,7 @@ import torch
 from torch import nn
 
 from . import _amafloat as _C
+from . import _hip
 
 # Elements of one decode unit (a run of consecutive layers decoded in one launch, and the
 # size of a scratch slot) unless a single weight is larger.
@@ -32,7 +33,7 @@ EXC_VAL_PREFIX = "amaf_exc_val::"
 
 def _unregister(buf):
     torch.cuda.synchronize()  # no copy may still read it
-    torch.cuda.cudart().cudaHostUnregister(buf.data_ptr())
+    _hip.host_unregister(buf.data_ptr())
 
 
 class _Entry:
@@ -263,6 +264,7 @@ class CompressedModel:
         assert slots >= 2
         self.block, self.nslots, self.unit_elems = block, slots, unit_elems
         properties = torch.cuda.get_device_properties(device)
+        _hip.setup()
         sms = properties.multi_processor_count
         self.side_grid = sms * int(os.environ.get("AMAF_SIDE_PER_SM", "0")) if side_grid is None else side_grid
         self.root, self.entries, self.device, self.prefetch = root, entries, torch.device(device), prefetch
@@ -633,9 +635,9 @@ class CompressedModel:
             view.copy_(e.blob)
             e.blob, e.host = view, None
         self.host_buf = buf
-        err = int(torch.cuda.cudart().cudaHostRegister(buf.data_ptr(), size, 0))
+        err = _hip.host_register(buf.data_ptr(), size)
         if err:
-            warnings.warn(f"AmaFloat: could not pin {size / 2**20:.0f} MiB of host memory (CUDA error {err}); streaming will be slower")
+            warnings.warn(f"AmaFloat: could not pin {size / 2**20:.0f} MiB of host memory ({err}); streaming will be slower")
             return
         weakref.finalize(self, _unregister, buf).atexit = False
 

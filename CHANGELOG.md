@@ -7,6 +7,11 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+- **AMD GPUs in `amafloat-torch` and the ComfyUI nodes (experimental):** with PyTorch for ROCm the decoder is compiled by
+  HIPRTC for the card at hand, so the same wheel serves NVIDIA and AMD. Covers BF16, FP16, F32, grid and int8 weights,
+  LoRA, prefetching and host streaming. The kernels compile for Vega, Instinct and RDNA 1-4, and their logic is checked on
+  the CPU with waves of 32 and 64 lanes; not run on an AMD GPU yet
+  ([#45](https://github.com/AmaLS367/AmaFloat/issues/45)).
 - **KV rings for sliding-window attention (CUDA):** layers with an attention window keep the window and a prompt chunk
   instead of the whole context, with bit-identical logits. Gemma 4 E4B needs 170.5 MiB of KV cache instead of 448 at
   `--ctx 8192`, and `--bit-split grid` now loads with `--ctx 20480` on 4 GB. Also Muse Glimmer, LFM3 and windowed Mistral

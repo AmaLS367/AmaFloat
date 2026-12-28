@@ -131,6 +131,7 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "cudarc",
+ "libloading 0.9.1",
  "pyo3",
  "rayon",
  "tempfile",

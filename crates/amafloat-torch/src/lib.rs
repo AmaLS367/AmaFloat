@@ -1,17 +1,16 @@
 //! Huffman-coded BF16 tensors for PyTorch: encode on the CPU, decode a whole tensor (or
-//! several in one launch) into a BF16 buffer on the GPU, on the caller's CUDA stream.
+//! several in one launch) into a BF16 buffer on the GPU, on the caller's stream (CUDA, or HIP on AMD GPUs).
 //!
 //! Layout: the tensor's `n` values, zero-padded to `N` rows of [`K`] (`N % 4 == 0`), as an
 //! [`amafloat_core::hgemv`] layout with 4 rows per group, code length limit 8 and
 //! `ceil(G / gps)` slices (`G = N / 4` row groups). See `kernels/flat.cu`.
 
+mod driver;
 pub mod formula;
 pub mod gguf;
 pub mod queue;
 
-use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
 
 use amafloat_core::hgemv;
 use anyhow::{Result, bail, ensure};
@@ -108,11 +107,6 @@ pub fn decode_cpu(blob: &[u8], n: usize, rows: usize, slices: usize, off: [usize
     Ok(out)
 }
 
-const PTX: &str = concat!(include_str!(concat!(env!("OUT_DIR"), "/flat.ptx")), "\0");
-
-/// Kernels per (CUDA context, name): the caller's current context, e.g. PyTorch's.
-static FUNCS: Mutex<Option<HashMap<(usize, String), usize>>> = Mutex::new(None);
-
 fn check(r: sys::CUresult, what: &str) -> Result<()> {
     if r != sys::CUresult::CUDA_SUCCESS {
         bail!("{what}: {r:?}");
@@ -120,30 +114,9 @@ fn check(r: sys::CUresult, what: &str) -> Result<()> {
     Ok(())
 }
 
-fn function(nt: usize, bytes: bool) -> Result<sys::CUfunction> {
+fn function(nt: usize, bytes: bool) -> Result<driver::Kernel> {
     ensure!(BLOCK_SIZES.contains(&nt), "block size must be 64, 128 or 256");
-    kernel(&format!("{}_decode_{nt}", if bytes { "byte" } else { "flat" }))
-}
-
-fn kernel(name: &str) -> Result<sys::CUfunction> {
-    unsafe {
-        let mut ctx: sys::CUcontext = std::ptr::null_mut();
-        check(sys::cuCtxGetCurrent(&mut ctx), "cuCtxGetCurrent")?;
-        ensure!(!ctx.is_null(), "no current CUDA context (initialize CUDA in PyTorch first)");
-        let mut g = FUNCS.lock().unwrap();
-        let map = g.get_or_insert_with(HashMap::new);
-        if let Some(&f) = map.get(&(ctx as usize, name.to_string())) {
-            return Ok(f as sys::CUfunction);
-        }
-        // One module per context holds every kernel.
-        let mut m: sys::CUmodule = std::ptr::null_mut();
-        check(sys::cuModuleLoadData(&mut m, PTX.as_ptr() as *const c_void), "cuModuleLoadData")?;
-        let mut f: sys::CUfunction = std::ptr::null_mut();
-        let cname = std::ffi::CString::new(name).unwrap();
-        check(sys::cuModuleGetFunction(&mut f, m, cname.as_ptr()), "cuModuleGetFunction")?;
-        map.insert((ctx as usize, name.to_string()), f as usize);
-        Ok(f)
-    }
+    driver::kernel(&format!("{}_decode_{nt}", if bytes { "byte" } else { "flat" }))
 }
 
 /// A BF16 tensor found to be a grid ([`amafloat_core::rowint`]), laid out for `grid_decode`:
@@ -266,17 +239,12 @@ pub fn grid_launch(
     for (i, v) in [cols as i32, th as i32, tw as i32, per_row as i32, code_min, neg_zero, bits as i32, fmt as i32].iter().enumerate() {
         d[48 + i * 4..52 + i * 4].copy_from_slice(&v.to_le_bytes());
     }
-    let f = kernel("grid_decode")?;
+    let f = driver::kernel("grid_decode")?;
     let per = if cols.is_multiple_of(8) { 8 } else { 1 };
     let blocks = n.div_ceil(per * 256);
     let mut params = [d.as_mut_ptr() as *mut c_void];
     // The struct is passed by value: its bytes are the one kernel parameter.
-    unsafe {
-        check(
-            sys::cuLaunchKernel(f, blocks as u32, 1, 1, 256, 1, 1, 0, stream as sys::CUstream, params.as_mut_ptr(), std::ptr::null_mut()),
-            "cuLaunchKernel grid_decode",
-        )
-    }
+    unsafe { f.launch(blocks as u32, 256, stream, &mut params) }
 }
 
 /// Size of one descriptor (`struct Desc` in flat.cu).
@@ -300,7 +268,7 @@ pub fn desc(base: u64, e_off: [usize; 4], out: u64, slices: usize, groups: usize
 }
 
 /// Launch `flat_decode_<nt>` over `nd` device descriptors at `descs` covering `blocks`
-/// blocks of `nt` threads, on `stream` (a `CUstream`, 0 = legacy default stream), with a grid
+/// blocks of `nt` threads, on `stream` (a `CUstream` or `hipStream_t`, 0 = default stream), with a grid
 /// of at most `grid` blocks (0 = `blocks`) that loops over the rest. `bytes`: 8-bit tensors
 /// ([`queue`]), decoded by `byte_decode_<nt>`. Asynchronous.
 pub fn launch(descs: u64, nd: usize, blocks: usize, nt: usize, grid: usize, stream: u64, bytes: bool) -> Result<()> {
@@ -313,12 +281,7 @@ pub fn launch(descs: u64, nd: usize, blocks: usize, nt: usize, grid: usize, stre
     let mut p_blocks = blocks as i32;
     let grid = if grid == 0 { blocks } else { grid.min(blocks) };
     let mut params = [&mut p_descs as *mut u64 as *mut c_void, &mut p_nd as *mut i32 as *mut c_void, &mut p_blocks as *mut i32 as *mut c_void];
-    unsafe {
-        check(
-            sys::cuLaunchKernel(f, grid as u32, 1, 1, nt as u32, 1, 1, 0, stream as sys::CUstream, params.as_mut_ptr(), std::ptr::null_mut()),
-            "cuLaunchKernel decode",
-        )
-    }
+    unsafe { f.launch(grid as u32, nt as u32, stream, &mut params) }
 }
 
 #[cfg(feature = "python")]
@@ -332,6 +295,24 @@ mod py {
 
     fn err(e: anyhow::Error) -> PyErr {
         PyRuntimeError::new_err(format!("{e:#}"))
+    }
+
+    /// hip_init(hip, rtc, archs): decode with HIP instead of CUDA from now on. Paths of the HIP
+    /// runtime PyTorch has loaded and of HIPRTC; the architecture of every device ("" = unknown).
+    #[pyfunction]
+    fn hip_init(hip: PathBuf, rtc: PathBuf, archs: Vec<String>) -> PyResult<()> {
+        super::driver::hip_init(&hip, &rtc, archs).map_err(err)
+    }
+
+    /// hip_host_register(ptr, len): page-lock host memory.
+    #[pyfunction]
+    fn hip_host_register(ptr: usize, len: usize) -> PyResult<()> {
+        super::driver::hip_host_register(ptr, len).map_err(err)
+    }
+
+    #[pyfunction]
+    fn hip_host_unregister(ptr: usize) -> PyResult<()> {
+        super::driver::hip_host_unregister(ptr).map_err(err)
     }
 
     /// encode(ptr, n, gps=0) -> (blob: bytes, rows, slices, (off_lut, off_off, off_stream, off_lo))
@@ -476,6 +457,9 @@ mod py {
         m.add_class::<AmafFile>()?;
         m.add_function(wrap_pyfunction!(grid_encode, m)?)?;
         m.add_function(wrap_pyfunction!(grid_launch, m)?)?;
+        m.add_function(wrap_pyfunction!(hip_init, m)?)?;
+        m.add_function(wrap_pyfunction!(hip_host_register, m)?)?;
+        m.add_function(wrap_pyfunction!(hip_host_unregister, m)?)?;
         m.add_function(wrap_pyfunction!(encode, m)?)?;
         m.add_function(wrap_pyfunction!(decode_cpu, m)?)?;
         m.add_function(wrap_pyfunction!(desc, m)?)?;

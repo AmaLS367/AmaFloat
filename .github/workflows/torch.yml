@@ -57,6 +57,11 @@ jobs:
           python -m pip install torch numpy --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
           python -m pip install --find-links dist amafloat-torch
           python -c "import amafloat, amafloat._amafloat; print(amafloat.__file__)"
+      - if: runner.os == 'Linux'
+        name: AMD path on the CPU (waves of 32 and 64 lanes)
+        run: |
+          python -m pip install pytest
+          python -m pytest -q crates/amafloat-torch/tests/test_hip_cpu.py
       - uses: actions/upload-artifact@v4
         with:
           name: amafloat-torch-${{ runner.os }}
