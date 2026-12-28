@@ -216,14 +216,22 @@ pub struct ExpertFile {
     file: File,
     /// Bypasses the page cache (not on every file system).
     pub direct: bool,
+    /// Check each expert's CRC-32 on its first read in this run.
+    verify: bool,
     index: Index,
     /// Experts whose CRC has been checked (once per run).
     checked: Vec<AtomicBool>,
 }
 
 impl ExpertFile {
-    /// Open `path`, made with the same `key`.
+    /// Open `path`, made with the same `key`, verifying each expert's CRC-32 on first read.
     pub fn open(path: &Path, key: &str) -> Result<Self> {
+        Self::open_with_verify(path, key, true)
+    }
+
+    /// Open `path`, made with the same `key`. The index and `small` blobs are always verified;
+    /// `verify` controls per-expert runtime CRC-32 checks on first read.
+    pub fn open_with_verify(path: &Path, key: &str, verify: bool) -> Result<Self> {
         let name = path.display();
         let plain = File::open(path).with_context(|| format!("open {name}"))?;
         let size = plain.metadata()?.len();
@@ -254,7 +262,7 @@ impl ExpertFile {
             _ => (plain, false),
         };
         let checked = index.entries.iter().map(|_| AtomicBool::new(false)).collect();
-        Ok(Self { file, direct, index, checked })
+        Ok(Self { file, direct, verify, index, checked })
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -286,7 +294,7 @@ impl ExpertFile {
     fn read(&self, i: usize, dst: &mut [u8]) -> Result<()> {
         let e = &self.index.entries[i];
         read_at(&self.file, dst, e.offset).with_context(|| format!("read expert {i}"))?;
-        if !self.checked[i].load(Ordering::Relaxed) {
+        if self.verify && !self.checked[i].load(Ordering::Relaxed) {
             ensure!(crc32fast::hash(&dst[..e.len]) == e.crc, "expert file: expert {i} is damaged");
             self.checked[i].store(true, Ordering::Relaxed);
         }
@@ -520,6 +528,13 @@ mod tests {
             let t = unsafe { r.submit(i, b.ptr(), false) };
             assert_eq!(t.wait().is_ok(), i != 6);
         }
+        // With verify = false, per-expert runtime CRC is skipped (index/small stay checked).
+        let unv = Arc::new(ExpertFile::open_with_verify(&p, "key", false).unwrap());
+        let ru = Reader::new(unv.clone(), 1).unwrap();
+        let mut b = Buf::new(unv.entries()[6].read_len());
+        // SAFETY: as above.
+        let t = unsafe { ru.submit(6, b.ptr(), false) };
+        assert!(t.wait().is_ok());
     }
 
     #[test]

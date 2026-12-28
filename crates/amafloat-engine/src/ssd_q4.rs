@@ -40,6 +40,8 @@ pub(crate) struct SsdExperts {
     /// slot is not refilled within the step that read it: the GPU may be reading it, or still
     /// hold its old bytes in a cache.
     used: Vec<u64>,
+    /// Per slot whether it has a read currently in flight (mirrors `flying` for O(1) checks).
+    flying_slot: Vec<bool>,
     /// Per expert its uses, recent ones weighing more (`gain` grows by 1 / decay per token).
     score: Vec<f64>,
     gain: f64,
@@ -93,6 +95,12 @@ impl SsdExperts {
             (slots.host_ptr() as usize + slots_off).is_multiple_of(crate::expert_file::ALIGN) && (slots.dev + slots_off as u64).is_multiple_of(256),
             "page-locked memory is not aligned"
         );
+        let decay: f64 = std::env::var("AMAF_Q4_SSD_DECAY")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .or_else(|| std::env::var("AMAF_EC_DECAY").ok().and_then(|v| v.parse().ok()))
+            .unwrap_or(0.98f64)
+            .clamp(0.01, 1.0);
         Ok(Self {
             reader: Reader::new(file, threads)?,
             slots,
@@ -101,9 +109,10 @@ impl SsdExperts {
             slot: vec![NONE; all],
             who: vec![NONE; n],
             used: vec![0; n],
+            flying_slot: vec![false; n],
             score: vec![0.0; all],
             gain: 1.0,
-            decay: crate::fast_q4::env_or("AMAF_EC_DECAY", 0.95f64).clamp(0.01, 1.0),
+            decay,
             guesses,
             guess: Vec::new(),
             flying: Vec::new(),
@@ -193,6 +202,12 @@ impl SsdExperts {
         Ok(())
     }
 
+    /// Whether expert `e` of layer `l` is already in a slot with no read in flight.
+    pub(crate) fn is_ready(&self, l: usize, e: usize) -> bool {
+        let s = self.slot[l * self.ne + e];
+        s != NONE && !self.flying_slot[s as usize]
+    }
+
     /// Device and host address of expert `e` of layer `l`, which has a slot.
     pub(crate) fn place(&self, l: usize, e: usize) -> (u64, *const u8) {
         let at = self.slots_off + self.slot[l * self.ne + e] as usize * self.stride;
@@ -260,8 +275,14 @@ impl SsdExperts {
         for f in std::mem::take(&mut self.flying) {
             if !f.1.ended() {
                 self.flying.push(f);
-            } else if f.1.wait().is_err() {
-                self.clear(f.0);
+            } else {
+                let s = self.slot[f.0];
+                if s != NONE {
+                    self.flying_slot[s as usize] = false;
+                }
+                if f.1.wait().is_err() {
+                    self.clear(f.0);
+                }
             }
         }
     }
@@ -272,7 +293,7 @@ impl SsdExperts {
         let rank = |s: usize| if self.who[s] == NONE { -1.0 } else { self.score[self.who[s] as usize] };
         let busy = |s: usize| {
             let e = self.who[s] as usize;
-            self.used[s] == self.now || self.flying.iter().any(|f| f.0 == e) || keep.contains(&e)
+            self.used[s] == self.now || self.flying_slot[s] || keep.contains(&e)
         };
         // The best slot first, `busy` only when it matters: it is slower.
         let mut best: Option<(f64, usize)> = None;
@@ -297,7 +318,9 @@ impl SsdExperts {
         // SAFETY: slots are page aligned, hold any expert and outlive the reader. The GPU reads
         // this one only after `wait_for`; until the read has ended the slot is not given to
         // another expert (`flying`).
-        let at = self.slots_off + self.slot[i] as usize * self.stride;
+        let s = self.slot[i] as usize;
+        self.flying_slot[s] = true;
+        let at = self.slots_off + s * self.stride;
         let t = unsafe { self.reader.submit(i, (self.slots.host_ptr() as *mut u8).add(at), guess) };
         self.flying.push((i, t, guess));
     }
@@ -311,6 +334,10 @@ impl SsdExperts {
         for f in std::mem::take(&mut self.flying) {
             if f.2 && !wanted(f.0) && self.reader.cancel(&f.1) {
                 self.stats.bytes -= self.reader.file().entries()[f.0].read_len() as u64;
+                let s = self.slot[f.0];
+                if s != NONE {
+                    self.flying_slot[s as usize] = false;
+                }
                 self.clear(f.0);
             } else {
                 self.flying.push(f);
@@ -322,8 +349,9 @@ impl SsdExperts {
         for &(i, weight) in sel {
             self.score[i] += self.gain * weight;
             if self.slot[i] != NONE {
-                self.used[self.slot[i] as usize] = self.now;
-                self.stats.hits += !self.flying.iter().any(|f| f.0 == i) as u64;
+                let s = self.slot[i] as usize;
+                self.used[s] = self.now;
+                self.stats.hits += !self.flying_slot[s] as u64;
             }
         }
         for f in self.flying.iter_mut().filter(|f| f.2 && wanted(f.0)) {
@@ -337,9 +365,13 @@ impl SsdExperts {
                         bail!("no free slot");
                     };
                     let (e, t, _) = self.flying.swap_remove(p);
+                    let s = self.slot[e];
                     let t0 = Instant::now();
                     let res = t.wait();
                     self.stats.wait += t0.elapsed();
+                    if s != NONE {
+                        self.flying_slot[s as usize] = false;
+                    }
                     if res.is_err() {
                         self.clear(e);
                     }
@@ -355,9 +387,13 @@ impl SsdExperts {
     fn wait(&mut self, i: usize) -> Result<()> {
         while let Some(p) = self.flying.iter().position(|f| f.0 == i) {
             let (_, t, guess) = self.flying.swap_remove(p);
+            let s = self.slot[i];
             let t0 = Instant::now();
             let res = t.wait();
             self.stats.wait += t0.elapsed();
+            if s != NONE {
+                self.flying_slot[s as usize] = false;
+            }
             match res {
                 Ok(()) => {}
                 // Once more, as a needed one: its error counts.
@@ -469,6 +505,7 @@ mod tests {
             tight.want(&want).unwrap();
             for &(idx, _) in &want {
                 tight.wait(idx).unwrap();
+                assert!(tight.is_ready(idx / ne, idx % ne));
                 let (_, host) = tight.place(idx / ne, idx % ne);
                 // SAFETY: slot is live and wait completed.
                 let got = unsafe { std::slice::from_raw_parts(host, 5000) };

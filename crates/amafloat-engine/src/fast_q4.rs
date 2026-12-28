@@ -834,8 +834,9 @@ fn open_expert_file(path: &Path, w: &HashMap<String, RawTensor>, enc: &Enc, c: &
     }
     let layout = if enc.hz { format!("hz {HZ_ROWS} {HZ_LB} {} {}", u.0, u.1) } else { "bf16".into() };
     let key = format!("qwen4 {}x{ne} {h}x{im} {sum:016x} {layout}", names.len());
+    let verify = env_or("AMAF_Q4_SSD_VERIFY", 1u32) != 0;
     if path.exists() {
-        let file = ExpertFile::open(path, &key)?;
+        let file = ExpertFile::open_with_verify(path, &key, verify)?;
         ensure!(file.layers() == names.len() && file.entries().len() == names.len() * ne, "{}: expert count mismatch", path.display());
         // The key covers the other tensors: a checkpoint may come without its experts, but those
         // it has must be the ones in the file.
@@ -2513,6 +2514,7 @@ impl Q4Fast {
                     if let Some(x) = &mut self.ssd {
                         // `counts` has waited for the layers before: their slots are free again.
                         x.start_layer(layer, &used.iter().map(|u| (u.0, u.2)).collect::<Vec<_>>(), n)?;
+                        used.sort_by_key(|u| !x.is_ready(layer, u.0));
                         for u in &used {
                             let (at, p) = (x.place(layer, u.0).0, x.file().entries()[layer * ne + u.0].parts);
                             let i = layer * 2 * ne + u.0;
