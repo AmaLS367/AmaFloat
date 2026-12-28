@@ -218,6 +218,25 @@ impl Enc {
         Ok(p)
     }
 
+    /// One matrix (as `mat`) and its first `top` rows (a multiple of `HZ_ROWS`) as a matrix of
+    /// their own on the same data.
+    fn mat_top(&self, mem: &mut Mem, mut v: Vec<u16>, k: usize, top: usize) -> Result<(u64, u64)> {
+        pad4(&mut v, k);
+        let n = v.len() / k;
+        if !self.hz {
+            let p = mem.u16s(&v, false)?;
+            return Ok((p, p));
+        }
+        // A slice per row group: the first slices are the first rows, whatever the row count.
+        let (l, _) = Self::encode(&v, n, k, n / HZ_ROWS, 0)?;
+        let d = Self::desc(mem, &l, &[], n, false)?;
+        let mut t = d;
+        t[4] = (top / HZ_ROWS) as u64 | (top as u64) << 32;
+        let p = mem.put(bytemuck::cast_slice(&d), false)?;
+        self.info.borrow_mut().insert(p, (l.slices, n, k, false));
+        Ok((p, mem.put(bytemuck::cast_slice(&t), false)?))
+    }
+
     /// One matrix: the BF16 data or its HMat descriptor.
     fn mat(&self, mem: &mut Mem, v: Vec<u16>, k: usize, embed: bool) -> Result<u64> {
         self.mat_in(mem, v, k, embed, false)
@@ -284,6 +303,9 @@ struct Moe {
     /// `[router | shared gate | shared up | shared-expert gate]`, rows padded to 4.
     w1: u64,
     n1: i32,
+    /// The router alone (the first rows of `w1`, same data), for the guess; 0 = no guess.
+    router: u64,
+    n_router: i32,
     /// Experts: BF16 `[E][2I][H]` / `[E][H][I]`, or `HMat[E]`.
     gate_up: u64,
     down: u64,
@@ -641,7 +663,7 @@ impl Net {
                 let g = Bufs { xn, hcd, hcu, proj, ..b.clone() };
                 ops.push(Op { ty: OP_HCNORM, i0: hi, i1: nsi, i2: 3, f0: eps, y: g.xn, p: [0, b.hs, n.mlp_hc.norm, 0, 0, 0, 0], ..Default::default() });
                 hc_ops(&mut ops, &g, &n.mlp_hc);
-                ops.push(hcmix(&g, n.moe.n1, n.moe.w1, g.proj, 0));
+                ops.push(hcmix(&g, n.moe.n_router, n.moe.router, g.proj, 0));
                 g.proj
             });
             if ask != 0 {
@@ -1714,7 +1736,8 @@ impl Q4Fast {
             for n in ["shared_expert.gate_proj", "shared_expert.up_proj", "shared_expert_gate"] {
                 v.extend(bf(tk(&format!("{m}.{n}.weight"))?)?);
             }
-            let w1 = enc.mat(&mut mem, v, h, false)?;
+            let n_router = ne.next_multiple_of(HZ_ROWS);
+            let (w1, router) = if guess.is_some() { enc.mat_top(&mut mem, v, h, n_router)? } else { (enc.mat(&mut mem, v, h, false)?, 0) };
             let (gu_t, dn_t) = if ssd.is_some() {
                 let _ = tk(&format!("{m}.experts.gate_up_proj"));
                 let _ = tk(&format!("{m}.experts.down_proj"));
@@ -1792,7 +1815,7 @@ impl Q4Fast {
             }
             xls.push(XLayer { src, base, pack: ExpertPack { buf: Vec::new(), ..pack }, gu_tab: gate_up, dn_tab: down, gu_rec, dn_rec });
             on_dev.push(!host && ssd.is_none());
-            let moe = Moe { w1, n1: n1 as i32, gate_up, down, sh_down, u_up: u_up as i32, u_down: u_down as i32 };
+            let moe = Moe { w1, n1: n1 as i32, router, n_router: n_router as i32, gate_up, down, sh_down, u_up: u_up as i32, u_down: u_down as i32 };
             layers.push(Layer { ple, attn_hc, mixer, mlp_hc, moe });
         }
         let ecache = if cache {
