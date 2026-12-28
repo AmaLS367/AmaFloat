@@ -1,0 +1,491 @@
+//! Routed experts on disk, packed as the GPU reads them, and a reader that streams single
+//! experts past the page cache (`O_DIRECT`) into page-locked slots.
+//!
+//! File: experts at 4096-byte offsets, each layer followed by its `small` blob (what stays in
+//! VRAM: slice offsets, code tables); then the index (JSON) and a 32-byte trailer:
+//! index offset u64 | index length u64 | index CRC-32 u32 | 0 u32 | "AMAFEXP1".
+
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+
+/// Offsets, lengths and addresses of direct reads are multiples of this.
+pub const ALIGN: usize = 4096;
+const MAGIC: &[u8; 8] = b"AMAFEXP1";
+const TRAILER: usize = 32;
+
+/// Read all of `b` at byte `at`.
+fn read_at(f: &File, b: &mut [u8], at: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::read_exact_at(f, b, at);
+    #[cfg(windows)]
+    {
+        let mut n = 0;
+        while n < b.len() {
+            match std::os::windows::fs::FileExt::seek_read(f, &mut b[n..], at + n as u64)? {
+                0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                r => n += r,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `path` opened for reads past the page cache, where the system and its file system can.
+fn open_direct(path: &Path) -> Option<File> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(path).ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// One expert: where it is, its bytes and the offsets of its arrays from its start.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    pub offset: u64,
+    pub len: usize,
+    pub crc: u32,
+    pub parts: [u64; 4],
+}
+
+impl Entry {
+    /// Bytes a direct read transfers: a slot must hold them.
+    pub fn read_len(&self) -> usize {
+        self.len.next_multiple_of(ALIGN)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Blob {
+    offset: u64,
+    len: usize,
+    crc: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Index {
+    /// What the file was made from (checkpoint, layout); another one is refused.
+    key: String,
+    /// Experts per layer.
+    experts: usize,
+    entries: Vec<Entry>,
+    small: Vec<Blob>,
+}
+
+/// Writes `<path>.tmp`, renamed to `path` by `finish`: a file at `path` is complete.
+pub struct Writer {
+    out: BufWriter<File>,
+    at: u64,
+    path: PathBuf,
+    tmp: PathBuf,
+    index: Index,
+    done: bool,
+}
+
+impl Writer {
+    pub fn create(path: &Path, key: &str, experts: usize) -> Result<Self> {
+        ensure!(experts > 0, "an expert file needs experts");
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        let out = BufWriter::with_capacity(8 << 20, File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?);
+        let index = Index { key: key.into(), experts, entries: Vec::new(), small: Vec::new() };
+        Ok(Self { out, at: 0, path: path.into(), tmp, index, done: false })
+    }
+
+    fn put(&mut self, b: &[u8]) -> Result<u64> {
+        let pad = self.at.next_multiple_of(ALIGN as u64) - self.at;
+        self.out.write_all(&[0u8; ALIGN][..pad as usize])?;
+        let at = self.at + pad;
+        self.out.write_all(b)?;
+        self.at = at + b.len() as u64;
+        Ok(at)
+    }
+
+    /// The next expert: its bytes and the offsets of its arrays.
+    pub fn expert(&mut self, b: &[u8], parts: [u64; 4]) -> Result<()> {
+        ensure!(!b.is_empty(), "an empty expert");
+        let offset = self.put(b)?;
+        self.index.entries.push(Entry { offset, len: b.len(), crc: crc32fast::hash(b), parts });
+        Ok(())
+    }
+
+    /// All experts of the layer are written: its `small` blob.
+    pub fn end_layer(&mut self, small: &[u8]) -> Result<()> {
+        ensure!(self.index.entries.len() == self.index.experts * (self.index.small.len() + 1), "a layer has {} experts", self.index.experts);
+        let offset = self.put(small)?;
+        self.index.small.push(Blob { offset, len: small.len(), crc: crc32fast::hash(small) });
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        let json = serde_json::to_vec(&self.index)?;
+        let at = self.put(&json)?;
+        // The file ends on a block: direct reads of its last experts stay inside it.
+        let end = (at as usize + json.len() + TRAILER).next_multiple_of(ALIGN) - TRAILER;
+        self.out.write_all(&vec![0u8; end - at as usize - json.len()])?;
+        self.out.write_all(&at.to_le_bytes())?;
+        self.out.write_all(&(json.len() as u64).to_le_bytes())?;
+        self.out.write_all(&crc32fast::hash(&json).to_le_bytes())?;
+        self.out.write_all(&[0u8; 4])?;
+        self.out.write_all(MAGIC)?;
+        self.out.flush()?;
+        self.out.get_ref().sync_all()?;
+        std::fs::rename(&self.tmp, &self.path).with_context(|| format!("rename to {}", self.path.display()))?;
+        self.done = true;
+        Ok(())
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+/// An open expert file. Experts are numbered `layer * experts + expert`.
+pub struct ExpertFile {
+    file: File,
+    /// Bypasses the page cache (not on every file system).
+    pub direct: bool,
+    index: Index,
+    /// Experts whose CRC has been checked (once per run).
+    checked: Vec<AtomicBool>,
+}
+
+impl ExpertFile {
+    /// Open `path`, made with the same `key`.
+    pub fn open(path: &Path, key: &str) -> Result<Self> {
+        let name = path.display();
+        let plain = File::open(path).with_context(|| format!("open {name}"))?;
+        let size = plain.metadata()?.len();
+        ensure!(size >= TRAILER as u64, "{name}: not an expert file");
+        let mut t = [0u8; TRAILER];
+        read_at(&plain, &mut t, size - TRAILER as u64)?;
+        ensure!(&t[24..] == MAGIC, "{name}: not an expert file, or cut short");
+        let (at, len) = (u64::from_le_bytes(t[..8].try_into()?), u64::from_le_bytes(t[8..16].try_into()?));
+        ensure!(at.checked_add(len).is_some_and(|e| e <= size - TRAILER as u64), "{name}: bad index");
+        let mut json = vec![0u8; len as usize];
+        read_at(&plain, &mut json, at)?;
+        ensure!(crc32fast::hash(&json) == u32::from_le_bytes(t[16..20].try_into()?), "{name}: damaged index");
+        let index: Index = serde_json::from_slice(&json)?;
+        ensure!(index.key == key, "{name}: made from another checkpoint or for another GPU layout");
+        ensure!(index.experts > 0 && index.entries.len() == index.experts * index.small.len(), "{name}: bad index");
+        for e in &index.entries {
+            let end = e.offset.checked_add(e.read_len() as u64);
+            ensure!(e.len > 0 && e.offset.is_multiple_of(ALIGN as u64) && end.is_some_and(|x| x <= size), "{name}: bad expert offset");
+        }
+        let (file, direct) = open_direct(path).map_or((plain, false), |f| (f, true));
+        let checked = index.entries.iter().map(|_| AtomicBool::new(false)).collect();
+        Ok(Self { file, direct, index, checked })
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.index.entries
+    }
+
+    pub fn layers(&self) -> usize {
+        self.index.small.len()
+    }
+
+    /// Layer `l`'s `small` blob.
+    pub fn small(&self, l: usize) -> Result<Vec<u8>> {
+        let b = &self.index.small[l];
+        let len = b.len.next_multiple_of(ALIGN);
+        let mut v = vec![0u8; len + ALIGN];
+        let o = v.as_ptr().align_offset(ALIGN);
+        read_at(&self.file, &mut v[o..o + len], b.offset)?;
+        let out = v[o..o + b.len].to_vec();
+        ensure!(crc32fast::hash(&out) == b.crc, "expert file: layer {l} is damaged");
+        Ok(out)
+    }
+
+    /// Expert `i` into `dst`: aligned to `ALIGN`, `read_len` bytes.
+    fn read(&self, i: usize, dst: &mut [u8]) -> Result<()> {
+        let e = &self.index.entries[i];
+        read_at(&self.file, dst, e.offset).with_context(|| format!("read expert {i}"))?;
+        if !self.checked[i].load(Ordering::Relaxed) {
+            ensure!(crc32fast::hash(&dst[..e.len]) == e.crc, "expert file: expert {i} is damaged");
+            self.checked[i].store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+enum State {
+    #[default]
+    Pending,
+    Done,
+    Failed(String),
+}
+
+/// A read in flight.
+#[derive(Clone, Default)]
+pub struct Ticket(Arc<(Mutex<State>, Condvar)>);
+
+impl Ticket {
+    fn set(&self, r: Result<()>) {
+        *self.0.0.lock().unwrap() = match r {
+            Ok(()) => State::Done,
+            Err(e) => State::Failed(format!("{e:#}")),
+        };
+        self.0.1.notify_all();
+    }
+
+    /// Wait until the bytes are there.
+    pub fn wait(&self) -> Result<()> {
+        let s = self.0.1.wait_while(self.0.0.lock().unwrap(), |s| matches!(s, State::Pending)).unwrap();
+        match &*s {
+            State::Failed(e) => bail!("{e}"),
+            _ => Ok(()),
+        }
+    }
+
+    /// The read has ended, well or not.
+    pub fn ended(&self) -> bool {
+        !matches!(*self.0.0.lock().unwrap(), State::Pending)
+    }
+}
+
+struct Job {
+    i: usize,
+    dst: usize,
+    ticket: Ticket,
+}
+
+#[derive(Default)]
+struct Queue {
+    /// Experts a layer waits for, and guesses: read only when nothing waits.
+    need: VecDeque<Job>,
+    guess: VecDeque<Job>,
+    stop: bool,
+}
+
+/// Threads that read experts, the needed ones first.
+pub struct Reader {
+    file: Arc<ExpertFile>,
+    shared: Arc<(Mutex<Queue>, Condvar)>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Reader {
+    pub fn new(file: Arc<ExpertFile>, threads: usize) -> Result<Self> {
+        let shared = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
+        let mut me = Self { file, shared, threads: Vec::new() };
+        for n in 0..threads.max(1) {
+            let (file, shared) = (me.file.clone(), me.shared.clone());
+            me.threads.push(std::thread::Builder::new().name(format!("expert-io-{n}")).spawn(move || work(&file, &shared))?);
+        }
+        Ok(me)
+    }
+
+    pub fn file(&self) -> &ExpertFile {
+        &self.file
+    }
+
+    /// Start reading expert `i` to `dst`.
+    ///
+    /// # Safety
+    /// `dst` is aligned to `ALIGN` and points to `read_len` writable bytes that nothing else
+    /// touches, and that stay allocated, until the ticket has ended or the reader is dropped.
+    pub unsafe fn submit(&self, i: usize, dst: *mut u8, guess: bool) -> Ticket {
+        assert!((dst as usize).is_multiple_of(ALIGN) && i < self.file.entries().len());
+        let ticket = Ticket::default();
+        let job = Job { i, dst: dst as usize, ticket: ticket.clone() };
+        let mut q = self.shared.0.lock().unwrap();
+        if guess {
+            q.guess.push_back(job)
+        } else {
+            q.need.push_back(job)
+        };
+        drop(q);
+        self.shared.1.notify_one();
+        ticket
+    }
+
+    /// Drop a guess that no thread has started (true: nothing will be written).
+    pub fn cancel(&self, t: &Ticket) -> bool {
+        let mut q = self.shared.0.lock().unwrap();
+        let p = q.guess.iter().position(|j| Arc::ptr_eq(&j.ticket.0, &t.0));
+        p.and_then(|p| q.guess.remove(p)).is_some_and(|j| {
+            j.ticket.set(Err(anyhow::anyhow!("cancelled")));
+            true
+        })
+    }
+
+    /// A guess turned out to be needed: read it before the other guesses (no effect once started).
+    pub fn promote(&self, t: &Ticket) {
+        let mut q = self.shared.0.lock().unwrap();
+        if let Some(p) = q.guess.iter().position(|j| Arc::ptr_eq(&j.ticket.0, &t.0)) {
+            let j = q.guess.remove(p).unwrap();
+            q.need.push_back(j);
+        }
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.shared.0.lock().unwrap().stop = true;
+        self.shared.1.notify_all();
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+        let mut q = self.shared.0.lock().unwrap();
+        let q = &mut *q;
+        for j in q.need.drain(..).chain(q.guess.drain(..)) {
+            j.ticket.set(Err(anyhow::anyhow!("the expert reader has stopped")));
+        }
+    }
+}
+
+fn work(file: &ExpertFile, shared: &(Mutex<Queue>, Condvar)) {
+    loop {
+        let job = {
+            let mut q = shared.0.lock().unwrap();
+            loop {
+                if q.stop {
+                    return;
+                }
+                let next = q.need.pop_front();
+                if let Some(j) = next.or_else(|| q.guess.pop_front()) {
+                    break j;
+                }
+                q = shared.1.wait(q).unwrap();
+            }
+        };
+        // SAFETY: `submit`'s contract.
+        let dst = unsafe { std::slice::from_raw_parts_mut(job.dst as *mut u8, file.entries()[job.i].read_len()) };
+        job.ticket.set(file.read(job.i, dst));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes(i: usize) -> Vec<u8> {
+        (0..3000 + i * 977).map(|j| (j * 31 + i * 7 + (j >> 8)) as u8).collect()
+    }
+
+    fn make(path: &Path) {
+        let mut w = Writer::create(path, "key", 5).unwrap();
+        for l in 0..3 {
+            (0..5).for_each(|e| w.expert(&bytes(l * 5 + e), [0, e as u64, 2, 3]).unwrap());
+            w.end_layer(&[l as u8; 5000]).unwrap();
+        }
+        w.finish().unwrap();
+    }
+
+    struct Buf(Vec<u8>, usize);
+
+    impl Buf {
+        fn new(len: usize) -> Self {
+            let v = vec![0u8; len + ALIGN];
+            let o = v.as_ptr().align_offset(ALIGN);
+            Self(v, o)
+        }
+        fn ptr(&mut self) -> *mut u8 {
+            self.0[self.1..].as_mut_ptr()
+        }
+    }
+
+    #[test]
+    fn experts_come_back_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("x.experts");
+        make(&p);
+        let f = Arc::new(ExpertFile::open(&p, "key").unwrap());
+        assert_eq!((f.layers(), f.entries().len(), f.entries()[7].parts), (3, 15, [0, 2, 2, 3]));
+        assert_eq!(f.small(2).unwrap(), vec![2u8; 5000]);
+        let r = Reader::new(f.clone(), 4).unwrap();
+        for round in 0..20 {
+            let mut bufs: Vec<_> = f.entries().iter().map(|e| Buf::new(e.read_len())).collect();
+            // SAFETY: the buffers are aligned, large enough and outlive the waits below.
+            let t: Vec<_> = bufs.iter_mut().enumerate().map(|(i, b)| unsafe { r.submit(i, b.ptr(), (i + round) % 2 == 0) }).collect();
+            r.promote(&t[round % 15]);
+            t.iter().for_each(|t| t.wait().unwrap());
+            for (i, b) in bufs.iter().enumerate() {
+                let want = bytes(i);
+                assert!(b.0[b.1..b.1 + want.len()] == want, "expert {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn bad_files_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("x.experts");
+        // Dropped before `finish`: nothing is left behind.
+        drop(Writer::create(&p, "key", 5).unwrap());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        make(&p);
+        assert!(ExpertFile::open(&p, "other").is_err());
+        let good = std::fs::read(&p).unwrap();
+        std::fs::write(&p, &good[..good.len() - 1]).unwrap();
+        assert!(ExpertFile::open(&p, "key").is_err());
+        // One bit of expert 6 flipped: its read fails, the others do not.
+        std::fs::write(&p, &good).unwrap();
+        let at = ExpertFile::open(&p, "key").unwrap().entries()[6].offset as usize;
+        let mut bad = good;
+        bad[at + 100] ^= 4;
+        std::fs::write(&p, &bad).unwrap();
+        let f = Arc::new(ExpertFile::open(&p, "key").unwrap());
+        let r = Reader::new(f.clone(), 2).unwrap();
+        for i in 5..8 {
+            let mut b = Buf::new(f.entries()[i].read_len());
+            // SAFETY: as above.
+            let t = unsafe { r.submit(i, b.ptr(), false) };
+            assert_eq!(t.wait().is_ok(), i != 6);
+        }
+    }
+
+    /// AMAF_BENCH_DIR=<dir on the SSD>: cold reads of 4.4 MiB experts, GB/s per thread count.
+    #[test]
+    #[ignore = "writes 2.2 GiB to AMAF_BENCH_DIR"]
+    fn bench_reads() {
+        let dir = tempfile::tempdir_in(std::env::var("AMAF_BENCH_DIR").unwrap()).unwrap();
+        let p = dir.path().join("bench.experts");
+        let (n, len) = (512usize, (44 << 20) / 10);
+        let mut x = 1u64;
+        let data: Vec<u8> = std::iter::repeat_with(|| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) as u8
+        })
+        .take(len + n)
+        .collect();
+        let mut w = Writer::create(&p, "b", n).unwrap();
+        (0..n).for_each(|e| w.expert(&data[e..e + len], [0; 4]).unwrap());
+        w.end_layer(&[]).unwrap();
+        w.finish().unwrap();
+        for threads in [1, 2, 4, 6, 8] {
+            let f = Arc::new(ExpertFile::open(&p, "b").unwrap());
+            assert!(f.direct, "no O_DIRECT here");
+            let r = Reader::new(f.clone(), threads).unwrap();
+            let mut slots: Vec<_> = (0..8).map(|_| Buf::new(f.entries()[0].read_len())).collect();
+            let t0 = std::time::Instant::now();
+            for g in 0..n / 8 {
+                // Eight experts of a layer, scattered over the file.
+                // SAFETY: as above.
+                let t: Vec<_> = slots.iter_mut().enumerate().map(|(j, b)| unsafe { r.submit((g + j * 64) * 197 % n, b.ptr(), false) }).collect();
+                t.iter().for_each(|t| t.wait().unwrap());
+            }
+            let s = t0.elapsed().as_secs_f64();
+            println!("{threads} threads: {:.2} GB/s, {:.2} ms per 8 experts", (n * len) as f64 / s / 1e9, s * 8e3 / n as f64);
+        }
+    }
+}

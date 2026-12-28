@@ -1,0 +1,367 @@
+//! Qwen4 experts streamed from the SSD: page-locked slots in host memory hold the experts used
+//! most, the others are read from an expert file while the kernel waits.
+//!
+//! The kernel's OP_ASK writes a layer's routing to a mailbox in mapped host memory and rings the
+//! bell; `serve` brings the experts into slots, answers with their addresses and lets it go on.
+//! Where an expert's bytes come from never changes the results.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering, fence};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use cudarc::driver::{CudaStream, sys as cu};
+
+use crate::expert_file::{ExpertFile, Reader, Ticket};
+use crate::fast::Pinned;
+
+const NONE: u32 = u32::MAX;
+/// Mailbox, in u64 words (kernels/q4.cuh `ask_op`): bell, routing (i32 [16]),
+/// the next layer's expected routing (i32 [16]), answer, addresses [16][4].
+const BELL: usize = 0;
+const SEL: usize = 16;
+const NEXT: usize = 24;
+const ANSWER: usize = 32;
+const ADDR: usize = 48;
+const WORDS: usize = ADDR + 64;
+/// Answer: the experts cannot be had, stop.
+const ABORT: u64 = u64::MAX;
+
+pub(crate) struct SsdExperts {
+    // Dropped first: its threads write to the slots.
+    reader: Reader,
+    slots: Pinned,
+    stride: usize,
+    /// Per expert its slot, per slot its expert (NONE: none).
+    slot: Vec<u32>,
+    who: Vec<u32>,
+    /// Per slot the last step that used it (`now`: a token, or a layer of a batched prompt). A
+    /// slot is not refilled within the step that read it: the GPU may be reading it, or still
+    /// hold its old bytes in a cache.
+    used: Vec<u64>,
+    /// Per expert its uses, recent ones weighing more (`gain` grows by 1 / decay per token).
+    score: Vec<f64>,
+    gain: f64,
+    decay: f64,
+    /// The kernel guesses the next layer's experts (`NEXT`).
+    guesses: bool,
+    guess: Vec<usize>,
+    /// Reads not known to have landed: expert, ticket, whether it is a guess.
+    flying: Vec<(usize, Ticket, bool)>,
+    mail: Pinned,
+    seq: u64,
+    now: u64,
+    topk: usize,
+    ne: usize,
+    pub(crate) stats: SsdStats,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SsdStats {
+    pub tokens: u64,
+    /// Experts used, and those found in host memory.
+    pub reads: u64,
+    pub hits: u64,
+    pub bytes: u64,
+    /// Experts guessed a layer ahead, and those the layer then used.
+    pub guesses: u64,
+    pub right: u64,
+    /// Time the kernel waited for the SSD.
+    pub wait: Duration,
+}
+
+impl SsdExperts {
+    /// `ram`: bytes of slots (at least one token's experts and the reads in flight, at most all).
+    pub(crate) fn new(file: Arc<ExpertFile>, ram: usize, topk: usize, ne: usize, guesses: bool) -> Result<Self> {
+        ensure!(topk <= 16, "at most 16 experts per token");
+        let all = file.entries().len();
+        let stride = file.entries().iter().map(|e| e.read_len()).max().context("no experts")?;
+        let threads = crate::fast_q4::env_or("AMAF_Q4_SSD_THREADS", 4usize).max(1);
+        let least = (file.layers() * topk + if guesses { topk + threads } else { 0 }).min(all);
+        ensure!(ram / stride >= least, "expert streaming needs at least {} MiB of host memory", (least * stride).div_ceil(1 << 20));
+        let n = (ram / stride).min(all);
+        let slots = Pinned::zeroed(n * stride)?;
+        ensure!((slots.host_ptr() as usize).is_multiple_of(crate::expert_file::ALIGN), "page-locked memory is not page aligned");
+        Ok(Self {
+            reader: Reader::new(file, threads)?,
+            slots,
+            stride,
+            slot: vec![NONE; all],
+            who: vec![NONE; n],
+            used: vec![0; n],
+            score: vec![0.0; all],
+            gain: 1.0,
+            decay: crate::fast_q4::env_or("AMAF_EC_DECAY", 0.95f64).clamp(0.01, 1.0),
+            guesses,
+            guess: Vec::new(),
+            flying: Vec::new(),
+            mail: Pinned::zeroed(WORDS * 8)?,
+            seq: 0,
+            now: 0,
+            topk,
+            ne,
+            stats: SsdStats::default(),
+        })
+    }
+
+    pub(crate) fn file(&self) -> &ExpertFile {
+        self.reader.file()
+    }
+
+    pub(crate) fn mailbox(&self) -> u64 {
+        self.mail.dev
+    }
+
+    pub(crate) fn host_bytes(&self) -> usize {
+        self.who.len() * self.stride
+    }
+
+    fn word(&self, i: usize) -> &AtomicU64 {
+        // SAFETY: aligned words of the mailbox, which lives as long as self; both sides access
+        // them as whole words.
+        unsafe { &*(self.mail.host_ptr() as *const AtomicU64).add(i) }
+    }
+
+    /// Answer the kernel just launched on `s`, layer by layer.
+    pub(crate) fn serve(&mut self, s: &CudaStream) -> Result<()> {
+        self.now += 1;
+        self.pass(1);
+        let layers = self.slot.len() / self.ne;
+        for l in 0..layers {
+            self.seq += 1;
+            self.wait_bell(s)?;
+            // Read before the answer: the kernel's next bell overwrites it.
+            let next = if self.guesses && l + 1 < layers { self.routing(NEXT, l + 1) } else { Ok(Vec::new()) };
+            if let Err(e) = self.layer(l) {
+                // The kernel stops with a trap: without an answer it would wait forever.
+                self.word(ANSWER).store(ABORT, Ordering::Release);
+                return Err(e.context("streaming experts from the SSD"));
+            }
+            self.word(ANSWER).store(self.seq, Ordering::Release);
+            // After this layer's own reads, while the GPU computes. NaN logits: no guess.
+            if let Ok(next) = next {
+                self.guess(next);
+            }
+        }
+        Ok(())
+    }
+
+    /// `n` tokens go by.
+    pub(crate) fn pass(&mut self, n: usize) {
+        self.stats.tokens += n as u64;
+        if self.gain > 1e100 {
+            self.score.iter_mut().for_each(|x| *x /= self.gain);
+            self.gain = 1.0;
+        }
+        self.gain /= self.decay.powi(n.min(64) as i32);
+    }
+
+    /// Whether every expert of a layer, and of the next one, has a slot: batched prompts.
+    pub(crate) fn holds_a_layer(&self) -> bool {
+        self.who.len() >= self.ne + self.topk
+    }
+
+    /// A layer of a batched prompt of `n` tokens: start reading the experts it uses (expert,
+    /// tokens). Nothing on the GPU reads experts of the layers before any more. Its GPU work
+    /// may read an expert once `wait_for` returns.
+    pub(crate) fn start_layer(&mut self, l: usize, used: &[(usize, usize)], n: usize) -> Result<()> {
+        self.now += 1;
+        self.guess.clear();
+        // As `n` single tokens, evenly spread, would score.
+        let all = if self.decay < 1.0 { (1.0 - self.decay.powi(n as i32)) / (1.0 - self.decay) } else { n as f64 };
+        let sel: Vec<_> = used.iter().map(|&(e, c)| (l * self.ne + e, all * c as f64 / n as f64)).collect();
+        self.want(&sel)?;
+        // Most experts in use: the next layer will be the same, read it meanwhile.
+        if 4 * used.len() >= 3 * self.ne && (l + 1) * self.ne < self.slot.len() {
+            self.read_ahead(&((l + 1) * self.ne..(l + 2) * self.ne).collect::<Vec<_>>());
+        }
+        Ok(())
+    }
+
+    /// Device and host address of expert `e` of layer `l`, which has a slot.
+    pub(crate) fn place(&self, l: usize, e: usize) -> (u64, *const u8) {
+        let at = self.slot[l * self.ne + e] as usize * self.stride;
+        // SAFETY: inside the slots.
+        (self.slots.dev + at as u64, unsafe { (self.slots.host_ptr() as *const u8).add(at) })
+    }
+
+    fn wait_bell(&self, s: &CudaStream) -> Result<()> {
+        let rung = || self.word(BELL).load(Ordering::Acquire) == self.seq;
+        let mut next = Instant::now() + Duration::from_millis(2);
+        let mut n = 0u32;
+        while !rung() {
+            n = n.wrapping_add(1);
+            if n.is_multiple_of(256) && Instant::now() > next {
+                next = Instant::now() + Duration::from_millis(2);
+                // SAFETY: a live stream.
+                let r = unsafe { cu::cuStreamQuery(s.cu_stream()) };
+                if r != cu::cudaError_enum::CUDA_ERROR_NOT_READY && !rung() {
+                    r.result().context("the kernel failed")?;
+                    bail!("the kernel ended without asking for its experts");
+                }
+            }
+            std::hint::spin_loop();
+        }
+        fence(Ordering::Acquire);
+        Ok(())
+    }
+
+    /// The routing at word `at`, as experts of layer `l`.
+    fn routing(&self, at: usize, l: usize) -> Result<Vec<usize>> {
+        let e = |j: usize| (self.word(at + j / 2).load(Ordering::Relaxed) >> (32 * (j % 2))) as u32 as usize;
+        let v: Vec<_> = (0..self.topk).map(e).collect();
+        ensure!(v.iter().all(|&e| e < self.ne), "layer {l}: experts {v:?} of {}", self.ne);
+        Ok(v.into_iter().map(|e| l * self.ne + e).collect())
+    }
+
+    fn layer(&mut self, l: usize) -> Result<()> {
+        let sel = self.routing(SEL, l)?;
+        self.stats.guesses += self.guess.len() as u64;
+        self.stats.right += self.guess.iter().filter(|i| sel.contains(i)).count() as u64;
+        self.guess.clear();
+        self.want(&sel.iter().map(|&i| (i, 1.0)).collect::<Vec<_>>())?;
+        for &i in &sel {
+            self.wait(i)?;
+        }
+        for (j, &i) in sel.iter().enumerate() {
+            let at = self.slots.dev + self.slot[i] as u64 * self.stride as u64;
+            for (k, p) in self.reader.file().entries()[i].parts.iter().enumerate() {
+                self.word(ADDR + 4 * j + k).store(at + p, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
+    /// Forget expert `i`: its slot is empty.
+    fn clear(&mut self, i: usize) {
+        let s = std::mem::replace(&mut self.slot[i], NONE);
+        if s != NONE {
+            self.who[s as usize] = NONE;
+        }
+    }
+
+    /// Drop the reads that have ended from `flying`.
+    fn settle(&mut self) {
+        for f in std::mem::take(&mut self.flying) {
+            if !f.1.ended() {
+                self.flying.push(f);
+            } else if f.1.wait().is_err() {
+                self.clear(f.0);
+            }
+        }
+    }
+
+    /// Give expert `i` the slot of the expert used least of late, and start reading it. None:
+    /// every slot is in use by this step, being filled, or holds one of `keep`.
+    fn load(&mut self, i: usize, keep: &[usize], guess: bool) -> Option<()> {
+        let rank = |s: usize| if self.who[s] == NONE { -1.0 } else { self.score[self.who[s] as usize] };
+        let busy = |s: usize| {
+            let e = self.who[s] as usize;
+            self.used[s] == self.now || self.flying.iter().any(|f| f.0 == e) || keep.contains(&e)
+        };
+        // The best slot first, `busy` only when it matters: it is slower.
+        let mut best: Option<(f64, usize)> = None;
+        for s in 0..self.who.len() {
+            let r = rank(s);
+            if best.is_none_or(|b| r < b.0) && !busy(s) {
+                best = Some((r, s));
+            }
+        }
+        let s = best?.1;
+        if self.who[s] != NONE {
+            self.slot[self.who[s] as usize] = NONE;
+        }
+        (self.who[s], self.slot[i]) = (i as u32, s as u32);
+        self.submit(i, guess);
+        Some(())
+    }
+
+    /// Read expert `i` into its slot.
+    fn submit(&mut self, i: usize, guess: bool) {
+        self.stats.bytes += self.reader.file().entries()[i].read_len() as u64;
+        // SAFETY: slots are page aligned, hold any expert and outlive the reader. The GPU reads
+        // this one only after `wait_for`; until the read has ended the slot is not given to
+        // another expert (`flying`).
+        let t = unsafe { self.reader.submit(i, (self.slots.host_ptr() as *mut u8).add(self.slot[i] as usize * self.stride), guess) };
+        self.flying.push((i, t, guess));
+    }
+
+    /// The step uses these experts (and how much each counts): give each a slot and start the
+    /// reads that are missing.
+    fn want(&mut self, sel: &[(usize, f64)]) -> Result<()> {
+        self.settle();
+        let wanted = |i: usize| sel.iter().any(|x| x.0 == i);
+        // Guesses that were wrong and have not started: not worth reading any more.
+        for f in std::mem::take(&mut self.flying) {
+            if f.2 && !wanted(f.0) && self.reader.cancel(&f.1) {
+                self.stats.bytes -= self.reader.file().entries()[f.0].read_len() as u64;
+                self.clear(f.0);
+            } else {
+                self.flying.push(f);
+            }
+        }
+        self.stats.reads += sel.len() as u64;
+        // Those already here first, so that none of them is evicted for another.
+        for &(i, weight) in sel {
+            self.score[i] += self.gain * weight;
+            if self.slot[i] != NONE {
+                self.used[self.slot[i] as usize] = self.now;
+                self.stats.hits += !self.flying.iter().any(|f| f.0 == i) as u64;
+            }
+        }
+        for f in self.flying.iter().filter(|f| f.2 && wanted(f.0)) {
+            self.reader.promote(&f.1);
+        }
+        for &(i, _) in sel {
+            if self.slot[i] == NONE {
+                self.load(i, &[], false).context("no free slot")?;
+                self.used[self.slot[i] as usize] = self.now;
+            }
+        }
+        Ok(())
+    }
+
+    /// Wait until expert `i`, one of those of `want`, has landed.
+    fn wait(&mut self, i: usize) -> Result<()> {
+        while let Some(p) = self.flying.iter().position(|f| f.0 == i) {
+            let (_, t, guess) = self.flying.swap_remove(p);
+            let t0 = Instant::now();
+            let res = t.wait();
+            self.stats.wait += t0.elapsed();
+            match res {
+                Ok(()) => {}
+                // Once more, as a needed one: its error counts.
+                Err(_) if guess => self.submit(i, false),
+                Err(e) => {
+                    self.clear(i);
+                    return Err(e);
+                }
+            }
+        }
+        ensure!(self.slot[i] != NONE, "expert {i} has no slot");
+        Ok(())
+    }
+
+    /// Wait until expert `e` of layer `l` has landed (after `start_layer`).
+    pub(crate) fn wait_for(&mut self, l: usize, e: usize) -> Result<()> {
+        self.wait(l * self.ne + e).context("streaming experts from the SSD")
+    }
+
+    /// Start reading the experts the kernel expects layer `l` to use. Only their timing depends
+    /// on the guess: the layer's own routing decides what is computed.
+    fn guess(&mut self, sel: Vec<usize>) {
+        self.read_ahead(&sel);
+        self.guess = sel;
+    }
+
+    /// Read these experts when nothing needed is left to read.
+    fn read_ahead(&mut self, sel: &[usize]) {
+        self.settle();
+        for &i in sel {
+            // Without a free slot the layer reads the expert itself.
+            if self.slot[i] == NONE && self.load(i, sel, true).is_none() {
+                break;
+            }
+        }
+    }
+}

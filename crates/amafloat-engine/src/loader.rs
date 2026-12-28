@@ -110,6 +110,25 @@ impl RawTensor {
         })
     }
 
+    /// Tells this tensor's contents from others' (the CRC an `.amaf` records, else one of
+    /// samples: not every change shows).
+    pub fn fingerprint(&self) -> Result<u32> {
+        if let Bytes::Amaf(f, i) = &self.bytes
+            && let Some(crc) = f.manifest.tensors[*i].crc32
+        {
+            return Ok(crc);
+        }
+        let d = self.data()?;
+        let (n, piece) = (16, 64 << 10);
+        let mut h = crc32fast::Hasher::new();
+        h.update(&(d.len() as u64).to_le_bytes());
+        for j in 0..n {
+            let at = d.len().saturating_sub(piece) / (n - 1) * j;
+            h.update(&d[at..d.len().min(at + piece)]);
+        }
+        Ok(h.finalize())
+    }
+
     /// Data of a lazily loaded tensor into `dst` (its exact size).
     pub fn read_into(&self, dst: &mut [u8]) -> Result<()> {
         match self.file.as_ref() {

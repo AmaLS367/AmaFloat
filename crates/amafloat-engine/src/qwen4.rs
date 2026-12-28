@@ -159,7 +159,7 @@ impl W {
 
     /// A 2D table read by rows (`row`): from an `.amaf` it stays coded and each row is
     /// decoded from its blocks, so a 40 GB n-gram table never has to fit in RAM.
-    fn new_rows(t: RawTensor) -> Result<Self> {
+    pub(crate) fn new_rows(t: RawTensor) -> Result<Self> {
         ensure!(t.shape.len() == 2, "expected a 2D table");
         if let Bytes::Amaf(f, i) = &t.bytes
             && let Some(v) = f.bf16_view(&f.manifest.tensors[*i])?

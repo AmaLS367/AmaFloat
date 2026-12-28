@@ -75,6 +75,7 @@ dependencies = [
  "candle-core",
  "candle-nn",
  "clap",
+ "crc32fast",
  "crossterm",
  "cudarc",
  "futures-util",

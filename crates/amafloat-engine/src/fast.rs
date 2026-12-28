@@ -521,6 +521,13 @@ impl Pinned {
         Self::from_parts(&[(0, b)])
     }
 
+    /// `len` zero bytes.
+    pub(crate) fn zeroed(len: usize) -> Result<Self> {
+        let mut me = Self::from_parts(&[(len, &[])])?;
+        me.bytes_mut(len).fill(0);
+        Ok(me)
+    }
+
     /// Copies of byte ranges at ascending offsets, the last one ending the buffer.
     pub(crate) fn from_parts(parts: &[(usize, &[u8])]) -> Result<Self> {
         let len = parts.iter().map(|(at, b)| at + b.len()).max().unwrap_or(0);

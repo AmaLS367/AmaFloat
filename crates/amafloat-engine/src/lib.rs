@@ -12,6 +12,7 @@ pub mod dflash;
 #[cfg(any(feature = "cuda", feature = "gpu"))]
 pub mod dflash_config;
 pub mod dory;
+pub mod expert_file;
 #[cfg(feature = "cuda")]
 pub mod fast;
 #[cfg(feature = "cuda")]
@@ -29,6 +30,8 @@ pub mod runtime;
 pub mod sampling;
 pub mod snapshot;
 pub mod spec;
+#[cfg(feature = "cuda")]
+mod ssd_q4;
 pub mod tools;
 pub mod tui;
 #[cfg(feature = "gpu")]

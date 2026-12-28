@@ -34,7 +34,9 @@ __device__ float q4_norm_rope(float x, const float* w1, float eps, int n, int rd
 // Inject a block output into the streams and norm them (one block per stream).
 // i0 = H, i1 = ns; p1 = streams hs [ns][H] (in/out), p2 = norm weight 1 + w [ns * H];
 // y = normed streams out; f0 = eps; f1 = 1 / ns.
-// i2 = mode: 0 = seed every stream with the embedding row of token *p0 (x = table / HMat);
+// i2 = mode: 0 = seed every stream with the embedding row of token *p0 (x = table / HMat;
+// i3 = 1: x is that row itself, bf16 [H]);
+// 3 = hs as they are;
 // 1 = hs += bf16(x * inj); 2 = the MoE output: x = [k + 1][H] expert outputs (the last the
 // shared expert's), p3 = route (int sel[16], f32 weight[16], ascending experts), i3 = k,
 // p4 = shared-expert gate logit (bf16). inj = bf16(2 sigmoid(bf16(r * f1))), r = p5[s].
@@ -45,25 +47,31 @@ __device__ void hcnorm_op(const Op& op, float* sm, float* red) {
     const float* w1 = (const float*)op.p[2];
     for (int s = blockIdx.x; s < ns; s += gridDim.x) {
         float inj = 0.0f;
-        if (mode != 0) inj = bfr(2.0f * bfr(sigm(bfr(ldf((const bf16*)op.p[5] + s) * op.f1))));
+        if (mode == 1 || mode == 2) inj = bfr(2.0f * bfr(sigm(bfr(ldf((const bf16*)op.p[5] + s) * op.f1))));
         float* hb = sm;  // H
         const bf16* erow = nullptr;
         if (mode == 0) {
-            const unsigned tok = __ldcg((const unsigned*)op.p[0]);
+            if (op.i3) {
+                erow = (const bf16*)op.x;
+            } else {
+                const unsigned tok = __ldcg((const unsigned*)op.p[0]);
 #ifdef HZ
-            bf16* ebuf = (bf16*)(sm + H);
-            hz_row((const HMat*)op.x, H, tok, ebuf);
-            __syncthreads();
-            erow = ebuf;
+                bf16* ebuf = (bf16*)(sm + H);
+                hz_row((const HMat*)op.x, H, tok, ebuf);
+                __syncthreads();
+                erow = ebuf;
 #else
-            erow = (const bf16*)op.x + (size_t)tok * H;
+                erow = (const bf16*)op.x + (size_t)tok * H;
 #endif
+            }
         }
         float ss = 0.0f;
         for (int i = t; i < H; i += NT) {
             float h;
             if (mode == 0) {
                 h = bf2f(erow[i]);
+            } else if (mode == 3) {
+                h = ldf(hs + (size_t)s * H + i);
             } else {
                 float y;
                 if (mode == 1) {
@@ -340,6 +348,54 @@ __device__ void moe_up_op(const Op& op, float* sm, float* red) {
     multi_gemv(op, k, N, K, xs, 0, [&](int j) { return (const void*)__ldg((const unsigned long long*)op.W + sel[j]); }, nullptr);
 #endif
 }
+
+#ifndef SPEC
+// Experts streamed from the SSD (src/ssd_q4.rs): block 0 routes as moe_up_op will, writes the
+// k = i1 experts to the mailbox p1 (mapped host memory, u64 words: [0] bell, [16] int sel[16],
+// [24] int next[16]: the routing of p3, the next layer's logits as far as they can be told (0: none),
+// [32] answer, [48] addresses [16][4]), rings the bell and waits for the host's answer; then
+// it points the experts' records (W: gate_up, p2: down) at where the host put them. Nobody
+// reads those records earlier in this launch, so no cache holds old ones.
+__device__ void ask_op(const Op& op, float* sm) {
+    if (blockIdx.x != 0) return;
+    int* sel = (int*)sm;
+    const int k = op.i1, t = threadIdx.x;
+    volatile unsigned long long* m = (volatile unsigned long long*)op.p[1];
+    for (int r = 0; r < 2; r++) {
+        const bf16* lg = (const bf16*)(r ? op.p[3] : op.p[0]);
+        if (!lg) break;
+        int* sr = sel + 16 * r;
+        q4_route(lg, op.i0, k, op.i3, sr, sm + 32, sm + 48);
+        if (t < k) ((volatile int*)(m + 16 + 8 * r))[t] = sr[t];
+        __syncthreads();
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (t == 0) {
+        const unsigned long long seq = m[0] + 1ULL, t0 = gtime();
+        m[0] = seq;
+        __threadfence_system();
+        unsigned long long a;
+        do {
+            a = m[32];
+            if (a == ~0ULL || gtime() - t0 > 60000000000ULL) __trap();  // failed, or the host is gone
+        } while (a != seq);
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (t < 4 * k) {
+        const unsigned long long at = m[48 + t];
+        const int e = sel[t >> 2], q = t & 3;
+#ifdef HZ  // stream and lo of gate_up, then of down
+        HMat* r = (HMat*)(q < 2 ? (unsigned long long)op.W : (unsigned long long)op.p[2]) + e;
+        if (q & 1) r->lo = (const unsigned char*)at;
+        else r->stream = (const unsigned*)at;
+#else
+        if (q < 2) ((unsigned long long*)(q ? (unsigned long long)op.p[2] : (unsigned long long)op.W))[e] = at;
+#endif
+    }
+}
+#endif
 
 // MoE down: x = [k][2I] gate/up outputs, p0 = shared expert's gate/up [2I] (bf16), p1 =
 // route; inputs act = bf16(bf16(silu(g)) * u); the k experts' down GEMVs (N = H rows, K = I)
