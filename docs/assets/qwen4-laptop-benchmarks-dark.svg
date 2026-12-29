@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="470" viewBox="0 0 1440 470" role="img" aria-labelledby="title desc">
+<title id="title">Qwen4-35B-A3B on an RTX 3050 Laptop 4 GB · experts streamed from the SSD</title><desc id="desc">--hz · context 1024 · 8000 MiB of RAM for experts · each step adds to the one above. All axes start at zero; exact values are printed beside the bars.</desc>
+<g font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Noto Sans, Helvetica, Arial, sans-serif">
+<text x="30.0" y="40.0" font-size="28" fill="#e6edf3" font-weight="700" text-anchor="start">Qwen4-35B-A3B on an RTX 3050 Laptop 4 GB · experts streamed from the SSD</text>
+<text x="30.0" y="70.0" font-size="19" fill="#9198a1" font-weight="400" text-anchor="start">--hz · context 1024 · 8000 MiB of RAM for experts · each step adds to the one above</text>
+<text x="30.0" y="122.0" font-size="22" fill="#e6edf3" font-weight="700" text-anchor="start">Decode, tok/s · higher is better</text>
+<line x1="330.0" y1="148" x2="330.0" y2="410" stroke="#30363d"/>
+<text x="330.0" y="434.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">0</text>
+<line x1="580.0" y1="148" x2="580.0" y2="410" stroke="#30363d"/>
+<text x="580.0" y="434.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">2</text>
+<line x1="830.0" y1="148" x2="830.0" y2="410" stroke="#30363d"/>
+<text x="830.0" y="434.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">4</text>
+<line x1="1080.0" y1="148" x2="1080.0" y2="410" stroke="#30363d"/>
+<text x="1080.0" y="434.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">6</text>
+<line x1="1330.0" y1="148" x2="1330.0" y2="410" stroke="#30363d"/>
+<text x="1330.0" y="434.0" font-size="17" fill="#9198a1" font-weight="400" text-anchor="middle">8</text>
+<text x="316.0" y="178.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">SSD to RAM, read over PCIe</text>
+<rect x="330" y="160" width="481.25" height="24" rx="3" fill="#19b6a2"/>
+<text x="819.2" y="180.0" font-size="18" fill="#e6edf3" font-weight="700" text-anchor="start">3.85</text>
+<text x="316.0" y="230.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">+ next layer guessed</text>
+<rect x="330" y="212" width="540.00" height="24" rx="3" fill="#19b6a2"/>
+<text x="878.0" y="232.0" font-size="18" fill="#e6edf3" font-weight="700" text-anchor="start">4.32</text>
+<text x="316.0" y="282.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">+ VRAM cache over DMA</text>
+<rect x="330" y="264" width="762.50" height="24" rx="3" fill="#19b6a2"/>
+<text x="1100.5" y="284.0" font-size="18" fill="#e6edf3" font-weight="700" text-anchor="start">6.10</text>
+<text x="316.0" y="334.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">+ one guessed copy queued</text>
+<rect x="330" y="316" width="825.00" height="24" rx="3" fill="#19b6a2"/>
+<text x="1163.0" y="336.0" font-size="18" fill="#e6edf3" font-weight="700" text-anchor="start">6.60</text>
+<text x="316.0" y="386.0" font-size="19" fill="#e6edf3" font-weight="400" text-anchor="end">+ guess 6 of 8</text>
+<rect x="330" y="368" width="883.75" height="24" rx="3" fill="#19b6a2"/>
+<text x="1221.8" y="388.0" font-size="18" fill="#e6edf3" font-weight="700" text-anchor="start">7.07</text>
+</g></svg>

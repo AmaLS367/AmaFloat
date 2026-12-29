@@ -374,6 +374,16 @@ amafloat run ./models/my-model --bit-split grid   # 34 % of the BF16 size, slowe
 
 完整的放置与预填充基准测试：[docs/model-benchmarks.md#qwen4-35b-a3b-routed-experts-in-host-ram](model-benchmarks.md#qwen4-35b-a3b-routed-experts-in-host-ram)。
 
+### 💻 同一模型跑在 4 GB 笔记本上
+
+在 **RTX 3050 4 GB + 16 GB 内存**上,专家从 NVMe SSD 流式读取,最热的缓存在内存和显存中,下一层的专家提前读取:**约 7 tok/s**,不做量化(从源码进行 CUDA 构建)。
+
+```bash
+python3 scripts/run_qwen4.py   # 按你的 GPU 和内存选择设置
+```
+
+原理、实测与限制: [docs/i18n/zh-CN/qwen4-laptop.md](qwen4-laptop.md).
+
 ---
 
 <a id="kvz"></a>

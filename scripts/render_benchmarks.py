@@ -31,7 +31,7 @@ WIDTH = 1440
 DOCS = {"rtx3050": "model-benchmarks.md", "t4": "model-benchmarks.md",
         "qwen4": "model-benchmarks.md", "eightbit": "varbit-and-8bit.md",
         "diffusion": "diffusion.md", "rtx5080": "community-benchmarks.md",
-        "oldgpu": "older-gpus.md"}
+        "oldgpu": "older-gpus.md", "qwen4laptop": "qwen4-laptop.md"}
 OUTPUT = {}  # file name -> SVG text, filled by Chart.save
 
 
@@ -133,6 +133,14 @@ def render(theme):
             50, [0, 10, 20, 30, 40, 50], label_w=270, width=330, step=56)
     c.save("qwen4-benchmarks" + sfx)
 
+    lap = data["qwen4laptop"]
+    c = Chart(theme, "Qwen4-35B-A3B on an RTX 3050 Laptop 4 GB · experts streamed from the SSD",
+              "--hz · context 1024 · 8000 MiB of RAM for experts · each step adds to the one above", 470)
+    c.panel(30, "Decode, tok/s · higher is better",
+            [(r["stage"], [(r["tps"], fmt(r["tps"], 2), True)]) for r in lap],
+            8, [0, 2, 4, 6, 8], label_w=300, width=1000, step=52)
+    c.save("qwen4-laptop-benchmarks" + sfx)
+
     eb = data["eightbit"]
     c = Chart(theme, "Qwen3.5-0.8B on an RTX 3050 · BF16, FP8 and INT8, plain vs --hz",
               "greedy · 64 tokens · BF16: megakernel, 8-bit: per-op graph · gray: plain · teal: AmaFloat --hz", 530)
@@ -189,7 +197,7 @@ def missing_from_docs(data):
                 if isinstance(value, bool) or not isinstance(value, (int, float)):
                     continue
                 if not re.search(rf"(?<![\d.]){re.escape(repr(value))}0*(?![\d.])", text):
-                    problems.append(f"docs/{doc}: {key} {record.get('model') or record.get('variant') or record.get('mode')}"
+                    problems.append(f"docs/{doc}: {key} {record.get('model') or record.get('variant') or record.get('mode') or record.get('stage')}"
                                     f" {field} = {value!r} is not in the tables")
     return problems
 

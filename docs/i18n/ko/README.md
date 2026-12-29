@@ -374,6 +374,16 @@ amafloat run ./models/my-model --bit-split grid   # 34 % of the BF16 size, slowe
 
 배치와 프리필 전체 벤치마크: [docs/model-benchmarks.md#qwen4-35b-a3b-routed-experts-in-host-ram](model-benchmarks.md#qwen4-35b-a3b-routed-experts-in-host-ram).
 
+### 💻 같은 모델을 4 GB 노트북에서
+
+**RTX 3050 4 GB와 RAM 16 GB**에서는 전문가를 NVMe SSD에서 스트리밍하고, 자주 쓰는 것은 RAM과 VRAM에 캐시하며, 다음 레이어의 것은 미리 읽습니다. 양자화 없이 **약 7 tok/s**입니다(소스에서 CUDA 빌드).
+
+```bash
+python3 scripts/run_qwen4.py   # GPU와 RAM에 맞는 설정을 고릅니다
+```
+
+동작 원리, 측정, 제한 사항: [docs/i18n/ko/qwen4-laptop.md](qwen4-laptop.md).
+
 ---
 
 <a id="kvz"></a>

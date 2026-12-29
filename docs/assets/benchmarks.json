@@ -1,5 +1,5 @@
 {
-  "_comment": "Chart inputs for scripts/render_benchmarks.py. The same numbers are written out in the tables of docs/model-benchmarks.md, docs/community-benchmarks.md, docs/varbit-and-8bit.md, docs/diffusion.md and docs/older-gpus.md; update both together (python3 scripts/render_benchmarks.py --check verifies it).",
+  "_comment": "Chart inputs for scripts/render_benchmarks.py. The same numbers are written out in the tables of docs/model-benchmarks.md, docs/community-benchmarks.md, docs/varbit-and-8bit.md, docs/diffusion.md, docs/older-gpus.md and docs/qwen4-laptop.md; update both together (python3 scripts/render_benchmarks.py --check verifies it).",
   "rtx3050": [
     {"model": "SmolLM2-360M",   "bf16_vram": 936,  "hz_vram": 744,  "bf16_tps": 195.5, "hz_tps": 201.9},
     {"model": "Qwen2.5-0.5B",   "bf16_vram": 1064, "hz_vram": 776,  "bf16_tps": 153.0, "hz_tps": 174.3},
@@ -18,6 +18,13 @@
     {"variant": "--hz, 5090 budget",       "hz": true,  "host_ram": 21337, "tps": 22.3},
     {"variant": "--hz, all experts in RAM", "hz": true, "host_ram": 44920, "tps": 12.6},
     {"variant": "--hz, VRAM full (48 GB)",  "hz": true, "host_ram": 6741,  "tps": 42.6}
+  ],
+  "qwen4laptop": [
+    {"stage": "SSD to RAM, read over PCIe", "tps": 3.85},
+    {"stage": "+ next layer guessed",        "tps": 4.32},
+    {"stage": "+ VRAM cache over DMA",       "tps": 6.1},
+    {"stage": "+ one guessed copy queued",   "tps": 6.6},
+    {"stage": "+ guess 6 of 8",              "tps": 7.07}
   ],
   "eightbit": [
     {"mode": "BF16 (megakernel)",     "hz": false, "gemv": 1434.1, "tps": 103.02},

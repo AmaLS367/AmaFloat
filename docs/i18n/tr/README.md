@@ -374,6 +374,16 @@ amafloat run ./models/my-model --bit-split grid   # 34 % of the BF16 size, slowe
 
 Yerleşim ve prefill ölçümlerinin tamamı: [docs/model-benchmarks.md#qwen4-35b-a3b-routed-experts-in-host-ram](model-benchmarks.md#qwen4-35b-a3b-routed-experts-in-host-ram).
 
+### 💻 Aynı model 4 GB'lık dizüstünde
+
+**16 GB RAM'li RTX 3050 4 GB**'da uzmanlar NVMe SSD'den akıtılır, en sık kullanılanlar RAM ve VRAM'de tutulur, sonraki katmanınkiler önceden okunur: kuantalamasız **yaklaşık 7 tok/s** (kaynaktan CUDA derlemesi).
+
+```bash
+python3 scripts/run_qwen4.py   # GPU ve RAM'inize göre ayarları seçer
+```
+
+Çalışma şekli, ölçümler ve sınırlar: [docs/i18n/tr/qwen4-laptop.md](qwen4-laptop.md).
+
 ---
 
 <a id="kvz"></a>

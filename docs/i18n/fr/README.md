@@ -374,6 +374,16 @@ Ajouter **`--expert-cache`** transforme le budget de VRAM des experts en cache d
 
 Benchmarks complets de placement et de prefill : [docs/model-benchmarks.md#qwen4-35b-a3b-routed-experts-in-host-ram](model-benchmarks.md#qwen4-35b-a3b-routed-experts-in-host-ram).
 
+### 💻 Le même modèle sur un portable 4 GB
+
+Sur une **RTX 3050 4 GB avec 16 GB de RAM**, les experts sont lus en flux depuis le SSD NVMe, les plus utilisés sont mis en cache en RAM et en VRAM et ceux de la couche suivante sont lus à l'avance : **environ 7 tok/s**, sans quantification (compilation CUDA depuis les sources).
+
+```bash
+python3 scripts/run_qwen4.py   # choisit les réglages selon votre GPU et votre RAM
+```
+
+Fonctionnement, mesures et limites : [docs/i18n/fr/qwen4-laptop.md](qwen4-laptop.md).
+
 ---
 
 <a id="kvz"></a>

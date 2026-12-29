@@ -380,6 +380,16 @@ Adding **`--expert-cache`** turns the expert VRAM budget into a dynamic hot-expe
 
 Full placement & prefill benchmarks: [docs/model-benchmarks.md#qwen4-35b-a3b-routed-experts-in-host-ram](docs/model-benchmarks.md#qwen4-35b-a3b-routed-experts-in-host-ram).
 
+### 💻 The same model on a 4 GB laptop
+
+On an **RTX 3050 4 GB with 16 GB of RAM** the experts are streamed from the NVMe SSD, the hottest ones cached in RAM and VRAM, and the next layer's experts read ahead: **about 7 tok/s**, no quantization (CUDA build from source).
+
+```bash
+python3 scripts/run_qwen4.py   # picks the settings for your GPU and RAM
+```
+
+How it works, measurements and limits: [docs/qwen4-laptop.md](docs/qwen4-laptop.md).
+
 ---
 
 <a id="kvz"></a>

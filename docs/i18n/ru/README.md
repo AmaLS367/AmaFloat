@@ -374,6 +374,16 @@ amafloat run ./models/my-model --bit-split grid   # 34 % of the BF16 size, slowe
 
 Все бенчмарки размещения и prefill: [docs/model-benchmarks.md#qwen4-35b-a3b-routed-experts-in-host-ram](model-benchmarks.md#qwen4-35b-a3b-routed-experts-in-host-ram).
 
+### 💻 Та же модель на ноутбуке с 4 GB
+
+На **RTX 3050 4 GB с 16 GB RAM** эксперты читаются с NVMe SSD, самые горячие кэшируются в RAM и VRAM, а эксперты следующего слоя читаются заранее: **около 7 tok/s** без квантования (сборка с CUDA из исходников).
+
+```bash
+python3 scripts/run_qwen4.py   # подбирает настройки под ваш GPU и RAM
+```
+
+Устройство, замеры и ограничения: [docs/i18n/ru/qwen4-laptop.md](qwen4-laptop.md).
+
 ---
 
 <a id="kvz"></a>
