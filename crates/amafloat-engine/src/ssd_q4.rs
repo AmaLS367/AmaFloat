@@ -418,8 +418,21 @@ impl SsdExperts {
         }
         self.want(&left.iter().map(|&i| (i, 1.0)).collect::<Vec<_>>())?;
         while !left.is_empty() {
-            self.settle();
-            let p = left.iter().position(|&i| self.slot[i] != NONE && !self.flying_slot[self.slot[i] as usize]).unwrap_or(0);
+            let p = loop {
+                let seq = self.reader.done_seq();
+                if let Some(p) = left.iter().position(|&i| {
+                    let s = self.slot[i];
+                    s != NONE && (!self.flying_slot[s as usize] || self.flying.iter().any(|f| f.0 == i && f.1.ended()))
+                }) {
+                    break p;
+                }
+                if !left.iter().any(|&i| self.flying.iter().any(|f| f.0 == i)) {
+                    break 0;
+                }
+                let t0 = Instant::now();
+                self.reader.wait_done(seq);
+                self.stats.wait += t0.elapsed();
+            };
             let i = left.swap_remove(p);
             self.wait(i)?;
             while !self.copy(i, &[])? {

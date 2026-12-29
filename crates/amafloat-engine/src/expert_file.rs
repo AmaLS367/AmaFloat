@@ -356,22 +356,35 @@ struct Queue {
 pub struct Reader {
     file: Arc<ExpertFile>,
     shared: Arc<(Mutex<Queue>, Condvar)>,
+    done: Arc<(Mutex<u64>, Condvar)>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Reader {
     pub fn new(file: Arc<ExpertFile>, threads: usize) -> Result<Self> {
         let shared = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
-        let mut me = Self { file, shared, threads: Vec::new() };
+        let done = Arc::new((Mutex::new(0), Condvar::new()));
+        let mut me = Self { file, shared, done, threads: Vec::new() };
         for n in 0..threads.max(1) {
-            let (file, shared) = (me.file.clone(), me.shared.clone());
-            me.threads.push(std::thread::Builder::new().name(format!("expert-io-{n}")).spawn(move || work(&file, &shared))?);
+            let (file, shared, done) = (me.file.clone(), me.shared.clone(), me.done.clone());
+            me.threads.push(std::thread::Builder::new().name(format!("expert-io-{n}")).spawn(move || work(&file, &shared, &done))?);
         }
         Ok(me)
     }
 
     pub fn file(&self) -> &ExpertFile {
         &self.file
+    }
+
+    /// Monotonic count of completed reads (for `wait_done`).
+    pub fn done_seq(&self) -> u64 {
+        *self.done.0.lock().unwrap()
+    }
+
+    /// Wait until at least one read completes after `seq`, returning the new count.
+    pub fn wait_done(&self, seq: u64) -> u64 {
+        let g = self.done.1.wait_while(self.done.0.lock().unwrap(), |s| *s == seq).unwrap();
+        *g
     }
 
     /// Start reading expert `i` to `dst`.
@@ -426,10 +439,13 @@ impl Drop for Reader {
         for j in q.need.drain(..).chain(q.guess.drain(..)) {
             j.ticket.set(Err(anyhow::anyhow!("the expert reader has stopped")));
         }
+        let mut d = self.done.0.lock().unwrap();
+        *d = d.wrapping_add(1);
+        self.done.1.notify_all();
     }
 }
 
-fn work(file: &ExpertFile, shared: &(Mutex<Queue>, Condvar)) {
+fn work(file: &ExpertFile, shared: &(Mutex<Queue>, Condvar), done: &(Mutex<u64>, Condvar)) {
     loop {
         let job = {
             let mut q = shared.0.lock().unwrap();
@@ -447,6 +463,9 @@ fn work(file: &ExpertFile, shared: &(Mutex<Queue>, Condvar)) {
         // SAFETY: `submit`'s contract.
         let dst = unsafe { std::slice::from_raw_parts_mut(job.dst as *mut u8, file.entries()[job.i].read_len()) };
         job.ticket.set(file.read(job.i, dst));
+        let mut d = done.0.lock().unwrap();
+        *d = d.wrapping_add(1);
+        done.1.notify_all();
     }
 }
 
@@ -535,6 +554,37 @@ mod tests {
         // SAFETY: as above.
         let t = unsafe { ru.submit(6, b.ptr(), false) };
         assert!(t.wait().is_ok());
+    }
+
+    #[test]
+    fn wait_done_advances_on_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("x.experts");
+        make(&p);
+        let f = Arc::new(ExpertFile::open(&p, "key").unwrap());
+        let r = Reader::new(f.clone(), 4).unwrap();
+        let mut bufs: Vec<_> = f.entries().iter().map(|e| Buf::new(e.read_len())).collect();
+        let mut seq = r.done_seq();
+        assert_eq!(seq, 0);
+        // SAFETY: buffers are aligned, large enough, and outlive the waits below.
+        let mut pending: Vec<_> = bufs.iter_mut().enumerate().map(|(i, b)| (i, unsafe { r.submit(i, b.ptr(), false) })).collect();
+        while !pending.is_empty() {
+            let cur = r.done_seq();
+            if let Some(pos) = pending.iter().position(|(_, t)| t.ended()) {
+                let (_, t) = pending.swap_remove(pos);
+                t.wait().unwrap();
+            } else {
+                seq = r.wait_done(cur);
+            }
+        }
+        while seq < 15 {
+            seq = r.wait_done(seq);
+        }
+        assert_eq!(r.done_seq(), 15);
+        for (i, b) in bufs.iter().enumerate() {
+            let want = bytes(i);
+            assert!(b.0[b.1..b.1 + want.len()] == want, "expert {i}");
+        }
     }
 
     #[test]
