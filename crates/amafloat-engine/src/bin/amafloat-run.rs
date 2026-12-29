@@ -220,7 +220,7 @@ fn main() -> Result<()> {
     sd.assist = r.has_assistant();
     sd.push(next);
     let room = r.context().saturating_sub(ids.len());
-    let max_tokens = a.max_tokens.unwrap_or_else(|| if a.chat { room } else { 128 });
+    let max_tokens = a.max_tokens.unwrap_or(if a.chat { room } else { 128 });
     let t2 = Instant::now();
     'decode: while out.len() < max_tokens && (a.ignore_eos || !eos.contains(&next)) {
         if st == 0 {
