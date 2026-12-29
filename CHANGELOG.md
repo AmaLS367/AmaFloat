@@ -15,6 +15,9 @@ Benchmark numbers come from the commits that introduced them; current results li
   `--bit-split` on CUDA ([docs](docs/serving.md#conversation-cache)).
 - Fixed: with `--parallel`, a greedy request that was alone again after a batched step could continue from another request's
   last token.
+- Metal: built with a recent `spirv-cross` (seen with 1.4.370), attention kernels synchronized only a SIMD group where the
+  whole threadgroup has to wait for the KV cache writes. The shaders now use one explicit workgroup barrier, and the build
+  stops if a barrier is narrowed again.
 - **Gemma 4 assistant drafts (CUDA):** `--assistant <dir>` (`amafloat-run`, `amafloat-serve`) speeds up greedy decoding with
   Google's draft model for Gemma 4. Output stays byte-identical. Gemma 4 E2B `--hz` on an RTX 3050 decodes a story at
   44 tok/s, an explanation at 55 and code at 59, against 42-43. The draft model's confidence, corrected by how often it

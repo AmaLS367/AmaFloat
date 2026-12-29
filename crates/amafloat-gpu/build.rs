@@ -130,6 +130,9 @@ fn msl(glslc: &str, out: &Path) {
                     .status()
                     .unwrap_or_else(|e| panic!("failed to run {cross} (install spirv-cross, e.g. `brew install spirv-cross`, or set SPIRV_CROSS): {e}"));
                 assert!(status.success(), "spirv-cross failed on {}", spv.display());
+                // The shaders have none: a workgroup barrier was narrowed (see cache_barrier in ops.comp).
+                let msl = std::fs::read_to_string(&dst).unwrap();
+                assert!(!msl.contains("simdgroup_barrier"), "spirv-cross lost a workgroup barrier in {}", dst.display());
             });
         }
     });

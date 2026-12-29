@@ -29,6 +29,7 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_memory_scope_semantics : require
 #ifdef DENORM_PRESERVE
 #extension GL_EXT_spirv_intrinsics : require
 spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 32);
@@ -46,6 +47,9 @@ spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [44
 #error "KERNEL not set"
 #endif
 #define NT 256
+// barrier() that also makes buffer writes visible to the workgroup. Not memoryBarrier(); barrier():
+// spirv-cross turns that pair into a barrier of the simdgroup only (Metal).
+#define cache_barrier() controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsBuffer | gl_StorageSemanticsShared, gl_SemanticsAcquireRelease)
 #define WPB (NT / 32)
 #define R 4
 #define LB 8
@@ -970,8 +974,7 @@ void kvz_store(Kvz z, uint row, uint u) {
         const uint idx = kz_sh[0];
         if (idx != 0xffffffffu) {
             if (on) RBFc(ctl.pool + uint64_t(idx) * 16ul).v[t] = uint16_t(u);
-            memoryBarrierBuffer();
-            barrier();  // the raw row is written before its header points at it
+            cache_barrier();  // the raw row is written before its header points at it
             if (t == 0u) RU64c(z.meta).v[row] = 1ul << 63 | uint64_t(idx) << 8;
         }
         barrier();
@@ -1096,8 +1099,7 @@ void attn_head(int h) {
         kv_store(op.p[5], n, uint(hd), row, vx);
     }
     if (MODE == 1) return;
-    memoryBarrier();
-    barrier();  // our cache writes (and q) are visible to the whole workgroup
+    cache_barrier();  // our cache writes (and q) are visible to the whole workgroup
 
     float qf[8];
     [[unroll]] for (int j = 0; j < 8; j++) qf[j] = dl ? qs[d0 + j] : 0.0;
@@ -1197,8 +1199,7 @@ void attn_gated(int h) {
         kv_store(op.p[5], n, uint(hd), uint(kh * maxt + pos), vx);
     }
     if (MODE == 1) return;
-    memoryBarrier();
-    barrier();
+    cache_barrier();
     const int d0 = int(lane) * 8;
     float qf[8];
     [[unroll]] for (int j = 0; j < 8; j++) qf[j] = qs[d0 + j];
@@ -1293,8 +1294,7 @@ void attn_g(int h) {
         }
     }
     if (MODE == 1) return;
-    memoryBarrier();
-    barrier();
+    cache_barrier();
     float qa[8], qb[8];
     [[unroll]] for (int j = 0; j < 8; j++) { qa[j] = qs[d0 + j]; qb[j] = CH == 2 ? qs[d0 + 8 + j] : 0.0; }
     const uint nsub = uint(nkv * maxt * CH);
@@ -1811,8 +1811,7 @@ void qsa() {
         // the group's first position) and score it.
         const uint ik = kp + uint(2 * nkv * hd + ni * di);
         if (t < uint(di)) RBFc(op.p[6]).v[uint((pos % (R_ + 8)) * di) + t] = RBF(op.x).v[ik + t];
-        memoryBarrier();
-        barrier();
+        cache_barrier();
         if (!done_group) continue;
         float m = 0.0;
         if (t < uint(di))
@@ -1821,8 +1820,7 @@ void qsa() {
         const int g = nc - 1;
         const float kv = q4_norm_rope(m, op.s[1], di, rd, op.p[1], g * R_, 0u);
         if (t < uint(di)) RBFc(op.p[5]).v[uint(g * di) + t] = uint16_t(f2bf(kv));
-        memoryBarrier();
-        barrier();
+        cache_barrier();
         if (score) {
             qsa_iq(pos);
             if (t < 32u) {
