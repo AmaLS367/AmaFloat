@@ -671,6 +671,7 @@ impl Net {
                     ty: OP_ASK,
                     i0: ne as i32,
                     i1: topk as i32,
+                    i2: guess_width(topk) as i32,
                     i3: d.norm_topk as i32,
                     w: m.gate_up,
                     p: [b.proj, ask, m.down, guessed.unwrap_or(0), 0, 0, 0],
@@ -969,6 +970,13 @@ const SPARE: usize = 64;
 
 pub(crate) fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+/// Experts of the next layer that are read ahead (at most 16: OP_ASK's mailbox). Not all it will
+/// use: the least likely ones are often wrong and take SSD and PCIe time from those needed
+/// (Qwen4-35B, RTX 3050: 6 of 8 +7 % tok/s over 8; 12 is 16 % slower).
+pub(crate) fn guess_width(topk: usize) -> usize {
+    env_or("AMAF_Q4_SSD_GUESS_K", (topk * 3).div_ceil(4)).clamp(1, 16)
 }
 
 /// Where the expert cache puts every expert while the layers load.
@@ -1880,7 +1888,8 @@ impl Q4Fast {
         // Kernel and grid.
         let name = format!("mega{}_q4{}", if hz { "_hz" } else { "" }, if kvz { "_kvz" } else { "" });
         let ptx = fast::mega_ptx(&name).with_context(|| format!("no megakernel build {name}"))?;
-        let module = fast::load_ptx(&cctx, ptx)?;
+        let alt = std::env::var("AMAF_MEGA_PTX").ok().map(std::fs::read_to_string).transpose()?;
+        let module = fast::load_ptx(&cctx, alt.as_deref().unwrap_or(ptx))?;
         // KVZ: a step writes one k and one v row per kv head and attention layer (raw rows of
         // hd / 8 units when they overflow).
         let kvz = if kvz {
@@ -1946,6 +1955,12 @@ impl Q4Fast {
         // SAFETY: as above.
         let pre_bytes = unsafe { std::slice::from_raw_parts(pre.as_ptr() as *const u8, std::mem::size_of_val(pre.as_slice())) };
         let pre_d = stream.clone_htod(pre_bytes)?;
+        // AMAF_Q4_SSD_VRAM=<MiB>: VRAM for the experts used most and those on their way.
+        let vram = env_or("AMAF_Q4_SSD_VRAM", 0.0f64);
+        if let Some(x) = ssd.as_mut().filter(|_| vram > 0.0) {
+            experts_dev = x.add_vram(&stream, (vram * (1 << 20) as f64) as usize)?;
+            mem.dev_bytes += experts_dev;
+        }
         Ok(Self {
             net,
             module,
@@ -2014,6 +2029,20 @@ impl Q4Fast {
         ensure!(!ids.is_empty(), "empty chunk");
         let (head, last) = ids.split_at(ids.len() - 1);
         let batched = self.times.is_none() && head.len() >= env_or("AMAF_Q4_PF_MIN", 64usize) && std::env::var("AMAF_PREFILL").map_or(true, |v| v != "0");
+        // The VRAM of the experts from the SSD serves the batched prompt meanwhile: it reads them
+        // from host memory, once per chunk.
+        let lent = if batched && let Some(x) = &mut self.ssd {
+            self.stream.synchronize()?;
+            let n = x.drop_vram();
+            // Freed in stream order: free for others once the stream has got there.
+            self.stream.synchronize()?;
+            n
+        } else {
+            0
+        };
+        if lent > 0 {
+            self.pf_tried = false;
+        }
         if batched && self.pf.is_none() && !self.pf_tried {
             self.pf_tried = true;
             if let Err(e) = self.prefill_setup() {
@@ -2027,8 +2056,10 @@ impl Q4Fast {
             for c in head.chunks(head.len().div_ceil(nc)) {
                 self.prefill_chunk(c)?;
             }
+            self.take_back(lent)?;
             return self.step(Some(last[0]));
         }
+        self.take_back(lent)?;
         if self.times.is_none() {
             // Expert cache: learn from the prompt too, every AMAF_EC_PREFILL tokens.
             let every = if self.cache.is_some() { env_or("AMAF_EC_PREFILL", 16usize).max(1) } else { usize::MAX };
@@ -2044,6 +2075,20 @@ impl Q4Fast {
             }
         }
         self.step(Some(last[0]))
+    }
+
+    /// After a batched prompt: `lent` bytes of VRAM for the experts from the SSD again.
+    fn take_back(&mut self, lent: usize) -> Result<()> {
+        let Some(x) = self.ssd.as_mut().filter(|_| lent > 0) else { return Ok(()) };
+        self.stream.synchronize()?;
+        self.pf = None;
+        self.stream.synchronize()?;
+        let free = self._ctx.mem_get_info()?.0.saturating_sub(16 << 20);
+        // Without it the kernel reads them from host memory: slower, the same results.
+        if let Err(e) = x.add_vram(&self.stream, lent.min(free)) {
+            crate::runtime::note!("no VRAM for experts after the prompt ({e:#}): they stay in host memory");
+        }
+        Ok(())
     }
 
     fn xls(&self) -> &[XLayer] {

@@ -174,7 +174,7 @@ __device__ __forceinline__ void bf_group(const bf16* W, int K, int g, const floa
     for (int c = lane; c < kc; c += 32) {
         uint4 w[HR];
 #pragma unroll
-        for (int r = 0; r < HR; r++) w[r] = __ldg(wp + (size_t)r * kc + c);
+        for (int r = 0; r < HR; r++) w[r] = ldw<true>(wp + (size_t)r * kc + c);
         float4 xv[2];
         load_x8<false>(xs, c, xv[0], xv[1]);
         const float* xp = reinterpret_cast<const float*>(xv);
@@ -199,12 +199,12 @@ __device__ __forceinline__ void hz_slice(const HMat* mp, int K, int s, const flo
     const unsigned* sb = stream + __ldg(off + s) + lane;
     HzStream st[HR];
 #pragma unroll
-    for (int r = 0; r < HR; r++) hz_init(st[r], sb + r * 32);
+    for (int r = 0; r < HR; r++) hz_init<true>(st[r], sb + r * 32);
     int u = 0, pu = 0;
     const unsigned char* pb = lo + (size_t)g0 * HR * K + lane * 8;
     uint2 lb[HR];
 #pragma unroll
-    for (int r = 0; r < HR; r++) lb[r] = __ldg(reinterpret_cast<const uint2*>(pb + (unsigned)r * K));
+    for (int r = 0; r < HR; r++) lb[r] = ldw<true>(reinterpret_cast<const uint2*>(pb + (unsigned)r * K));
     if (++pu == nu) { pu = 0; pb += (size_t)HR * K; }
     float acc[HR];
 #pragma unroll
@@ -215,7 +215,7 @@ __device__ __forceinline__ void hz_slice(const HMat* mp, int K, int s, const flo
 #pragma unroll
         for (int r = 0; r < HR; r++) {
             cl[r] = lb[r];
-            if (it + 1 < total) lb[r] = __ldg(reinterpret_cast<const uint2*>(pb + ((unsigned)r * K + (unsigned)pu * 256u)));
+            if (it + 1 < total) lb[r] = ldw<true>(reinterpret_cast<const uint2*>(pb + ((unsigned)r * K + (unsigned)pu * 256u)));
         }
         if (++pu == nu) { pu = 0; pb += (size_t)HR * K; }
         float4 xa, xb;
@@ -224,10 +224,10 @@ __device__ __forceinline__ void hz_slice(const HMat* mp, int K, int s, const flo
         float f[HR];
 #pragma unroll
         for (int r = 0; r < HR; r++) lw[r] = cl[r].x;
-        hz_half<true>(st, sb, lut, lw, xa, f);
+        hz_half<true, true>(st, sb, lut, lw, xa, f);
 #pragma unroll
         for (int r = 0; r < HR; r++) lw[r] = cl[r].y;
-        hz_half<false>(st, sb, lut, lw, xb, f);
+        hz_half<false, true>(st, sb, lut, lw, xb, f);
 #pragma unroll
         for (int r = 0; r < HR; r++) acc[r] += f[r];
         if (++u == nu) {
@@ -279,8 +279,9 @@ __device__ void multi_gemv(const Op& op, int nm, int N, int K, const float* xs, 
 }
 
 // Softmax over E router logits (bf16), top k (ties: lower index), weights renormalised
-// (i3) and rounded to bf16; sel / wt in ascending expert order. Warp 0 computes, the
+// (i3) and rounded to bf16; sel / wt in ascending expert order (RANK: likeliest first). Warp 0 computes, the
 // block gets it after __syncthreads.
+template <bool RANK = false>
 __device__ void q4_route(const bf16* lg, int E, int k, bool norm, int* sel, float* wt, float* pr) {
     if (threadIdx.x < 32) {
         const int lane = threadIdx.x;
@@ -312,7 +313,7 @@ __device__ void q4_route(const bf16* lg, int E, int k, bool norm, int* sel, floa
             float ts = 0.0f;
             for (int q = 0; q < k; q++) ts += tv[q];
             for (int q = 0; q < k; q++) tv[q] = bfr(norm ? tv[q] / ts : tv[q]);
-            for (int a = 1; a < k; a++)  // insertion sort by expert id
+            for (int a = 1; a < k && !RANK; a++)  // insertion sort by expert id
                 for (int b = a; b > 0 && ti[b - 1] > ti[b]; b--) {
                     const int i = ti[b]; ti[b] = ti[b - 1]; ti[b - 1] = i;
                     const float v = tv[b]; tv[b] = tv[b - 1]; tv[b - 1] = v;
@@ -352,11 +353,12 @@ __device__ void moe_up_op(const Op& op, float* sm, float* red) {
 #ifndef SPEC
 // Experts streamed from the SSD (src/ssd_q4.rs): block 0 routes as moe_up_op will, writes the
 // k = i1 experts to the mailbox p1 (mapped host memory, u64 words: [0] bell, [16] int sel[16],
-// [24] int next[16]: the routing of p3, the next layer's logits as far as they can be told (0: none),
+// [24] int next[16]: the i2 likeliest experts, in that order, by p3, the next layer's logits as far as
+// they can be told (0: none),
 // [32] answer, [48] addresses [16][4]), rings the bell and waits for the host's answer; then
 // it points the experts' records (W: gate_up, p2: down) at where the host put them. moe_up_op,
-// moe_down_op and hz_slice read those updated pointers with __ldcg so no stale read-only cache
-// entry is observed within the same launch.
+// moe_down_op and hz_slice read those updated pointers, and the experts (their slots may be
+// refilled between layers), with __ldcg: no stale read-only cache entry within the launch.
 __device__ void ask_op(const Op& op, float* sm) {
     if (blockIdx.x != 0) return;
     int* sel = (int*)sm;
@@ -366,8 +368,10 @@ __device__ void ask_op(const Op& op, float* sm) {
         const bf16* lg = (const bf16*)(r ? op.p[3] : op.p[0]);
         if (!lg) break;
         int* sr = sel + 16 * r;
-        q4_route(lg, op.i0, k, op.i3, sr, sm + 32, sm + 48);
-        if (t < k) ((volatile int*)(m + 16 + 8 * r))[t] = sr[t];
+        const int n = r ? op.i2 : k;
+        if (r) q4_route<true>(lg, op.i0, n, false, sr, sm + 32, sm + 48);
+        else q4_route(lg, op.i0, k, op.i3, sr, sm + 32, sm + 48);
+        if (t < n) ((volatile int*)(m + 16 + 8 * r))[t] = sr[t];
         __syncthreads();
     }
     __threadfence_system();
@@ -386,10 +390,12 @@ __device__ void ask_op(const Op& op, float* sm) {
 #else
         asm volatile("st.release.sys.global.u64 [%0], %1;" ::"l"(m), "l"(seq) : "memory");
         unsigned long long a;
-        do {
+        while (true) {
             asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(a) : "l"(m + 32) : "memory");
+            if (a == seq) break;
             if (a == ~0ULL || gtime() - t0 > 60000000000ULL) __trap();  // failed, or the host is gone
-        } while (a != seq);
+            __nanosleep(ASK_NAP);
+        }
 #endif
     }
     __syncthreads();

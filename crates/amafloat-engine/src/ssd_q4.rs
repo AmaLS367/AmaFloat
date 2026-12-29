@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering, fence};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use cudarc::driver::{CudaStream, sys as cu};
+use cudarc::driver::{CudaEvent, CudaSlice, CudaStream, DevicePtr, sys as cu};
 
 use crate::expert_file::{ExpertFile, Reader, Ticket};
 use crate::fast::Pinned;
@@ -27,7 +27,89 @@ const WORDS: usize = ADDR + 64;
 /// Answer: the experts cannot be had, stop.
 const ABORT: u64 = u64::MAX;
 
+/// Waiting for the GPU: spins shortly, then naps between looks, so that a CPU core does not run
+/// hot for nothing (laptops cool the CPU and the GPU together).
+struct Idle {
+    since: Instant,
+    nap: Duration,
+    naps: bool,
+}
+
+impl Idle {
+    fn new(nap: Duration) -> Self {
+        Self { since: Instant::now(), nap, naps: false }
+    }
+
+    fn wait(&mut self) {
+        if self.naps {
+            std::thread::sleep(self.nap);
+        } else {
+            self.naps = !self.nap.is_zero() && self.since.elapsed() > Duration::from_micros(50);
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// Experts copied to VRAM (AMAF_Q4_SSD_VRAM), where the kernel reads them: DMA is faster than its
+/// own reads of host memory, those guessed are on their way while the layer before computes, and
+/// the ones used most stay. The kernel is running meanwhile: it reads the slots past its L1
+/// (kernels/mega.cu `ldw`), and a slot is refilled only once its layer has been computed.
+struct Vram {
+    dma: Arc<CudaStream>,
+    _buf: CudaSlice<u8>,
+    base: u64,
+    /// Per expert its slot, per slot its expert (NONE: none).
+    slot: Vec<u32>,
+    who: Vec<u32>,
+    /// Per slot the last request (`seq`) that used it, and whether a copy into it is in flight.
+    used: Vec<u64>,
+    busy: Vec<bool>,
+    /// Copies in flight: slot, the host slot read, the event after it.
+    copies: Vec<(usize, usize, CudaEvent)>,
+}
+
+impl Vram {
+    /// Forget the copies that have landed.
+    fn poll(&mut self) -> Result<()> {
+        let mut k = 0;
+        while k < self.copies.len() {
+            if self.copies[k].2.try_is_complete()? {
+                self.busy[self.copies.swap_remove(k).0] = false;
+            } else {
+                k += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn holds(&self, i: usize) -> bool {
+        self.slot[i] != NONE
+    }
+
+    /// Whether host slot `s` is being read.
+    fn reads(&self, s: usize) -> bool {
+        self.copies.iter().any(|c| c.1 == s)
+    }
+}
+
+impl Drop for Vram {
+    fn drop(&mut self) {
+        // Its copies read the host slots and write `_buf`.
+        let _ = self.dma.synchronize();
+    }
+}
+
 pub(crate) struct SsdExperts {
+    // Before the slots it reads.
+    vram: Option<Vram>,
+    /// Requests before this one have been computed: their VRAM slots can be refilled.
+    guard: u64,
+    /// Guessed experts still to be copied to VRAM.
+    ahead: Vec<usize>,
+    /// AMAF_Q4_SSD_NAP: us between looks at the GPU (0: spin).
+    nap: Duration,
+    /// Copies in flight at which no guessed one is added.
+    ahead_max: usize,
     // Dropped first: its threads write to the slots.
     reader: Reader,
     slots: Pinned,
@@ -48,6 +130,8 @@ pub(crate) struct SsdExperts {
     decay: f64,
     /// The kernel guesses the next layer's experts (`NEXT`).
     guesses: bool,
+    /// How many, the likeliest first; the first `topk` go to VRAM.
+    width: usize,
     guess: Vec<usize>,
     /// Reads not known to have landed: expert, ticket, whether it is a guess.
     flying: Vec<(usize, Ticket, bool)>,
@@ -65,12 +149,17 @@ pub struct SsdStats {
     /// Experts used, and those found in host memory.
     pub reads: u64,
     pub hits: u64,
+    /// Experts whose read began only when the layer asked for them.
+    pub late: u64,
     pub bytes: u64,
     /// Experts guessed a layer ahead, and those the layer then used.
     pub guesses: u64,
     pub right: u64,
     /// Time the kernel waited for the SSD.
     pub wait: Duration,
+    /// Experts copied to VRAM, and the time the kernel waited for such copies.
+    pub copies: u64,
+    pub copy_wait: Duration,
 }
 
 impl SsdExperts {
@@ -85,7 +174,7 @@ impl SsdExperts {
         let all = file.entries().len();
         let stride = file.entries().iter().map(|e| e.read_len()).max().context("no experts")?;
         let threads = threads.max(1);
-        let least = (file.layers() * topk + if guesses { topk + threads } else { 0 }).min(all);
+        let least = (file.layers() * topk + if guesses { topk.max(crate::fast_q4::guess_width(topk)) + threads } else { 0 }).min(all);
         ensure!(ram / stride >= least, "expert streaming needs at least {} MiB of host memory", (least * stride).div_ceil(1 << 20));
         let n = (ram / stride).min(all);
         let slots = Pinned::zeroed(n * stride + crate::expert_file::ALIGN)?;
@@ -102,6 +191,11 @@ impl SsdExperts {
             .unwrap_or(0.98f64)
             .clamp(0.01, 1.0);
         Ok(Self {
+            vram: None,
+            guard: 0,
+            ahead: Vec::new(),
+            nap: Duration::from_micros(crate::fast_q4::env_or("AMAF_Q4_SSD_NAP", 20u64)),
+            ahead_max: crate::fast_q4::env_or("AMAF_Q4_SSD_AHEAD", 1usize).max(1),
             reader: Reader::new(file, threads)?,
             slots,
             slots_off,
@@ -114,6 +208,7 @@ impl SsdExperts {
             gain: 1.0,
             decay,
             guesses,
+            width: crate::fast_q4::guess_width(topk),
             guess: Vec::new(),
             flying: Vec::new(),
             mail: Pinned::zeroed(WORDS * 8)?,
@@ -123,6 +218,37 @@ impl SsdExperts {
             ne,
             stats: SsdStats::default(),
         })
+    }
+
+    /// Keep up to `bytes` of experts in VRAM.
+    pub(crate) fn add_vram(&mut self, stream: &Arc<CudaStream>, bytes: usize) -> Result<usize> {
+        // The layer's experts, the next one's guessed, and as many to choose from.
+        let least = (3 * self.topk).min(self.slot.len());
+        let n = (bytes / self.stride).min(self.slot.len());
+        ensure!(n >= least, "expert streaming needs at least {} KiB of VRAM for its experts", (least * self.stride).div_ceil(1 << 10));
+        // SAFETY: a slot is read only after a copy into it.
+        let buf = unsafe { stream.alloc::<u8>(n * self.stride + 256) }.context("VRAM for experts")?;
+        let base = buf.device_ptr(stream).0.next_multiple_of(256);
+        let dma = stream.fork()?;
+        dma.synchronize()?;
+        self.vram = Some(Vram {
+            dma,
+            _buf: buf,
+            base,
+            slot: vec![NONE; self.slot.len()],
+            who: vec![NONE; n],
+            used: vec![0; n],
+            busy: vec![false; n],
+            copies: Vec::new(),
+        });
+        Ok(n * self.stride)
+    }
+
+    /// Give the experts' VRAM back (the GPU idle); how much it was.
+    pub(crate) fn drop_vram(&mut self) -> usize {
+        self.ahead.clear();
+        self.guess.clear();
+        self.vram.take().map_or(0, |v| v.who.len() * self.stride)
     }
 
     pub(crate) fn file(&self) -> &ExpertFile {
@@ -152,7 +278,7 @@ impl SsdExperts {
             self.seq += 1;
             self.wait_bell(s)?;
             // Read before the answer: the kernel's next bell overwrites it.
-            let next = if self.guesses && l + 1 < layers { self.routing(NEXT, l + 1) } else { Ok(Vec::new()) };
+            let next = if self.guesses && l + 1 < layers { self.routing(NEXT, l + 1, self.width) } else { Ok(Vec::new()) };
             if let Err(e) = self.layer(l) {
                 // The kernel stops with a trap: without an answer it would wait forever. Wait for
                 // the stream so the kernel has stopped touching `mail` and `slots` before `self`
@@ -215,40 +341,53 @@ impl SsdExperts {
         (self.slots.dev + at as u64, unsafe { (self.slots.host_ptr() as *const u8).add(at) })
     }
 
-    fn wait_bell(&self, s: &CudaStream) -> Result<()> {
-        let rung = || self.word(BELL).load(Ordering::Acquire) == self.seq;
+    fn rung(&self) -> bool {
+        self.word(BELL).load(Ordering::Acquire) == self.seq
+    }
+
+    fn wait_bell(&mut self, s: &CudaStream) -> Result<()> {
         let mut next = Instant::now() + Duration::from_millis(2);
         let mut n = 0u32;
-        while !rung() {
+        let mut idle = Idle::new(self.nap);
+        while !self.rung() {
             n = n.wrapping_add(1);
-            if n.is_multiple_of(256) && Instant::now() > next {
+            if (idle.naps || n.is_multiple_of(32)) && !self.ahead.is_empty() {
+                self.copy_ahead();
+            }
+            if (idle.naps || n.is_multiple_of(256)) && Instant::now() > next {
                 next = Instant::now() + Duration::from_millis(2);
                 // SAFETY: a live stream.
                 let r = unsafe { cu::cuStreamQuery(s.cu_stream()) };
-                if r != cu::cudaError_enum::CUDA_ERROR_NOT_READY && !rung() {
+                if r != cu::cudaError_enum::CUDA_ERROR_NOT_READY && !self.rung() {
                     r.result().context("the kernel failed")?;
                     bail!("the kernel ended without asking for its experts");
                 }
             }
-            std::hint::spin_loop();
+            idle.wait();
         }
         fence(Ordering::Acquire);
         Ok(())
     }
 
     /// The routing at word `at`, as experts of layer `l`.
-    fn routing(&self, at: usize, l: usize) -> Result<Vec<usize>> {
+    fn routing(&self, at: usize, l: usize, n: usize) -> Result<Vec<usize>> {
         let e = |j: usize| (self.word(at + j / 2).load(Ordering::Relaxed) >> (32 * (j % 2))) as u32 as usize;
-        let v: Vec<_> = (0..self.topk).map(e).collect();
+        let v: Vec<_> = (0..n).map(e).collect();
         ensure!(v.iter().all(|&e| e < self.ne), "layer {l}: experts {v:?} of {}", self.ne);
         Ok(v.into_iter().map(|e| l * self.ne + e).collect())
     }
 
     fn layer(&mut self, l: usize) -> Result<()> {
-        let sel = self.routing(SEL, l)?;
-        self.stats.guesses += self.guess.len() as u64;
-        self.stats.right += self.guess.iter().filter(|i| sel.contains(i)).count() as u64;
+        let sel = self.routing(SEL, l, self.topk)?;
+        let first = &self.guess[..self.guess.len().min(self.topk)];
+        self.stats.guesses += first.len() as u64;
+        self.stats.right += first.iter().filter(|i| sel.contains(i)).count() as u64;
         self.guess.clear();
+        self.ahead.clear();
+        self.guard = self.seq;
+        if self.vram.is_some() {
+            return self.layer_in_vram(&sel);
+        }
         self.want(&sel.iter().map(|&i| (i, 1.0)).collect::<Vec<_>>())?;
         for &i in &sel {
             self.wait(i)?;
@@ -260,6 +399,111 @@ impl SsdExperts {
             }
         }
         Ok(())
+    }
+
+    /// `layer` with the experts in VRAM.
+    fn layer_in_vram(&mut self, sel: &[usize]) -> Result<()> {
+        let v = self.vram.as_mut().unwrap();
+        v.poll()?;
+        let mut left = Vec::with_capacity(sel.len());
+        for &i in sel {
+            if v.holds(i) {
+                v.used[v.slot[i] as usize] = self.seq;
+                self.score[i] += self.gain;
+                self.stats.reads += 1;
+                self.stats.hits += 1;
+            } else {
+                left.push(i);
+            }
+        }
+        self.want(&left.iter().map(|&i| (i, 1.0)).collect::<Vec<_>>())?;
+        while !left.is_empty() {
+            self.settle();
+            let p = left.iter().position(|&i| self.slot[i] != NONE && !self.flying_slot[self.slot[i] as usize]).unwrap_or(0);
+            let i = left.swap_remove(p);
+            self.wait(i)?;
+            while !self.copy(i, &[])? {
+                let v = self.vram.as_mut().unwrap();
+                ensure!(!v.copies.is_empty(), "no free slot in VRAM");
+                v.copies[0].2.synchronize()?;
+                v.poll()?;
+            }
+            let v = self.vram.as_mut().unwrap();
+            v.used[v.slot[i] as usize] = self.seq;
+        }
+        let v = self.vram.as_mut().unwrap();
+        let t0 = Instant::now();
+        let mut idle = Idle::new(self.nap);
+        while sel.iter().any(|&i| v.busy[v.slot[i] as usize]) {
+            v.poll()?;
+            idle.wait();
+        }
+        self.stats.copy_wait += t0.elapsed();
+        for (j, &i) in sel.iter().enumerate() {
+            let v = self.vram.as_ref().unwrap();
+            let at = v.base + v.slot[i] as u64 * self.stride as u64;
+            for (k, p) in self.reader.file().entries()[i].parts.iter().enumerate() {
+                self.word(ADDR + 4 * j + k).store(at + p, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
+    /// Start copying expert `i`, which has landed in its host slot, to the VRAM slot of the
+    /// expert used least of late. False: every slot is in use, being filled, or holds one of `keep`.
+    fn copy(&mut self, i: usize, keep: &[usize]) -> Result<bool> {
+        let v = self.vram.as_mut().unwrap();
+        let mut best: Option<(f64, usize)> = None;
+        for s in 0..v.who.len() {
+            let e = v.who[s];
+            let r = if e == NONE { -1.0 } else { self.score[e as usize] };
+            if best.is_none_or(|b| r < b.0) && v.used[s] < self.guard && !v.busy[s] && (e == NONE || !keep.contains(&(e as usize))) {
+                best = Some((r, s));
+            }
+        }
+        let Some((_, s)) = best else { return Ok(false) };
+        let from = self.slot[i] as usize;
+        // SAFETY: both slots hold any expert and live until the copy has ended (`Vram::drop`);
+        // the host one is not refilled before (`load`), and the kernel is done with the VRAM one.
+        unsafe {
+            cu::cuMemcpyHtoDAsync_v2(
+                v.base + (s * self.stride) as u64,
+                (self.slots.host_ptr() as *const u8).add(self.slots_off + from * self.stride) as *const std::ffi::c_void,
+                self.reader.file().entries()[i].len,
+                v.dma.cu_stream(),
+            )
+            .result()?;
+        }
+        if v.who[s] != NONE {
+            v.slot[v.who[s] as usize] = NONE;
+        }
+        (v.who[s], v.slot[i], v.busy[s]) = (i as u32, s as u32, true);
+        let ev = v.dma.record_event(None)?;
+        v.copies.push((s, from, ev));
+        self.stats.copies += 1;
+        Ok(true)
+    }
+
+    /// Start copying the guessed experts that have landed. An error is left to the layer.
+    fn copy_ahead(&mut self) {
+        self.settle();
+        if self.vram.as_mut().is_none_or(|v| v.poll().is_err()) {
+            return self.ahead.clear();
+        }
+        for i in std::mem::take(&mut self.ahead) {
+            let s = self.slot[i];
+            if s == NONE {
+                continue;
+            }
+            // Few at a time: a wrong guess already queued would delay the experts the layer needs.
+            if self.flying_slot[s as usize] || self.vram.as_ref().is_some_and(|v| v.copies.len() >= self.ahead_max) {
+                self.ahead.push(i);
+                continue;
+            }
+            let keep = std::mem::take(&mut self.guess);
+            let _ = self.copy(i, &keep);
+            self.guess = keep;
+        }
     }
 
     /// Forget expert `i`: its slot is empty.
@@ -290,10 +534,13 @@ impl SsdExperts {
     /// Give expert `i` the slot of the expert used least of late, and start reading it. None:
     /// every slot is in use by this step, being filled, or holds one of `keep`.
     fn load(&mut self, i: usize, keep: &[usize], guess: bool) -> Option<()> {
+        if let Some(v) = &mut self.vram {
+            v.poll().ok()?;
+        }
         let rank = |s: usize| if self.who[s] == NONE { -1.0 } else { self.score[self.who[s] as usize] };
         let busy = |s: usize| {
             let e = self.who[s] as usize;
-            self.used[s] == self.now || self.flying_slot[s] || keep.contains(&e)
+            self.used[s] == self.now || self.flying_slot[s] || keep.contains(&e) || self.vram.as_ref().is_some_and(|v| v.reads(s))
         };
         // The best slot first, `busy` only when it matters: it is slower.
         let mut best: Option<(f64, usize)> = None;
@@ -360,7 +607,12 @@ impl SsdExperts {
         }
         for &(i, _) in sel {
             if self.slot[i] == NONE {
+                self.stats.late += 1;
                 while self.load(i, &[], false).is_none() {
+                    if let Some(c) = self.vram.as_mut().and_then(|v| v.copies.first()) {
+                        c.2.synchronize()?;
+                        continue;
+                    }
                     let Some(p) = self.flying.iter().position(|f| !wanted(f.0)) else {
                         bail!("no free slot");
                     };
@@ -416,8 +668,19 @@ impl SsdExperts {
     /// Start reading the experts the kernel expects layer `l` to use. Only their timing depends
     /// on the guess: the layer's own routing decides what is computed.
     fn guess(&mut self, sel: Vec<usize>) {
-        self.read_ahead(&sel);
-        self.guess = sel;
+        match &self.vram {
+            Some(v) => {
+                let miss: Vec<_> = sel.iter().copied().filter(|&i| !v.holds(i)).collect();
+                self.ahead = sel.iter().take(self.topk).copied().filter(|&i| !v.holds(i)).collect();
+                self.read_ahead(&miss);
+                self.guess = sel;
+                self.copy_ahead();
+            }
+            None => {
+                self.read_ahead(&sel);
+                self.guess = sel;
+            }
+        }
     }
 
     /// Read these experts when nothing needed is left to read.

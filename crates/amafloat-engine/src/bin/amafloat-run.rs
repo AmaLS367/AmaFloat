@@ -330,6 +330,20 @@ fn stats(r: &Runner) -> Result<()> {
         if let Some((hit, all, swaps)) = m.expert_stats() {
             println!("experts: {:.1} % of {all} selections from VRAM, {swaps} copied into the cache", 100.0 * hit as f64 / all.max(1) as f64);
         }
+        if let Some(s) = m.ssd_stats().filter(|s| s.tokens > 0) {
+            let (t, pct) = (s.tokens as f64, |a: u64, b: u64| 100.0 * a as f64 / b.max(1) as f64);
+            println!(
+                "ssd    : {} tokens, {:.1} % of the experts in memory, {:.1} % of the guesses right; per token {:.0} MB read, {:.1} experts asked for too late, {:.1} ms waiting for them, {:.1} copied to VRAM, {:.1} ms waiting for them",
+                s.tokens,
+                pct(s.hits, s.reads),
+                pct(s.right, s.guesses),
+                s.bytes as f64 / 1e6 / t,
+                s.late as f64 / t,
+                s.wait.as_secs_f64() * 1e3 / t,
+                s.copies as f64 / t,
+                s.copy_wait.as_secs_f64() * 1e3 / t
+            );
+        }
         for (l, ms) in m.profile() {
             println!("profile {l:16} {ms:8.3} ms/token");
         }

@@ -44,6 +44,7 @@ enum { OUT_BF16 = 0, OUT_RES = 1, OUT_LOGITS = 2 };
 #ifdef Q4  // Qwen4 MoE (q4.cuh)
 enum { OP_HCNORM = 8, OP_MOE_UP = 9, OP_MOE_DOWN = 10, OP_QSA = 11, OP_QSA_SEL = 12, OP_QSA_ATTN = 13, OP_PLE4 = 14, OP_ASK = 18 };
 enum { IN_HCMIX = 7, IN_HCUP = 8 };
+#define ASK_NAP 10000  // ns between polls while the host fetches experts
 #endif
 #ifdef DORY  // Dory 2.0 (dory.cuh)
 enum { OP_GDP = 8, OP_SEAM = 9, OP_EMBED = 10 };
@@ -242,7 +243,8 @@ __device__ __forceinline__ void put8(float* xs, int c, const float (&v)[8]) {
 #define BARRIER_FENCE
 #endif
 
-__device__ __forceinline__ void grid_sync(unsigned long long* bar, unsigned long long target) {
+// nap: ns between polls (0: none), for a wait known to be long.
+__device__ __forceinline__ void grid_sync(unsigned long long* bar, unsigned long long target, unsigned nap = 0) {
     __syncthreads();
     if (threadIdx.x == 0) {
 #ifdef BARRIER_FENCE
@@ -255,9 +257,11 @@ __device__ __forceinline__ void grid_sync(unsigned long long* bar, unsigned long
         // Release our block's writes with the arrival, acquire everyone's with the poll.
         asm volatile("red.release.gpu.global.add.u64 [%0], 1;" ::"l"(bar) : "memory");
         unsigned long long v;
-        do {
+        while (true) {
             asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(bar) : "memory");
-        } while (v < target);
+            if (v >= target) break;
+            if (nap) __nanosleep(nap);
+        }
 #endif
     }
     __syncthreads();
@@ -356,11 +360,19 @@ __device__ __forceinline__ unsigned ldg_s(const unsigned* p) {
 #define ldg_s __ldg
 #endif
 
+// Weights that the host may replace while the kernel runs (LIVE: q4.cuh `ask_op`) are read past
+// the L1, which could still hold what was there before.
+template <bool LIVE, class T>
+__device__ __forceinline__ T ldw(const T* p) {
+    return LIVE ? __ldcg(p) : __ldg(p);
+}
+
+template <bool LIVE = false>
 __device__ __forceinline__ void hz_init(HzStream& s, const unsigned* col) {
-    s.hi = __ldg(col);
-    s.lo = __ldg(col + 32 * HR);
-    s.n0 = __ldg(col + 64 * HR);
-    s.n1 = HNEXT > 1 ? __ldg(col + 96 * HR) : 0;
+    s.hi = ldw<LIVE>(col);
+    s.lo = ldw<LIVE>(col + 32 * HR);
+    s.n0 = ldw<LIVE>(col + 64 * HR);
+    s.n1 = HNEXT > 1 ? ldw<LIVE>(col + 96 * HR) : 0;
     s.wi = 2 + HNEXT;
     s.cnt = 64;
 }
@@ -412,7 +424,7 @@ __device__ __forceinline__ float hz_val(unsigned lw, unsigned en, int e) {
 // the HR dependency chains overlap, multiplied into f[r] in dot8's order (FIRST:
 // elements 0..3 of a chunk, f = x1 w1 first; else elements 4..7). sb = this lane's
 // column of stream 0; lw[r] = the four low bytes.
-template <bool FIRST>
+template <bool FIRST, bool LIVE = false>
 __device__ __forceinline__ void hz_half(HzStream (&st)[HR], const unsigned* sb, const HLut* lut, const unsigned (&lw)[HR],
                                         float4 x, float (&f)[HR]) {
 #pragma unroll
@@ -437,7 +449,7 @@ __device__ __forceinline__ void hz_half(HzStream (&st)[HR], const unsigned* sb, 
             t.n0 = ldg_s(sb + t.wi);  // sb = stream base
             t.wi += (r & 1) ? -32 : 32;
 #else
-            const unsigned nx = __ldg(sb + (t.wi * (32u * HR) + r * 32u));
+            const unsigned nx = ldw<LIVE>(sb + (t.wi * (32u * HR) + r * 32u));
             if (HNEXT > 1) {
                 t.n0 = t.n1;
                 t.n1 = nx;
@@ -3440,7 +3452,12 @@ extern "C" __global__ void __launch_bounds__(NT, SPEC_MINB) mega_step(const Op* 
         }
         if (i + 1 < nops) {
             l2_warm(ops[i + 1]);
+#if defined(Q4) && !defined(SPEC)
+            // The host may be waiting for the SSD: no need to keep the GPU busy and hot.
+            grid_sync(bar, bar_base + (unsigned long long)(i + 1) * gridDim.x, op.type == OP_ASK ? ASK_NAP : 0);
+#else
             grid_sync(bar, bar_base + (unsigned long long)(i + 1) * gridDim.x);
+#endif
         }
         if (times && blockIdx.x == 0 && threadIdx.x == 0) times[i + 1] = gtime();
     }
