@@ -241,6 +241,12 @@ ComfyUI's own **Load LoRA (Model Only)** works too, and both can be mixed:
 - The experimental *Load LoRA (Bypass, Model Only)* works for adapters that target whole weight matrices. Use
   the standard loader for the ones that target slices of fused QKV weights.
 
+> [!TIP]
+> **Which one is faster?** For one or two videos the **AmaFloat LoRA** node, for a longer session with the same LoRA
+> *Load LoRA*. MiniMax H3 int8 with an 8-step LoRA on an RX 7900 XTX (864x480, 124 frames), measured in
+> [#45](https://github.com/AmaLS367/AmaFloat/issues/45): 12.1 s per step in every run with AmaFloat LoRA; with *Load LoRA*
+> 13.1 s in the first run and 11.5 s in the second (11.3 s without AmaFloat).
+
 ## ⚠️ Limitations
 
 - NVIDIA GPUs on Windows and Linux. AMD GPUs through ROCm are experimental.
