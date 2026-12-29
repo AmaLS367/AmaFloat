@@ -136,20 +136,21 @@ pub fn split(w: &mut [u16], n: usize, k: usize, c: f32) -> Result<Grid> {
     ensure!(c > 0.0 && c.is_finite(), "grid split: step {c}");
     ensure!(n.checked_mul(k) == Some(w.len()) && n > 0 && (8..=1 << 16).contains(&k) && k.is_multiple_of(8), "grid split: bad shape {n} x {k}");
     let step: Vec<u8> = w.par_chunks(k).map(|r| row_step(r, c as f64)).collect();
+    // (On the heap: rayon nests one per split, too much for a worker's stack in debug builds.)
     let hist = w
         .par_chunks(k)
         .zip(&step)
         .fold(
-            || [0u64; 256],
+            || Box::new([0u64; 256]),
             |mut h, (r, &s)| {
                 r.iter().for_each(|&v| h[(level(v, s).0 >> RAW) as usize] += 1);
                 h
             },
         )
         .reduce(
-            || [0; 256],
+            || Box::new([0; 256]),
             |mut a, b| {
-                a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
+                a.iter_mut().zip(b.iter()).for_each(|(x, y)| *x += y);
                 a
             },
         );
