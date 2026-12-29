@@ -89,12 +89,32 @@ impl Layout {
         );
         for (row, meta) in rows.chunks_exact(w).zip(meta.as_chunks_mut::<8>().0) {
             if meta[7] >> 7 == 1 {
-                meta.copy_from_slice(&(1u64 << 63 | ((pool.len() / UNIT) as u64) << 8).to_le_bytes());
+                *meta = raw_header(pool);
                 pool.extend_from_slice(row);
             }
         }
         out
     }
+
+    /// Copy the overflow rows that the headers `meta` name from `pool` to the end of `to`, and
+    /// point the headers at the copies. Returns whether there were any.
+    pub(crate) fn remap(self, meta: &mut [u8], pool: &[u16], to: &mut Vec<u16>) -> Result<bool> {
+        let (_, w) = self.sub();
+        let mut any = false;
+        for m in meta.as_chunks_mut::<8>().0.iter_mut().filter(|m| m[7] >> 7 == 1) {
+            let at = (u64::from_le_bytes(*m) >> 8 & 0xffff_ffff) as usize * UNIT;
+            ensure!(at + w <= pool.len(), "KVZ row outside the overflow pool");
+            *m = raw_header(to);
+            to.extend_from_slice(&pool[at..at + w]);
+            any = true;
+        }
+        Ok(any)
+    }
+}
+
+/// The header of a row about to be appended to `pool`.
+fn raw_header(pool: &[u16]) -> [u8; 8] {
+    (1u64 << 63 | ((pool.len() / UNIT) as u64) << 8).to_le_bytes()
 }
 
 /// Bit offset of value `k`'s exponent code in the 32-bit word of its eight: 16 (k & 1) + 4 (k >> 1).
@@ -161,6 +181,12 @@ mod tests {
             assert_eq!(planes.len() * 2, l.ranges(1, 70).iter().map(|r| r.1).sum::<usize>());
             assert!(l.decode(bytemuck::cast_slice(&planes), &pool).unwrap() == rows, "hd {hd}");
             assert!(l.decode(bytemuck::cast_slice(&planes), &pool[..UNIT * 2]).is_err());
+            // Moved to another pool: the same rows, and none that no header names.
+            let (mut moved, mut to) = (planes.clone(), vec![9u16; UNIT * 5]);
+            let headers = moved.len() - l.ranges(0, 70)[2].1 / 2;
+            assert!(l.remap(bytemuck::cast_slice_mut(&mut moved[headers..]), &pool, &mut to).unwrap());
+            assert_eq!(to.len() - UNIT * 5, pool.len() - UNIT * 2);
+            assert!(l.decode(bytemuck::cast_slice(&moved), &to).unwrap() == rows, "hd {hd}, moved");
         }
     }
 

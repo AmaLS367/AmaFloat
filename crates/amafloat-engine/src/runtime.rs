@@ -390,8 +390,8 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                 a.device,
                 std::mem::take(&mut w),
                 a.expert_vram.map(|m| m << 20),
-                // Device memory the drafter will take.
-                (a.reserve << 20) + draft.as_ref().map_or(0, Draft::bytes),
+                // Device memory the drafter and the lanes will take.
+                (a.reserve << 20) + draft.as_ref().map_or(0, Draft::bytes) + VkQ4::lanes_bytes(cfg, a.ctx.unwrap_or(4096), a.kv_host, a.kvz, a.offload.lanes),
             )?;
             if let Some(d) = draft {
                 m.enable_capture(&d.cfg.target_layer_ids)?;
@@ -477,7 +477,8 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                     Some(dir) => Some(Draft::load(dir, &w, "model.language_model.embed_tokens.weight")?),
                     None => None,
                 };
-                let extra = draft.as_ref().map_or(0, |d| d.bytes());
+                let lanes = Q4Fast::lanes_bytes(cfg, a.ctx.unwrap_or(4096), a.kv_host, a.kvz, a.offload.lanes);
+                let extra = draft.as_ref().map_or(0, |d| d.bytes()) + lanes;
                 let em = match em {
                     ExpertMem::Auto { reserve } => ExpertMem::Auto { reserve: reserve + extra },
                     ExpertMem::Vram(b) => ExpertMem::Vram(b),
@@ -794,8 +795,29 @@ impl Runner {
         }
     }
 
+    /// Sequences the engine holds (`enable_lanes`).
+    fn lanes(&self) -> usize {
+        match self {
+            #[cfg(feature = "cuda")]
+            Runner::Fast(m) => m.lanes(),
+            #[cfg(feature = "cuda")]
+            Runner::Q4(m) => m.lanes(),
+            #[cfg(feature = "cuda")]
+            Runner::Dory(m) => m.lanes(),
+            #[cfg(feature = "gpu")]
+            Runner::Vk(m) => m.lanes(),
+            #[cfg(feature = "gpu")]
+            Runner::VkQ4(m) => m.lanes(),
+            _ => 1,
+        }
+    }
+
     /// Continue from the token returned by the previous call.
     pub fn next(&mut self, prev: u32) -> Result<u32> {
+        // The token on the device may be another lane's.
+        if self.lanes() > 1 {
+            return self.feed(&[prev]);
+        }
         match self {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.step(None),
@@ -817,13 +839,19 @@ impl Runner {
             _ if n <= 1 => Ok(()),
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.enable_lanes(n),
+            #[cfg(feature = "cuda")]
+            Runner::Dory(m) => m.enable_lanes(n),
+            #[cfg(feature = "cuda")]
+            Runner::Q4(m) => m.enable_lanes(n),
             #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.enable_lanes(n),
+            #[cfg(feature = "gpu")]
+            Runner::VkQ4(m) => m.enable_lanes(n),
             Runner::Mock(m) => {
                 m.enable_lanes(n);
                 Ok(())
             }
-            _ => anyhow::bail!("needs the CUDA, Vulkan or Metal engine on one GPU (not Qwen4)"),
+            _ => anyhow::bail!("needs the CUDA, Vulkan or Metal engine on one GPU"),
         }
     }
 
@@ -832,8 +860,14 @@ impl Runner {
         match self {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.select(lane),
+            #[cfg(feature = "cuda")]
+            Runner::Dory(m) => m.select(lane),
+            #[cfg(feature = "cuda")]
+            Runner::Q4(m) => m.select(lane),
             #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.select(lane),
+            #[cfg(feature = "gpu")]
+            Runner::VkQ4(m) => m.select(lane),
             Runner::Mock(m) => m.select(lane),
             _ => {
                 anyhow::ensure!(lane == 0, "no lane {lane}");
@@ -848,12 +882,33 @@ impl Runner {
         match self {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.batch_step(feeds),
+            #[cfg(feature = "cuda")]
+            Runner::Dory(m) => m.batch_step(feeds),
+            #[cfg(feature = "cuda")]
+            Runner::Q4(m) => m.batch_step(feeds),
             #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.batch_step(feeds),
+            #[cfg(feature = "gpu")]
+            Runner::VkQ4(m) => m.batch_step(feeds),
             Runner::Mock(m) => m.batch_step(feeds),
             _ => {
                 let _ = feeds;
                 anyhow::bail!("batched decode not supported")
+            }
+        }
+    }
+
+    /// Does `batch_step` have the answer to `t` on `lane` at hand, without a launch? (`--bit-split`:
+    /// tokens checked ahead.)
+    pub fn batch_ready(&self, lane: usize, t: u32) -> bool {
+        match self {
+            #[cfg(feature = "cuda")]
+            Runner::Fast(m) => m.batch_ready(lane, t),
+            #[cfg(feature = "cuda")]
+            Runner::Dory(m) => m.batch_ready(lane, t),
+            _ => {
+                let _ = (lane, t);
+                false
             }
         }
     }
@@ -863,10 +918,31 @@ impl Runner {
         match self {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.batch_logits(lane),
+            #[cfg(feature = "cuda")]
+            Runner::Dory(m) => m.batch_logits(lane),
+            #[cfg(feature = "cuda")]
+            Runner::Q4(m) => m.batch_logits(lane),
             #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.batch_logits(lane),
+            #[cfg(feature = "gpu")]
+            Runner::VkQ4(m) => m.batch_logits(lane),
             Runner::Mock(m) => m.batch_logits(lane),
             _ => anyhow::bail!("batched decode not supported (lane {lane})"),
+        }
+    }
+
+    /// `--kvz`: bytes of rows stored raw in the overflow pool now, all lanes (None: other caches).
+    pub fn kvz_overflow_bytes(&self) -> Result<Option<usize>> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Runner::Fast(m) => m.kvz_overflow_bytes(),
+            #[cfg(feature = "cuda")]
+            Runner::Q4(m) => m.kvz_overflow_bytes(),
+            #[cfg(feature = "gpu")]
+            Runner::Vk(m) => m.kvz_overflow_bytes(),
+            #[cfg(feature = "gpu")]
+            Runner::VkQ4(m) => m.kvz_overflow_bytes(),
+            _ => Ok(None),
         }
     }
 

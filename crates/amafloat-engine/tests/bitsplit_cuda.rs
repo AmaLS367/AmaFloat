@@ -309,5 +309,4 @@ fn refuses_what_it_does_not_support() {
     fails(EngineArgs { no_mega: true, ..base() }, "megakernel");
     fails(EngineArgs { engine: Engine::Candle, ..base() }, "megakernel");
     fails(args(qwen4_like(false).path(), Some((SplitMode::GRID, 11))), "--expert-cache");
-    assert!(load(m.path(), Some((SplitMode::GRID, 11))).enable_lanes(2).is_err());
 }

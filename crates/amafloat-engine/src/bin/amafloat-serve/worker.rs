@@ -329,7 +329,13 @@ impl Worker {
             let f = self.prefill_turn(a);
             self.settle(act, lane, f);
         }
-        let feeds: Vec<(usize, u32)> = act.iter().filter_map(|a| if let Stage::Decode(d) = &a.stage { Some((a.lane, d.cur)) } else { None }).collect();
+        let mut feeds: Vec<(usize, u32)> = act.iter().filter_map(|a| if let Stage::Decode(d) = &a.stage { Some((a.lane, d.cur)) } else { None }).collect();
+        // --bit-split: the lanes with tokens checked ahead use them up first, so that the next
+        // check (the slow part) is one for all.
+        let ready: Vec<_> = feeds.iter().copied().filter(|&(l, t)| self.r.batch_ready(l, t)).collect();
+        if !ready.is_empty() {
+            feeds = ready;
+        }
         match feeds[..] {
             [] => {}
             [(lane, t)] => {

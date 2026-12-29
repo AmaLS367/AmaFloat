@@ -73,9 +73,9 @@ pub(crate) fn row_stride(size: usize) -> usize {
     size.next_multiple_of(256)
 }
 
-/// Ops of the vkfast.rs engine that name a sequence's KV caches or recurrent state.
+/// Ops of the vkfast.rs and vkq4.rs engines that name a sequence's caches or recurrent state.
 fn has_cache(ty: i32) -> bool {
-    matches!(ty, OP_ATTN_STD | OP_ATTN | OP_ATTN_G | OP_DELTA | OP_CONV)
+    matches!(ty, OP_ATTN_STD | OP_ATTN | OP_ATTN_G | OP_DELTA | OP_CONV | OP_PLE4 | OP_QSA | OP_QSA_ATTN)
 }
 
 /// Small bounded LRU cache keyed by chunk size (`usize`), oldest entry at index 0.

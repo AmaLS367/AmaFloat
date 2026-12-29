@@ -10,6 +10,8 @@
 //! GEMVs run without split-K (whole row groups). `--kv-host`: KV caches in host-visible
 //! memory; `--kvz`: lossless compressed KV caches (vkfast.rs `VkKvz`).
 
+mod lanes;
+
 use std::collections::HashMap;
 
 use amafloat_gpu::device::{Api, Buffer, Gpu, Graph, HgemvGpu, Step};
@@ -279,11 +281,15 @@ pub struct VkQ4 {
     spec: Option<VkSpec>,
     /// DFlash draft model fed the captures.
     dflash: Option<Box<VkDflash>>,
+    /// Several sequences (`enable_lanes`).
+    lanes: Option<lanes::Lanes>,
     vk: Gpu,
     mem: Mem,
     hz: bool,
     d: Dims,
     ops: Vec<VkOp>,
+    /// `mem.keep` index of their table (`build`).
+    op_table: usize,
     labels: Vec<&'static str>,
     /// Huffman embedding (row decoded by a gather step into `ebuf`).
     embed_hz: Option<HgemvGpu>,
@@ -306,6 +312,7 @@ pub struct VkQ4 {
     pub experts_dev: usize,
     pub experts_host: usize,
     kvz: Option<VkKvz>,
+    kv_host: bool,
     cache: Option<ExpertCache>,
     /// What `build` made the op table from (rebuilt by `enable_capture`).
     src: Option<(Net, Bufs)>,
@@ -653,6 +660,7 @@ impl VkQ4 {
             hz,
             d,
             ops: Vec::new(),
+            op_table: 0,
             labels: Vec::new(),
             embed_hz,
             ebuf,
@@ -680,6 +688,8 @@ impl VkQ4 {
             cap_ids: Vec::new(),
             cap: None,
             dflash: None,
+            lanes: None,
+            kv_host,
             vk,
         };
         let net = Net { d, layers, mix, embed, lm_head, iscore, isel, counts, cap: Vec::new() };
@@ -780,6 +790,7 @@ impl VkQ4 {
             let ebuf = self.embed_hz.as_ref().map(|_| self.ebuf.addr);
             self.pf = Some(Prefill::new(body, acts, self.state.addr, ebuf, wgs as u32)?);
         }
+        self.op_table = self.mem.keep.len();
         self.mem.keep.push(table);
         self.decode = Some(decode);
         self.prefill = Some(prefill);
@@ -857,14 +868,23 @@ impl VkQ4 {
 
     fn spec_setup(&self) -> Result<VkSpec> {
         ensure!(self.kvz.is_none(), "not with --kvz");
+        VkSpec::new(&self.vk, &self.verify_body, &self.token_acts()?, self.state.addr, self.embed_rows(), &self.mem.keep)
+    }
+
+    /// The Huffman embedding and the buffer its row is decoded into.
+    fn embed_rows(&self) -> Option<(&HgemvGpu, u64)> {
+        self.embed_hz.as_ref().map(|g| (g, self.ebuf.addr))
+    }
+
+    /// The activation buffers a pass over several tokens holds a copy of per token.
+    fn token_acts(&self) -> Result<Vec<Act>> {
         let (_, b) = self.src.as_ref().context("no op table")?;
         let mut acts: Vec<Act> = b.acts.iter().map(|a| Act { addr: a.addr, size: a.size, host: false }).collect();
         let dev = |x: &Buffer| Act { addr: x.addr, size: x.size as usize, host: false };
         acts.extend([dev(&self.ebuf), dev(&self.logits)]);
         acts.extend(self.ples.iter().map(|(_, e)| Act { addr: e.addr, size: e.size as usize, host: true }));
         acts.extend(self.cap.iter().map(dev));
-        let embed = self.embed_hz.as_ref().map(|g| (g, self.ebuf.addr));
-        VkSpec::new(&self.vk, &self.verify_body, &acts, self.state.addr, embed, &self.mem.keep)
+        Ok(acts)
     }
 
     /// Speculative step: feed `prev` and the guesses `drafts` (at most `spec_tokens() - 1`),
@@ -910,8 +930,7 @@ impl VkQ4 {
     /// `slot` = Some(j), into row j of their prefill copies).
     fn write_ple_at(&mut self, t: u32, to: PleRow) -> Result<()> {
         for (p, emb) in &mut self.ples {
-            let ids = p.ids(self.ple_ctx, t, self.eos, self.hpn);
-            let rows: Vec<u16> = ids.par_iter().map(|&r| p.row(r).map(|v| v.into_owned())).collect::<Result<Vec<_>>>()?.concat();
+            let rows = ple_rows(p, &p.ids(self.ple_ctx, t, self.eos, self.hpn))?;
             let at = |j: usize| j * row_stride(emb.size as usize);
             let (dst, off) = match to {
                 PleRow::Prefill(j) => (self.pf.as_mut().and_then(|pf| pf.rows(emb.addr)).context("prefill PLE rows")?, at(j)),
@@ -1062,7 +1081,12 @@ impl VkQ4 {
         let n = self.state_bufs.iter().filter(|b| b.1 == Q4Part::Kv).count();
         ensure!(r.len() == (n, self.state_bufs.len() - n) && s.pos <= l.ctx, "snapshot of another model");
         let ple_ctx = r.tokens().try_into().context("snapshot of another model")?;
-        let mut pool = self.kvz.is_some().then(Vec::new);
+        // KVZ: the other lanes' overflow rows stay, this one's are appended.
+        self.host_pos = 0;
+        let mut pool = match (&self.kvz, &self.lanes) {
+            (Some(_), Some(_)) => Some(self.kvz_compact()?),
+            (k, _) => k.is_some().then(Vec::new),
+        };
         let (mut kv, mut state) = (0, 0);
         for &(i, part) in &self.state_bufs {
             let b = &self.mem.keep[i];
@@ -1099,11 +1123,16 @@ impl VkQ4 {
             self.vk.fill_zero(&self.mem.keep[i])?;
         }
         self.vk.write_at(&self.state, 0, &[0u32, 0, 0, 0])?;
+        self.host_pos = 0;
+        let others = self.lanes.as_ref().is_some_and(|l| l.others_hold());
         if let Some(k) = self.kvz.as_mut() {
-            k.reset(&self.vk)?;
+            if !others {
+                k.reset(&self.vk)?;
+            } else if k.stale(&self.vk)? {
+                self.kvz_compact()?;
+            }
         }
         self.ple_ctx = [self.eos; 2];
-        self.host_pos = 0;
         self.last = None;
         if let Some(d) = self.dflash.as_mut() {
             d.truncate(0);
@@ -1143,6 +1172,11 @@ impl VkQ4 {
     pub fn prefill_stats(&self) -> Option<(usize, usize)> {
         self.pf.as_ref().map(Prefill::stats)
     }
+}
+
+/// The n-gram embedding rows `ids` of `p`, one after another.
+fn ple_rows(p: &qwen4::Ple, ids: &[usize]) -> Result<Vec<u16>> {
+    Ok(ids.par_iter().map(|&r| p.row(r).map(|v| v.into_owned())).collect::<Result<Vec<_>>>()?.concat())
 }
 
 /// The weights and shared state the op table points at.

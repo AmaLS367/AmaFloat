@@ -1334,6 +1334,19 @@ impl VkModel {
         self.kvz.as_ref().map(|k| k.overflow_bytes(&self.vk)).transpose()
     }
 
+    /// KVZ: drop the overflow rows that no lane's rows up to its position use. Returns the others.
+    fn kvz_compact(&mut self) -> Result<Vec<u16>> {
+        let mut k = self.kvz.take().context("no KVZ caches")?;
+        let mut caches: Vec<_> = self.kv_bufs().into_iter().map(|(b, heads, hd)| (b, Layout { heads, ctx: self.d.ctx, hd }, self.host_pos)).collect();
+        if let Some(l) = &self.lanes {
+            let held = l.held_kv(&caches);
+            caches.extend(held);
+        }
+        let r = k.compact(&self.vk, &caches);
+        self.kvz = Some(k);
+        r
+    }
+
     /// Bytes of the K and V caches.
     pub fn kv_bytes(&self) -> usize {
         self.kv_bufs().iter().map(|b| b.0.size as usize).sum()
@@ -1344,8 +1357,13 @@ impl VkModel {
         if let Some(d) = self.dflash.as_mut() {
             d.truncate(0);
         }
+        let others = self.lanes.as_ref().is_some_and(|l| l.others_hold());
         if let Some(k) = self.kvz.as_mut() {
-            k.reset(&self.vk)?;
+            if !others {
+                k.reset(&self.vk)?;
+            } else if k.stale(&self.vk)? {
+                self.kvz_compact()?;
+            }
         }
         for l in &self.layers {
             match &l.mixer {
@@ -1585,8 +1603,7 @@ impl VkModel {
         if let Some(k) = &self.kvz
             && k.stale(&self.vk)?
         {
-            let s = self.save()?;
-            self.restore(&s)?;
+            self.kvz_compact()?;
         }
         Ok(())
     }
@@ -1838,11 +1855,15 @@ impl VkModel {
     /// Load a state saved by `save` on this model.
     pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
         let ctx = self.d.ctx;
-        let kvb = self.kv_bufs();
-        let stb = self.state_bufs();
         let r = s.reader();
-        ensure!(r.len() == (kvb.len(), stb.len()) && s.pos <= ctx, "snapshot of another model");
-        let mut pool = self.kvz.is_some().then(Vec::new);
+        ensure!(r.len() == (self.kv_bufs().len(), self.state_bufs().len()) && s.pos <= ctx, "snapshot of another model");
+        // KVZ: the other lanes' overflow rows stay, this one's are appended.
+        self.host_pos = 0;
+        let mut pool = match (&self.kvz, &self.lanes) {
+            (Some(_), Some(_)) => Some(self.kvz_compact()?),
+            (k, _) => k.is_some().then(Vec::new),
+        };
+        let (kvb, stb) = (self.kv_bufs(), self.state_bufs());
         for (i, (b, nkv, hd)) in kvb.into_iter().enumerate() {
             restore_kv(&self.vk, b, Layout { heads: nkv, ctx, hd }, s.pos, &r.kv(i)?, pool.as_mut())?;
         }
@@ -2022,10 +2043,31 @@ impl VkKvz {
         self.write_ctl(vk, cnt as u32)
     }
 
-    /// Rewinds leave the rows they drop in the pool: more stale rows than others?
-    fn stale(&self, vk: &Gpu) -> Result<bool> {
+    /// Rewinds (and lanes that start over) leave the rows they drop in the pool: more stale rows
+    /// than others?
+    pub(crate) fn stale(&self, vk: &Gpu) -> Result<bool> {
         let limit = 2 * self.live + self.step * 16;
         Ok(self.used > limit && self.counters(vk)?.0 > limit)
+    }
+
+    /// Keep only the rows that `caches` (buffer, layout, rows in use) name, and return them. They
+    /// must be all the K and V caches in use: the others' headers point nowhere afterwards.
+    pub(crate) fn compact(&mut self, vk: &Gpu, caches: &[(&Buffer, Layout, usize)]) -> Result<Vec<u16>> {
+        let old = self.rows(vk)?;
+        let (mut pool, mut moved) = (Vec::new(), Vec::new());
+        for &(b, l, p) in caches.iter().filter(|c| c.2 > 0) {
+            let headers: Vec<_> = (0..l.heads).map(|h| l.ranges(h, p)[2]).collect();
+            let mut meta = vk.read_ranges(b, &headers)?;
+            if l.remap(&mut meta, &old, &mut pool)? {
+                moved.push((b, headers, meta));
+            }
+        }
+        // Nothing is changed before all of it is known to be readable.
+        for (b, headers, meta) in &moved {
+            vk.write_ranges(b, headers, meta)?;
+        }
+        self.replace(vk, &pool)?;
+        Ok(pool)
     }
 
     pub(crate) fn overflow_bytes(&self, vk: &Gpu) -> Result<usize> {

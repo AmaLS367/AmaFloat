@@ -4,14 +4,14 @@
 //! in one submission (vkspec.rs `VkBatch`): the GEMVs read the weights once for all of them, and
 //! each lane's logits are those of its own decode step, bit for bit.
 use super::*;
-use crate::vkspec::VkBatch;
+use crate::vkspec::{LaneAddrs, VkBatch};
 
 pub(super) struct Lanes {
     // Its graphs go before the caches they use.
     batch: VkBatch,
     /// Caches of the lanes that are not live, in `caches_mut` order (the live lane's: empty).
     held: Vec<Vec<Buffer>>,
-    at: Addrs,
+    at: LaneAddrs,
     /// Positions (the live lane's: `host_pos`).
     pos: Vec<usize>,
     live: usize,
@@ -19,20 +19,16 @@ pub(super) struct Lanes {
     last: Vec<usize>,
 }
 
-/// `[lane][cache]` device addresses, and the cache an address is.
-struct Addrs {
-    addr: Vec<Vec<u64>>,
-    index: HashMap<u64, usize>,
-}
+impl Lanes {
+    /// Does a lane other than the live one hold tokens?
+    pub(super) fn others_hold(&self) -> bool {
+        self.pos.iter().enumerate().any(|(i, &p)| i != self.live && p > 0)
+    }
 
-impl Addrs {
-    /// Point `op` at `lane`'s caches (whatever lane's it names now).
-    fn repoint(&self, op: &mut VkOp, lane: usize) {
-        for a in std::iter::once(&mut op.w).chain(op.p.iter_mut()) {
-            if let Some(&c) = self.index.get(a) {
-                *a = self.addr[lane][c];
-            }
-        }
+    /// The K and V caches of the lanes that are not live (`live`: that one's), with their positions.
+    pub(super) fn held_kv(&self, live: &[(&Buffer, Layout, usize)]) -> Vec<(&Buffer, Layout, usize)> {
+        let held = self.held.iter().zip(&self.pos).filter(|(h, _)| !h.is_empty());
+        held.flat_map(|(h, &p)| live.iter().map(move |&(b, l, _)| (&h[self.at.index[&b.addr]], l, p))).collect()
     }
 }
 
@@ -64,7 +60,6 @@ impl VkModel {
             return Ok(());
         }
         ensure!(n <= SPEC_T, "at most {SPEC_T} parallel requests");
-        ensure!(self.kvz.is_none(), "not with the compressed KV cache (--kvz)");
         ensure!(self.dflash.is_none() && self.cap.is_none(), "not with --dflash");
         ensure!(self.host_pos == 0, "lanes must be set up before the first token");
         let sizes: Vec<(u64, usize)> = self.caches_mut().iter().map(|b| (b.addr, b.size as usize)).collect();
@@ -83,8 +78,7 @@ impl VkModel {
         }
         let mut addr: Vec<Vec<u64>> = held.iter().map(|l| l.iter().map(|b| b.addr).collect()).collect();
         addr[0] = sizes.iter().map(|s| s.0).collect();
-        let index = addr.iter().flat_map(|a| a.iter().enumerate().map(|(i, &p)| (p, i))).collect();
-        let at = Addrs { addr, index };
+        let at = LaneAddrs::new(addr);
         let mut batch = VkBatch::new(&self.vk, &self.token_acts(), self.state.addr)?;
         // Compile the pipelines now, not in the middle of the first requests.
         for k in [2, n] {
@@ -118,8 +112,12 @@ impl VkModel {
         self.ops.iter_mut().for_each(f);
         self.vk.write_at(&self.table, 0, &self.ops)?;
         self.verify_body.iter_mut().for_each(|b| f(&mut b.op));
+        let embed = match &self.embed {
+            VMat::Hz { g, .. } => Some((g, self.ebuf.addr)),
+            _ => None,
+        };
         if let Some(s) = self.spec.as_mut() {
-            s.repoint(&self.vk, f)?;
+            s.repoint(&self.vk, &self.verify_body, embed, &[], f)?;
         }
         if let Some(p) = self.pf.as_mut() {
             p.repoint(f);
@@ -146,6 +144,7 @@ impl VkModel {
         ensure!(on.windows(2).all(|w| w[0] < w[1]) && on.iter().all(|&k| k < n), "bad or repeated lanes in {feeds:?}");
         ensure!(on.iter().all(|&k| l.pos[k] < self.d.ctx), "context full ({} positions)", self.d.ctx);
         let toks: Vec<(u32, usize)> = by_lane.iter().map(|&(k, t)| (t, l.pos[k])).collect();
+        self.kvz_reserve(on.len())?;
         let at = &l.at;
         let y = l.batch.run(&self.vk, &self.verify_body, self.embed_rows(), &on, &toks, |o, lane| at.repoint(o, lane))?;
         on.iter().for_each(|&k| l.pos[k] += 1);

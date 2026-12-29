@@ -674,7 +674,6 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 ### Next Up
 
 - [ ] Support for the basalt / strata engines
-- [ ] `amafloat-serve --parallel`: batching for Qwen4, then with `--kvz`
 - [ ] Vulkan: `--offload` for dense models
 - [ ] Windows: run the TUI and the ComfyUI installer on a real PC
 
@@ -690,7 +689,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - [ ] With `--offload`: some layers of the grid in host RAM too, for 7–8B dense models on 4 GB
 - [ ] With `--kvz`, for longer contexts in the same VRAM
 - [ ] Gemma 4 from `.amaf`: read single rows of the per-layer embedding
-- [ ] `amafloat-serve --parallel`, and `--gpus`
+- [ ] `--gpus`
 - [ ] Vulkan and Metal
 
 ### Waiting for hardware
@@ -718,7 +717,7 @@ Ideas to build and measure, not commitments. They stay only if they turn out fas
 - [x] Native `K % 256 ≠ 0` in `HgemvLayout` (no zero padding)
 - [x] Architectures: Llama / Mistral / Qwen2 / Qwen2.5 / Qwen3 / SmolLM2 / K2 Horizon, Qwen3.5 (DeltaNet + Gated Attn), LFM3, Gemma 4 (dense), Phi-3 / Phi-3.5 / Phi-4-mini, Nanbeige 4.3 (looped layers), Dory 2.0 (looped layers, CUDA), Qwen4-35B-A3B MoE (`--expert-cache`, `--kv-host`), Muse Glimmer 1.5 30B
 - [x] Speculative decoding (`--spec` prompt lookup across all megakernel models but Dory 2.0), MTP heads of Qwen3.5 and SenseNova-Loop (`--mtp`) & DFlash 2 draft models (`--dflash`, ×1.24–×1.90 on Nanbeige4.3-3B), byte-identical output
-- [x] Concurrent request batching in `amafloat-serve` (`--parallel`, up to 4 requests per step, bit-identical logits; CUDA and Vulkan, every model but Qwen4 and Dory 2.0)
+- [x] Concurrent request batching in `amafloat-serve` (`--parallel`, up to 4 requests per step, bit-identical logits; every model on CUDA and Vulkan, Qwen4 MoE included; also with `--kvz`, and on CUDA with `--bit-split`)
 - [x] Multi-GPU layer splitting (`--gpus 0,1`, uneven splits with `--gpu-layers`) in the CUDA megakernel, `serve` and `benchmark`
 - [x] CPU/RAM layer offloading for dense models (`--offload`): over PCIe, bit-identical, or on the CPU; CUDA megakernel
 - [x] Bit-split weights ([`--bit-split`](#bit-split)): 43–44 % of the BF16 weight size in VRAM (34 % with `grid`), the other bits in host RAM, bit-identical greedy output, every dense model; CUDA megakernel

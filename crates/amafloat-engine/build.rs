@@ -138,6 +138,8 @@ fn main() {
         ("mega_hz2_dory_bg", "mega", "-DHZ -DHZ2 -DDORY -DBG"),
         // The check of those drafts.
         ("mega_dory_spec", "mega", "-DDORY -DSPLIT -DSPEC=4 -DSPEC_XG"),
+        // Several sequences at once with --hz (fast/dory.rs `batch_step`; BF16: the check above).
+        ("mega_hz2_dory_spec", "mega", "-DHZ -DHZ2 -DDORY -DSPEC=4 -DSPEC_XG"),
         ("hgemv", "hgemv", ""),
         // DFlash 2 draft models (dflash.rs).
         ("dflash", "dflash", ""),
@@ -147,10 +149,10 @@ fn main() {
         ("fattn", "fattn", ""),
     ];
     // _kvz: the same megakernel builds with KVZ caches (lossless compressed KV, kvz.cuh);
-    // several sequences at once, Dory and --bit-split do not take them.
+    // Dory and --bit-split do not take them.
     let kvz: Vec<(String, &str, String)> = builds
         .iter()
-        .filter(|b| b.1 == "mega" && !b.0.ends_with("_spec2") && !b.0.contains("_dory") && !b.0.contains("_bs") && !b.0.contains("_bg"))
+        .filter(|b| b.1 == "mega" && !b.0.contains("_dory") && !b.0.contains("_bs") && !b.0.contains("_bg"))
         .map(|&(name, src, defs)| (format!("{name}_kvz"), src, format!("{defs} -DKVZ")))
         .collect();
     let builds: Vec<(String, &str, String)> = builds.iter().map(|&(n, s, d)| (n.to_string(), s, d.to_string())).chain(kvz).collect();

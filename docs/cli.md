@@ -291,7 +291,7 @@ Measured on an RTX 3050 Laptop 4 GB (PCIe 4.0 x8) with an i5-11400H. Mean of 3 p
 - 📄 **Gemma 4:** the per-layer embedding (4.4 GiB in E2B) stays in the `.safetensors` file and is read one row per token, so `.amaf` weights are refused and a slow disk slows decoding.
 - 🎲 **API server:** `amafloat serve ./models/my-model --bit-split` works with sampling, penalties, structured output, tool calls, logprobs and the conversation cache. The answers are those of the BF16 server for the same seed. The draft picks its tokens with a copy of the request's sampler and random numbers, so most guesses still hit: Qwen3-0.6B gave 80 tok/s greedy, 59–69 tok/s at temperature 0.6 and 45 tok/s at 1.0 (BF16: 116–123).
 - ⏱️ Tokens arrive in bursts of up to 12, and prompts take about 1.4 times as long as in BF16.
-- 🧱 **Scope:** one GPU with the CUDA megakernel, dense models, one request at a time in the server. Everything else stops with an error: `--parallel`, `--hz`, `--kvz`, `--offload`, `--gpus`, `--variant`, `--spec`, `--mtp`, `--dflash`, `--profile`, and Qwen4 MoE (`--expert-cache` reads less over PCIe there).
+- 🧱 **Scope:** one GPU with the CUDA megakernel, dense models; in the server also with `--parallel`. Everything else stops with an error: `--hz`, `--kvz`, `--offload`, `--gpus`, `--variant`, `--spec`, `--mtp`, `--dflash`, `--profile`, and Qwen4 MoE (`--expert-cache` reads less over PCIe there).
 
 <a id="smaller-still---bit-split-grid"></a>
 

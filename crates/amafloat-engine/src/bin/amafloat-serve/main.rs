@@ -106,8 +106,8 @@ struct Args {
     #[arg(long)]
     spec: bool,
     /// Requests generated at the same time, one token each per step (1-4); more wait in the
-    /// queue. Each has its own KV cache of --ctx tokens in VRAM. CUDA megakernel or
-    /// Vulkan, every model but Qwen4; not with --kvz, --mtp, --dflash or --gpus.
+    /// queue. Each has its own KV cache of --ctx tokens in VRAM (Qwen4 with --kv-host: in host
+    /// RAM). CUDA megakernel or Vulkan; not with --mtp, --dflash, --assistant or --gpus.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=4))]
     parallel: u8,
 }
@@ -206,7 +206,7 @@ fn main() -> Result<()> {
     let wm = metrics.clone();
     let (slots, slot_ram, spec) = (a.cache_slots, a.cache_ram << 20, a.spec || engine.mtp || engine.dflash.is_some() || engine.assistant.is_some());
     let (parallel, cachez) = (a.parallel as usize, a.cachez);
-    ensure!(engine.bit_split.bit_split.is_none() || (parallel == 1 && !spec), "--bit-split: not with --parallel or --spec");
+    ensure!(engine.bit_split.bit_split.is_none() || !spec, "--bit-split: not with --spec");
     ensure!(engine.variants.is_empty() || (parallel == 1 && !spec), "--variant: not with --parallel or --spec");
     let worker = std::thread::spawn(move || {
         let t0 = Instant::now();

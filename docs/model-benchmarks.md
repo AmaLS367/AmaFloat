@@ -446,7 +446,7 @@ model stops by itself), 5 runs per variant, interleaved, from the original `.saf
 - ✅ **Checked against llama.cpp** (the open Dory pull request, BF16 GGUF, CPU) on the 4B at 4 loops: the same next token
   at 39 of 41 positions, mean KL 8.8e-4. The engine keeps activations in BF16 and llama.cpp rounds other values, so the
   last digits differ.
-- 🧱 CUDA on one GPU only. Not yet: `--kvz`, speculative decoding, `--offload`, `serve --parallel`, Vulkan, Metal.
+- 🧱 CUDA on one GPU only. Not yet: `--kvz`, speculative decoding, `--offload`, Vulkan, Metal.
 
 📥 Ready to download: [AmaLS367/NVIDIA-Nemotron-Labs-Dory2.0-4B-AmaFloat](https://huggingface.co/AmaLS367/NVIDIA-Nemotron-Labs-Dory2.0-4B-AmaFloat).
 

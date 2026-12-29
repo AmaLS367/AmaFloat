@@ -73,6 +73,18 @@ pub struct Config {
 }
 
 impl Config {
+    /// Bytes of the state of one more sequence of `maxt` tokens (`kvb`: of one K or V cache):
+    /// (caches that may be in host memory, the rest, the DeltaNet states in the rest).
+    #[cfg(any(feature = "cuda", feature = "gpu"))]
+    pub(crate) fn state_bytes(&self, maxt: usize, kvb: usize) -> (usize, usize, usize) {
+        let (ratio, di) = (self.indexer_compress_ratio, self.indexer_head_dim);
+        let (nk, nv, dk, dv) = (self.linear_num_key_heads, self.linear_num_value_heads, self.linear_key_head_dim, self.linear_value_head_dim);
+        let attn = (0..self.num_hidden_layers).filter(|&l| self.is_attn(l)).count();
+        let delta = (self.num_hidden_layers - attn) * (nv * dk * dv * 4 + (2 * nk * dk + nv * dv) * 16);
+        let ple = self.ple_layer_ids.len() * self.hc_count * self.hidden_size * 64;
+        (attn * (2 * kvb + maxt / ratio * di * 2), delta + attn * (ratio + 8) * di * 2 + ple, delta)
+    }
+
     /// `text_config` of a `qwen4_moe` `config.json`.
     pub fn from_file(path: &std::path::Path) -> Result<Self> {
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;

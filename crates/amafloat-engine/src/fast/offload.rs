@@ -215,7 +215,7 @@ impl Placer {
 }
 
 /// MemAvailable, where the OS tells it.
-pub(super) fn available_ram() -> Option<usize> {
+pub(crate) fn available_ram() -> Option<usize> {
     let s = std::fs::read_to_string("/proc/meminfo").ok()?;
     let l = s.lines().find(|l| l.starts_with("MemAvailable:"))?;
     Some(l.split_whitespace().nth(1)?.parse::<usize>().ok()? << 10)

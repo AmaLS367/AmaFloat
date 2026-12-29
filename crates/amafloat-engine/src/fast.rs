@@ -17,6 +17,7 @@ use crate::bitsplit::SplitMode;
 use crate::kvz::{self, Layout};
 pub use crate::snapshot::Snapshot;
 use crate::snapshot::{KvRows, SnapReader, StateBuf};
+pub(crate) use offload::available_ram;
 pub use pipeline::Pipeline;
 use pipeline::Shard;
 use std::collections::HashMap;
@@ -1188,12 +1189,12 @@ impl KvzPool {
         Ok(b)
     }
 
-    /// Replace the pool's rows.
-    pub(crate) fn write(&mut self, s: &Arc<CudaStream>, rows: &[u16]) -> Result<()> {
-        let cnt = rows.len() / kvz::UNIT;
-        self.grow(s, cnt + self.step * 16, 0)?;
-        if cnt > 0 {
-            s.memcpy_htod(bytemuck::cast_slice::<u16, u8>(rows), &mut self.pool.slice_mut(..cnt * 16))?;
+    /// Replace the pool's rows (its first `keep` values are those of `rows` already).
+    pub(crate) fn write(&mut self, s: &Arc<CudaStream>, rows: &[u16], keep: usize) -> Result<()> {
+        let (cnt, kept) = (rows.len() / kvz::UNIT, keep / kvz::UNIT);
+        self.grow(s, cnt + self.step * 16, kept)?;
+        if cnt > kept {
+            s.memcpy_htod(bytemuck::cast_slice::<u16, u8>(&rows[keep..]), &mut self.pool.slice_mut(kept * 16..cnt * 16))?;
         }
         self.set_counters(s, cnt)?;
         self.used = cnt;
@@ -1201,10 +1202,39 @@ impl KvzPool {
         Ok(())
     }
 
-    /// Rewinds leave the rows they drop in the pool: more stale rows than others?
-    fn stale(&self, s: &Arc<CudaStream>) -> Result<bool> {
+    /// Rewinds (and lanes that start over) leave the rows they drop in the pool: more stale rows
+    /// than others?
+    pub(crate) fn stale(&self, s: &Arc<CudaStream>) -> Result<bool> {
         let limit = 2 * self.live + self.step * 16;
         Ok(self.used > limit && self.counters(s)?.0 > limit)
+    }
+
+    /// Keep only the rows that `caches` (address, layout, rows in use) name, and return them.
+    /// They must be all the K and V caches in use: the others' headers point nowhere afterwards.
+    pub(crate) fn compact(&mut self, s: &Arc<CudaStream>, caches: &[(u64, Layout, usize)]) -> Result<Vec<u16>> {
+        s.synchronize()?;
+        let old = self.read(s)?;
+        s.synchronize()?;
+        let (mut pool, mut moved) = (Vec::new(), Vec::new());
+        for &(cache, l, p) in caches.iter().filter(|c| c.2 > 0) {
+            for h in 0..l.heads {
+                let (at, n) = l.ranges(h, p)[2];
+                let (at, mut meta) = (cache + at as u64, vec![0u8; n]);
+                // SAFETY: the headers of rows 0..p of a live cache; `meta` holds as many bytes.
+                unsafe { cu::cuMemcpyDtoH_v2(meta.as_mut_ptr().cast(), at, n).result()? };
+                if l.remap(&mut meta, &old, &mut pool)? {
+                    moved.push((at, meta));
+                }
+            }
+        }
+        // Nothing is changed before all of it is known to be readable.
+        for (at, meta) in &moved {
+            // SAFETY: as above; the GPU is idle.
+            unsafe { cu::cuMemcpyHtoD_v2(*at, meta.as_ptr().cast(), meta.len()).result()? };
+        }
+        self.write(s, &pool, 0)?;
+        s.synchronize()?;
+        Ok(pool)
     }
 }
 
@@ -1920,7 +1950,7 @@ impl FastModel {
                 ctx.bind_to_thread()?;
                 let ple_file = bits.map(|_| bitsplit::PleFile::new(t, &stream)).transpose()?;
                 let table = match &ple_file {
-                    Some(f) => Some(f.rows(crate::bitsplit::MAX_CHECK)?),
+                    Some(f) => Some(f.rows(bitsplit::PLE_ROWS)?),
                     None => shard.first().then(|| Pinned::from_tensor(t, c.vocab_size * nl * gm.ple_dim * 2)).transpose()?,
                 };
                 gemma = Some(GemmaState {
@@ -3700,7 +3730,7 @@ impl FastModel {
     }
 
     /// The verify build of `want` tokens: `_spec` (`SPEC_T`), or `_spec2` (2, for `batch_step`:
-    /// no KVZ and no global staging).
+    /// no global staging).
     fn spec_build(&mut self, want: usize) -> Result<Spec> {
         ensure!(!self.on_cpu(), "the CPU computes some layers (--offload-mode)");
         ensure!(
@@ -4226,8 +4256,7 @@ impl FastModel {
         if let Some(k) = &self.kvz
             && k.stale(&self.stream)?
         {
-            let s = self.save()?;
-            self.restore(&s)?;
+            self.kvz_compact()?;
         }
         Ok(())
     }
@@ -4264,6 +4293,17 @@ impl FastModel {
             v.push((&mut t.attn.kc, &mut t.attn.vc, l));
         }
         v
+    }
+
+    /// KVZ: drop the overflow rows that no lane's rows up to its position use. Returns the others.
+    fn kvz_compact(&mut self) -> Result<Vec<u16>> {
+        let (s, p) = (self.stream.clone(), self.host_pos);
+        let views = self.kv_views();
+        let layouts: Vec<Layout> = views.iter().map(|v| v.2).collect();
+        let live = views.iter().flat_map(|(k, v, l)| [(k.device_ptr(&s).0, *l, p), (v.device_ptr(&s).0, *l, p)]);
+        let mut caches: Vec<_> = live.collect();
+        caches.extend(self.lanes.iter().flat_map(|l| l.held_kv(&layouts)));
+        self.kvz.as_mut().context("no KVZ caches")?.compact(&s, &caches)
     }
 
     /// The recurrent states (DeltaNet, short convolution), whole. `conv_state` is left out:
@@ -4308,7 +4348,13 @@ impl FastModel {
         self.split_clear();
         let stream = self.stream.clone();
         let mut i = *kv;
-        let mut pool = self.kvz.is_some().then(Vec::new);
+        // KVZ: the other lanes' overflow rows stay, this one's are appended.
+        self.host_pos = 0;
+        let mut pool = match (&self.kvz, &self.lanes) {
+            (Some(_), Some(_)) => Some(self.kvz_compact()?),
+            (k, _) => k.is_some().then(Vec::new),
+        };
+        let kept = pool.as_ref().map_or(0, Vec::len);
         let mut from = 0;
         for (k, vv, l) in self.kv_views() {
             for c in [k, vv] {
@@ -4318,7 +4364,7 @@ impl FastModel {
         }
         *kv = i;
         if let (Some(k), Some(rows)) = (self.kvz.as_mut(), &pool) {
-            k.write(&stream, rows)?;
+            k.write(&stream, rows, kept)?;
         }
         for d in self.state_views() {
             stream.memcpy_htod(&*s.state(*state)?, d)?;
@@ -4355,13 +4401,18 @@ impl FastModel {
             }
         }
         self.stream.memset_zeros(&mut self.pos)?;
+        self.host_pos = 0;
+        let others = self.lanes.as_ref().is_some_and(|l| l.others_hold());
         if let Some(k) = self.kvz.as_mut() {
-            k.reset(&self.stream)?;
+            if !others {
+                k.reset(&self.stream)?;
+            } else if k.stale(&self.stream)? {
+                self.kvz_compact()?;
+            }
         }
         if let Some(d) = self.dflash.as_mut() {
             d.truncate(0);
         }
-        self.host_pos = 0;
         self.ring_pos = RingPos::default();
         Ok(())
     }
@@ -5048,7 +5099,7 @@ impl FastModel {
                 _ => 0,
             })
             .sum();
-        caches.saturating_sub(k.cap * 16)
+        (caches * self.lanes()).saturating_sub(k.cap * 16)
     }
 
     /// KV cache length.

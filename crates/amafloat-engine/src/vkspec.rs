@@ -111,7 +111,30 @@ fn batched_step<'a>(vk: &Gpu, b: &BodyOp, base: usize, t: usize, live: usize) ->
     }
 }
 
-/// One token each of several sequences (vkfast/lanes.rs): the verify's scheme with token `i`
+/// Where the caches and recurrent states of several sequences are: `[lane][cache]` device
+/// addresses, and the cache an address is.
+pub(crate) struct LaneAddrs {
+    pub(crate) addr: Vec<Vec<u64>>,
+    pub(crate) index: HashMap<u64, usize>,
+}
+
+impl LaneAddrs {
+    pub(crate) fn new(addr: Vec<Vec<u64>>) -> Self {
+        let index = addr.iter().flat_map(|a| a.iter().enumerate().map(|(i, &p)| (p, i))).collect();
+        Self { addr, index }
+    }
+
+    /// Point `op` at `lane`'s caches (whatever lane's it names now).
+    pub(crate) fn repoint(&self, op: &mut VkOp, lane: usize) {
+        for a in std::iter::once(&mut op.w).chain(op.p.iter_mut()) {
+            if let Some(&c) = self.index.get(a) {
+                *a = self.addr[lane][c];
+            }
+        }
+    }
+}
+
+/// One token each of several sequences (vkfast/lanes.rs, vkq4/lanes.rs): the verify's scheme with token `i`
 /// on the caches of the `i`-th sequence of the batch, a table and graph per set of sequences.
 pub(crate) struct VkBatch {
     // The graphs first: dropped before the buffers they use.
@@ -189,6 +212,11 @@ impl VkBatch {
         Ok((vk.record(table.addr, &v)?, table))
     }
 
+    /// The per-token copies of the activation buffer at `addr` (row t at t x `row_stride`).
+    pub(crate) fn rows_mut(&mut self, addr: u64) -> Option<&mut Buffer> {
+        self.rows.find(addr).map(|(i, _)| &mut self.rows.bufs[i])
+    }
+
     /// Token `i`'s copy of the activation buffer at `addr` (`len` f32).
     pub(crate) fn read(&self, vk: &Gpu, addr: u64, i: usize, len: usize) -> Result<Vec<f32>> {
         let (b, stride) = self.rows.find(addr).context("no such buffer")?;
@@ -197,8 +225,10 @@ impl VkBatch {
 }
 
 pub(crate) struct VkSpec {
-    // The graph first: dropped before the buffers it uses.
-    graph: Graph,
+    // The graphs first: dropped before the buffers they use. They copy the recurrent state, so
+    // there is one per sequence (`live`: the first state's address, 0 without any).
+    graphs: HashMap<u64, Graph>,
+    live: u64,
     rows: Rows,
     ops: Vec<VkOp>,
     table: Buffer,
@@ -225,6 +255,19 @@ impl VkSpec {
             };
             snaps.push((live, [copy(live[0])?, copy(live[1])?]));
         }
+        let mut sp = Self { graphs: HashMap::new(), live: 0, rows, ops, table, snaps };
+        sp.record(vk, body, embed, recurrent)?;
+        Ok(sp)
+    }
+
+    /// The graph for the recurrent state the ops name now, if there is none yet.
+    fn record(&mut self, vk: &Gpu, body: &[BodyOp], embed: Option<(&HgemvGpu, u64)>, recurrent: &[Buffer]) -> Result<()> {
+        self.live = self.snaps.first().map_or(0, |s| s.0[0]);
+        if self.graphs.contains_key(&self.live) {
+            return Ok(());
+        }
+        let (t, rows, snaps) = (SPEC_T, &self.rows, &self.snaps);
+        let find = |addr: u64| recurrent.iter().find(|b| b.addr == addr).context("verify: no recurrent state buffer");
         let mut v = Vec::new();
         if let Some(e) = embed {
             v.push(rows.embed(vk, e, t)?);
@@ -260,15 +303,20 @@ impl VkSpec {
             j = end;
         }
         v.push(rows.read_back());
-        let graph = vk.record(table.addr, &v)?;
+        let graph = vk.record(self.table.addr, &v)?;
         drop(v);
-        Ok(Self { graph, rows, ops, table, snaps })
+        self.graphs.insert(self.live, graph);
+        Ok(())
     }
 
-    /// Change the ops in place (another sequence's KV caches).
-    pub(crate) fn repoint(&mut self, vk: &Gpu, f: impl Fn(&mut VkOp)) -> Result<()> {
+    /// Change the ops in place (another sequence's caches and recurrent state); the other
+    /// arguments as in `new`.
+    pub(crate) fn repoint(&mut self, vk: &Gpu, body: &[BodyOp], embed: Option<(&HgemvGpu, u64)>, recurrent: &[Buffer], f: impl Fn(&mut VkOp)) -> Result<()> {
         self.ops.iter_mut().for_each(f);
-        vk.write_at(&self.table, 0, &self.ops)
+        vk.write_at(&self.table, 0, &self.ops)?;
+        let delta = self.ops.iter().step_by(SPEC_T).filter(|o| o.ty == OP_DELTA);
+        self.snaps.iter_mut().zip(delta).for_each(|(s, o)| s.0 = [o.w, o.p[0]]);
+        self.record(vk, body, embed, recurrent)
     }
 
     /// After a run of which the first `a` tokens are accepted: the DeltaNet state and ring as
@@ -299,6 +347,6 @@ impl VkSpec {
     /// Run `tok` (`SPEC_T` ids) at positions p0..; returns the greedy token after each.
     pub(crate) fn run(&self, vk: &Gpu, tok: &[u32], p0: usize) -> Result<Vec<u32>> {
         let feeds: Vec<_> = tok.iter().enumerate().map(|(i, &id)| (id, p0 + i)).collect();
-        self.rows.run(vk, &self.graph, &feeds)
+        self.rows.run(vk, &self.graphs[&self.live], &feeds)
     }
 }

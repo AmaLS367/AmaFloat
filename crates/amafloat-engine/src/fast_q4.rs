@@ -28,6 +28,8 @@ use crate::snapshot::{Q4Part, SnapReader, Snapshot, StateBuf};
 use crate::ssd_q4::SsdExperts;
 pub use crate::ssd_q4::SsdStats;
 
+mod lanes;
+
 const OP_HCNORM: i32 = 8;
 const OP_MOE_UP: i32 = 9;
 const OP_MOE_DOWN: i32 = 10;
@@ -50,6 +52,13 @@ impl Buf {
         match self {
             Buf::Dev(s) => s.len(),
             Buf::Host(_, n) => *n,
+        }
+    }
+
+    fn addr(&self, s: &Arc<CudaStream>) -> u64 {
+        match self {
+            Buf::Dev(b) => b.device_ptr(s).0,
+            Buf::Host(p, _) => p.dev,
         }
     }
 
@@ -256,6 +265,11 @@ fn pad4(v: &mut Vec<u16>, k: usize) {
 /// Zero-centred norm weights `1 + w`, repeated to `len`.
 fn w1p(w: &[f32], len: usize) -> Vec<f32> {
     w.iter().cycle().take(len).map(|x| 1.0 + x).collect()
+}
+
+/// Bytes of a layer's K (or V) cache of `maxt` rows per head.
+fn kv_bytes_of(c: &Config, maxt: usize, kvz: bool) -> usize {
+    c.num_key_value_heads * maxt * if kvz { c.head_dim * 3 / 2 + 8 } else { c.head_dim * 2 }
 }
 
 struct Hc {
@@ -1282,6 +1296,9 @@ struct Q4Pf {
     blas: cudarc::cublas::CudaBlas,
     f: PfFuncs,
     ops: CudaSlice<u8>,
+    /// With lanes: the runs of `ops` (first op, ops) that use caches, and whose they name.
+    host: Vec<(usize, Vec<Op>)>,
+    lane: usize,
     steps: Vec<PfStep>,
     cnts: CudaSlice<u32>,
     tok: CudaSlice<u32>,
@@ -1387,6 +1404,8 @@ pub struct Q4Fast {
     /// Prompt tokens but the last: lm_head replaced by OP_FEED (pos += 1 only).
     pre_ops: CudaSlice<u8>,
     pre_nops: i32,
+    /// Both tables on the host (lanes repoint their caches).
+    host: [Vec<Op>; 2],
     grid: u32,
     smem: u32,
     bar: CudaSlice<u64>,
@@ -1395,7 +1414,7 @@ pub struct Q4Fast {
     tok: CudaSlice<u32>,
     pos: CudaSlice<i32>,
     logits: CudaSlice<f32>,
-    /// `mem.keep` indices of the recurrent / cache state and what they hold.
+    /// `mem.keep` indices of the (live lane's) recurrent / cache state and what they hold.
     state: Vec<(usize, Q4Part)>,
     ples: Vec<(qwen4::Ple, CudaSlice<u16>)>,
     /// AMAF_Q4_EMBED_HOST: the embedding in the checkpoint and the current token's row.
@@ -1431,6 +1450,8 @@ pub struct Q4Fast {
     /// Speculative verify (set up on first use).
     spec: Option<Q4Spec>,
     spec_tried: bool,
+    /// `serve --parallel` (`enable_lanes`).
+    lanes: Option<lanes::Lanes>,
 }
 
 /// Speculative verify (as fast.rs `Spec`): one launch runs `t` tokens; every GEMV once over
@@ -1445,11 +1466,16 @@ struct Q4Spec {
     module: Arc<CudaModule>,
     ops: CudaSlice<u8>,
     nops: i32,
+    /// `ops` on the host, and the token each belongs to (None: a GEMV or DeltaNet op, for all).
+    host: Vec<Op>,
+    who: Vec<Option<usize>>,
     grid: u32,
     smem: u32,
     cnts: CudaSlice<u32>,
     region: CudaSlice<u16>,
     ts: usize,
+    /// Byte offset of the logits in a token's region.
+    logits: usize,
     /// Byte offsets of the PLE layers' n-gram rows in a token's region.
     emb_off: Vec<usize>,
     /// The embedding row's offset (`Net::embed_host`).
@@ -1535,7 +1561,7 @@ impl Q4Fast {
         let mut state = Vec::new();
         let p = "model.language_model";
         // One K or V cache: bf16 [nkv][maxt][hd], or KVZ (1.5 hd + 8 bytes per row).
-        let kvb = if kvz { nkv * maxt * (hd * 3 / 2 + 8) } else { nkv * maxt * hd * 2 };
+        let kvb = kv_bytes_of(c, maxt, kvz);
         let n_attn_layers = range.clone().filter(|&l| c.is_attn(l)).count();
         let kv_bytes = n_attn_layers * (2 * kvb + di * maxt * 2);
 
@@ -1976,6 +2002,7 @@ impl Q4Fast {
             ops: ops_d,
             pre_ops: pre_d,
             pre_nops: pre.len() as i32,
+            host: [ops, pre],
             grid,
             smem,
             bar: stream.alloc_zeros(1)?,
@@ -1992,7 +2019,7 @@ impl Q4Fast {
             host_pos: 0,
             maxt,
             last: None,
-            times: if profile { Some(stream.alloc_zeros::<u64>(ops.len() + 1)?) } else { None },
+            times: if profile { Some(stream.alloc_zeros::<u64>(labels.len() + 1)?) } else { None },
             prof: vec![(0.0, 0); labels.len()],
             labels,
             experts_dev,
@@ -2008,6 +2035,7 @@ impl Q4Fast {
             cap_step: None,
             spec: None,
             spec_tried: false,
+            lanes: None,
             mem,
             _ctx: cctx,
         })
@@ -2251,6 +2279,18 @@ impl Q4Fast {
             regions.push(s.alloc_zeros::<u8>(region)?);
         }
         let nl = self.net.layers.len();
+        // (Whatever lane is live, `net` names the caches of lane 0.)
+        let host = if self.lanes.is_some() {
+            let runs = steps.iter().filter_map(|st| match *st {
+                PfStep::Delta { at, .. } => Some((at, t)),
+                PfStep::Qsa { at } => Some((at, 3 * t)),
+                PfStep::Seq { at, m } => Some((at, m * t)),
+                _ => None,
+            });
+            runs.map(|(at, n)| (at, flat[at..at + n].to_vec())).collect()
+        } else {
+            Vec::new()
+        };
         // SAFETY: Op is repr(C) plain data.
         let bytes = unsafe { std::slice::from_raw_parts(flat.as_ptr() as *const u8, std::mem::size_of_val(flat.as_slice())) };
         if std::env::var_os("AMAF_PF_PROF").is_some() {
@@ -2261,6 +2301,8 @@ impl Q4Fast {
             blas: cudarc::cublas::CudaBlas::new(s.clone())?,
             f,
             ops: s.clone_htod(bytes)?,
+            host,
+            lane: 0,
             steps,
             cnts: s.alloc_zeros(seqmax.max(1))?,
             tok,
@@ -2330,6 +2372,7 @@ impl Q4Fast {
         let n = ids.len();
         let p0 = self.host_pos;
         ensure!(p0 + n <= self.maxt, "context limit {} reached", self.maxt);
+        self.prefill_lane()?;
         let s = self.stream.clone();
         let d = self.net.d;
         let (h, topk, im, ne) = (d.h, d.topk, d.im, d.ne);
@@ -2939,20 +2982,24 @@ impl Q4Fast {
         }
         let n0 = tables[0].len();
         let mut flat: Vec<Op> = Vec::new();
+        let mut who: Vec<Option<usize>> = Vec::new();
         let mut i = 0;
         while i < n0 {
             let o = tables[0][i];
             if o.ty == OP_GEMV {
                 flat.push(Op { ts: ts as i64, part: if o.sp > 0 && hz { part_p } else { 0 }, ..o });
+                who.push(None);
                 i += 1;
             } else if o.ty == OP_DELTA {
                 let &(st, rg) = snap_of.get(&o.w).context("DeltaNet op without its layer")?;
                 flat.push(Op { ts: ts as i64, s: [st, rg, 0], ..o });
+                who.push(None);
                 i += 1;
             } else {
                 let j = (i + 1..n0).find(|&j| tables[0][j].ty == OP_GEMV || tables[0][j].ty == OP_DELTA).unwrap_or(n0);
-                for tb in &tables {
+                for (k, tb) in tables.iter().enumerate() {
                     flat.extend_from_slice(&tb[i..j]);
+                    who.extend(std::iter::repeat_n(Some(k), j - i));
                 }
                 i = j;
             }
@@ -2971,8 +3018,11 @@ impl Q4Fast {
             grid,
             smem,
             cnts: s.alloc_zeros(flat.len())?,
+            host: flat,
+            who,
             region,
             ts,
+            logits: o_logits,
             emb_off,
             erow_off,
             tok,
@@ -3012,6 +3062,22 @@ impl Q4Fast {
         Ok(out)
     }
 
+    /// Token `i` of the next verify launch: the embedding and n-gram rows of `id` after `ctx`.
+    fn verify_rows(&mut self, i: usize, ctx: [u32; 2], id: u32) -> Result<()> {
+        let (s, sp) = (&self.stream, self.spec.as_mut().unwrap());
+        if let Some((w, _)) = &self.erow {
+            let row = w.row(id as usize)?;
+            let at = (i * sp.ts + sp.erow_off) / 2;
+            s.memcpy_htod(&row[..], &mut sp.region.slice_mut(at..at + row.len()))?;
+        }
+        for ((p, _), &off) in self.ples.iter().zip(&sp.emb_off) {
+            let rows: Vec<u16> = p.ids(ctx, id, self.eos, self.hpn).par_iter().map(|&r| p.row(r).map(|v| v.into_owned())).collect::<Result<Vec<_>>>()?.concat();
+            let at = (i * sp.ts + off) / 2;
+            s.memcpy_htod(&rows, &mut sp.region.slice_mut(at..at + rows.len()))?;
+        }
+        Ok(())
+    }
+
     fn launch_verify(&mut self, ids: &[u32]) -> Result<()> {
         let s = self.stream.clone();
         let sp = self.spec.as_mut().unwrap();
@@ -3022,19 +3088,10 @@ impl Q4Fast {
         // n-gram rows of every token (each after the ones before it).
         let mut ctx = self.ple_ctx;
         for (i, &id) in ids.iter().enumerate() {
-            if let Some((w, _)) = &self.erow {
-                let row = w.row(id as usize)?;
-                let at = (i * sp.ts + sp.erow_off) / 2;
-                s.memcpy_htod(&row[..], &mut sp.region.slice_mut(at..at + row.len()))?;
-            }
-            for ((p, _), &off) in self.ples.iter().zip(&sp.emb_off) {
-                let rows: Vec<u16> =
-                    p.ids(ctx, id, self.eos, self.hpn).par_iter().map(|&r| p.row(r).map(|v| v.into_owned())).collect::<Result<Vec<_>>>()?.concat();
-                let at = (i * sp.ts + off) / 2;
-                s.memcpy_htod(&rows, &mut sp.region.slice_mut(at..at + rows.len()))?;
-            }
+            self.verify_rows(i, ctx, id)?;
             ctx = [ctx[1], id];
         }
+        let sp = self.spec.as_mut().unwrap();
         if let Some(k) = self.kvz.as_mut() {
             k.reserve(&s, t * k.step)?;
             k.copy_counters(&s, &k.mods[0].clone(), &sp.module)?;
@@ -3199,7 +3256,13 @@ impl Q4Fast {
         ensure!(p <= self.maxt, "snapshot of {p} tokens, context {}", self.maxt);
         let ple_ctx = r.tokens().try_into().context("snapshot of another model")?;
         s.synchronize()?;
-        let mut pool = self.kvz.is_some().then(Vec::new);
+        // KVZ: the other lanes' overflow rows stay, this one's are appended.
+        self.host_pos = 0;
+        let mut pool = match (&self.kvz, &self.lanes) {
+            (Some(_), Some(_)) => Some(self.kvz_compact()?),
+            (k, _) => k.is_some().then(Vec::new),
+        };
+        let kept = pool.as_ref().map_or(0, Vec::len);
         for &(i, part) in &self.state {
             let b = &mut self.mem.keep[i];
             if part == Q4Part::Kv {
@@ -3214,7 +3277,7 @@ impl Q4Fast {
             *state += 1;
         }
         if let (Some(k), Some(rows)) = (self.kvz.as_mut(), &pool) {
-            k.write(&s, rows)?;
+            k.write(&s, rows, kept)?;
         }
         s.memcpy_htod(&[p as i32], &mut self.pos)?;
         s.synchronize()?;
@@ -3228,6 +3291,11 @@ impl Q4Fast {
         Ok(())
     }
 
+    /// KVZ: bytes of rows stored raw in the overflow pool (None without --kvz).
+    pub fn kvz_overflow_bytes(&self) -> Result<Option<usize>> {
+        self.kvz.as_ref().map(|k| Ok(k.counters(&self.stream)?.0 * 16)).transpose()
+    }
+
     /// Clear the caches and recurrent state.
     pub fn reset(&mut self) -> Result<()> {
         self.stream.synchronize()?;
@@ -3238,14 +3306,19 @@ impl Q4Fast {
             }
         }
         self.stream.memset_zeros(&mut self.pos)?;
+        self.ple_ctx = [self.eos; 2];
+        self.host_pos = 0;
+        let others = self.lanes.as_ref().is_some_and(|l| l.others_hold());
         if let Some(k) = self.kvz.as_mut() {
-            k.reset(&self.stream)?;
+            if !others {
+                k.reset(&self.stream)?;
+            } else if k.stale(&self.stream)? {
+                self.kvz_compact()?;
+            }
         }
         if let Some(d) = self.dflash.as_mut() {
             d.truncate(0);
         }
-        self.ple_ctx = [self.eos; 2];
-        self.host_pos = 0;
         self.last = None;
         Ok(())
     }

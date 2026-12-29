@@ -180,7 +180,7 @@ prefill and decode speed.
 | `--variant <name=path>` | none | LFM3, CUDA: serve edited copies of the model next to it ([Model variants](#model-variants)) |
 | `--offload [N]` | off | Dense models, CUDA: the last N layers in host RAM; without a number, as many as do not fit in VRAM ([details](cli.md#models-larger-than-vram)) |
 | `--offload-mode <mode>` | `pcie` | `pcie`: the GPU reads them over PCIe; `cpu` / `cpu-hz`: the CPU computes on BF16 / compressed weights |
-| `--bit-split [MODE]` | off | Dense models (not Qwen4 MoE), CUDA: about 44 % of the BF16 weights in VRAM (34 % with `grid`), the other bits in host RAM, the same answers as BF16. Not with `--hz`, `--parallel` or `--spec` ([details](cli.md#half-the-vram-for-the-weights---bit-split)) |
+| `--bit-split [MODE]` | off | Dense models (not Qwen4 MoE), CUDA: about 44 % of the BF16 weights in VRAM (34 % with `grid`), the other bits in host RAM, the same answers as BF16. Not with `--hz` or `--spec` ([details](cli.md#half-the-vram-for-the-weights---bit-split)) |
 | `--expert-vram <MiB>` | free VRAM | Qwen4 only: VRAM for the routed experts; the rest stay in host RAM |
 | `--expert-cache` | off | Qwen4 only: the most used experts move into the expert VRAM (×2.6 decode at a 24 GB budget). On CUDA each expert is kept once, in VRAM or host RAM; on Vulkan / Metal host RAM keeps all of them |
 | `--reserve <MiB>` | 1024 | Qwen4 only: VRAM to leave free when placing the experts |
@@ -648,10 +648,20 @@ msg = client.messages.create(model="x", max_tokens=512,
   own results can differ in the last bits, see *Prompt speed* below.) Prompts are processed in chunks between the
   steps: a long prompt slows the other requests down but does not stop them. A request that
   is alone runs at full speed, with `--spec` too. The price is VRAM: `n` KV caches of `--ctx`
-  tokens each (plus the DeltaNet and convolution states of Qwen3.5 and LFM3). CUDA megakernel
-  on one GPU, or `--backend vulkan`: every model but Qwen4 and Dory 2.0; not with `--kvz`, `--mtp`,
-  `--dflash` or `--gpus`. It also works on Metal, but without a gain there yet: its kernels
-  read the weights once per request.
+  tokens each (plus the DeltaNet and convolution states of Qwen3.5, Qwen4, Dory 2.0 and LFM3). CUDA
+  megakernel on one GPU: every model; or `--backend vulkan`: every model that engine runs. Not with
+  `--mtp`, `--dflash`, `--assistant` or `--gpus`. It also works on Metal, but without a gain there
+  yet: its kernels read the weights once per request. Qwen4 and `--kvz` with `--parallel` are not
+  verified on Metal.
+  - 🗜️ **`--kvz`:** the caches of all requests share one overflow pool; what a finished request
+    left there is dropped when its slot is used again.
+  - 🪓 **`--bit-split`** (CUDA): the requests' drafts are checked together, so the exact weights
+    cross PCIe once for all of them. Greedy answers are those of `--bit-split` alone.
+    One request's drafts already share a check, so the gain is small: six short requests on
+    Qwen3-0.6B with `grid` took 6.4 s instead of 6.7 (RTX 3050).
+  - 🧩 **Qwen4 MoE:** the dense matrices are read once per step, the routed experts once per
+    request. `--expert-cache` serves all requests; with `--kv-host` the KV caches of all of them
+    are in host RAM. The automatic expert placement leaves room for the extra caches.
 
   RTX 3050 Laptop, one step for one request against a step for two and for four (median ms;
   600-token prompts on CUDA, 200 on Vulkan), and the total speed-up:
@@ -757,7 +767,7 @@ uv run scripts/test_serve.py            # -k <name> for one test, --model <dir> 
 - Structured output needs a byte-level or byte-fallback BPE tokenizer (every supported
   model has one).
 - Text only: no images or audio.
-- At most four requests are generated at a time (`--parallel`), and not with Qwen4, Dory 2.0, `--kvz`, `--mtp`, `--dflash` or `--gpus`: there requests run one by one. The `n` choices of a request run one after the other.
+- At most four requests are generated at a time (`--parallel`), and not with `--mtp`, `--dflash`, `--assistant`, `--gpus` or Qwen4's experts streamed from the SSD (`AMAF_Q4_SSD`): there requests run one by one. The `n` choices of a request run one after the other.
 - Prompt scoring (`echo` with `logprobs`) makes the other requests wait until the prompt is scored.
 - Speculative decoding is supported for greedy requests: `--spec` / `--mtp` / `--dflash` on the CUDA megakernel; `--spec` / `--dflash` also on Vulkan (attention-only Llama-like models, Muse Glimmer for `--dflash`, and Qwen4; without `--kvz`; a 4-token verify costs about 1.4–1.5 steps on an RTX 3050). With `--dflash`, a conversation restored from the RAM cache (engines that cannot rewind) decodes without drafts until the next new conversation.
 - Metal (`--backend metal`) is verified in CPU emulation and `aarch64-apple-darwin` builds, not yet tuned on Apple Silicon hardware. `--engine candle --cpu` runs on the CPU, but it is a slow reference implementation.

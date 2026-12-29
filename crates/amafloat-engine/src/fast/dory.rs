@@ -12,13 +12,14 @@ use anyhow::{Context, Result, ensure};
 use cudarc::driver::sys as cu;
 use cudarc::driver::{CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
 
+use super::lanes::{Addrs, Lanes};
 use super::*;
 use crate::bitsplit::BitSplit;
 use crate::dory::{Cond, Config, Kind};
 use crate::loader::RawTensor;
 use crate::sampling::Choose;
 
-const OP_GDP: i32 = 8;
+pub(super) const OP_GDP: i32 = 8;
 const OP_SEAM: i32 = 9;
 pub(super) const OP_EMBED: i32 = 10;
 const IN_RELU2: i32 = 7;
@@ -269,6 +270,9 @@ struct Pf {
     f: PfFuncs,
     q: CudaSlice<f32>,
     ops: CudaSlice<u8>,
+    /// `ops` on the host and the lane whose caches they name (without lanes: empty).
+    host: Vec<Op>,
+    lane: usize,
     steps: Vec<Step>,
     tok: CudaSlice<u32>,
     pos: CudaSlice<i32>,
@@ -320,6 +324,8 @@ pub struct DoryFast {
     nops: i32,
     /// The same table with the lm_head replaced by "next position".
     pre_ops: CudaSlice<u8>,
+    /// Both on the host (lanes repoint their caches).
+    host: [Vec<Op>; 2],
     grid: u32,
     smem: u32,
     bar: CudaSlice<u64>,
@@ -341,6 +347,9 @@ pub struct DoryFast {
     times: Option<(CudaSlice<u64>, Vec<(&'static str, f64)>, usize)>,
     /// `--bit-split`: the draft and the exact pass.
     split_bits: Option<Box<bitsplit::Split>>,
+    /// `serve --parallel`: the lanes, and the verify build their batches run on.
+    lanes: Option<Lanes>,
+    spec: Option<Spec>,
     stream: Arc<CudaStream>,
     _ctx: Arc<CudaContext>,
 }
@@ -507,11 +516,12 @@ impl DoryFast {
         let am = argmax.device_ptr(&s).0;
         let pg = 4 * grid as u64;
         table.push((net.head_op(&bufs, logits.device_ptr(&s).0, [am, am + pg, am + 2 * pg]), "lm_head"));
-        let (mut ops, labels): (Vec<Op>, Vec<&'static str>) = table.into_iter().unzip();
+        let (ops, labels): (Vec<Op>, Vec<&'static str>) = table.into_iter().unzip();
         let nops = ops.len();
         let ops_d = s.clone_htod(bytes_of(&ops))?;
-        ops[nops - 1] = Op { ty: OP_FEED, p: [bufs.tok, bufs.pos, 0, 0, 0, 0, 0], ..Default::default() };
-        let pre_ops = s.clone_htod(bytes_of(&ops))?;
+        let mut pre = ops.clone();
+        pre[nops - 1] = Op { ty: OP_FEED, p: [bufs.tok, bufs.pos, 0, 0, 0, 0, 0], ..Default::default() };
+        let pre_ops = s.clone_htod(bytes_of(&pre))?;
         let times = if std::env::var_os("AMAF_DORY_PROFILE").is_some() {
             Some((s.alloc_zeros::<u64>(nops + 1)?, labels.into_iter().map(|l| (l, 0.0)).collect(), 0))
         } else {
@@ -525,6 +535,7 @@ impl DoryFast {
             ops: ops_d,
             nops: nops as i32,
             pre_ops,
+            host: [ops, pre],
             grid,
             smem,
             bar: s.alloc_zeros(1)?,
@@ -543,6 +554,8 @@ impl DoryFast {
             pf_tried: false,
             times,
             split_bits: None,
+            lanes: None,
+            spec: None,
             stream: s,
             _ctx: cctx,
         };
@@ -570,26 +583,28 @@ impl DoryFast {
         let mut ops: Vec<Op> = self.net.ops(&bufs).into_iter().map(|o| o.0).collect();
         let parts = [argmax.0.device_ptr(&s).0, argmax.1.device_ptr(&s).0, argmax.2.device_ptr(&s).0];
         ops.push(self.net.head_op(&bufs, self.logits.device_ptr(&s).0, parts));
-        let draft = bitsplit::Draft {
-            func,
-            ops: s.clone_htod(bytes_of(&ops))?,
-            nops: ops.len() as i32,
-            grid,
-            smem,
-            bar: (s.alloc_zeros(1)?, 0),
-            cnts: s.alloc_zeros(ops.len())?,
-            _argmax: argmax,
-        };
-        let mut sp = Box::new(bitsplit::Split::new(&s, opt, draft, &module, c.hidden_size)?);
+        let draft =
+            bitsplit::Draft { func, cnts: s.alloc_zeros(ops.len())?, host: ops, ops: Vec::new(), grid, smem, bar: (s.alloc_zeros(1)?, 0), _argmax: argmax };
+        self.split_bits = Some(Box::new(bitsplit::Split::new(&s, opt, draft, &module, c.hidden_size)?));
+        let spec = self.spec_build()?;
+        self.split_exact(spec, None)
+    }
+
+    /// The exact pass over the lanes `caches` (None: one).
+    fn split_exact(&mut self, spec: Spec, caches: Option<Arc<Addrs>>) -> Result<()> {
+        let (s, c) = (self.stream.clone(), &self.net.c);
         let (gdp, ring) = (self.module.load_function("pf_gdp")?, self.module.load_function("pf_gdp_ring")?);
         let launches = |o: &Op| match o.ty {
             OP_GDP => vec![(gdp.clone(), GDP[1] as u32, 256), (ring.clone(), (c.conv_dim() as u32).div_ceil(256), 256)],
             _ => Vec::new(),
         };
-        let states: Vec<usize> = self.state.iter().map(|b| b.len()).collect();
-        sp.set_exact(&s, self.spec_build()?, &self.split_mats(), self.net.embed, c.hidden_size, &states, launches)?;
+        let own: Vec<(u64, usize)> = self.state.iter().map(|b| (b.device_ptr(&s).0, b.len())).collect();
+        let states = caches.as_ref().map_or_else(|| vec![own], |c| c.states());
+        let mut sp = self.split_bits.take().context("not a --bit-split model")?;
+        let m = bitsplit::Checked { spec, mats: self.split_mats(), embed: self.net.embed, hp: c.hidden_size, states, launches: &launches, lanes: caches };
+        let r = sp.set_exact(&s, m);
         self.split_bits = Some(sp);
-        Ok(())
+        r
     }
 
     fn sms(&self) -> Result<u32> {
@@ -600,11 +615,109 @@ impl DoryFast {
         self.store.mats.iter().filter_map(|m| if let Mat::Split(x) = m { Some((m.ptr(&self.stream), &**x)) } else { None }).collect()
     }
 
+    /// Lanes of the model (1 without `enable_lanes`).
+    pub fn lanes(&self) -> usize {
+        self.lanes.as_ref().map_or(1, |l| l.pos.len())
+    }
+
+    /// Allocate caches for `n` sequences; lane 0 is live. Before the first token.
+    pub fn enable_lanes(&mut self, n: usize) -> Result<()> {
+        ensure!(self.lanes.is_none(), "lanes are already set up");
+        if n <= 1 {
+            return Ok(());
+        }
+        ensure!(self.pf.is_none() && self.host_pos == 0, "lanes must be set up before the first token");
+        let s = self.stream.clone();
+        let kv: Vec<_> = self.kv.iter().map(|b| (b.device_ptr(&s).0, b.len())).collect();
+        let states: Vec<_> = self.state.iter().map(|b| (b.device_ptr(&s).0, b.len())).collect();
+        let l = Lanes::new(&s, n, &kv, &states, self.split_bits.as_ref().map_or(0, |b| b.lane_bytes()))?;
+        if let Some(sp) = self.split_bits.as_mut() {
+            // Its own check runs the lanes together.
+            let spec = sp.take_spec(&s)?;
+            self.split_exact(spec, Some(l.caches.clone()))?;
+        } else {
+            self.spec = Some(self.spec_build()?);
+        }
+        self.lanes = Some(l);
+        Ok(())
+    }
+
+    /// Make `lane` the live one.
+    pub fn select(&mut self, lane: usize) -> Result<()> {
+        ensure!(lane < self.lanes(), "no lane {lane}");
+        let Some(l) = self.lanes.as_mut().filter(|l| l.live() != lane) else { return Ok(()) };
+        l.trade_states(lane, &mut self.state);
+        self.host_pos = l.go_live(lane, (self.host_pos, RingPos::default()), &mut self.kv).0;
+        self.last = None;
+        for (host, dev) in self.host.iter_mut().zip([&mut self.ops, &mut self.pre_ops]) {
+            l.caches.repoint(host, lane);
+            self.stream.memcpy_htod(bytes_of(host), dev)?;
+        }
+        if let Some(sp) = self.split_bits.as_mut() {
+            sp.select(lane);
+        }
+        Ok(self.stream.memcpy_htod(&[self.host_pos as i32], &mut self.pos)?)
+    }
+
+    /// Before a prefill chunk: its table (large, so not touched by `select`) on the live lane.
+    fn prefill_lane(&mut self) -> Result<()> {
+        let (Some(l), Some(pf)) = (&self.lanes, &mut self.pf) else { return Ok(()) };
+        if pf.lane == l.live() {
+            return Ok(());
+        }
+        let size = std::mem::size_of::<Op>();
+        for i in (0..pf.steps.len()).filter(|&i| matches!(pf.steps[i], Step::Gdp | Step::Attn)) {
+            let (a, b) = (i * pf.t, (i + 1) * pf.t);
+            l.caches.repoint(&mut pf.host[a..b], l.live());
+            self.stream.memcpy_htod(bytes_of(&pf.host[a..b]), &mut pf.ops.slice_mut(a * size..b * size))?;
+        }
+        pf.lane = l.live();
+        Ok(())
+    }
+
+    /// Feed one token to each of several lanes; returns each one's greedy next token, the same
+    /// as `select` and `step` on the lanes one by one. Their logits: `batch_logits`.
+    pub fn batch_step(&mut self, feeds: &[(usize, u32)]) -> Result<Vec<u32>> {
+        let mut l = self.lanes.take().context("lanes are not set up")?;
+        let r = self.batch_run(&mut l, feeds);
+        self.lanes = Some(l);
+        r
+    }
+
+    fn batch_run(&mut self, l: &mut Lanes, feeds: &[(usize, u32)]) -> Result<Vec<u32>> {
+        let on = l.lanes_of(feeds, self.host_pos, self.net.ctx)?;
+        let y = if let Some((sp, mut live)) = self.split_live() {
+            sp.batch(&mut live, &l.at(feeds))?
+        } else {
+            let sp = self.spec.as_mut().context("no verify build")?;
+            l.launch(&self.stream, (&mut self.bar, &mut self.bar_base), None, sp, (false, &on), feeds)?
+        };
+        self.host_pos = l.advance(false, on);
+        self.last = None;
+        self.stream.memcpy_htod(&[self.host_pos as i32], &mut self.pos)?;
+        Ok(y)
+    }
+
+    /// Does `batch_step` have the answer to `t` on `lane` already (checked ahead: `--bit-split`)?
+    pub fn batch_ready(&self, lane: usize, t: u32) -> bool {
+        self.split_bits.as_ref().is_some_and(|sp| sp.covers(lane, t))
+    }
+
+    /// A lane's logits after a `batch_step` it took part in (until the next batch).
+    pub fn batch_logits(&self, lane: usize) -> Result<Vec<f32>> {
+        let l = self.lanes.as_ref().context("lanes are not set up")?;
+        if let Some(sp) = &self.split_bits {
+            return sp.lane_logits(&self.stream, self.net.c.vocab_size, lane);
+        }
+        self.spec.as_ref().context("no batch step yet")?.logits_of(&self.stream, l.slot(lane)?.0, self.net.c.vocab_size)
+    }
+
     /// The verify build: `SPEC_T` tokens per launch, bit-identical to as many steps.
     fn spec_build(&self) -> Result<Spec> {
         let (s, net, t) = (&self.stream, &self.net, SPEC_T);
         let c = &net.c;
-        let name = "mega_dory_spec";
+        let hz = self.store.lay.hz;
+        let name = if hz { "mega_hz2_dory_spec" } else { "mega_dory_spec" };
         let module = load_ptx(&self._ctx, mega_ptx(name).with_context(|| format!("no megakernel build {name}"))?)?;
         let func = module.load_function("mega_step")?;
         let fixed = func.get_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)? as usize;
@@ -616,7 +729,9 @@ impl DoryFast {
         let row = c.intermediate_size * 2;
         let xg_t = (cap / row).min(t);
         ensure!(xg_t > 0, "{name}: one input of the MLP ({row} bytes) exceeds {cap} bytes of shared memory");
-        let smem = (t * c.hidden_size * 2).max(xg_t * row).max((768 + 64 + 2048) * 4);
+        // (The decode step's shared memory: with --hz its embedding rows need the most.)
+        let decode = if hz { self.smem as usize } else { 0 };
+        let smem = (t * c.hidden_size * 2).max(xg_t * row).max((768 + 64 + 2048) * 4).max(decode);
         ensure!(smem + fixed <= limit, "{name}: {smem} + {fixed} shared bytes, limit {limit}");
         func.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem as i32)?;
         let per_sm = func.occupancy_max_active_blocks_per_multiprocessor(256, smem, None)?;
@@ -649,18 +764,27 @@ impl DoryFast {
             // As many parts as in a decode step (mega.cu attn_parts).
             o.sp_pad = o.sp.min(self.grid as i32 / groups).max(1);
         }
+        // --hz: every token sums a split-K GEMV in partials of its own (mega.cu SPLIT_PART); the
+        // BF16 build inside one warp.
+        let split_part = if hz { Some(s.alloc_zeros::<f32>(t * SPLIT_GMAX * (1 + SPLIT_CMAX * HZ_ROWS))?) } else { None };
+        let part = split_part.as_ref().map_or(0, |b| b.device_ptr(s).0);
         // GEMVs once, for all tokens; runs of other ops token by token.
         let (mut host, mut i, n) = (Vec::<Op>::new(), 0, tables[0].len());
+        let mut who = Vec::new();
         while i < n {
             let o = tables[0][i];
             if o.ty == OP_GEMV {
                 let spill = o.in_mode == IN_RELU2 && xg_t < t;
                 let g = if spill { xg.as_ref().unwrap().device_ptr(s).0 } else { 0 };
-                host.push(Op { ts: ts as i64, part: 0, xg: g, xg_t: xg_t as i32, ..o });
+                host.push(Op { ts: ts as i64, part: if o.sp > 0 { part } else { 0 }, xg: g, xg_t: xg_t as i32, ..o });
+                who.push(None);
                 i += 1;
             } else {
                 let j = (i..n).find(|&j| tables[0][j].ty == OP_GEMV).unwrap_or(n);
-                tables.iter().for_each(|tb| host.extend_from_slice(&tb[i..j]));
+                for (k, tb) in tables.iter().enumerate() {
+                    host.extend_from_slice(&tb[i..j]);
+                    who.extend(std::iter::repeat_n(Some(k), j - i));
+                }
                 i = j;
             }
         }
@@ -671,7 +795,7 @@ impl DoryFast {
             t,
             func,
             ops: s.alloc_zeros(1)?,
-            who: Vec::new(),
+            who,
             logits,
             nops: host.len() as i32,
             host,
@@ -679,7 +803,7 @@ impl DoryFast {
             smem: smem as u32,
             cnts: s.alloc_zeros(1)?,
             _region: region,
-            _split_part: None,
+            _split_part: split_part,
             _xg: xg,
             module,
             tok,
@@ -712,7 +836,6 @@ impl DoryFast {
             tok: &mut self.tok,
             pos: &mut self.pos,
             logits: &self.logits,
-            states: self.state.iter_mut().collect(),
             ple: None,
         };
         Some((sp, live))
@@ -794,8 +917,8 @@ impl DoryFast {
 
     /// Copy the state (KV rows up to the position, GDP rings and states of every pass) to host memory.
     pub fn save(&mut self) -> Result<Snapshot> {
-        if let Some((sp, mut l)) = self.split_live() {
-            sp.settle(&mut l)?;
+        if let Some((sp, l)) = self.split_live() {
+            sp.settle(&l)?;
         }
         let (s, l, mut kv) = (&self.stream, self.kv_layout(), Vec::new());
         for c in &self.kv {
@@ -872,8 +995,8 @@ impl DoryFast {
     pub fn feed(&mut self, ids: &[u32]) -> Result<u32> {
         let (&last, head) = ids.split_last().context("empty chunk")?;
         ensure!(self.host_pos + ids.len() <= self.net.ctx, "context limit {} reached", self.net.ctx);
-        if let Some((sp, mut l)) = self.split_live() {
-            sp.leave(&mut l)?;
+        if let Some((sp, l)) = self.split_live() {
+            sp.leave(&l)?;
         }
         if head.len() > 1 && !self.pf_tried && std::env::var("AMAF_PREFILL").map_or(true, |v| v != "0") {
             self.pf_tried = true;
@@ -974,6 +1097,9 @@ impl DoryFast {
             },
             q: s.alloc_zeros(t * qn)?,
             ops: s.clone_htod(bytes_of(&flat))?,
+            host: if self.lanes.is_some() { flat } else { Vec::new() },
+            // The table names the caches of the lane that is live now.
+            lane: self.lanes.as_ref().map_or(0, |l| l.live()),
             steps,
             tok,
             pos,
@@ -987,6 +1113,7 @@ impl DoryFast {
     /// Run up to `pf.t` prompt tokens batched (no logits): caches and states advance.
     fn prefill_chunk(&mut self, ids: &[u32]) -> Result<()> {
         use cudarc::cublas::sys::{cublasComputeType_t, cublasGemmAlgo_t, cublasOperation_t, cudaDataType};
+        self.prefill_lane()?;
         let (n, p0, s) = (ids.len(), self.host_pos, self.stream.clone());
         if let Some((sp, l)) = self.split_live() {
             let (s, embed, hp) = (l.s.clone(), l.embed, l.hp);
