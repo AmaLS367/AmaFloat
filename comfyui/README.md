@@ -82,8 +82,8 @@ python3 /path/to/AmaFloat/comfyui/install.py --comfyui /path/to/ComfyUI --python
 ```
 
 The installer then copies the node files beside it, rather than fetching them from GitHub.
-Pinning only the URL of the piped installer does not pin the nodes: the network fallback
-still downloads from master. Without `--wheel`, the requirements specify a minimum package
+Pinning only the URL of the piped installer does not pin the nodes: with `--wheel` the network
+fallback downloads them from master, otherwise the ones made for the released wheel. Without `--wheel`, the requirements specify a minimum package
 version rather than an exact wheel. Check the installed package version and node files
 before comparing benchmark results.
 

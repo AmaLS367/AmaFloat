@@ -15,7 +15,10 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
-RAW = "https://raw.githubusercontent.com/AmaLS367/AmaFloat/master/comfyui/"
+RAW = "https://raw.githubusercontent.com/AmaLS367/AmaFloat/%s/comfyui/"
+# The last nodes that work with the released wheel (0.3.0): those on master need a newer one
+# (--wheel). At the next amafloat-torch release: back to master, and raise requirements.txt.
+RELEASED = "22486731e00e7c449ea8a989756874ec5cb66387"
 FILES = ("__init__.py", "nodes.py", "lora.py", "state.py", "requirements.txt", "README.md")
 FOLDER = "ComfyUI-AmaFloat"
 
@@ -27,7 +30,6 @@ assert all(hasattr(CompressedModel, name) for name in ('weights', 'reset_weight'
 
 CHECK = """
 import copy, torch, amafloat
-from amafloat.integration import WeightInfo
 m = torch.nn.Sequential(torch.nn.Linear(512, 512)).to(torch.bfloat16).requires_grad_(False)
 m[0].weight.normal_(0, 0.02)
 x = torch.randn(4, 512, dtype=torch.bfloat16, device="cuda")
@@ -120,18 +122,22 @@ def pip_command(python):
     fail(f"{python} has neither pip nor uv")
 
 
-def node_files():
-    """The files next to this script in a checkout, else the ones on GitHub."""
+def node_files(released=False):
+    """The files next to this script in a checkout, else the ones on GitHub: from master, or
+    (`released`) those for the released wheel."""
     here = Path(globals().get("__file__", "")).resolve().parent
     if (here / "nodes.py").is_file() and (here / "install.py").is_file():
         return {f: (here / f).read_bytes() for f in FILES}
     files = {}
     for f in FILES:
+        if released and f == "state.py":  # newer than those nodes
+            continue
+        url = RAW % (RELEASED if released else "master") + f
         try:
-            with urllib.request.urlopen(RAW + f, timeout=60) as r:
+            with urllib.request.urlopen(url, timeout=60) as r:
                 files[f] = r.read()
         except OSError as e:
-            fail(f"could not download {RAW + f}: {e}")
+            fail(f"could not download {url}: {e}")
     return files
 
 
@@ -150,7 +156,7 @@ def main():
     if cuda == "None":
         fail("this PyTorch has neither CUDA nor ROCm support, and the nodes need an NVIDIA or AMD GPU")
 
-    files = node_files()
+    files = node_files(released=not args.wheel)
     with tempfile.TemporaryDirectory() as tmp:
         req = Path(tmp) / "requirements.txt"
         req.write_bytes(files["requirements.txt"])
@@ -161,7 +167,8 @@ def main():
 
     # Always check compatibility before replacing a working node installation, even
     # when no GPU is visible. Unreleased nodes need a wheel built from matching sources.
-    api = subprocess.run([str(python), "-c", API_CHECK], capture_output=True, text=True)
+    # The nodes without state.py do not use that API.
+    api = subprocess.run([str(python), "-c", API_CHECK if "state.py" in files else "import amafloat"], capture_output=True, text=True)
     if api.returncode != 0:
         fail("the wheel lacks the integration API required by these nodes. Existing node files were left intact. "
              "Build a matching amafloat-torch wheel and rerun this installer with --wheel /path/to/wheel.whl.\n" + api.stderr[-1000:])

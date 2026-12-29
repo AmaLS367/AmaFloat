@@ -35,7 +35,7 @@ class CompatibilityTests(unittest.TestCase):
                     patch.object(installer.platform, "machine", return_value="x86_64"),
                     patch.object(installer, "find_comfyui", return_value=root),
                     patch.object(installer, "find_python", return_value=(Path("python"), info)),
-                    patch.object(installer, "node_files", return_value={"requirements.txt": b"amafloat-torch>=0.3.0", "nodes.py": b"new nodes"}),
+                    patch.object(installer, "node_files", return_value={"requirements.txt": b"amafloat-torch>=0.3.0", "nodes.py": b"new nodes", "state.py": b""}),
                     patch.object(installer, "pip_command", return_value=["pip", "install"]),
                     patch.object(installer.subprocess, "run", side_effect=results) as run,
                     patch("sys.stdout", new_callable=io.StringIO),
@@ -130,6 +130,16 @@ class NodeFilesTests(unittest.TestCase):
                         for name in installer.FILES
                     ],
                 )
+
+    def test_released_wheel_gets_the_nodes_made_for_it(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with (
+                patch.object(installer, "__file__", str(Path(temp) / "install.py")),
+                patch.object(installer.urllib.request, "urlopen", side_effect=lambda url, timeout: io.BytesIO(b"x")) as fetch,
+            ):
+                files = installer.node_files(released=True)
+        self.assertEqual(set(files), set(installer.FILES) - {"state.py"})
+        self.assertTrue(all(f"/{installer.RELEASED}/comfyui/" in c.args[0] for c in fetch.call_args_list))
 
 
 if __name__ == "__main__":
