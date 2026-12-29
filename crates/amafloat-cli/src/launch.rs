@@ -160,7 +160,7 @@ pub fn start(options: Options, mode: Mode) -> Result<()> {
     }
     match mode {
         Mode::Chat => {
-            cmd.args(["--interactive", "--max-tokens", "1024", "--gpu-name", &format!("{} ({})", device.name, device.backend)]);
+            cmd.args(["--interactive", "--gpu-name", &format!("{} ({})", device.name, device.backend)]);
             if !local {
                 cmd.args(["--title", &options.model]);
             }

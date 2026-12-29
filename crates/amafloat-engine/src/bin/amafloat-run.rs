@@ -38,8 +38,9 @@ struct Args {
     /// Wrap the prompt in the chat template (ChatML or Llama 3; Qwen3 thinking disabled).
     #[arg(long)]
     chat: bool,
-    #[arg(long, default_value_t = 128)]
-    max_tokens: usize,
+    /// Maximum tokens to generate (default: full remaining context in --interactive / --chat, 128 otherwise).
+    #[arg(long)]
+    max_tokens: Option<usize>,
     /// Keep generating past end-of-sequence tokens (fixed-length benchmarks).
     #[arg(long)]
     ignore_eos: bool,
@@ -218,8 +219,10 @@ fn main() -> Result<()> {
     sd.dflash = r.has_dflash();
     sd.assist = r.has_assistant();
     sd.push(next);
+    let room = r.context().saturating_sub(ids.len());
+    let max_tokens = a.max_tokens.unwrap_or_else(|| if a.chat { room } else { 128 });
     let t2 = Instant::now();
-    'decode: while out.len() < a.max_tokens && (a.ignore_eos || !eos.contains(&next)) {
+    'decode: while out.len() < max_tokens && (a.ignore_eos || !eos.contains(&next)) {
         if st == 0 {
             next = r.next(next)?;
             record(&r, next)?;
@@ -229,7 +232,7 @@ fn main() -> Result<()> {
         for t in sd.next(&mut r, next)? {
             out.push(t);
             next = t;
-            if out.len() >= a.max_tokens || (!a.ignore_eos && eos.contains(&t)) {
+            if out.len() >= max_tokens || (!a.ignore_eos && eos.contains(&t)) {
                 break 'decode;
             }
         }
@@ -526,7 +529,8 @@ impl<'a> Chat<'a> {
     /// Generate the answer. `on` gets the text of every token and returns `false` to stop.
     /// Returns the tokens in the context.
     fn reply(&mut self, ids: &[u32], on: &mut dyn FnMut(Vec<(Channel, String)>) -> Result<bool>) -> Result<(usize, End)> {
-        let limit = (self.r.context() - ids.len()).min(self.a.max_tokens);
+        let room = self.r.context() - ids.len();
+        let limit = self.a.max_tokens.map_or(room, |m| m.min(room));
         self.r.reset()?;
         let mut token = self.r.feed(ids)?;
         // Muse Glimmer: keep the markup to tell reasoning from the answer.
