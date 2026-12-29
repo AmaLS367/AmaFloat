@@ -29,7 +29,7 @@ import folder_paths
 
 import amafloat
 from amafloat.integration import CompressedCheckpoint, weight_transform
-from .state import state
+from .state import models, state
 
 try:
     from . import lora
@@ -327,12 +327,79 @@ def _layer_dtype(m):
     return d if d in (torch.bfloat16, torch.float16) else torch.bfloat16
 
 
-def _others_need_room(patcher):
-    """Whether another loaded model has more weights outside VRAM than there is free VRAM."""
-    dev = patcher.load_device
-    others = [m.model for m in comfy.model_management.current_loaded_models if m.device == dev]
-    missing = [o.model_size() - o.loaded_size() for o in others if o is not None and o.model is not patcher.model]
-    return max(missing, default=0) > comfy.model_management.get_free_memory(dev)
+def _offload(cm):
+    """Take the weights off the GPU. Those with a LoRA merged in wait in host memory for the next
+    run if that leaves plenty of it free. Returns whether they do."""
+    keep = cm.baking
+    if cm.on_gpu:
+        total = comfy.model_management.get_total_memory(torch.device("cpu"))
+        keep = keep and _host_room() >= cm.stats()["compressed_bytes"] + total // 4
+        cm.offload(patched=keep)
+    return keep
+
+
+_loading = set()  # ids of the models ComfyUI is loading right now
+
+
+def _bytes_to_load(patcher):
+    """VRAM the model still needs for its weights, the compressed ones included."""
+    cm = _compressed(patcher)
+    if cm is None:
+        return patcher.model_size() - patcher.loaded_size()
+    # Its model_size() may be from before the compression.
+    rest = sum(p.numel() * p.element_size() for p in patcher.model.parameters() if p.device.type == "cpu")
+    return rest + (0 if cm.on_gpu or cm.host_streaming else cm.stats()["compressed_bytes"])
+
+
+def _compressed(patcher):
+    return getattr(getattr(getattr(patcher, "model", None), "diffusion_model", None), "_amafloat", None)
+
+
+def _make_room(patchers, memory_required):
+    """Free VRAM for models about to be loaded, where ComfyUI would not. With dynamic VRAM it
+    unloads no model for another one but pages weights out on demand. It cannot page out the
+    compressed weights, and does not know that they are about to be loaded."""
+    mm = comfy.model_management
+    batch = {id(p.model) for p in patchers}
+    for dev in {p.load_device for p in patchers if not mm.is_device_cpu(p.load_device)}:
+        here = [p for p in patchers if p.load_device == dev]
+        ours = [cm for p in here if (cm := _compressed(p)) is not None]
+        idle = [cm for cm in models() if cm.on_gpu and cm.device == dev and not state(cm).sampling and all(cm is not o for o in ours)]
+        if not ours and not idle:
+            continue
+        need = 1.1 * sum(_bytes_to_load(p) for p in here) + max(mm.minimum_inference_memory(), memory_required + mm.extra_reserved_memory())
+        if idle and need > mm.get_free_memory(dev):
+            for cm in idle:
+                _offload(cm)
+            mm.soft_empty_cache()
+        if ours and need > mm.get_free_memory(dev):
+            mm.free_memory(need, dev, keep_loaded=[m for m in mm.current_loaded_models if m.model is not None and id(m.model.model) in batch])
+
+
+def _wrap_loader():
+    mm = comfy.model_management
+    original = mm.load_models_gpu
+    if hasattr(original, "_amafloat"):
+        return
+
+    @functools.wraps(original)
+    def load_models_gpu(models_, memory_required=0, *args, **kw):
+        models_ = list(models_)
+        patchers = {id(p): p for m in models_ for p in [m, *m.model_patches_models()] if hasattr(p, "model")}.values()
+        added = {id(p.model) for p in patchers} - _loading
+        _loading.update(added)
+        try:
+            if models():
+                _make_room(patchers, memory_required)
+            return original(models_, memory_required, *args, **kw)
+        finally:
+            _loading.difference_update(added)
+
+    load_models_gpu._amafloat = True
+    mm.load_models_gpu = load_models_gpu
+
+
+_wrap_loader()
 
 
 def _installed(patcher):
@@ -410,29 +477,29 @@ def _install(patcher, cm, budget_mb, reserve_mb):
         # already loaded, even though a previous clone offloaded the compressed ones.
         if not cm.on_gpu or not is_active(mp):
             on_load(mp, mp.load_device)
+        state(cm).sampling = True
 
-    def on_detach(mp, *args, **kw):
+    def on_detach(mp, unpatch_all=True, *args, **kw):
         # Clones share the compressed module. A discarded clone must not evict
         # the weights that another clone is currently using.
         if state(cm).patcher is not None and not is_active(mp):
             return
-        if cm.on_gpu:
-            cm.offload(patched=False)
-        _drop_patched_scales(cm)
-        cm.set_weight_transform(None)
+        # ComfyUI also detaches a model right before it loads it again: ON_LOAD sorts out what changed.
+        if not unpatch_all and id(mp.model) in _loading:
+            return
+        state(cm).sampling = False
+        if not _offload(cm):
+            _drop_patched_scales(cm)
+            cm.set_weight_transform(None)
+            state(cm).patches = None
         if lora:
             lora.link(cm, {})
             cm.set_factors({})
             state(cm).factors = ({}, set())
-        state(cm).patches = state(cm).patcher = None
+        state(cm).patcher = None
 
     def on_cleanup(mp):
-        # Sampling is over. With dynamic VRAM, ComfyUI does not unload a model for another one:
-        # it pages weights out on demand, but it cannot page ours. Make room ourselves when a
-        # model it may run next (text encoder, VAE) does not fit beside them. ON_PRE_RUN reloads.
-        if cm.on_gpu and mp.is_dynamic() and _others_need_room(mp):
-            cm.offload()
-            comfy.model_management.soft_empty_cache()
+        state(cm).sampling = False
 
     for cb_type, fn in ((comfy.patcher_extension.CallbacksMP.ON_LOAD, on_load),
                         (comfy.patcher_extension.CallbacksMP.ON_PRE_RUN, on_pre_run),

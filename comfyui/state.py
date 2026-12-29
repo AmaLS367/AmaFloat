@@ -8,6 +8,7 @@ from weakref import WeakKeyDictionary
 @dataclass
 class AdapterState:
     running: bool = False
+    sampling: bool = False
     run_hooks: object = None
     metadata_hook: object = None
     cover_hook: object = None
@@ -26,3 +27,8 @@ def state(model):
     if model not in _states:
         _states[model] = AdapterState()
     return _states[model]
+
+
+def models():
+    """The compressed models that are alive."""
+    return list(_states)

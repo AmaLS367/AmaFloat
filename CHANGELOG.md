@@ -32,6 +32,12 @@ Benchmark numbers come from the commits that introduced them; current results li
   rank 64 LoRA on an RTX 3050: 187 ms per step instead of 397 (167 without AmaFloat); the first three steps are slower.
   The original weights are kept in RAM meanwhile; without enough free RAM, or with host streaming, LoRAs are merged on every
   step as before. `AMAF_TIMING=1` logs the GPU time spent on decoding and on patches.
+- **ComfyUI with dynamic VRAM: fixed running out of memory next to a large text encoder or VAE.** ComfyUI does not unload
+  one dynamic model for another and cannot page out compressed weights. The nodes now free VRAM before the compressed
+  weights are loaded, and take them off the GPU when the next model needs the space
+  ([#45](https://github.com/AmaLS367/AmaFloat/issues/45)).
+- ComfyUI: weights compressed with a LoRA merged in are kept in RAM between runs while the LoRA stays the same, so only the
+  first run has slower steps. They are dropped when RAM is short.
 - **KV rings for sliding-window attention (CUDA):** layers with an attention window keep the window and a prompt chunk
   instead of the whole context, with bit-identical logits. Gemma 4 E4B needs 170.5 MiB of KV cache instead of 448 at
   `--ctx 8192`, and `--bit-split grid` now loads with `--ctx 20480` on 4 GB. Also Muse Glimmer, LFM3 and windowed Mistral

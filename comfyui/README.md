@@ -205,7 +205,8 @@ layers are streamed from RAM on every step. It is slower, as everything crosses 
 ComfyUI runs with `--disable-pinned-memory` (less RAM, slower streaming).
 
 ComfyUI still manages the memory: the compressed weights leave the GPU when it needs room for the
-text encoder or the VAE.
+text encoder or the VAE, and models that are not in use make room for them. Weights with a LoRA merged
+in wait in RAM for the next run, if enough of it is free.
 
 ## 🎨 LoRA
 
