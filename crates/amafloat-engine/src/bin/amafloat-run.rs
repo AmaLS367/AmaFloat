@@ -491,6 +491,19 @@ fn title(a: &Args) -> String {
     })
 }
 
+/// Tokens to keep from the runner's current state and the new suffix to feed.
+struct Turn {
+    keep: usize,
+    delta: Vec<u32>,
+}
+
+/// How many leading tokens of `want` a state holding `have` can keep (at least one token is
+/// always fed, for the logits). `rewind_floor`: the first position the engine can rewind to.
+fn usable_prefix(have: &[u32], want: &[u32], rewind_floor: Option<usize>) -> usize {
+    let lcp = have.iter().zip(want).take_while(|(a, b)| a == b).count().min(want.len().saturating_sub(1));
+    if rewind_floor.is_some_and(|floor| lcp >= floor) || lcp == have.len() { lcp } else { 0 }
+}
+
 /// A terminal conversation (`--interactive`).
 struct Chat<'a> {
     a: &'a Args,
@@ -501,9 +514,14 @@ struct Chat<'a> {
     eos: Vec<u32>,
     options: serde_json::Map<String, serde_json::Value>,
     history: Vec<serde_json::Value>,
+    /// Exact tokens currently inside `r`'s KV / recurrent state.
+    fed: Vec<u32>,
+    /// Last displayed token of the previous turn if generation stopped before feeding it.
+    pending: Option<u32>,
 }
 
 const TOO_LONG: &str = "Prompt exceeds context. Use /clear or shorten the message.";
+const TURN_SENTINEL: &str = "AMAF_TURN_BOUNDARY_7f3a9c";
 
 impl<'a> Chat<'a> {
     fn new(a: &'a Args, r: &'a mut Runner, tok: &'a Tokenizer, model_type: &'a str) -> Result<Self> {
@@ -511,28 +529,78 @@ impl<'a> Chat<'a> {
         let eos = runtime::eos_ids(tok, &a.engine.model);
         let mut options = serde_json::Map::new();
         options.insert("enable_thinking".into(), serde_json::json!(false));
-        Ok(Self { a, r, tok, model_type, template, eos, options, history: Vec::new() })
+        Ok(Self { a, r, tok, model_type, template, eos, options, history: Vec::new(), fed: Vec::new(), pending: None })
     }
 
-    /// The prompt's tokens after adding a message, `None` (and no message) if it is too long.
-    fn prompt(&mut self, message: &str) -> Result<Option<Vec<u32>>> {
+    fn clear(&mut self) -> Result<()> {
+        self.history.clear();
+        self.fed.clear();
+        self.pending = None;
+        self.r.reset()
+    }
+
+    /// Encode just the template text between the end of the previous assistant message and the
+    /// start of the next generation prompt (fallback when the template rewrites earlier turns on
+    /// an engine that cannot rewind).
+    fn incremental_suffix(&self, message: &str) -> Option<Vec<u32>> {
+        if message.contains(TURN_SENTINEL) {
+            return None;
+        }
+        let probe = serde_json::json!([
+            {"role": "user", "content": "u"},
+            {"role": "assistant", "content": TURN_SENTINEL},
+            {"role": "user", "content": message},
+        ]);
+        let rendered = self.template.render(&probe, None, &self.options).ok()?;
+        let (_, suffix) = rendered.split_once(TURN_SENTINEL)?;
+        let ids = self.tok.encode(suffix, false).ok()?.get_ids().to_vec();
+        (!ids.is_empty()).then_some(ids)
+    }
+
+    /// The tokens to keep and feed after adding a message, `None` (and no message) if too long.
+    fn prompt(&mut self, message: &str) -> Result<Option<Turn>> {
         self.history.push(serde_json::json!({"role":"user","content":message}));
         let text = self.template.render(&serde_json::json!(self.history), None, &self.options)?;
         let ids = runtime::encode_with(self.tok, &text, self.model_type, false)?;
-        if ids.is_empty() || ids.len() >= self.r.context() {
+        let rw = self.r.can_rewind().then(|| self.r.rewind_floor(0));
+        let keep = usable_prefix(&self.fed, &ids, rw);
+        let (keep, delta) = if keep > 0 {
+            (keep, ids[keep..].to_vec())
+        } else if !self.fed.is_empty() && !self.r.can_rewind() {
+            if let Some(mut suffix_ids) = self.incremental_suffix(message) {
+                if let Some(t) = self.pending {
+                    suffix_ids.insert(0, t);
+                }
+                (self.fed.len(), suffix_ids)
+            } else {
+                (0, ids)
+            }
+        } else {
+            (0, ids)
+        };
+        if delta.is_empty() || keep + delta.len() >= self.r.context() {
             self.history.pop();
             return Ok(None);
         }
-        Ok(Some(ids))
+        Ok(Some(Turn { keep, delta }))
     }
 
     /// Generate the answer. `on` gets the text of every token and returns `false` to stop.
     /// Returns the tokens in the context.
-    fn reply(&mut self, ids: &[u32], on: &mut dyn FnMut(Vec<(Channel, String)>) -> Result<bool>) -> Result<(usize, End)> {
-        let room = self.r.context() - ids.len();
+    fn reply(&mut self, turn: Turn, on: &mut dyn FnMut(Vec<(Channel, String)>) -> Result<bool>) -> Result<(usize, End)> {
+        if turn.keep == 0 {
+            self.r.reset()?;
+            self.fed.clear();
+        } else if turn.keep < self.fed.len() {
+            self.r.rewind(turn.keep)?;
+            self.fed.truncate(turn.keep);
+        }
+        self.pending = None;
+        let prompt_len = self.fed.len() + turn.delta.len();
+        let room = self.r.context() - prompt_len;
         let limit = self.a.max_tokens.map_or(room, |m| m.min(room));
-        self.r.reset()?;
-        let mut token = self.r.feed(ids)?;
+        let mut token = self.r.feed(&turn.delta)?;
+        self.fed.extend_from_slice(&turn.delta);
         // Muse Glimmer: keep the markup to tell reasoning from the answer.
         let mut channels = Channels::for_tokenizer(self.tok);
         let mut stream = self.tok.decode_stream(channels.is_none());
@@ -554,18 +622,23 @@ impl<'a> Chat<'a> {
                 (None, _) => Vec::new(),
             };
             if !show(parts)? {
+                self.pending = Some(token);
                 end = End::Stopped;
                 break;
             }
             if n < limit {
-                token = self.r.next(token)?;
+                let prev = token;
+                token = self.r.next(prev)?;
+                self.fed.push(prev);
+            } else {
+                self.pending = Some(token);
             }
         }
         if let Some(c) = channels.as_mut() {
             show(c.finish())?;
         }
         self.history.push(serde_json::json!({"role":"assistant","content":answer}));
-        Ok((ids.len() + n, end))
+        Ok((prompt_len + n, end))
     }
 
     fn terminal(&mut self) -> Result<()> {
@@ -583,18 +656,18 @@ impl<'a> Chat<'a> {
             let message = match ui.read()? {
                 tui::Input::Exit => return Ok(()),
                 tui::Input::Clear => {
-                    self.history.clear();
+                    self.clear()?;
                     ui.clear();
                     continue;
                 }
                 tui::Input::Message(m) => m,
             };
-            let Some(ids) = self.prompt(&message)? else {
+            let Some(turn) = self.prompt(&message)? else {
                 ui.error(TOO_LONG);
                 continue;
             };
             ui.used = ui.answer(|sink| {
-                self.reply(&ids, &mut |parts| {
+                self.reply(turn, &mut |parts| {
                     for (ch, text) in parts {
                         sink.text(text, ch != Channel::Answer);
                     }
@@ -616,20 +689,20 @@ impl<'a> Chat<'a> {
             if io::stdin().read_line(&mut line)? == 0 {
                 return Ok(());
             }
-            let ids = match line.trim() {
+            let turn = match line.trim() {
                 "" => continue,
                 "/exit" | "/quit" => return Ok(()),
                 "/clear" => {
-                    self.history.clear();
+                    self.clear()?;
                     continue;
                 }
                 message => self.prompt(message)?,
             };
-            let Some(ids) = ids else {
+            let Some(turn) = turn else {
                 eprintln!("{TOO_LONG}");
                 continue;
             };
-            self.reply(&ids, &mut |parts| {
+            self.reply(turn, &mut |parts| {
                 for (ch, body) in parts {
                     if ch != Channel::Answer && dim { print!("\x1b[2m{body}\x1b[0m") } else { print!("{body}") }
                 }
@@ -638,5 +711,110 @@ impl<'a> Chat<'a> {
             })?;
             println!();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use amafloat_engine::mock::{MockModel, byte_tokenizer};
+
+    fn test_tokenizer() -> Tokenizer {
+        byte_tokenizer(&["<|im_start|>", "<|im_end|>"])
+    }
+
+    fn test_chat<'a>(args: &'a Args, runner: &'a mut Runner, tok: &'a Tokenizer) -> Chat<'a> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{%- for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content | trim }}<|im_end|>\n{% endfor %}{%- if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
+        )
+        .unwrap();
+        let template = ChatTemplate::from_dir(dir.path(), tok, "qwen4_moe").unwrap();
+        let eos = vec![tok.token_to_id("<|im_end|>").unwrap()];
+        let mut options = serde_json::Map::new();
+        options.insert("enable_thinking".into(), serde_json::json!(false));
+        Chat { a: args, r: runner, tok, model_type: "qwen4_moe", template, eos, options, history: Vec::new(), fed: Vec::new(), pending: None }
+    }
+
+    #[test]
+    fn usable_prefix_rules() {
+        assert_eq!(usable_prefix(&[1, 2, 3], &[1, 2, 3, 4, 5], None), 3);
+        assert_eq!(usable_prefix(&[1, 2, 9], &[1, 2, 3, 4], None), 0);
+        assert_eq!(usable_prefix(&[1, 2, 9], &[1, 2, 3, 4], Some(2)), 2);
+        assert_eq!(usable_prefix(&[1, 2, 9], &[1, 2, 3, 4], Some(3)), 0);
+        assert_eq!(usable_prefix(&[1, 2, 3, 4], &[1, 2, 3, 4], Some(0)), 3);
+        assert_eq!(usable_prefix(&[1, 2, 3, 4], &[1, 2, 3, 4], None), 0);
+        assert_eq!(usable_prefix(&[], &[1, 2], None), 0);
+    }
+
+    #[test]
+    fn chat_reuses_prefix_and_clears() {
+        let tok = test_tokenizer();
+        let eos = tok.token_to_id("<|im_end|>").unwrap();
+        let args = Args::parse_from(["amafloat-run", "--model", "unused"]);
+        let mut runner = Runner::Mock(Box::new(MockModel::new(tok.clone(), eos, 2048)));
+        let mut chat = test_chat(&args, &mut runner, &tok);
+
+        // Turn 1: full prompt is fed.
+        let t1 = chat.prompt("<<reply>>one<</reply>>").unwrap().unwrap();
+        assert_eq!(t1.keep, 0);
+        let t1_len = t1.delta.len();
+        let (used1, end1) = chat.reply(t1, &mut |_| Ok(true)).unwrap();
+        assert!(matches!(end1, End::Done));
+        assert_eq!(chat.history.len(), 2);
+        assert!(used1 > t1_len);
+        let fed_after_1 = chat.fed.len();
+        assert!(fed_after_1 > t1_len);
+
+        // Turn 2: reuses the entire fed prefix instead of resetting.
+        let t2 = chat.prompt("<<reply>>two<</reply>>").unwrap().unwrap();
+        assert_eq!(t2.keep, fed_after_1);
+        assert!(t2.delta.len() < fed_after_1);
+        let (_, end2) = chat.reply(t2, &mut |_| Ok(true)).unwrap();
+        assert!(matches!(end2, End::Done));
+        let fed_after_2 = chat.fed.len();
+        assert!(fed_after_2 > fed_after_1);
+
+        // Turn 3: continues growing monotonically without re-feeding turns 1-2.
+        let t3 = chat.prompt("<<reply>>three<</reply>>").unwrap().unwrap();
+        assert_eq!(t3.keep, fed_after_2);
+        assert!(t3.delta.len() < fed_after_2);
+        let (_, end3) = chat.reply(t3, &mut |_| Ok(true)).unwrap();
+        assert!(matches!(end3, End::Done));
+        assert!(chat.fed.len() > fed_after_2);
+
+        // incremental_suffix handles templates with `| trim` cleanly.
+        let suffix = chat.incremental_suffix("next").unwrap();
+        let suffix_text = tok.decode(&suffix, false).unwrap();
+        assert!(suffix_text.starts_with("<|im_end|>"));
+        assert!(suffix_text.contains("next"));
+        assert!(suffix_text.ends_with("<|im_start|>assistant\n"));
+
+        // Clear resets history, fed tokens, pending token, and runner state.
+        chat.pending = Some(b'x' as u32);
+        chat.clear().unwrap();
+        assert!(chat.history.is_empty());
+        assert!(chat.fed.is_empty());
+        assert_eq!(chat.pending, None);
+    }
+
+    #[test]
+    fn chat_tracks_pending_token_on_early_stop() {
+        let tok = test_tokenizer();
+        let eos = tok.token_to_id("<|im_end|>").unwrap();
+        let args = Args::parse_from(["amafloat-run", "--model", "unused"]);
+        let mut runner = Runner::Mock(Box::new(MockModel::new(tok.clone(), eos, 2048)));
+        let mut chat = test_chat(&args, &mut runner, &tok);
+
+        let t1 = chat.prompt("<<reply>>hello world<</reply>>").unwrap().unwrap();
+        let (_, end1) = chat.reply(t1, &mut |_| Ok(false)).unwrap();
+        assert!(matches!(end1, End::Stopped));
+        let pending = chat.pending.expect("pending token recorded on stop");
+        let fed_len = chat.fed.len();
+
+        let t2 = chat.prompt("more").unwrap().unwrap();
+        assert_eq!(t2.keep, fed_len);
+        assert_eq!(t2.delta.first().copied(), Some(pending));
     }
 }
