@@ -108,12 +108,14 @@ class _Int8Wrap:
     def __init__(self, template):
         self.cls, self.layout, self.params = type(template), template._layout_cls, template._params
         self.params = dataclasses.replace(self.params, scale=self.params.scale.detach().cpu())
-        self.on_gpu = self.patched = None
+        self.on_gpu = self.patched = self.kept = None
 
     def __call__(self, codes):
         if codes.device.type == "meta":  # offloaded
             self.on_gpu = self.patched = None
             return self.cls(codes, self.layout, self.params)
+        if self.kept is not None and self.patched is None:
+            self.patched = dataclasses.replace(self.base(codes.device), scale=self.kept.to(codes.device))
         params = self.patched or self.base(codes.device)
         return self.cls(codes, self.layout, params)
 
@@ -121,6 +123,15 @@ class _Int8Wrap:
         if self.on_gpu is None:
             self.on_gpu = dataclasses.replace(self.params, scale=self.params.scale.to(device))
         return self.on_gpu
+
+    def state(self):
+        """The scales of the patched weight just decoded, for `keep`."""
+        return self.patched.scale
+
+    def keep(self, scale):
+        """The compressed codes are now those of the patched weight, which has these scales
+        (None: the original ones again)."""
+        self.kept, self.patched = None if scale is None else scale.cpu(), None
 
     def store(self, quantized, codes):
         """Keep a requantized (patched) weight: the codes in place, the scales here."""
@@ -286,6 +297,13 @@ def _drop_patched_scales(cm):
             e.wrap.patched = None
 
 
+def _host_room():
+    """Host memory that patched weights may take: the rest stays free for other models."""
+    cpu = torch.device("cpu")
+    mm = comfy.model_management
+    return mm.get_free_memory(cpu) - max(4 << 30, mm.get_total_memory(cpu) // 8)
+
+
 def _auto_budget(cm, reserve_mb):
     """Budget for budget_mb = -1, evaluated after the first forward pass: free VRAM minus that
     pass's working memory (activations, casts, scratch) minus the reserve."""
@@ -379,6 +397,9 @@ def _install(patcher, cm, budget_mb, reserve_mb):
         # Decode straight into the dtype ComfyUI would cast each layer's weight to when it loads
         # it (FP16 for most layers where it computes in FP16): no extra cast per forward pass.
         cm.set_dtype(_layer_dtype)
+        # Compress the patched weights as well, instead of patching them after every decode.
+        if selected and hasattr(cm, "bake") and cm.baker is None:
+            cm.bake(selected, _host_room)
         if not cm.on_gpu:
             cm.onload()
         if budget_mb >= 0:
@@ -402,7 +423,7 @@ def _install(patcher, cm, budget_mb, reserve_mb):
         if cm._comfy_patcher is not None and not is_active(mp):
             return
         if cm.on_gpu:
-            cm.offload()
+            cm.offload(**({"patched": False} if hasattr(cm, "bake") else {}))
         _drop_patched_scales(cm)
         cm.set_weight_transform(None)
         if lora:

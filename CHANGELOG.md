@@ -17,8 +17,13 @@ Benchmark numbers come from the commits that introduced them; current results li
 - **AMD GPUs in `amafloat-torch` and the ComfyUI nodes (experimental):** with PyTorch for ROCm the decoder is compiled by
   HIPRTC for the card at hand, so the same wheel serves NVIDIA and AMD. Covers BF16, FP16, F32, grid and int8 weights,
   LoRA, prefetching and host streaming. The kernels compile for Vega, Instinct and RDNA 1-4, and their logic is checked on
-  the CPU with waves of 32 and 64 lanes; not run on an AMD GPU yet
+  the CPU with waves of 32 and 64 lanes. Tested on an RX 7900 XTX: MiniMax H3 int8 gives bit-identical videos
   ([#45](https://github.com/AmaLS367/AmaFloat/issues/45)).
+- **ComfyUI: *Load LoRA* no longer slows down every step of a compressed model.** The merged weights are compressed in the
+  background of the first steps and then only decoded, with the same output. Ten int8 layers of MiniMax H3 size with a
+  rank 64 LoRA on an RTX 3050: 187 ms per step instead of 397 (167 without AmaFloat); the first three steps are slower.
+  The original weights are kept in RAM meanwhile; without enough free RAM, or with host streaming, LoRAs are merged on every
+  step as before. `AMAF_TIMING=1` logs the GPU time spent on decoding and on patches.
 - **KV rings for sliding-window attention (CUDA):** layers with an attention window keep the window and a prompt chunk
   instead of the whole context, with bit-identical logits. Gemma 4 E4B needs 170.5 MiB of KV cache instead of 448 at
   `--ctx 8192`, and `--bit-split grid` now loads with `--ctx 20480` on 4 GB. Also Muse Glimmer, LFM3 and windowed Mistral

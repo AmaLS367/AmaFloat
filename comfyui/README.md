@@ -42,7 +42,7 @@ touch ComfyUI's PyTorch.
 > [!IMPORTANT]
 > Needs an NVIDIA GPU with driver 550 or newer, on Windows or Linux x86-64 (glibc 2.28+).
 > AMD GPUs: experimental, with PyTorch for ROCm. Until the next `amafloat-torch` release they need the test wheel
-> linked in #45 (`install.py --wheel <file>`). The decoder is compiled for your card on first use; not tested on real AMD hardware yet, please report results in [#45](https://github.com/AmaLS367/AmaFloat/issues/45).
+> linked in #45 (`install.py --wheel <file>`). The decoder is compiled for your card on first use. Tested on an RX 7900 XTX (bit-identical); please report other cards in [#45](https://github.com/AmaLS367/AmaFloat/issues/45).
 >
 > GTX 10xx: with a PyTorch build that still supports Pascal (CUDA 12.6); not tested on one yet.
 
@@ -232,8 +232,9 @@ AmaFloat Compress Model  →  AmaFloat LoRA  →  AmaFloat LoRA  →  KSampler
 
 ComfyUI's own **Load LoRA (Model Only)** works too, and both can be mixed:
 
-- It is applied to each layer as it is decoded. The compressed weights do not change, so you can switch LoRAs
-  freely.
+- It is merged into each layer as it is decoded. During the first steps the merged weights are compressed in the
+  background, and then replace the original ones in VRAM: those steps are slower, later ones only decode. The original
+  weights wait in RAM, so you can switch LoRAs freely. Without enough free RAM, layers are merged on every step.
 - Save the compressed model **before** adding a LoRA: *AmaFloat Save Compressed Model* stores only the base
   weights and refuses a model with a LoRA on it.
 - The experimental *Load LoRA (Bypass, Model Only)* works for adapters that target whole weight matrices. Use

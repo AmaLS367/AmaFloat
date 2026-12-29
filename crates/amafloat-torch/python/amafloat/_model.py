@@ -1,5 +1,5 @@
 import json
-import mmap
+import logging
 import os
 import struct
 import warnings
@@ -10,6 +10,7 @@ from torch import nn
 
 from . import _amafloat as _C
 from . import _hip
+from ._bake import Baker, _unregister, pinned, restore
 
 # Elements of one decode unit (a run of consecutive layers decoded in one launch, and the
 # size of a scratch slot) unless a single weight is larger.
@@ -32,16 +33,12 @@ EXC_IDX_PREFIX = "amaf_exc_idx::"
 EXC_VAL_PREFIX = "amaf_exc_val::"
 
 
-def _unregister(buf):
-    torch.cuda.synchronize()  # no copy may still read it
-    _hip.host_unregister(buf.data_ptr())
-
-
 class _Entry:
-    __slots__ = ("name", "module", "shape", "stride", "n", "rows", "slices", "offsets", "blob", "unit", "idx", "pos", "dense", "keep", "dtype", "src", "exc_idx", "exc_val", "tied", "pin", "grid", "host", "wrap")
+    __slots__ = ("name", "module", "shape", "stride", "n", "rows", "slices", "offsets", "blob", "unit", "idx", "pos", "dense", "keep", "dtype", "src", "exc_idx", "exc_val", "tied", "pin", "grid", "host", "wrap", "base")
 
     def __init__(self):
         self.host = None  # CPU tensor mapped from the file, kept while `blob` is on the GPU
+        self.base = None  # the original weight while a patched one is in `blob`, see `_bake.py`
         self.wrap = None  # optional: makes the module's `weight` from the decoded tensor (`set_wrap`)
 
     def mods(self):
@@ -269,7 +266,9 @@ class CompressedModel:
         sms = properties.multi_processor_count
         self.side_grid = sms * int(os.environ.get("AMAF_SIDE_PER_SM", "0")) if side_grid is None else side_grid
         self.root, self.entries, self.device, self.prefetch = root, entries, torch.device(device), prefetch
-        self.weight_transform = None
+        self.weight_transform = self.baker = None
+        # AMAF_TIMING=1 logs the GPU time of each pass: [(start, decoded, patched) events]
+        self.timing = [] if os.environ.get("AMAF_TIMING") == "1" else None
         self.factors, self.loose, self.parked = {}, [], []  # LoRA tensors, see `set_factors`
         self.loras = None  # the LoRAs of `load_lora`
         if host_streaming == "auto":
@@ -463,7 +462,7 @@ class CompressedModel:
             idx, val = e.exc_for(out.dtype)
             with torch.cuda.stream(stream):
                 out.view(torch.int32 if out.dtype == torch.float32 else torch.int16).index_copy_(0, _hip.upload(idx, self.device), _hip.upload(val, self.device))
-        if self.weight_transform is not None and not isinstance(e, _Factor):
+        if self.weight_transform is not None and e.base is None and not isinstance(e, _Factor):
             with torch.cuda.stream(stream):
                 self.weight_transform(e, out.as_strided(e.shape, e.stride))
         stream.synchronize()  # keeps `d` alive until the kernel has run
@@ -502,12 +501,29 @@ class CompressedModel:
         was_on_gpu = self.on_gpu
         if was_on_gpu:
             self._release()
+        self._unbake()
         for e in self.entries:
             e.dense = None
         self.weight_transform = transform
         if was_on_gpu:
             self.on_gpu = False
             self.onload()
+
+    def bake(self, names, room):
+        """Compress the weights changed by the current weight transform (`names`) again, in the
+        background of the next passes, and then only decode them. The transform must give the same
+        values every time. `room()`: bytes of host memory that may still be taken; the original
+        weights are kept there. Ends with the transform. Not with host streaming."""
+        if self.weight_transform is not None and not self.host_streaming:
+            self.baker = Baker(self, names, room)
+
+    def _unbake(self):
+        """Back to the original weights; the model must be off the GPU (`_release`)."""
+        if self.baker is not None:
+            self.baker.close()
+            self.baker = None
+        for e in self.entries:
+            restore(e)
 
     # --- LoRA tensors ---------------------------------------------------------------------
 
@@ -528,6 +544,7 @@ class CompressedModel:
             if id(f) not in active:
                 f.deactivate()
         if "transform" in change:
+            self._unbake()
             self.weight_transform = change["transform"]
             for e in self.entries:
                 if e.name in change["stale"]:
@@ -603,12 +620,18 @@ class CompressedModel:
             if f.streams():
                 f.view = f.slot_view = None
 
-    def offload(self):
+    def offload(self, patched=True):
         """Free all VRAM held for the weights. Blobs loaded from a file go back to its mapping
         (memory the OS can reclaim), others to ordinary host memory; only host streaming pins
-        them. The module cannot run until `onload()`."""
+        them. The module cannot run until `onload()`. `patched=False`: drop the weights of `bake`
+        as well, instead of moving those that fit to host memory."""
         if self.on_gpu:
             self._release()
+        if not patched:
+            self._unbake()
+        for e in self.entries:
+            if e.base is not None and e.blob.device.type != "cpu" and self.baker.room() < e.blob.numel():
+                restore(e)
         for e in self.entries:
             e.dense = None
             if e.blob.device.type != "cpu":
@@ -631,15 +654,12 @@ class CompressedModel:
         for e in self.entries:
             offsets.append(size)
             size += (e.blob.numel() + 255) // 256 * 256
-        size = max(1, (size + mmap.PAGESIZE - 1) // mmap.PAGESIZE) * mmap.PAGESIZE
-        private = {} if os.name == "nt" else {"flags": mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS}
-        buf = torch.frombuffer(mmap.mmap(-1, size, **private), dtype=torch.uint8)
+        buf, err = pinned(size)
         for e, o in zip(self.entries, offsets):
             view = buf[o : o + e.blob.numel()]
             view.copy_(e.blob)
             e.blob, e.host = view, None
         self.host_buf = buf
-        err = _hip.host_register(buf.data_ptr(), size)
         if err:
             warnings.warn(f"AmaFloat: could not pin {size / 2**20:.0f} MiB of host memory ({err}); streaming will be slower")
             return
@@ -698,6 +718,7 @@ class CompressedModel:
         was_on_gpu = self.on_gpu
         if was_on_gpu:
             self._release()
+        self._unbake()
         for e, d in zip(self.entries, new):
             if e.dtype != d:
                 e.dense, e.dtype = None, d
@@ -711,11 +732,29 @@ class CompressedModel:
             self.profiling = False
             if self.pending is not None:
                 self.set_budget(self.pending)
+        if self.timing:
+            self._log_timing()
+        if self.baker is not None:
+            self.baker.after_pass(self)
+
+    def _log_timing(self):
+        torch.cuda.synchronize(self.device)
+        decode, patch = (sum(t[i].elapsed_time(t[i + 1]) for t in self.timing) for i in (0, 1))
+        baked = sum(e.base is not None for e in self.entries)
+        logging.info(f"AmaFloat: decode {decode:.0f} ms, patches {patch:.0f} ms in {len(self.timing)} launches; {baked} layers with patches compressed in")
+        self.timing.clear()
+
+    def _mark(self, stream):
+        ev = torch.cuda.Event(enable_timing=True)
+        ev.record(stream)
+        return ev
 
     # --- schedule -------------------------------------------------------------------------
 
     def _launch(self, u, slot, stream, grid=0):
         p, nd, blocks, grids, byte_p, byte_nd, byte_blocks = self.launch_args[u][slot]
+        compute = torch.cuda.current_stream(self.device)
+        start = None if self.timing is None else self._mark(stream)
         if self.host_streaming:
             with torch.cuda.stream(stream):
                 for e, offset in zip(self.units[u], self.staging_offsets[u]):
@@ -731,6 +770,7 @@ class CompressedModel:
             with torch.cuda.stream(stream):
                 for flat, idx, val in fix:
                     flat.index_copy_(0, _hip.upload(idx, self.device, non_blocking=True), _hip.upload(val, self.device, non_blocking=True))
+        decoded = None if self.timing is None else self._mark(stream)
         if self.weight_transform is not None:
             pairs = list(zip(self.units[u], self.views[u][slot]))
             for f, view in pairs:
@@ -738,8 +778,12 @@ class CompressedModel:
                     f.slot_view = view
             with torch.cuda.stream(stream):
                 for e, view in pairs:
-                    if not isinstance(e, _Factor):
+                    if not isinstance(e, _Factor) and e.base is None:
                         self.weight_transform(e, view)
+                        if self.baker is not None:
+                            self.baker.capture(self, e, self.scratch[slot][e.pos : e.pos + e.nbytes()], compute)
+        if self.timing is not None:
+            self.timing.append((start, decoded, self._mark(stream)))
 
     def _set_views(self, u, slot):
         for e, v in zip(self.units[u], self.views[u][slot]):
@@ -941,6 +985,11 @@ def save(module, path):
     from safetensors.torch import save_file
 
     cm = module._amafloat
+    if any(e.base is not None for e in cm.entries):  # patched weights are in place: save the original ones
+        was_on_gpu = cm.on_gpu
+        cm.offload(patched=False)
+        if was_on_gpu:
+            cm.onload()
     wname = lambda n: n + ("." if n else "") + "weight"
     names = {wname(n) for e in cm.entries for n in [e.name] + [t for t, _ in e.tied]}
     sd = {k: v.detach().contiguous() for k, v in module.state_dict().items() if k not in names}

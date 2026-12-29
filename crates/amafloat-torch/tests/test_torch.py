@@ -5,6 +5,7 @@ import gc
 import os
 import shutil
 import subprocess
+import time
 
 import pytest
 import torch
@@ -641,3 +642,140 @@ def test_wrap_and_activate():
         assert torch.equal(m.get_submodule(name).weight, ref.get_submodule(name).weight), name
     cm.offload()
     assert seen[-1] == "meta"
+
+
+class ScaledWrap:
+    """Like the ComfyUI nodes' wrapper of int8 weights: values that depend on the transform live here."""
+
+    def __init__(self):
+        self.patched = self.kept = None
+
+    def __call__(self, w):
+        if w.device.type == "meta":
+            self.patched = None
+        elif self.patched is None and self.kept is not None:
+            self.patched = self.kept.to(w.device)
+        return w
+
+    def state(self):
+        return self.patched
+
+    def keep(self, scale):
+        self.kept, self.patched = None if scale is None else scale.cpu(), None
+
+
+def passes_until_baked(m, cm, x, want, names):
+    for _ in range(200):
+        assert torch.equal(run(m, x, reps=1)[0], want)
+        if all(e.base is not None for e in cm.entries if e.name in names) and cm.baker.thread is None:
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"never compressed: rejected {cm.baker.rejected}, jobs {cm.baker.jobs}, {[(e.name, e.base is not None, e.blob.numel()) for e in cm.entries]}")
+
+
+@pytest.mark.parametrize("mapped", [False, True])
+@pytest.mark.parametrize("kw", [dict(), dict(unit_elems=1 << 16), dict(prefetch=False)])
+def test_bake(tmp_path, kw, mapped):
+    """Patched weights compressed in the background: the same output, and no patching afterwards."""
+    ref = int8_model()
+    ref[3] = Int8Linear(333, 1500, 3)  # large enough not to be kept decoded
+    ref.cuda()
+    ref[1].weight.data = ref[1].weight.data.to(torch.bfloat16)
+    ref[1].bias.data = ref[1].bias.data.to(torch.bfloat16)
+    ref[1].forward = lambda x, f=ref[1]: nn.functional.linear(x.to(torch.bfloat16), f.weight, f.bias).float()
+    x = torch.randn(3, 256, device="cuda")
+    names, calls = {"0", "1", "3"}, []
+
+    def bf16(m):
+        m[1].forward = lambda x, f=m[1]: nn.functional.linear(x.to(torch.bfloat16), f.weight, f.bias).float()
+        return m
+
+    def change(name, w):
+        w.copy_(w.flip(0)) if w.dtype == torch.int8 else w.mul_(1.5)
+
+    wrap = ScaledWrap()
+
+    def transform(e, w):
+        if e.name in names:
+            calls.append(e.name)
+            change(e.name, w)
+            if e.name == "3":
+                wrap.patched = torch.full((1,), 7.0, device="cuda")
+
+    patched = bf16(copy.deepcopy(ref))
+    with torch.no_grad():
+        for n in names:
+            change(n, patched.get_submodule(n).weight)
+    base, want = run(bf16(ref), x, 1)[0], run(patched, x, 1)[0]
+    assert not torch.equal(base, want)
+
+    m = bf16(copy.deepcopy(ref).cpu())
+    opts = dict(min_numel=1024, pin_large=False)
+    cm = amafloat.compress(m, dtypes=(torch.int8, torch.bfloat16), **opts, **kw)
+    if mapped:
+        path = tmp_path / "m.amaf.safetensors"
+        amafloat.save(m, path)
+        m = bf16(copy.deepcopy(ref).cpu())
+        cm = amafloat.load(m, path, pin_large=False, **kw)
+    m.cuda()
+    cm.set_wrap("3", wrap)
+    originals = {e.name: e.blob.cpu() for e in cm.entries}
+    room = [1 << 40]
+    for _ in range(2):  # twice: the second transform starts from the original weights again
+        cm.set_weight_transform(transform)
+        cm.bake(names, lambda: room[0])
+        passes_until_baked(m, cm, x, want, names)
+        calls.clear()
+        assert all(torch.equal(y, want) for y in run(m, x)) and not calls
+        assert wrap.patched.item() == 7
+        for budget in (10**9, 0):
+            cm.set_budget(budget)
+            assert all(torch.equal(y, want) for y in run(m, x)) and not calls
+        cm.offload()  # kept in host memory
+        assert all(e.base is not None for e in cm.entries if e.name in names)
+        cm.onload()
+        assert all(torch.equal(y, want) for y in run(m, x)) and not calls
+        assert wrap.patched.item() == 7
+        cm.set_weight_transform(None)
+        assert all(torch.equal(e.blob.cpu(), originals[e.name]) for e in cm.entries)
+        assert all(torch.equal(y, base) for y in run(m, x))
+
+    # No room to move them to host memory: back to patching, then compressed again.
+    cm.set_weight_transform(transform)
+    cm.bake(names, lambda: room[0])
+    passes_until_baked(m, cm, x, want, names)
+    room[0] = 0
+    cm.offload()
+    assert all(e.base is None for e in cm.entries)
+    cm.onload()
+    calls.clear()
+    assert all(torch.equal(y, want) for y in run(m, x)) and calls
+    room[0] = 1 << 40
+    passes_until_baked(m, cm, x, want, names)
+
+    # A saved file holds the original weights.
+    out = tmp_path / "saved.amaf.safetensors"
+    amafloat.save(m, out)
+    assert torch.equal(run(m, x, 1)[0], want)
+    m2 = bf16(copy.deepcopy(ref).cpu())
+    amafloat.load(m2, out)
+    m2.cuda()
+    assert torch.equal(run(m2, x, 1)[0], base)
+    cm.remove()
+    assert torch.equal(run(m, x, 1)[0], base)
+
+
+def test_bake_skips_weights_that_grow():
+    ref = model().cuda()
+    x = torch.randn(2, 4, 16, 16, device="cuda", dtype=torch.bfloat16)
+    m = copy.deepcopy(ref).cpu()
+    cm = amafloat.compress(m, min_numel=1024, pin_large=False)
+    m.cuda()
+    noise = {e.name: torch.randint(-(2**15), 2**15, e.shape, dtype=torch.int16, device="cuda") & 0x3FFF for e in cm.entries}
+    cm.set_weight_transform(lambda e, w: w.copy_(noise[e.name].view(torch.bfloat16)))
+    want = run(m, x, 1)[0]
+    cm.bake(noise, lambda: 1 << 40)
+    for _ in range(50):
+        assert torch.equal(run(m, x, 1)[0], want)
+        time.sleep(0.01)
+    assert cm.baker.rejected == set(noise) and all(e.base is None for e in cm.entries)
