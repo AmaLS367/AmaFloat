@@ -39,7 +39,8 @@ Benchmark numbers come from the commits that introduced them; current results li
   one dynamic model for another and cannot page out compressed weights. The nodes now unload idle models before the
   compressed weights are loaded, and take these off the GPU when the next model needs the space. On AMD cards under Linux
   they also count the VRAM used by the desktop and other programs, which HIP does not seem to report
-  ([#45](https://github.com/AmaLS367/AmaFloat/issues/45)).
+  ([#45](https://github.com/AmaLS367/AmaFloat/issues/45)). If a video will probably not fit even so, the console says so
+  and suggests `host_streaming`.
 - ComfyUI: weights compressed with a LoRA merged in are kept in RAM between runs while the LoRA stays the same, so only the
   first run has slower steps. They are dropped when RAM is short.
 - **KV rings for sliding-window attention (CUDA):** layers with an attention window keep the window and a prompt chunk

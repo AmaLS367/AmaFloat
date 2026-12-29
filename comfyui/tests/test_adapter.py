@@ -3,6 +3,7 @@
 import ast
 import functools
 import io
+import logging
 from pathlib import Path
 import runpy
 from types import SimpleNamespace
@@ -79,7 +80,7 @@ class AdapterTests(unittest.TestCase):
             "torch": SimpleNamespace(device=lambda name: name, cuda=SimpleNamespace(
                 get_device_properties=lambda d: SimpleNamespace(total_memory=24 * GIB, pci_domain_id=0, pci_bus_id=8, pci_device_id=0),
                 memory_reserved=lambda d: GIB, memory_allocated=lambda d: 0)),
-            "open": self.sysfs, "logging": Mock(), "_loading": set(),
+            "open": self.sysfs, "logging": logging, "_loading": set(),
             "_host_room": lambda: self.ram,
             "comfy": SimpleNamespace(
                 model_management=self.mm,
@@ -198,6 +199,23 @@ class AdapterTests(unittest.TestCase):
         amount, device = self.mm.free_memory.call_args.args
         self.assertGreater(amount, 1 << 50, "idle models go completely")
         self.assertEqual(device, "cuda")
+
+    def test_warns_when_the_model_cannot_fit(self):
+        # Issue #45: MiniMax H3 int8, 124 frames on a 24 GB card. 864x480 fits, 1344x768 does not.
+        cm = PublicModel()
+        cm.size = 17500 << 20
+        patcher, on = self.patcher(cm)
+        state(cm)
+        self.free = 22400 << 20
+        with self.assertNoLogs(level="WARNING"):
+            self.load([patcher], memory_required=6560 << 20, minimum_memory_required=3280 << 20)
+        self.mm.free_memory.assert_called_once()
+        with self.assertLogs(level="WARNING") as logs:
+            self.load([patcher], memory_required=16328 << 20, minimum_memory_required=8164 << 20)
+        self.assertIn("host_streaming", logs.output[0])
+        cm.host_streaming = True
+        with self.assertNoLogs(level="WARNING"):
+            self.load([patcher], memory_required=16328 << 20, minimum_memory_required=8164 << 20)
 
     def test_amd_driver_knows_what_the_desktop_uses(self):
         cm = PublicModel()

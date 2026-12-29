@@ -369,11 +369,14 @@ def _free_vram(dev):
     return min(free, p.total_memory - used + cached)
 
 
-def _make_room(patchers, memory_required):
+def _make_room(patchers, memory_required, minimum=0):
     """Free VRAM for models about to be loaded, where ComfyUI would not. With dynamic VRAM it
     unloads no model for another one but pages weights out on demand. It cannot page out the
     compressed weights, and does not know that they are about to be loaded. Idle models go
-    completely: what stays of them would be missing once sampling needs more than estimated."""
+    completely: what stays of them would be missing once sampling needs more than estimated.
+
+    `minimum` is ComfyUI's estimate for a batch of one, without reserves: `memory_required` counts
+    two and would warn about videos that fit."""
     mm = comfy.model_management
     batch = {id(p.model) for p in patchers}
     for dev in {p.load_device for p in patchers if not mm.is_device_cpu(p.load_device)}:
@@ -390,6 +393,10 @@ def _make_room(patchers, memory_required):
         if ours and need > (free := _free_vram(dev)):
             logging.info(f"AmaFloat: unloading idle models ({need / 2**20:.0f} MiB needed, {free / 2**20:.0f} MiB free)")
             mm.free_memory(1e30, dev, keep_loaded=[m for m in mm.current_loaded_models if m.model is not None and id(m.model.model) in batch])
+            least, free = sum(_bytes_to_load(p) for p in here) + minimum, _free_vram(dev)
+            if least > free and not all(cm.host_streaming for cm in ours):
+                logging.warning(f"AmaFloat: this will probably not fit in VRAM (about {least / 2**20:.0f} MiB needed, {free / 2**20:.0f} MiB free). "
+                                "Set host_streaming to \"on\" in the AmaFloat node, and load LoRAs with the AmaFloat LoRA node.")
 
 
 def _wrap_loader():
@@ -406,7 +413,7 @@ def _wrap_loader():
         _loading.update(added)
         try:
             if models():
-                _make_room(patchers, memory_required)
+                _make_room(patchers, memory_required, kw.get("minimum_memory_required") or 0)
             return original(models_, memory_required, *args, **kw)
         finally:
             _loading.difference_update(added)

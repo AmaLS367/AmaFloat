@@ -185,7 +185,7 @@ More benchmarks and how it works: [diffusion guide](https://github.com/AmaLS367/
 | :--- | :--- | :--- |
 | `budget_mb` | `0` | Extra VRAM, in MiB, for layers that stay decoded. They cost no decoding time. |
 | `reserve_mb` | `1024` | With `budget_mb = -1`: how much VRAM to leave free for the VAE and other work. |
-| `host_streaming` | `auto` | Keep the compressed weights in RAM and stream them to the GPU. |
+| `host_streaming` | `auto` | Keep the compressed weights in RAM and stream them to the GPU. `auto` looks only at the size of the weights: for large videos set `on` if the console warns that the model will probably not fit. |
 | `min_numel` | `65536` | Weights with fewer values stay as they are. No need to change it. |
 
 **Which `budget_mb`?**
