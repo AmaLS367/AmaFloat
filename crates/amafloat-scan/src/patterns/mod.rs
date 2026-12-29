@@ -133,7 +133,7 @@ fn matrix(m: &Model, i: usize) -> Result<Option<(Vec<f32>, usize, usize)>> {
 
 /// Mean square of the rounding error in a tensor's weights: 0 for floats.
 fn grain(m: &Model, i: usize) -> f64 {
-    spec_of(&m.tensors[i].dtype).map_or(0.0, |spec| spec.grain(m.data(i)))
+    spec_of(&m.tensors[i].dtype).map_or(0.0, |spec| quant::grain(spec, m.data(i)))
 }
 
 /// The first layer index in a tensor name.

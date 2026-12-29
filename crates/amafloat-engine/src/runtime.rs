@@ -769,6 +769,21 @@ impl Runner {
         }
     }
 
+    /// Continue greedy generation without uploading the token the device already chose.
+    /// Bit-split keeps its bounded lookahead; externally sampled tokens must use `advance`.
+    pub fn advance_greedy(&mut self, previous: u32, most: usize) -> Result<u32> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Runner::Fast(m) if m.is_split() => m.split_advance(previous, most, None),
+            #[cfg(feature = "cuda")]
+            Runner::Dory(m) if m.is_split() => m.split_advance(previous, most, None),
+            _ => {
+                let _ = most;
+                self.next(previous)
+            }
+        }
+    }
+
     /// How the drafts of `--bit-split` did (None: other modes).
     #[cfg(feature = "cuda")]
     pub fn split_stats(&self) -> Option<crate::fast::SplitStats> {
@@ -858,6 +873,7 @@ impl Runner {
     /// Tokens one speculative `verify` checks (0: not supported by this engine / model).
     pub fn spec_tokens(&mut self) -> usize {
         match self {
+            Runner::Mock(_) => 4,
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.spec_tokens(),
             #[cfg(feature = "cuda")]
@@ -971,6 +987,7 @@ impl Runner {
     /// (at least one), exactly as repeated `next` calls would produce them.
     pub fn verify(&mut self, prev: u32, drafts: &[u32]) -> Result<Vec<u32>> {
         match self {
+            Runner::Mock(m) => m.verify(prev, drafts),
             #[cfg(feature = "cuda")]
             Runner::Fast(m) => m.verify(prev, drafts),
             #[cfg(feature = "cuda")]

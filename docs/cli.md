@@ -507,12 +507,18 @@ cargo run --release -p amafloat-cli --features cuda -- scan model.gguf --gpu   #
 `--codecs-only` encodes the weights, decodes them and counts the saving, without the statistical search. A plain `scan`
 does the same and also looks for patterns that might support future codecs.
 
+The VRAM baseline follows the model's effective `tie_word_embeddings` setting from
+the adjacent `config.json`, using the same defaults as the engine. Without that
+metadata each stored tensor counts separately. Equal embedding and output-head bytes
+are a separate disk deduplication opportunity; equality alone does not imply shared
+VRAM. The JSON report records this assumption in `detectorConfig.allocationPolicy`.
+
 | Status | What it means |
 | :--- | :--- |
 | `encoded` | Every tensor was coded and decoded bit for bit on the CPU |
 | `measured` | With `--gpu`: also decoded and compared on the GPU, and the driver's free-memory counter shows at least 90 % of the computed saving on a sample of up to 1 GiB |
 | `potential` | Structure with an estimated saving and no codec yet: listed apart, never added to the VRAM total |
-| `disk` | Saves file size only, for example an `lm_head` equal to the token embedding: the runtime already loads one copy |
+| `disk` | Saves file size only, for example storing equal embedding and `lm_head` bytes once; runtime sharing is determined separately |
 
 > [!NOTE]
 > This is a research tool: no runtime uses these codecs for inference yet, and a smaller representation can take longer to

@@ -8,6 +8,7 @@ use amafloat_core::safetensors::{SafeTensorsFile, find_files};
 use anyhow::{Context, Result};
 use memmap2::Mmap;
 
+use crate::allocation::AllocationPolicy;
 use crate::gguf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,12 +19,7 @@ pub enum Format {
     Amaf,
 }
 
-pub struct TensorRef {
-    pub name: String,
-    pub dtype: String,
-    pub shape: Vec<u64>,
-    pub stored_bytes: u64,
-}
+pub use crate::formats::TensorRef;
 
 pub struct Model {
     pub name: String,
@@ -33,9 +29,11 @@ pub struct Model {
     /// `(source, start, end)` per tensor.
     ranges: Vec<(usize, usize, usize)>,
     amaf: Option<AmafFile>,
-    /// `(copy, source)`: an `lm_head` holding the same weights as the token embedding.
-    /// The runtime keeps one of them in VRAM, so detectors never read the copy.
+    /// Runtime output-head alias, according to the explicit allocation policy.
     pub tied: Option<(usize, usize)>,
+    /// Equal stored embedding/head values; this only establishes a disk deduplication opportunity.
+    pub duplicate_embeddings: Option<(usize, usize)>,
+    pub allocation: AllocationPolicy,
 }
 
 enum Source {
@@ -44,27 +42,37 @@ enum Source {
 }
 
 impl Model {
+    /// Open stored tensors with separate allocations; runtime callers can supply a policy.
     pub fn open(path: &Path) -> Result<Model> {
+        Self::open_with_policy(path, AllocationPolicy::Separate)
+    }
+
+    /// Open using the caller's runtime allocation contract, without consulting config.json.
+    pub fn open_with_policy(path: &Path, allocation: AllocationPolicy) -> Result<Model> {
         let mut m = Model::load(path)?;
-        m.tied = m.find_tied();
+        m.allocation = allocation;
+        m.duplicate_embeddings = m.embedding_pair().filter(|&(a, b)| m.same_values(a, b));
+        m.tied = if allocation == AllocationPolicy::TiedEmbeddings { m.embedding_pair() } else { None };
         Ok(m)
     }
 
-    fn find_tied(&self) -> Option<(usize, usize)> {
+    fn embedding_pair(&self) -> Option<(usize, usize)> {
         let named = |suffix: &str| self.tensors.iter().position(|t| t.name.ends_with(suffix));
-        let (copy, source) = (named("lm_head.weight")?, named("embed_tokens.weight")?);
+        Some((named("lm_head.weight")?, named("embed_tokens.weight")?))
+    }
+
+    fn same_values(&self, copy: usize, source: usize) -> bool {
         let (a, b) = (&self.tensors[copy], &self.tensors[source]);
         if a.shape != b.shape {
-            return None;
+            return false;
         }
-        let same = match &self.amaf {
+        match &self.amaf {
             Some(f) => {
                 let (a, b) = (&f.manifest.tensors[copy], &f.manifest.tensors[source]);
                 a.dtype == b.dtype && a.crc32.is_some() && a.crc32 == b.crc32
             }
             None => a.dtype == b.dtype && self.data(copy) == self.data(source),
-        };
-        same.then_some((copy, source))
+        }
     }
 
     /// Whether tensor `i` takes no VRAM of its own.
@@ -85,7 +93,17 @@ impl Model {
             let map = unsafe { Mmap::map(&file)? };
             let (tensors, ranges) = gguf::parse(&map).with_context(|| path.display().to_string())?;
             let ranges = ranges.into_iter().map(|(s, e)| (0, s, e)).collect();
-            return Ok(Model { name, format: Format::Gguf, tensors, maps: vec![Source::Gguf(map)], ranges, amaf: None, tied: None });
+            return Ok(Model {
+                name,
+                format: Format::Gguf,
+                tensors,
+                maps: vec![Source::Gguf(map)],
+                ranges,
+                amaf: None,
+                tied: None,
+                duplicate_embeddings: None,
+                allocation: AllocationPolicy::Separate,
+            });
         }
 
         if path.is_file() && path.extension().is_some_and(|e| e == "amaf") {
@@ -96,10 +114,30 @@ impl Model {
                 .iter()
                 .map(|t| TensorRef { name: t.name.clone(), dtype: format!("amaf:{}", t.encoding()), shape: t.shape.clone(), stored_bytes: t.stored_bytes() })
                 .collect();
-            return Ok(Model { name, format: Format::Amaf, tensors, maps: Vec::new(), ranges: Vec::new(), amaf: Some(file), tied: None });
+            return Ok(Model {
+                name,
+                format: Format::Amaf,
+                tensors,
+                maps: Vec::new(),
+                ranges: Vec::new(),
+                amaf: Some(file),
+                tied: None,
+                duplicate_embeddings: None,
+                allocation: AllocationPolicy::Separate,
+            });
         }
 
-        let mut m = Model { name, format: Format::Safetensors, tensors: Vec::new(), maps: Vec::new(), ranges: Vec::new(), amaf: None, tied: None };
+        let mut m = Model {
+            name,
+            format: Format::Safetensors,
+            tensors: Vec::new(),
+            maps: Vec::new(),
+            ranges: Vec::new(),
+            amaf: None,
+            tied: None,
+            duplicate_embeddings: None,
+            allocation: AllocationPolicy::Separate,
+        };
         for file in find_files(path)? {
             let st = SafeTensorsFile::open(&file).with_context(|| file.display().to_string())?;
             for t in &st.tensors {

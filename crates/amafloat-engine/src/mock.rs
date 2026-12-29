@@ -26,13 +26,25 @@ pub struct MockModel {
     lanes: Vec<(Vec<u32>, u32)>,
     live: usize,
     delay: std::time::Duration,
+    verification_count: usize,
 }
 
 impl MockModel {
     pub fn new(tok: Tokenizer, eos: u32, ctx: usize) -> Self {
         let vocab = tok.get_vocab_size(true).max(eos as usize + 1);
         let ms = std::env::var("AMAF_MOCK_TOKEN_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        MockModel { tok, vocab, eos, ctx, fed: Vec::new(), next: eos, lanes: vec![(Vec::new(), eos)], live: 0, delay: std::time::Duration::from_millis(ms) }
+        MockModel {
+            tok,
+            vocab,
+            eos,
+            ctx,
+            fed: Vec::new(),
+            next: eos,
+            lanes: vec![(Vec::new(), eos)],
+            live: 0,
+            delay: std::time::Duration::from_millis(ms),
+            verification_count: 0,
+        }
     }
 
     pub fn reset(&mut self) {
@@ -80,6 +92,25 @@ impl MockModel {
         self.fed.extend_from_slice(ids);
         self.next = self.predict()?;
         Ok(self.next)
+    }
+
+    /// Check guessed tokens with exactly the same state transitions as greedy decoding.
+    pub fn verify(&mut self, previous: u32, drafts: &[u32]) -> Result<Vec<u32>> {
+        self.verification_count += 1;
+        let mut next = self.feed(&[previous])?;
+        let mut out = vec![next];
+        for &draft in drafts {
+            if draft != next {
+                break;
+            }
+            next = self.feed(&[next])?;
+            out.push(next);
+        }
+        Ok(out)
+    }
+
+    pub fn verification_count(&self) -> usize {
+        self.verification_count
     }
 
     pub fn logits(&self) -> Vec<f32> {

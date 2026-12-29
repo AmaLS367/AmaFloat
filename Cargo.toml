@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/amafloat-core", "crates/amafloat-cli", "crates/amafloat-engine", "crates/amafloat-gpu", "crates/amafloat-torch", "crates/amafloat-scan"]
+members = ["crates/amafloat-core", "crates/amafloat-cli", "crates/amafloat-engine", "crates/amafloat-gpu", "crates/amafloat-torch", "crates/amafloat-scan", "crates/amafloat-cuda"]
 
 [workspace.package]
 version = "0.3.0"
@@ -13,6 +13,7 @@ keywords = ["llm", "compression", "bf16", "huffman", "cuda"]
 categories = ["compression", "science", "algorithms"]
 
 [workspace.dependencies]
+amafloat-cuda = { path = "crates/amafloat-cuda" }
 amafloat-core = { path = "crates/amafloat-core" }
 amafloat-scan = { path = "crates/amafloat-scan" }
 anyhow = "1"

@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use amafloat_engine::generation::{GenerationOptions, GenerationSession};
 use amafloat_engine::grammar::{Constraint, Grammars};
 use amafloat_engine::runtime::Runner;
 use amafloat_engine::sampling::{Sampler, SamplingParams};
-use amafloat_engine::spec::SpecDecoder;
 use amafloat_engine::tools::ToolFormat;
 use anyhow::Result;
 use serde_json::Value;
@@ -201,7 +201,7 @@ struct Decode {
     lps: Vec<TokLp>,
     /// Speculation: `ahead` = tokens after the current one that the model produced in the same
     /// verify; all but the last of them are already fed.
-    sd: Option<SpecDecoder>,
+    session: GenerationSession,
     ahead: VecDeque<u32>,
     /// The model's greedy next token, and the last one sent (to be fed).
     next: u32,
@@ -344,9 +344,7 @@ impl Worker {
                         let a = act.iter_mut().find(|a| a.lane == lane).unwrap();
                         let Stage::Decode(d) = &mut a.stage else { unreachable!() };
                         d.next = n;
-                        if let Some(sd) = d.sd.as_mut() {
-                            sd.push(n);
-                        }
+                        d.session.observe(n);
                         let f = self.emit(a, true);
                         self.settle(act, lane, f);
                     }
@@ -364,23 +362,18 @@ impl Worker {
     fn step_one(&mut self, a: &mut Active, t: u32) -> Result<()> {
         self.use_lane(a.lane)?;
         let Stage::Decode(d) = &mut a.stage else { unreachable!() };
-        let ctx = self.r.context();
-        if let Some(sd) = d.sd.as_mut().filter(|sd| self.fed.len() + sd.t < ctx) {
-            let got = sd.next(&mut self.r, t)?;
-            d.next = got[0];
-            d.ahead.extend(&got[1..]);
-        } else {
-            // Guess ahead with a copy of the state that will choose for real: same random numbers.
-            let (pick, eos, bias) = (&d.pick, &self.eos, &a.job.logit_bias);
-            let mut ahead: Option<Pick> = None;
-            let mut choose = |l: &mut [f32]| {
-                let p = ahead.get_or_insert_with(|| pick.clone());
-                let t = if p.done() { None } else { p.choose(l, bias, eos).ok() }?;
-                (!eos.contains(&t) && p.accept(t).is_ok()).then_some(t)
-            };
-            let most = a.job.max_tokens.saturating_sub(d.ids.len());
-            d.next = self.r.advance(t, most, if d.need_logits { Some(&mut choose) } else { None })?;
-        }
+        // Guess ahead with a copy of the state that will choose for real: same random numbers.
+        let (pick, eos, bias) = (&d.pick, &self.eos, &a.job.logit_bias);
+        let mut ahead: Option<Pick> = None;
+        let mut choose = |l: &mut [f32]| {
+            let p = ahead.get_or_insert_with(|| pick.clone());
+            let t = if p.done() { None } else { p.choose(l, bias, eos).ok() }?;
+            (!eos.contains(&t) && p.accept(t).is_ok()).then_some(t)
+        };
+        let most = a.job.max_tokens.saturating_sub(d.ids.len());
+        let got = d.session.advance(&mut self.r, t, self.fed.len(), most, if d.need_logits { Some(&mut choose) } else { None })?;
+        d.next = got[0];
+        d.ahead.extend(&got[1..]);
         self.fed.push(t);
         Ok(())
     }
@@ -602,15 +595,7 @@ impl Worker {
         let decoder = Detok { keep_special, ..Detok::default() };
         let mut filter = Filter::new(job.stop.clone(), job.split_think, job.think_open);
         filter.tool_open = job.tools.as_ref().map(|(f, _)| f.open());
-        // Speculation: greedy, unconstrained.
-        let st = if self.spec && !need_logits { self.r.spec_tokens() } else { 0 };
-        let mut sd = (st > 1).then(|| SpecDecoder::new(st, &self.fed));
-        if let Some(sd) = sd.as_mut() {
-            sd.push(next);
-            sd.mtp = self.r.has_mtp();
-            sd.dflash = self.r.has_dflash();
-            sd.assist = self.r.has_assistant();
-        }
+        let session = GenerationSession::new(&mut self.r, &self.fed, next, GenerationOptions { speculate: self.spec, need_logits, ..Default::default() });
         a.stage = Stage::Decode(Box::new(Decode {
             t0,
             t1,
@@ -622,7 +607,7 @@ impl Worker {
             filter,
             ids: Vec::new(),
             lps: Vec::new(),
-            sd,
+            session,
             ahead: VecDeque::new(),
             next,
             cur: next,
@@ -716,7 +701,7 @@ impl Worker {
         let _ = job.tx.send(Event::End { i, finish, tokens: d.ids.len() });
         let (pf, dec) = ((d.t1 - d.t0).as_secs_f64(), d.t1.elapsed().as_secs_f64());
         let spec =
-            d.sd.as_ref().filter(|d| d.verifies > 0).map_or(String::new(), |d| format!(", spec {:.2} tok/verify", d.verified as f64 / d.verifies as f64));
+            d.session.decoder().filter(|d| d.verifies > 0).map_or(String::new(), |d| format!(", spec {:.2} tok/verify", d.verified as f64 / d.verifies as f64));
         println!(
             "request: prompt {} tok ({} cached), prefill {:.1} tok/s; {} tok out, {:.1} tok/s{spec}; {finish}{}",
             job.prompt.len(),

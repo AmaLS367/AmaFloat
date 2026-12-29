@@ -579,6 +579,46 @@ class CompressedModel:
 
     # --- budget ---------------------------------------------------------------------------
 
+    def weights(self):
+        """Immutable logical weight descriptions for integrations (no GPU layout fields)."""
+        from .integration import _weight_info
+
+        return tuple(_weight_info(e) for e in self.entries)
+
+    def reset_weight(self, name):
+        """Restore an offloaded weight's meta placeholder after an external model loader.
+
+        Integrations may initialize layer types from a temporary weight, then return
+        ownership of the weight to AmaFloat. Only valid while the model is offloaded.
+        """
+        if self.on_gpu:
+            raise RuntimeError("reset_weight requires an offloaded model")
+        e = next(e for e in self.entries if e.name == name)
+        for m in e.mods():
+            m._parameters.pop("weight", None)
+        e.set_weight(torch.empty(e.shape, dtype=e.dtype, device="meta"))
+
+    @property
+    def baking(self):
+        """Whether background recompression of transformed weights is active."""
+        return self.baker is not None
+
+    def profile_budget(self, nbytes=None, *, budget_factory=None):
+        """Measure a pass with streamed weights, then apply a budget or budget callback.
+
+        Repeated calls during an unfinished profile update its budget without
+        discarding measurements. ``budget_factory`` runs after resident weights
+        are released and returns the budget/callback, so a memory meter can capture
+        the streamed baseline before the measured pass.
+        """
+        if (nbytes is None) == (budget_factory is None):
+            raise ValueError("provide a budget or budget_factory")
+        if not self.profiling:
+            self.set_budget(0)
+            self.rows_seen.clear()
+            self.profiling = True
+        self.set_budget(budget_factory() if budget_factory is not None else nbytes)
+
     def resident_bytes(self):
         """Extra VRAM of the resident weights chosen by the budget (pinned ones excluded)."""
         return sum(self._cost(e) for e in self.entries if e.dense is not None and not e.pin)

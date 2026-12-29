@@ -360,6 +360,27 @@ What was tried on the 3050:
 
 Next: FLUX.1, Wan2.1 14B and SD3.5 on bigger GPUs, Wan2.1 1.3B with its real text encoder.
 
+### Loader and adapter API
+
+Custom integrations use `amafloat.integration` rather than importing `_model` or
+the checkpoint's encoding constants. `cm.weights()` returns immutable `WeightInfo`
+descriptions: names, modules, shapes, original/output dtypes and tied weights.
+`CompressedCheckpoint(path).empty_state()` supplies meta tensors for model detection;
+`.state()` reads the ordinary tensors while `amafloat.load` owns compressed weights.
+
+Wrap a decoded-weight callback with `weight_transform` to receive `WeightInfo` instead
+of scheduler entries. `LoraFactor`, `LoraBranch` and `add_lora_branches` support factors
+decoded alongside their layer through `cm.set_factors`. Use `cm.profile_budget(callback)`
+to measure a pass and then apply its memory budget, `cm.baking` to inspect recompression,
+and `cm.reset_weight(name)` to restore an offloaded placeholder after a model loader.
+Keep integration-specific hooks and clone state in the integration. The ComfyUI nodes
+and their AmaFloat wheel must both include this API; installing nodes alone does not
+update an older wheel.
+
+For a memory meter that captures a baseline before the pass, use
+`cm.profile_budget(budget_factory=make_meter)`: AmaFloat releases resident weights
+before calling `make_meter`, then evaluates its returned budget callback after the pass.
+
 <a id="reproduce"></a>
 
 ## 🔁 Reproduce

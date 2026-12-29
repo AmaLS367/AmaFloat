@@ -3,7 +3,7 @@
 //!
 //! The tables are shared by a group of tensors. [`Tables::words`] is exactly what a GPU
 //! uploads: a directory, the decode tables and (TQ1) the rank transitions. The GPU
-//! kernels in `amafloat-torch/kernels/gguf.cu` mirror [`Tables::decode_streams`].
+//! kernels in `amafloat-cuda/kernels/gguf.cu` mirror [`Tables::decode_streams`].
 
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;

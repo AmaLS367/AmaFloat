@@ -16,11 +16,18 @@ import urllib.request
 from pathlib import Path
 
 RAW = "https://raw.githubusercontent.com/AmaLS367/AmaFloat/master/comfyui/"
-FILES = ("__init__.py", "nodes.py", "lora.py", "requirements.txt", "README.md")
+FILES = ("__init__.py", "nodes.py", "lora.py", "state.py", "requirements.txt", "README.md")
 FOLDER = "ComfyUI-AmaFloat"
+
+API_CHECK = """
+from amafloat import CompressedModel
+from amafloat.integration import CompressedCheckpoint, WeightInfo, LoraFactor, LoraBranch, add_lora_branches, weight_transform
+assert all(hasattr(CompressedModel, name) for name in ('weights', 'reset_weight', 'baking', 'profile_budget'))
+"""
 
 CHECK = """
 import copy, torch, amafloat
+from amafloat.integration import WeightInfo
 m = torch.nn.Sequential(torch.nn.Linear(512, 512)).to(torch.bfloat16).requires_grad_(False)
 m[0].weight.normal_(0, 0.02)
 x = torch.randn(4, 512, dtype=torch.bfloat16, device="cuda")
@@ -149,8 +156,15 @@ def main():
         req.write_bytes(files["requirements.txt"])
         # --no-deps: torch and safetensors are ComfyUI's own, never touch them.
         what = [str(Path(args.wheel).resolve())] if args.wheel else ["-r", str(req)]
-        if subprocess.run([*pip_command(python), "--no-deps", *what]).returncode != 0:
+        if subprocess.run([*pip_command(python), "--no-deps", "--upgrade", *what]).returncode != 0:
             fail("the package install failed, see above" + (" (close ComfyUI and retry)" if os.name == "nt" else ""))
+
+    # Always check compatibility before replacing a working node installation, even
+    # when no GPU is visible. Unreleased nodes need a wheel built from matching sources.
+    api = subprocess.run([str(python), "-c", API_CHECK], capture_output=True, text=True)
+    if api.returncode != 0:
+        fail("the wheel lacks the integration API required by these nodes. Existing node files were left intact. "
+             "Build a matching amafloat-torch wheel and rerun this installer with --wheel /path/to/wheel.whl.\n" + api.stderr[-1000:])
 
     # ComfyUI Manager names the folder in lower case: update that one instead of adding a second.
     nodes = root / "custom_nodes"

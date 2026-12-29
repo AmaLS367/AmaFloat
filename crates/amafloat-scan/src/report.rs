@@ -160,10 +160,9 @@ fn finding(m: &Model, h: Hit, total: u64) -> Finding {
     }
 }
 
-/// The second copy of tied weights: bytes on disk, nothing in VRAM. `None` once the file
-/// stores them once.
+/// Equal stored embedding/head bytes may be stored once on disk, independently of allocation.
 fn tied_copy(m: &Model) -> Option<Finding> {
-    let (copy, source) = m.tied?;
+    let (copy, source) = m.duplicate_embeddings?;
     if m.amaf().is_some_and(|f| f.manifest.tensors[copy].shares_storage(&f.manifest.tensors[source])) {
         return None;
     }
@@ -181,8 +180,13 @@ fn tied_copy(m: &Model) -> Option<Finding> {
         selected_in_non_overlapping: false,
         category: "inter_tensor".into(),
         scope: "inter_tensor".into(),
-        title: format!("Tied weights stored twice: {} == {}", to.name, from.name),
-        description: "The runtime loads one copy, so storing it once saves disk and download, not VRAM.".into(),
+        title: format!("Equal weights stored twice: {} == {}", to.name, from.name),
+        description: if m.tied == Some((copy, source)) {
+            "The configured runtime loads one copy; storing it once also saves disk and download."
+        } else {
+            "Equal bytes can share file storage; runtime allocations remain separate unless explicitly tied."
+        }
+        .into(),
         location: format!("{} ↔ {}", from.name, to.name),
         tensor_name: from.name.clone(),
         secondary_tensor_name: Some(to.name.clone()),
@@ -297,7 +301,7 @@ pub(crate) fn build(m: &Model, hits: Vec<Hit>, patterns: Option<Aggregate>, star
         duration_ms: started.elapsed().as_millis() as u64,
         peak_tracked_ram_bytes: m.tensors.iter().map(|t| t.stored_bytes).max().unwrap_or(0),
         total_findings_unfiltered: findings.len(),
-        detector_config: json!({ "depth": depth, "maxChunkBytes": 0, "maxSampleBytesPerTensor": "all", "maxFindings": "unlimited", "minZThreshold": 0,
+        detector_config: json!({ "depth": depth, "allocationPolicy": match m.allocation { crate::allocation::AllocationPolicy::Separate => "separate", crate::allocation::AllocationPolicy::TiedEmbeddings => "tied_embeddings" }, "maxChunkBytes": 0, "maxSampleBytesPerTensor": "all", "maxFindings": "unlimited", "minZThreshold": 0,
             "ransInefficiencyBitsPerSym": 0, "framingBytesPer64KB": 0, "minNetBytes": 1, "nativeCodeMaxBlocksPerTensor": 0, "hashTableMaxEntries": 0,
             "scaleLags": [], "codeLags": [], "signLags": [], "interTensorMaxCandidatePairs": 0, "enabledDetectors": ["shared_dict", "block_huffman", "block_rans", "lo_given_hi"] }),
         overlap_accounting,

@@ -5,7 +5,7 @@
 //! Huffman-coded with a table per high byte; the rest stay raw, at a fixed position. High
 //! bytes whose table would not pay for itself have none and store those bits flat.
 //! Streams follow the `.amaf` blocks, so one GPU thread decodes one block of both planes
-//! (`amafloat-torch/kernels/gguf.cu`, `lohi_decode`).
+//! (`amafloat-cuda/kernels/gguf.cu`, `lohi_decode`).
 
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;

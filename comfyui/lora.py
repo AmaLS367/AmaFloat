@@ -4,10 +4,10 @@ A plain LoRA on a compressed layer runs beside it (`W x + s * B(A x)`), with A a
 together with the layer. Everything else in the file (DoRA, LoHa, LoKr, weight and bias
 differences, layers that are not compressed) becomes ordinary ComfyUI weight patches."""
 
-import collections
 import logging
 import os
 import uuid
+import weakref
 
 import torch
 
@@ -16,8 +16,8 @@ import comfy.lora_convert
 import comfy.utils
 import comfy.weight_adapter
 import folder_paths
-from amafloat._lora import Branch, add_branches
-from amafloat._model import _Factor
+from amafloat.integration import LoraBranch as Branch, LoraFactor, add_lora_branches as add_branches
+from .state import state
 
 ATTACHMENT = "amafloat_loras"
 LIBRARY_BYTES = 2 << 30  # host memory for LoRAs kept per model; the least recently used go first
@@ -46,9 +46,10 @@ class _File:
                 self.rest[target] = patch
             else:
                 self.branches.setdefault(key, []).append((branch, patch.weights[2], offset))
+        self.entries = None  # mappings can point back to the model; keep only LoRA factors
 
     def _factor(self, t):
-        return _Factor(t if self.dtype is None or t.dtype == self.dtype else t.to(self.dtype))
+        return LoraFactor(t if self.dtype is None or t.dtype == self.dtype else t.to(self.dtype))
 
     def _branch(self, target, patch, offset):
         if target is None or getattr(patch, "name", None) != "lora" or not isinstance(patch, comfy.weight_adapter.WeightAdapterBase):
@@ -61,7 +62,7 @@ class _File:
         if offset is not None:
             shape[offset[0]] = offset[2]
         rank, inputs = down.shape[0], down.numel() // down.shape[0]
-        if mid is None and (up.shape[0], up.numel() // up.shape[0], inputs) != (shape[0], rank, int(e.n // e.shape[0]) if offset is None else shape[1]):
+        if mid is None and (up.shape[0], up.numel() // up.shape[0], inputs) != (shape[0], rank, int(e.numel // e.shape[0]) if offset is None else shape[1]):
             return None  # ComfyUI reports it
         part = None if offset is None else (offset[1], offset[2])
         return Branch(self._factor(down), self._factor(up), None if mid is None else self._factor(mid), scale=1.0 if alpha is None else alpha / rank,
@@ -76,13 +77,11 @@ class _File:
 
 def _targets(cm):
     """ComfyUI weight key -> (entry, module), tied modules included."""
-    return {"diffusion_model." + (n + "." if n else "") + "weight": (e, m) for e in cm.entries for n, m in [(e.name, e.module)] + list(e.tied)}
+    return {"diffusion_model." + (n + "." if n else "") + "weight": (e, m) for e in cm.weights() for n, m in [(e.name, e.module)] + list(e.tied)}
 
 
 def _library(cm):
-    if not hasattr(cm, "_comfy_loras"):
-        cm._comfy_loras = collections.OrderedDict()
-    return cm._comfy_loras
+    return state(cm).loras
 
 
 def _open(path, cm, model, keep, dtype):
@@ -160,11 +159,12 @@ def _with_loras(patches, items):
 
 def link(cm, beside):
     """Install the forward hooks of these branches (in place of the previous ones)."""
-    for h, m in getattr(cm, "_comfy_lora_hooks", ()):
+    for h, ref in state(cm).lora_hooks:
         h.remove()
-        if type(m).__name__ == "_Int8Linear":
+        m = ref()
+        if m is not None and type(m).__name__ == "_Int8Linear":
             m.__dict__.pop("comfy_force_forward", None)
-    cm._comfy_lora_hooks = []
+    state(cm).lora_hooks = []
     targets = _targets(cm) if beside else {}
     for key, branches in beside.items():
         m = targets[key][1]
@@ -174,7 +174,7 @@ def link(cm, beside):
         def hook(m, args, kwargs, out, branches=branches):
             return add_branches(m, args[0] if args else kwargs["input"], out, branches)
 
-        cm._comfy_lora_hooks.append((m.register_forward_hook(hook, with_kwargs=True), m))
+        state(cm).lora_hooks.append((m.register_forward_hook(hook, with_kwargs=True), weakref.ref(m)))
 
 
 def parked(mp, cm):

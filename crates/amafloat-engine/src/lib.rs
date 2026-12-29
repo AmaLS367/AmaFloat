@@ -17,6 +17,7 @@ pub mod expert_file;
 pub mod fast;
 #[cfg(feature = "cuda")]
 pub mod fast_q4;
+pub mod generation;
 pub mod grammar;
 #[cfg(any(feature = "cuda", feature = "gpu"))]
 mod kvz;

@@ -150,14 +150,15 @@ impl LongRope {
 impl Config {
     pub fn from_file(path: &std::path::Path) -> Result<Self> {
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?).context("parse config.json")?;
+        let tied = amafloat_core::model_config::tied_embeddings(&v);
         if v["model_type"] == "lfm3" {
-            return Self::lfm3(&v);
+            return Self::lfm3(&v, tied);
         }
         if v["model_type"] == "gemma4" {
-            return Self::gemma4(&v["text_config"]);
+            return Self::gemma4(&v["text_config"], tied);
         }
         if v["model_type"] == "muse_glimmer" {
-            return Self::muse(&v["text_config"]);
+            return Self::muse(&v["text_config"], tied);
         }
         if v["model_type"] == "k2_horizon" {
             // Dense K2 Horizon = Llama with grouped RMSNorms (modeling_k2_horizon.py).
@@ -181,6 +182,7 @@ impl Config {
         };
         ensure!(loops >= 1, "num_loops = 0");
         let mut r: RawConfig = serde_json::from_slice(&std::fs::read(path)?).context("parse config.json")?;
+        r.tie_word_embeddings = tied;
         let phi = r.model_type == "phi3";
         if phi {
             // The Phi-3 RoPE is set up below (partial rotary in its own layout, longrope).
@@ -310,7 +312,7 @@ impl Config {
     /// LFM3 (`modeling_lfm3`, as in `mistral.rs`): `layer_types` of `conv`,
     /// `full_attention` and `sliding_attention`, per-type RoPE (`partial_rotary_factor`
     /// rotates the first pairs of the rotate-half layout).
-    fn lfm3(v: &serde_json::Value) -> Result<Self> {
+    fn lfm3(v: &serde_json::Value, tied: bool) -> Result<Self> {
         let u = |k: &str| v[k].as_u64().map(|x| x as usize).with_context(|| format!("config.json: {k}"));
         ensure!(v["use_sandwich_norm"].as_bool().unwrap_or(false), "LFM3 without sandwich norms is not supported");
         ensure!(!v["conv_bias"].as_bool().unwrap_or(false), "LFM3 conv bias is not supported");
@@ -347,7 +349,7 @@ impl Config {
             head_dim: hd,
             rms_norm_eps: v["norm_eps"].as_f64().unwrap_or(1e-5),
             vocab_size: u("vocab_size")?,
-            tie_word_embeddings: v["tie_word_embeddings"].as_bool().unwrap_or(true),
+            tie_word_embeddings: tied,
             sliding_window: Some(window),
             inv_freq: ropes[0].clone(),
             family: Family::Lfm3,
@@ -371,7 +373,7 @@ impl Config {
     /// (global_head_dim, `proportional` RoPE: the first partial_rotary_factor of the pairs,
     /// exponent over the full head_dim); the last num_kv_shared_layers reuse the KV of the
     /// last earlier layer of their type and have a double-wide MLP (use_double_wide_mlp).
-    fn gemma4(v: &serde_json::Value) -> Result<Self> {
+    fn gemma4(v: &serde_json::Value, tied: bool) -> Result<Self> {
         let u = |k: &str| v[k].as_u64().map(|x| x as usize).with_context(|| format!("text_config: {k}"));
         ensure!(v["model_type"] == "gemma4_text", "gemma4: text_config.model_type {}", v["model_type"]);
         for k in ["enable_moe_block", "attention_k_eq_v", "attention_bias"] {
@@ -423,7 +425,7 @@ impl Config {
             head_dim: hd,
             rms_norm_eps: v["rms_norm_eps"].as_f64().unwrap_or(1e-6),
             vocab_size: u("vocab_size")?,
-            tie_word_embeddings: v["tie_word_embeddings"].as_bool().unwrap_or(true),
+            tie_word_embeddings: tied,
             sliding_window: Some(window),
             inv_freq: ropes[1].clone(),
             family: Family::Gemma4,
@@ -451,7 +453,7 @@ impl Config {
     /// Muse Glimmer 1.5 text decoder (`text_config`, `transformers` `modeling_muse_glimmer`):
     /// `sliding_attention` layers with default RoPE (`layer_rope_theta`), `full_attention`
     /// layers with `layer_rope_theta` 0 (NoPE: an all-zero RoPE table).
-    fn muse(v: &serde_json::Value) -> Result<Self> {
+    fn muse(v: &serde_json::Value, tied: bool) -> Result<Self> {
         let u = |k: &str| v[k].as_u64().map(|x| x as usize).with_context(|| format!("text_config: {k}"));
         let f = |k: &str| v[k].as_f64().with_context(|| format!("text_config: {k}"));
         ensure!(v["model_type"] == "muse_glimmer_text", "muse_glimmer: text_config.model_type {}", v["model_type"]);
@@ -503,7 +505,7 @@ impl Config {
             head_dim: hd,
             rms_norm_eps: f("rms_norm_eps")?,
             vocab_size: u("vocab_size")?,
-            tie_word_embeddings: v["tie_word_embeddings"].as_bool().unwrap_or(false),
+            tie_word_embeddings: tied,
             sliding_window: Some(window),
             inv_freq: ropes.get(1).cloned().unwrap_or_else(|| ropes[0].clone()),
             family: Family::Muse,

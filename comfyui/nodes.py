@@ -28,8 +28,8 @@ import comfy.utils
 import folder_paths
 
 import amafloat
-from amafloat._amaf import DTYPES
-from amafloat._model import BLOB_PREFIX, EXC_IDX_PREFIX, EXC_VAL_PREFIX, FORMATS, META_KEY, SRC_DTYPE
+from amafloat.integration import CompressedCheckpoint, weight_transform
+from .state import state
 
 try:
     from . import lora
@@ -42,7 +42,6 @@ AMAF_SUFFIX = ".amaf"
 MIN_NUMEL = 1 << 16  # weights with fewer values stay as they are
 COMPRESSIBLE = (torch.bfloat16, torch.float16, torch.float32)
 INT8_FORMAT = "int8_tensorwise"  # ComfyUI's int8 layers (plain or rotated), stored as int8 codes
-_OUR_PREFIXES = (BLOB_PREFIX, EXC_IDX_PREFIX, EXC_VAL_PREFIX)
 
 
 def _cast(t, x):
@@ -85,8 +84,8 @@ class _Int8Linear(torch.nn.Module):
         # ComfyUI's fused operations (e.g. activation + linear) read the weight without calling
         # the module, so the forward pre-hook does not run: decode here.
         cm, entry = self._amafloat_entry
-        if getattr(cm, "_comfy_running", False):
-            cm.activate(entry)
+        if state(cm).running:
+            cm.activate(entry.name)
         return self.__dict__["weight"]
 
     def forward(self, x):
@@ -189,11 +188,11 @@ def _plain_class(cls):
 def _detach_from_comfy_ops(cm):
     """Compressed layers run as plain torch modules: ComfyUI's cast path would copy the
     decoded weight into its own buffers (or keep the BF16 weight resident)."""
-    if not hasattr(cm, "_comfy_run_hooks"):
-        cm._comfy_run_hooks = (cm.root.register_forward_pre_hook(lambda *_: setattr(cm, "_comfy_running", True)),
-                               cm.root.register_forward_hook(lambda *_: setattr(cm, "_comfy_running", False), always_call=True))
-    for e in cm.entries:
-        for m in e.mods():
+    if state(cm).run_hooks is None:
+        state(cm).run_hooks = (cm.root.register_forward_pre_hook(lambda *_: setattr(state(cm), "running", True)),
+                               cm.root.register_forward_hook(lambda *_: setattr(state(cm), "running", False), always_call=True))
+    for e in cm.weights():
+        for m in e.modules():
             if isinstance(m, _Int8Linear):
                 continue
             plain = _plain_class(type(m))
@@ -215,11 +214,11 @@ def _weight_key(name):
 
 def _expose_compressed_weights(cm):
     """Advertise the names and shapes expected by ComfyUI's LoRA key mapping."""
-    if hasattr(cm, "_comfy_metadata_hook"):
+    if state(cm).metadata_hook is not None:
         return
     placeholders = {
-        _weight_key(name): torch.empty_strided(e.shape, e.stride, dtype=SRC_DTYPE[e.src], device="meta")
-        for e in cm.entries for name in [e.name] + [t for t, _ in e.tied]
+        _weight_key(name): torch.empty_strided(e.shape, e.stride, dtype=e.source_dtype, device="meta")
+        for e in cm.weights() for name in [e.name] + [t for t, _ in e.tied]
     }
 
     def state_dict_post_hook(module, state_dict, prefix, local_metadata):
@@ -227,13 +226,13 @@ def _expose_compressed_weights(cm):
             for name, placeholder in placeholders.items():
                 state_dict.setdefault(prefix + name, placeholder)
 
-    cm._comfy_metadata_hook = cm.root.register_state_dict_post_hook(state_dict_post_hook)
+    state(cm).metadata_hook = cm.root.register_state_dict_post_hook(state_dict_post_hook)
 
 
 def _compressed_patches(mp, cm):
     """Collect the current clone's patches, without handing scratch weights to ComfyUI."""
     selected = {}
-    for e in cm.entries:
+    for e in cm.weights():
         keys = ["diffusion_model." + _weight_key(name) for name in [e.name] + [t for t, _ in e.tied]]
         for key in keys:
             if key in mp.weight_wrapper_patches:
@@ -262,9 +261,9 @@ def _make_weight_transform(selected, dynamic):
         key, patches = patch
         if callable(patches):  # with LoRAs of the AmaFloat LoRA node, decoded by now
             patches = patches()
-        if entry.src == "i8":
+        if entry.source_encoding == "i8":
             # As ComfyUI: patch the dequantized weight and quantize it again, with new scales.
-            wrap = entry.wrap
+            wrap = entry.wrapper
             quantized = wrap.cls(weight, wrap.layout, wrap.base(weight.device))
             dtype = quantized.dtype if dynamic else comfy.model_management.lora_compute_dtype(weight.device)
             value = quantized.to(dtype=dtype).dequantize()
@@ -286,15 +285,15 @@ def _make_weight_transform(selected, dynamic):
         if result is not weight:
             weight.copy_(result)
 
-    return transform
+    return weight_transform(transform)
 
 
 def _drop_patched_scales(cm):
     if cm.on_gpu:
         torch.cuda.synchronize(cm.device)
-    for e in cm.entries:
-        if isinstance(e.wrap, _Int8Wrap):
-            e.wrap.patched = None
+    for e in cm.weights():
+        if isinstance(e.wrapper, _Int8Wrap):
+            e.wrapper.patched = None
 
 
 def _host_room():
@@ -325,7 +324,7 @@ def _auto_budget(cm, reserve_mb):
 
 def _layer_dtype(m):
     d = getattr(m, "weight_comfy_model_dtype", None)
-    return d if ("bf16", d) in FORMATS else torch.bfloat16
+    return d if d in (torch.bfloat16, torch.float16) else torch.bfloat16
 
 
 def _others_need_room(patcher):
@@ -343,17 +342,17 @@ def _installed(patcher):
 def _cover_other_patchers(model, cm, budget_mb, reserve_mb):
     """Compression happens in place, in the model ComfyUI caches. MODEL outputs from before the
     Compress node share it and know nothing about it: set them up when they first run."""
-    cm._comfy_budget = budget_mb, reserve_mb
-    if hasattr(cm, "_comfy_cover_hook"):
+    state(cm).budget = budget_mb, reserve_mb
+    if state(cm).cover_hook is not None:
         return
     ref = weakref.ref(model)
 
     def hook(*_):
         mp = getattr(ref(), "current_patcher", None)
         if mp is not None and not _installed(mp):
-            _install(mp, cm, *cm._comfy_budget)(mp)
+            _install(mp, cm, *state(cm).budget)(mp)
 
-    cm._comfy_cover_hook = cm.root.register_forward_pre_hook(hook, prepend=True)
+    state(cm).cover_hook = cm.root.register_forward_pre_hook(hook, prepend=True)
 
 
 def _install(patcher, cm, budget_mb, reserve_mb):
@@ -364,11 +363,9 @@ def _install(patcher, cm, budget_mb, reserve_mb):
     _expose_compressed_weights(cm)
     _cover_other_patchers(patcher.model, cm, budget_mb, reserve_mb)
     # What the weights are set up for now: shared by all patchers of the model.
-    if not hasattr(cm, "_comfy_patches"):
-        cm._comfy_patches, cm._comfy_patcher = object(), None
 
     def is_active(mp):
-        return cm._comfy_patcher is not None and cm._comfy_patcher() is mp
+        return state(cm).patcher is not None and state(cm).patcher() is mp
 
     def on_load(mp, device_to, *args, **kw):
         if device_to is not None and comfy.model_management.is_device_cpu(device_to):
@@ -379,37 +376,34 @@ def _install(patcher, cm, budget_mb, reserve_mb):
         if lora:
             parked = lora.parked(mp, cm)
             factors = {id(f): f.merge for fs in by_entry.values() for f in fs}, {id(f) for f in parked}
-            if patch_id != cm._comfy_patches or factors != getattr(cm, "_comfy_factors", ({}, set())):
+            if patch_id != state(cm).patches or factors != state(cm).factors:
                 change = {}
-                if patch_id != cm._comfy_patches:
+                if patch_id != state(cm).patches:
                     _drop_patched_scales(cm)
-                    change = dict(transform=_make_weight_transform(selected, mp.is_dynamic()), stale={e.name for e in cm.entries})
+                    change = dict(transform=_make_weight_transform(selected, mp.is_dynamic()), stale={e.name for e in cm.weights()})
                 cm.set_factors(by_entry, (), parked, **change)
-                cm._comfy_factors = factors
+                state(cm).factors = factors
             lora.link(cm, beside)
-        elif patch_id != cm._comfy_patches:
+        elif patch_id != state(cm).patches:
             _drop_patched_scales(cm)
             cm.set_weight_transform(_make_weight_transform(selected, mp.is_dynamic()))
-        if patch_id != cm._comfy_patches:
-            cm._comfy_patches = patch_id
+        if patch_id != state(cm).patches:
+            state(cm).patches = patch_id
             if selected:
                 logging.info("AmaFloat: applying weight patches to %d compressed layers", len(selected))
         # Decode straight into the dtype ComfyUI would cast each layer's weight to when it loads
         # it (FP16 for most layers where it computes in FP16): no extra cast per forward pass.
         cm.set_dtype(_layer_dtype)
         # Compress the patched weights as well, instead of patching them after every decode.
-        if selected and hasattr(cm, "bake") and cm.baker is None:
+        if selected and not cm.baking:
             cm.bake(selected, _host_room)
         if not cm.on_gpu:
             cm.onload()
         if budget_mb >= 0:
             cm.set_budget(int(budget_mb * 2**20))
         else:
-            if not cm.profiling:  # re-measure on the next pass with nothing resident
-                cm.set_budget(0)
-                cm.profiling = True
-            cm.set_budget(_auto_budget(cm, reserve_mb))
-        cm._comfy_patcher = weakref.ref(mp)
+            cm.profile_budget(budget_factory=lambda: _auto_budget(cm, reserve_mb))
+        state(cm).patcher = weakref.ref(mp)
 
     def on_pre_run(mp):
         # The legacy ModelPatcher can skip ON_LOAD if the ordinary parameters are
@@ -420,17 +414,17 @@ def _install(patcher, cm, budget_mb, reserve_mb):
     def on_detach(mp, *args, **kw):
         # Clones share the compressed module. A discarded clone must not evict
         # the weights that another clone is currently using.
-        if cm._comfy_patcher is not None and not is_active(mp):
+        if state(cm).patcher is not None and not is_active(mp):
             return
         if cm.on_gpu:
-            cm.offload(**({"patched": False} if hasattr(cm, "bake") else {}))
+            cm.offload(patched=False)
         _drop_patched_scales(cm)
         cm.set_weight_transform(None)
         if lora:
             lora.link(cm, {})
             cm.set_factors({})
-            cm._comfy_factors = ({}, set())
-        cm._comfy_patches = cm._comfy_patcher = None
+            state(cm).factors = ({}, set())
+        state(cm).patches = state(cm).patcher = None
 
     def on_cleanup(mp):
         # Sampling is over. With dynamic VRAM, ComfyUI does not unload a model for another one:
@@ -493,7 +487,7 @@ def _compress_model(dm, device, min_numel, **kw):
             sources[n] = lambda m=m: m._parameters["weight"]
     del int8, w
     cm = amafloat.compress_from(dm, sources, device=device, offloaded=True, **kw)
-    for e in cm.entries:
+    for e in cm.weights():
         if e.name in templates:
             _adopt_int8(cm, e, templates[e.name])
     return cm
@@ -612,20 +606,19 @@ def _load_rest(model, cm, rest, keys, assign):
     Layers of a mixed-precision (quantized) model set themselves up from their weight: they get
     a one-element tensor expanded to its shape, and what ComfyUI makes of it (layout, scales)
     becomes the wrapper of the decoded weight."""
-    mixed = [e for e in cm.entries if _mixed_linear(e.module)]
+    mixed = [e for e in cm.weights() if _mixed_linear(e.module)]
     for e in mixed:
         key, dtype = keys[e.name]
         rest[key] = torch.zeros((1,) * len(e.shape), dtype=dtype).expand(e.shape)
     model.load_model_weights(rest, "", assign=assign)
     for e in mixed:
-        if e.src == "i8":
+        if e.source_encoding == "i8":
             template = _int8_weight(e.module)
             if template is None:
                 raise RuntimeError(f"AmaFloat: {e.name} is not an int8 layer this ComfyUI version supports")
             _adopt_int8(cm, e, template)
         else:
-            e.module._parameters.pop("weight", None)
-            e.set_weight(torch.empty(e.shape, dtype=e.dtype, device="meta"))
+            cm.reset_weight(e.name)
 
 
 def _load_amaf(path, budget_mb, reserve_mb, host_streaming="auto"):
@@ -655,11 +648,11 @@ def _load_amaf(path, budget_mb, reserve_mb, host_streaming="auto"):
                                     host_streaming=_host_streaming(host_streaming), **_pin_args())
     except ValueError:
         raise RuntimeError(f"AmaFloat: {path} has no compressible weights (BF16, FP16, int8, or BF16/FP16 values in F32)")
-    done = {source_name for e in cm.entries for n in [e.name] + [t for t, _ in e.tied] if (source_name := weights.get(n))}
+    done = {source_name for e in cm.weights() for n in [e.name] + [t for t, _ in e.tied] if (source_name := weights.get(n))}
     # Everything else goes through ComfyUI's own loading, under the file's (unrenamed) keys.
     rest = {k: f.tensor(source[id(t)]) for k, t in sd.items() if source[id(t)] not in done}
     renamed = {source[id(t)]: (k, t.dtype) for k, t in sd.items()}
-    _load_rest(model, cm, rest, {e.name: renamed[weights[e.name]] for e in cm.entries if e.name in weights}, patcher.is_dynamic())
+    _load_rest(model, cm, rest, {e.name: renamed[weights[e.name]] for e in cm.weights() if e.name in weights}, patcher.is_dynamic())
     _detach_from_comfy_ops(cm)
     _install(patcher, cm, budget_mb, reserve_mb)
     st = cm.stats()
@@ -672,23 +665,14 @@ def load_compressed(path, budget_mb=0, reserve_mb=1024, host_streaming="auto"):
     BF16 weights."""
     if path.endswith(AMAF_SUFFIX):
         return _load_amaf(path, budget_mb, reserve_mb, host_streaming)
-    from safetensors import safe_open
-
-    with safe_open(path, framework="pt", device="cpu") as f:
-        meta = json.loads(f.metadata()[META_KEY])
-        sd = {k: f.get_slice(k) for k in f.keys() if not k.startswith(_OUR_PREFIXES)}
-        sd = {k: torch.empty(v.get_shape(), dtype=DTYPES[v.get_dtype()], device="meta") for k, v in sd.items()}
-    for name, md in meta.items():
-        dt = SRC_DTYPE[md.get("src", "bf16")]
-        for n in [name] + md.get("tied", []):
-            sd[(n + "." if n else "") + "weight"] = torch.empty(md["shape"], dtype=dt, device="meta")
+    checkpoint = CompressedCheckpoint(path)
+    sd = checkpoint.empty_state()
 
     model, patcher, load_device = _build_model(sd, path)
     cm = amafloat.load(model.diffusion_model, path, device=load_device, offloaded=True, state=False,
                        host_streaming=_host_streaming(host_streaming), **_pin_args())
-    with safe_open(path, framework="pt", device="cpu") as f:
-        rest = {k: f.get_tensor(k) for k in f.keys() if not k.startswith(_OUR_PREFIXES)}
-    _load_rest(model, cm, rest, {e.name: (_weight_key(e.name), SRC_DTYPE[e.src]) for e in cm.entries}, patcher.is_dynamic())
+    rest = checkpoint.state()
+    _load_rest(model, cm, rest, {e.name: (_weight_key(e.name), e.source_dtype) for e in cm.weights()}, patcher.is_dynamic())
     _detach_from_comfy_ops(cm)
     _install(patcher, cm, budget_mb, reserve_mb)
     if cm.host_streaming:

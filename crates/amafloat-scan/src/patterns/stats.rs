@@ -175,16 +175,7 @@ pub(crate) fn zigzag(n: i32) -> u16 {
     (if n >= 0 { n * 2 } else { -n * 2 - 1 }) as u16
 }
 
-pub(crate) fn f16_to_f32(h: u16) -> f64 {
-    let (e, m) = (h >> 10 & 31, f64::from(h & 0x3ff));
-    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-    match e {
-        0 => sign * m * 2f64.powi(-24),
-        31 if m == 0.0 => sign * f64::INFINITY,
-        31 => f64::NAN,
-        _ => sign * (1024.0 + m) * 2f64.powi(i32::from(e) - 25),
-    }
-}
+pub(crate) use crate::formats::ggml::f16_to_f32;
 
 #[cfg(test)]
 mod fixed_tests {

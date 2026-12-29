@@ -175,6 +175,7 @@ fn tied_lm_head_is_a_disk_saving_only() {
     let data: Vec<u8> = (0..4096u32).flat_map(|i| (i.wrapping_mul(2_654_435_761) as u16).to_le_bytes()).collect();
     let t = vec![("model.embed_tokens.weight".to_string(), "BF16", data.clone()), ("lm_head.weight".to_string(), "BF16", data.clone())];
     safetensors(&path, &t);
+    std::fs::write(dir.path().join("config.json"), r#"{"tie_word_embeddings":true}"#).unwrap();
     let r = scan(&path).unwrap();
 
     // The runtime holds one copy of tied weights: VRAM counts it once.
@@ -186,6 +187,44 @@ fn tied_lm_head_is_a_disk_saving_only() {
     assert_eq!(disk[0].vram_bytes, 0);
     assert!(r.findings.iter().all(|f| f.status == "disk" || (f.tensor_name != "lm_head.weight" && f.detector != "inter_tensor_duplicate")));
     assert_eq!(r.summary["vramNetBytes"], 0);
+}
+
+#[test]
+fn equal_untied_embeddings_keep_both_runtime_allocations() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.safetensors");
+    let data = vec![0; 2048];
+    safetensors(&path, &[("model.embed_tokens.weight".into(), "BF16", data.clone()), ("lm_head.weight".into(), "BF16", data.clone())]);
+    // A standalone file has no runtime contract: equal bytes establish disk savings only.
+    for config in [None, Some(r#"{"tie_word_embeddings":false}"#)] {
+        if let Some(config) = config {
+            std::fs::write(dir.path().join("config.json"), config).unwrap();
+        }
+        let r = amafloat_scan::scan_codecs(&path).unwrap();
+        assert_eq!(r.total_model_bytes, 4096);
+        assert_eq!(r.tensors_scanned, 2);
+        assert_eq!(r.detector_config["allocationPolicy"], "separate");
+        let disk = r.findings.iter().find(|f| f.status == "disk").unwrap();
+        assert_eq!(disk.savings.net_bytes, 2048);
+        assert!(disk.description.contains("allocations remain separate"));
+    }
+}
+
+#[test]
+fn configured_tie_is_independent_of_stored_head_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.safetensors");
+    safetensors(&path, &[("model.embed_tokens.weight".into(), "BF16", vec![0; 2048]), ("lm_head.weight".into(), "BF16", vec![1; 2048])]);
+    std::fs::write(dir.path().join("config.json"), r#"{"tie_word_embeddings":true}"#).unwrap();
+    let r = amafloat_scan::scan_codecs(&path).unwrap();
+    assert_eq!(r.total_model_bytes, 2048);
+    assert_eq!(r.tensors_scanned, 1);
+    assert_eq!(r.detector_config["allocationPolicy"], "tied_embeddings");
+    // The runtime ignores the stored head, but unequal contents cannot be disk-deduplicated.
+    assert!(!r.findings.iter().any(|f| f.status == "disk"));
+    let independent = amafloat_scan::scan_with_policy(&path, None, amafloat_scan::allocation::AllocationPolicy::Separate).unwrap();
+    assert_eq!(independent.total_model_bytes, 4096);
+    assert_eq!(independent.tensors_scanned, 2);
 }
 
 #[test]

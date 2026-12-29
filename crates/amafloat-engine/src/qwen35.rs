@@ -75,7 +75,7 @@ impl Config {
     /// Reads `text_config` from a Qwen3.5 `config.json` (or the top level for text-only).
     pub fn from_file(path: &std::path::Path) -> Result<(Self, bool)> {
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        let tied = v["tie_word_embeddings"].as_bool().unwrap_or(false);
+        let tied = amafloat_core::model_config::tied_embeddings(&v);
         let t = if v.get("text_config").is_some() { &v["text_config"] } else { &v };
         let mut c: Self = serde_json::from_value(t.clone()).context("parse text_config")?;
         let n = c.num_hidden_layers;

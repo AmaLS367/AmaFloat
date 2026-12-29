@@ -140,7 +140,7 @@ pub fn run(paths: &[PathBuf], json: Option<&Path>, gpu: bool, codecs_only: bool)
 mod measure {
     use std::path::Path;
 
-    use _amafloat::gguf::{Gpu, Measured};
+    use amafloat_cuda::gguf::{Gpu, Measured};
     use amafloat_scan::model::Model;
     use amafloat_scan::report::Finding;
     use amafloat_scan::{Fit, Samples, ScanReport, Search};

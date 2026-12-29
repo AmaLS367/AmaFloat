@@ -1,0 +1,22 @@
+[package]
+name = "amafloat-cuda"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Standalone CUDA lossless block decoders, VRAM measurements and formula search"
+
+[dependencies]
+amafloat-core.workspace = true
+anyhow.workspace = true
+bytemuck.workspace = true
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "cuda-version-from-build-system", "dynamic-loading"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

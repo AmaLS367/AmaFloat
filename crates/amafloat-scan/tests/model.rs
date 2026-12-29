@@ -95,3 +95,60 @@ fn quantized_blocks_have_their_exact_size() {
     let m = open(&gguf(None, &[("q", 10, &[256, 2], vec![0; 168]), ("w", 0, &[3, 2], f32s())])).unwrap();
     assert_eq!(m.tensors[0].stored_bytes, 168);
 }
+
+#[test]
+fn explicit_allocation_policy_is_separate_from_file_equality() {
+    use amafloat_scan::allocation::AllocationPolicy;
+
+    let bytes = gguf(None, &[("model.embed_tokens.weight", 0, &[6], f32s()), ("lm_head.weight", 0, &[6], f32s())]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    std::fs::write(&path, bytes).unwrap();
+    let stored = Model::open(&path).unwrap();
+    assert!(stored.duplicate_embeddings.is_some());
+    assert!(stored.tied.is_none());
+    assert_eq!(stored.vram_model_bytes(), 48);
+    let tied = Model::open_with_policy(&path, AllocationPolicy::TiedEmbeddings).unwrap();
+    assert!(tied.tied.is_some());
+    assert_eq!(tied.vram_model_bytes(), 24);
+}
+
+#[test]
+fn allocation_reads_effective_config_without_assuming_missing_metadata() {
+    use amafloat_scan::allocation::AllocationPolicy;
+
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(AllocationPolicy::from_path(dir.path()).unwrap(), AllocationPolicy::Separate);
+    for (config, expected) in [
+        (r#"{}"#, AllocationPolicy::Separate),
+        (r#"{"model_type":"lfm3"}"#, AllocationPolicy::TiedEmbeddings),
+        (r#"{"model_type":"lfm3","tie_word_embeddings":false}"#, AllocationPolicy::Separate),
+        (r#"{"model_type":"gemma4","text_config":{"model_type":"gemma4_text"}}"#, AllocationPolicy::TiedEmbeddings),
+        (r#"{"model_type":"gemma4","text_config":{"model_type":"gemma4_text","tie_word_embeddings":false}}"#, AllocationPolicy::Separate),
+        (r#"{"tie_word_embeddings":true}"#, AllocationPolicy::TiedEmbeddings),
+        (r#"{"model_type":"gemma4","tie_word_embeddings":true,"text_config":{"tie_word_embeddings":false}}"#, AllocationPolicy::Separate),
+        (r#"{"model_type":"muse_glimmer","text_config":{"tie_word_embeddings":true}}"#, AllocationPolicy::TiedEmbeddings),
+        (r#"{"model_type":"qwen3_5","tie_word_embeddings":true,"text_config":{"tie_word_embeddings":false}}"#, AllocationPolicy::TiedEmbeddings),
+        (r#"{"model_type":"qwen4_moe","tie_word_embeddings":true}"#, AllocationPolicy::Separate),
+    ] {
+        std::fs::write(dir.path().join("config.json"), config).unwrap();
+        assert_eq!(AllocationPolicy::from_path(&dir.path().join("m.safetensors")).unwrap(), expected, "{config}");
+    }
+}
+
+#[test]
+fn explicit_runtime_tie_ignores_the_stored_head_shape() {
+    use amafloat_scan::allocation::AllocationPolicy;
+
+    let bytes = gguf(None, &[("model.embed_tokens.weight", 0, &[6], f32s()), ("lm_head.weight", 0, &[2], vec![0; 8])]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    std::fs::write(&path, bytes).unwrap();
+    let independent = Model::open(&path).unwrap();
+    assert!(independent.duplicate_embeddings.is_none());
+    assert_eq!(independent.vram_model_bytes(), 32);
+    let tied = Model::open_with_policy(&path, AllocationPolicy::TiedEmbeddings).unwrap();
+    assert!(tied.tied.is_some());
+    assert!(tied.duplicate_embeddings.is_none());
+    assert_eq!(tied.vram_model_bytes(), 24);
+}

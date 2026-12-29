@@ -30,7 +30,7 @@ class LoadAmafTests(unittest.TestCase):
         )
         self.patcher = Mock()
         cm = Mock()
-        cm.entries = [SimpleNamespace(name="layer", tied=[])]
+        cm.weights.return_value = (SimpleNamespace(name="layer", tied=[]),)
         cm.stats.return_value = {"layers": 1, "bf16_bytes": 2, "compressed_bytes": 1}
         self.compress_from = Mock(return_value=cm)
         self.args = SimpleNamespace(disable_pinned_memory=False)

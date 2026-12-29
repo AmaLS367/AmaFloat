@@ -6,8 +6,9 @@
 //! `ceil(G / gps)` slices (`G = N / 4` row groups). See `kernels/flat.cu`.
 
 mod driver;
-pub mod formula;
-pub mod gguf;
+// Keep the Rust API available to existing integrations. The implementation lives below
+// framework adapters so native tools can use it without building PyTorch kernels.
+pub use amafloat_cuda::{formula, gguf};
 pub mod queue;
 
 use std::ffi::c_void;

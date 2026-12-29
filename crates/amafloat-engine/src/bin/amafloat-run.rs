@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use amafloat_engine::chat::{Channel, Channels, ChatTemplate};
+use amafloat_engine::generation::{GenerationOptions, GenerationSession};
 use amafloat_engine::runtime::{self, EngineArgs, Runner, encode};
 use amafloat_engine::tui::{self, End};
 use anyhow::{Context, Result, ensure};
@@ -71,6 +72,14 @@ struct Args {
     /// Prompt lookup: longest suffix n-gram to match.
     #[arg(long, default_value_t = 3)]
     spec_ngram: usize,
+}
+
+fn generation_options(a: &Args) -> GenerationOptions {
+    GenerationOptions {
+        speculate: a.spec || a.engine.mtp || a.engine.dflash.is_some() || a.engine.assistant.is_some(),
+        max_ngram: a.spec_ngram,
+        ..Default::default()
+    }
 }
 
 fn vram_mib(multi: bool) -> String {
@@ -198,7 +207,7 @@ fn main() -> Result<()> {
 
     let spec = a.spec || a.engine.mtp || a.engine.dflash.is_some() || a.engine.assistant.is_some();
     ensure!(!(spec && a.dump_trace.is_some()), "--dump-trace does not work with --spec / --mtp / --dflash");
-    let mut trace = a.dump_trace.map(std::fs::File::create).transpose()?;
+    let mut trace = a.dump_trace.as_ref().map(std::fs::File::create).transpose()?;
     let mut record = |r: &Runner, token: u32| -> Result<()> {
         use std::io::Write;
         if let Some(f) = trace.as_mut() {
@@ -209,27 +218,18 @@ fn main() -> Result<()> {
     };
     record(&r, next)?;
     let mut out = vec![next];
-    let st = if spec { r.spec_tokens() } else { 0 };
+    let mut session = GenerationSession::new(&mut r, &ids, next, generation_options(&a));
+    let st = session.decoder().map_or(0, |d| d.t);
     if spec && st == 0 {
         println!("--spec: not supported for this model / engine, decoding normally");
     }
-    let mut sd = amafloat_engine::spec::SpecDecoder::new(st, &ids);
-    sd.max_n = a.spec_ngram;
-    sd.mtp = a.engine.mtp;
-    sd.dflash = r.has_dflash();
-    sd.assist = r.has_assistant();
-    sd.push(next);
     let room = r.context().saturating_sub(ids.len());
-    let max_tokens = a.max_tokens.unwrap_or(if a.chat { room } else { 128 });
+    let max_tokens = a.max_tokens.unwrap_or(if a.chat { room } else { 128 }).min(room);
     let t2 = Instant::now();
     'decode: while out.len() < max_tokens && (a.ignore_eos || !eos.contains(&next)) {
-        if st == 0 {
-            next = r.next(next)?;
-            record(&r, next)?;
-            out.push(next);
-            continue;
-        }
-        for t in sd.next(&mut r, next)? {
+        let fed = ids.len() + out.len() - 1;
+        for t in session.advance(&mut r, next, fed, max_tokens - out.len(), None)? {
+            record(&r, t)?;
             out.push(t);
             next = t;
             if out.len() >= max_tokens || (!a.ignore_eos && eos.contains(&t)) {
@@ -252,7 +252,7 @@ fn main() -> Result<()> {
     println!("---");
     println!("prefill: {} tokens in {:.3}s ({:.1} tok/s)", ids.len(), prefill_s, ids.len() as f64 / prefill_s);
     println!("decode : {n_dec} tokens in {decode_s:.3}s ({:.2} tok/s, {:.3} ms/token)", n_dec as f64 / decode_s, decode_s * 1e3 / n_dec.max(1) as f64);
-    if sd.verifies > 0 {
+    if let Some(sd) = session.decoder().filter(|d| d.verifies > 0) {
         let src = if sd.dflash {
             " (dflash drafts)"
         } else if sd.assist {
@@ -601,6 +601,8 @@ impl<'a> Chat<'a> {
         let limit = self.a.max_tokens.map_or(room, |m| m.min(room));
         let mut token = self.r.feed(&turn.delta)?;
         self.fed.extend_from_slice(&turn.delta);
+        let mut session = GenerationSession::new(self.r, &self.fed, token, generation_options(self.a));
+        let mut ahead = std::collections::VecDeque::new();
         // Muse Glimmer: keep the markup to tell reasoning from the answer.
         let mut channels = Channels::for_tokenizer(self.tok);
         let mut stream = self.tok.decode_stream(channels.is_none());
@@ -628,11 +630,25 @@ impl<'a> Chat<'a> {
             }
             if n < limit {
                 let prev = token;
-                token = self.r.next(prev)?;
+                token = if let Some(t) = ahead.pop_front() {
+                    t // The verify already fed `prev`.
+                } else {
+                    let got = session.advance(self.r, prev, self.fed.len(), limit - n, None)?;
+                    ahead.extend(got.iter().skip(1).copied());
+                    got[0]
+                };
                 self.fed.push(prev);
             } else {
                 self.pending = Some(token);
             }
+        }
+        if !ahead.is_empty() {
+            // Interrupted inside a verified run: unseen tokens are already in the model.
+            // Keep the conversation text and rebuild its cache on the next turn. This also
+            // works for recurrent models whose verify state cannot be rewound arbitrarily.
+            self.r.reset()?;
+            self.fed.clear();
+            self.pending = None;
         }
         if let Some(c) = channels.as_mut() {
             show(c.finish())?;
@@ -797,6 +813,63 @@ mod tests {
         assert!(chat.history.is_empty());
         assert!(chat.fed.is_empty());
         assert_eq!(chat.pending, None);
+    }
+
+    #[test]
+    fn interactive_speculation_and_interruption_keep_model_state_consistent() {
+        let tok = test_tokenizer();
+        let eos = tok.token_to_id("<|im_end|>").unwrap();
+        let args = Args::parse_from(["amafloat-run", "--model", "unused", "--interactive", "--spec"]);
+        let mut runner = Runner::Mock(Box::new(MockModel::new(tok.clone(), eos, 2048)));
+        let mut chat = test_chat(&args, &mut runner, &tok);
+        let mut turn = chat.prompt("<<reply>>abcabcabc<</reply>>").unwrap().unwrap();
+        // End the prompt in a known reply prefix so prompt lookup accepts a multi-token
+        // draft immediately (rather than matching a letter of the assistant role header).
+        turn.delta.extend([b'a' as u32, b'b' as u32, b'c' as u32]);
+        // Stop on the first token of a verified chunk, after the initial greedy token.
+        let mut seen = 0;
+        let (_, end) = chat
+            .reply(turn, &mut |_| {
+                seen += 1;
+                Ok(seen < 2)
+            })
+            .unwrap();
+        assert!(matches!(end, End::Stopped));
+        let Runner::Mock(m) = &*chat.r else { unreachable!() };
+        assert!(m.verification_count() > 0, "interactive --spec must actually verify drafts");
+        assert_eq!(m.tokens(), chat.fed, "no hidden verified tokens may leak into the next turn");
+        assert!(chat.fed.is_empty(), "an interrupted verified run rebuilds its cache");
+        let turn = chat.prompt("<<reply>>next<</reply>>").unwrap().unwrap();
+        assert_eq!(turn.keep, 0);
+        let (_, end) = chat.reply(turn, &mut |_| Ok(true)).unwrap();
+        assert!(matches!(end, End::Done));
+        assert_eq!(chat.history.last().unwrap()["content"], "next");
+    }
+
+    #[test]
+    fn interactive_eos_at_both_verify_boundaries_keeps_next_turn_correct() {
+        for (script, rebuild) in [("abc", false), ("abc<|im_end|>tail", true)] {
+            let tok = test_tokenizer();
+            let eos = tok.token_to_id("<|im_end|>").unwrap();
+            let args = Args::parse_from(["amafloat-run", "--model", "unused", "--interactive", "--spec"]);
+            let mut runner = Runner::Mock(Box::new(MockModel::new(tok.clone(), eos, 2048)));
+            let mut chat = test_chat(&args, &mut runner, &tok);
+            // EOS is either the verify's final unfed token, or an already fed token with
+            // hidden continuations. Only the latter needs to discard the live cache.
+            let mut turn = chat.prompt(&format!("<<reply>>{script}<</reply>>")).unwrap().unwrap();
+            turn.delta.extend([b'a' as u32, b'b' as u32]);
+            let (_, end) = chat.reply(turn, &mut |_| Ok(true)).unwrap();
+            assert!(matches!(end, End::Done));
+            assert_eq!(chat.history.last().unwrap()["content"], "c");
+            let Runner::Mock(m) = &*chat.r else { unreachable!() };
+            assert!(m.verification_count() > 0);
+            assert_eq!(m.tokens(), chat.fed);
+            assert_eq!(chat.fed.is_empty(), rebuild);
+            let turn = chat.prompt("<<reply>>next<</reply>>").unwrap().unwrap();
+            let (_, end) = chat.reply(turn, &mut |_| Ok(true)).unwrap();
+            assert!(matches!(end, End::Done));
+            assert_eq!(chat.history.last().unwrap()["content"], "next");
+        }
     }
 
     #[test]

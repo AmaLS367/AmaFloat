@@ -81,6 +81,8 @@ jobs:
         run: cargo clippy -p amafloat-core -p amafloat-scan -p amafloat-cli -p amafloat-gpu --all-targets -- -D warnings
       - name: tests (codec, container, CPU decoder, kernels' CPU replica; GPU tests skip without Vulkan HW — see vulkan-hw.yml)
         run: cargo test -p amafloat-core -p amafloat-scan -p amafloat-cli -p amafloat-gpu --release
+      - name: ComfyUI adapter and installer (no GPU or PyTorch)
+        run: python3 -m unittest discover -s comfyui/tests -q
 
   cpu-engine:
     name: engine + serve (clippy + tests, no GPU)
@@ -149,6 +151,7 @@ jobs:
         run: |
           cargo clippy -p amafloat-engine --all-targets -- -D warnings
           cargo clippy -p amafloat-torch --all-targets -- -D warnings
+          cargo clippy -p amafloat-cli --features cuda --all-targets -- -D warnings
 
   cuda-pascal:
     name: CUDA kernels for Pascal (sm_60, CUDA 12)

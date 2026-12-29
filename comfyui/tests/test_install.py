@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 import unittest
 from unittest.mock import call, patch
+from types import SimpleNamespace
 
 
 spec = importlib.util.spec_from_file_location("amafloat_install", Path(__file__).resolve().parents[1] / "install.py")
@@ -16,6 +17,34 @@ spec.loader.exec_module(installer)
 CPU = ["2.9.0+cpu", "None", "False"]
 CUDA = ["2.9.0+cu126", "12.6", "True"]
 CUDA_UNAVAILABLE = ["2.9.0+cu126", "12.6", "False"]
+
+
+class CompatibilityTests(unittest.TestCase):
+    def test_incompatible_wheel_never_overwrites_nodes_even_without_visible_gpu(self):
+        for info in (CUDA, CUDA_UNAVAILABLE):
+            with self.subTest(gpu=info[-1]), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                dest = root / "custom_nodes" / installer.FOLDER
+                dest.mkdir(parents=True)
+                original = dest / "nodes.py"
+                original.write_bytes(b"working nodes")
+                results = [SimpleNamespace(returncode=0), SimpleNamespace(returncode=1, stderr="missing API")]
+                with (
+                    patch.object(installer.sys, "argv", ["install.py"]),
+                    patch.object(installer.sys, "platform", "linux"),
+                    patch.object(installer.platform, "machine", return_value="x86_64"),
+                    patch.object(installer, "find_comfyui", return_value=root),
+                    patch.object(installer, "find_python", return_value=(Path("python"), info)),
+                    patch.object(installer, "node_files", return_value={"requirements.txt": b"amafloat-torch>=0.3.0", "nodes.py": b"new nodes"}),
+                    patch.object(installer, "pip_command", return_value=["pip", "install"]),
+                    patch.object(installer.subprocess, "run", side_effect=results) as run,
+                    patch("sys.stdout", new_callable=io.StringIO),
+                ):
+                    with self.assertRaisesRegex(SystemExit, "--wheel"):
+                        installer.main()
+                self.assertEqual(original.read_bytes(), b"working nodes")
+                self.assertIn("--upgrade", run.call_args_list[0].args[0])
+                self.assertEqual(run.call_args_list[1].args[0][-1], installer.API_CHECK)
 
 
 class FindPythonTests(unittest.TestCase):

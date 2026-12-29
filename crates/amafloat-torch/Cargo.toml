@@ -18,6 +18,7 @@ default = ["python"]
 python = ["dep:pyo3"]
 
 [dependencies]
+amafloat-cuda.workspace = true
 amafloat-core.workspace = true
 anyhow.workspace = true
 bytemuck.workspace = true

@@ -36,8 +36,8 @@ name = "amafloat-cli"
 version = "0.3.0"
 dependencies = [
  "amafloat-core",
+ "amafloat-cuda",
  "amafloat-scan",
- "amafloat-torch",
  "anyhow",
  "clap",
  "fs2",
@@ -61,6 +61,17 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+]
+
+[[package]]
+name = "amafloat-cuda"
+version = "0.3.0"
+dependencies = [
+ "amafloat-core",
+ "anyhow",
+ "bytemuck",
+ "cudarc",
+ "tempfile",
 ]
 
 [[package]]
@@ -129,6 +140,7 @@ name = "amafloat-torch"
 version = "0.3.0"
 dependencies = [
  "amafloat-core",
+ "amafloat-cuda",
  "anyhow",
  "bytemuck",
  "cudarc",

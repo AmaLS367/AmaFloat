@@ -1,8 +1,8 @@
 //! The GPU decoders give back the file's bytes. Needs a CUDA GPU:
-//! `cargo test --release -p amafloat-torch --no-default-features --test gguf_gpu -- --ignored`
+//! `cargo test -p amafloat-cuda --test gguf_gpu -- --ignored`
 
-use _amafloat::gguf::Gpu;
 use amafloat_core::blockcodec::Kind;
+use amafloat_cuda::gguf::Gpu;
 
 fn rng(seed: u64) -> impl FnMut() -> u64 {
     let mut s = seed | 1;

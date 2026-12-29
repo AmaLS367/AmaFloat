@@ -2,8 +2,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::model::TensorRef;
-use crate::patterns::quant;
+use crate::formats::{TensorRef, ggml};
 
 struct Reader<'a> {
     b: &'a [u8],
@@ -110,8 +109,8 @@ pub(crate) fn parse(b: &[u8]) -> Result<(Vec<TensorRef>, Vec<(usize, usize)>)> {
                 (dtype.to_string(), bytes)
             }
             // Quantized rows are whole blocks.
-            None if quant::by_type(ty).is_some_and(|q| shape.last().is_some_and(|&d| d % q.block_size as u64 == 0)) => {
-                let q = quant::by_type(ty).context("block type")?;
+            None if ggml::by_type(ty).is_some_and(|q| shape.last().is_some_and(|&d| d % q.block_size as u64 == 0)) => {
+                let q = ggml::by_type(ty).context("block type")?;
                 let weights = shape.iter().try_fold(1u64, |a, &d| a.checked_mul(d)).with_context(|| format!("tensor {name}: size overflows"))?;
                 let bytes = (weights / q.block_size as u64).checked_mul(q.block_bytes as u64).with_context(|| format!("tensor {name}: size overflows"))?;
                 (format!("ggml:{ty}"), bytes)

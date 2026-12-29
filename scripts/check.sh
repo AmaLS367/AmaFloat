@@ -32,11 +32,13 @@ if ((cuda)); then
   # Separate invocations: the engine links cudarc dynamically, the torch extension loads it.
   cargo clippy -p amafloat-engine --all-targets -- -D warnings
   cargo clippy -p amafloat-torch --all-targets -- -D warnings
+  cargo clippy -p amafloat-cli --features cuda --all-targets -- -D warnings
 fi
 ((fast)) && exit 0
 
 step tests
 cargo test -p amafloat-core -p amafloat-scan -p amafloat-cli -p amafloat-gpu --release
+python3 -m unittest discover -s comfyui/tests -q
 cargo test -p amafloat-engine --no-default-features
 cargo test -p amafloat-engine --no-default-features --features vulkan --release   # synthetic models on a Vulkan device, if any
 
