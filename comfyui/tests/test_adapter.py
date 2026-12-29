@@ -2,6 +2,7 @@
 
 import ast
 import functools
+import io
 from pathlib import Path
 import runpy
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ import weakref
 ROOT = Path(__file__).resolve().parents[1]
 STATE = runpy.run_path(str(ROOT / "state.py"))
 state = STATE["state"]
-FUNCTIONS = ("_install", "_offload", "_compressed", "_bytes_to_load", "_make_room", "_wrap_loader")
+FUNCTIONS = ("_install", "_offload", "_compressed", "_bytes_to_load", "_free_vram", "_make_room", "_wrap_loader")
 GIB = 1 << 30
 
 
@@ -57,7 +58,14 @@ class PublicModel:
 
 
 class AdapterTests(unittest.TestCase):
+    def sysfs(self, path):
+        if self.vram_used is None:
+            raise FileNotFoundError(path)
+        assert path == "/sys/bus/pci/devices/0000:08:00.0/mem_info_vram_used"
+        return io.StringIO(f"{self.vram_used}\n")
+
     def setUp(self):
+        self.vram_used = None
         callbacks = SimpleNamespace(ON_LOAD="load", ON_PRE_RUN="run", ON_CLEANUP="cleanup", ON_DETACH="detach")
         self.free, self.ram, self.patches = 24 * GIB, 64 * GIB, {}
         self.mm = SimpleNamespace(
@@ -68,7 +76,10 @@ class AdapterTests(unittest.TestCase):
         del self.comfy_loader._amafloat
         ns = {
             "state": state, "models": STATE["models"], "weakref": weakref, "functools": functools, "lora": None, "CB_KEY": "amafloat",
-            "torch": SimpleNamespace(device=lambda name: name), "logging": Mock(), "_loading": set(),
+            "torch": SimpleNamespace(device=lambda name: name, cuda=SimpleNamespace(
+                get_device_properties=lambda d: SimpleNamespace(total_memory=24 * GIB, pci_domain_id=0, pci_bus_id=8, pci_device_id=0),
+                memory_reserved=lambda d: GIB, memory_allocated=lambda d: 0)),
+            "open": self.sysfs, "logging": Mock(), "_loading": set(),
             "_host_room": lambda: self.ram,
             "comfy": SimpleNamespace(
                 model_management=self.mm,
@@ -145,7 +156,7 @@ class AdapterTests(unittest.TestCase):
         cm = PublicModel()
         patcher, on = self.patcher(cm)
         on["run"](patcher)
-        self.ram = 16 * GIB
+        self.ram = 10 * GIB
         on["detach"](patcher)
         self.assertFalse(cm.on_gpu or cm.baking)
         self.assertIsNone(cm.transform)
@@ -184,9 +195,20 @@ class AdapterTests(unittest.TestCase):
         self.mm.free_memory.assert_not_called()
         self.free = 5 * GIB
         self.load([patcher], memory_required=GIB)
-        need, device = self.mm.free_memory.call_args.args
-        self.assertGreater(need, cm.size + GIB)
+        amount, device = self.mm.free_memory.call_args.args
+        self.assertGreater(amount, 1 << 50, "idle models go completely")
         self.assertEqual(device, "cuda")
+
+    def test_amd_driver_knows_what_the_desktop_uses(self):
+        cm = PublicModel()
+        patcher, on = self.patcher(cm)
+        state(cm)
+        self.free = 7 * GIB
+        self.load([patcher], memory_required=GIB)
+        self.mm.free_memory.assert_not_called()
+        self.vram_used = 20 * GIB  # 4 GiB free + 1 GiB cached by PyTorch
+        self.load([patcher], memory_required=GIB)
+        self.mm.free_memory.assert_called_once()
 
     def test_adapter_state_is_shared_only_for_the_same_model(self):
         first, second = PublicModel(), PublicModel()

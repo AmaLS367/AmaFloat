@@ -36,8 +36,9 @@ Benchmark numbers come from the commits that introduced them; current results li
   The original weights are kept in RAM meanwhile; without enough free RAM, or with host streaming, LoRAs are merged on every
   step as before. `AMAF_TIMING=1` logs the GPU time spent on decoding and on patches.
 - **ComfyUI with dynamic VRAM: fixed running out of memory next to a large text encoder or VAE.** ComfyUI does not unload
-  one dynamic model for another and cannot page out compressed weights. The nodes now free VRAM before the compressed
-  weights are loaded, and take them off the GPU when the next model needs the space
+  one dynamic model for another and cannot page out compressed weights. The nodes now unload idle models before the
+  compressed weights are loaded, and take these off the GPU when the next model needs the space. On AMD cards under Linux
+  they also count the VRAM used by the desktop and other programs, which HIP does not seem to report
   ([#45](https://github.com/AmaLS367/AmaFloat/issues/45)).
 - ComfyUI: weights compressed with a LoRA merged in are kept in RAM between runs while the LoRA stays the same, so only the
   first run has slower steps. They are dropped when RAM is short.

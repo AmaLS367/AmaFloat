@@ -333,7 +333,7 @@ def _offload(cm):
     keep = cm.baking
     if cm.on_gpu:
         total = comfy.model_management.get_total_memory(torch.device("cpu"))
-        keep = keep and _host_room() >= cm.stats()["compressed_bytes"] + total // 4
+        keep = keep and _host_room() >= cm.stats()["compressed_bytes"] + total // 8
         cm.offload(patched=keep)
     return keep
 
@@ -355,10 +355,25 @@ def _compressed(patcher):
     return getattr(getattr(getattr(patcher, "model", None), "diffusion_model", None), "_amafloat", None)
 
 
+def _free_vram(dev):
+    """Free VRAM. HIP does not count what the desktop and other programs take on an AMD card, the
+    driver does (Linux)."""
+    free = comfy.model_management.get_free_memory(dev)
+    try:
+        p = torch.cuda.get_device_properties(dev)
+        with open(f"/sys/bus/pci/devices/{p.pci_domain_id:04x}:{p.pci_bus_id:02x}:{p.pci_device_id:02x}.0/mem_info_vram_used") as f:
+            used = int(f.read())
+    except (OSError, ValueError, AttributeError):  # not an AMD card, or not Linux
+        return free
+    cached = torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev)
+    return min(free, p.total_memory - used + cached)
+
+
 def _make_room(patchers, memory_required):
     """Free VRAM for models about to be loaded, where ComfyUI would not. With dynamic VRAM it
     unloads no model for another one but pages weights out on demand. It cannot page out the
-    compressed weights, and does not know that they are about to be loaded."""
+    compressed weights, and does not know that they are about to be loaded. Idle models go
+    completely: what stays of them would be missing once sampling needs more than estimated."""
     mm = comfy.model_management
     batch = {id(p.model) for p in patchers}
     for dev in {p.load_device for p in patchers if not mm.is_device_cpu(p.load_device)}:
@@ -368,12 +383,13 @@ def _make_room(patchers, memory_required):
         if not ours and not idle:
             continue
         need = 1.1 * sum(_bytes_to_load(p) for p in here) + max(mm.minimum_inference_memory(), memory_required + mm.extra_reserved_memory())
-        if idle and need > mm.get_free_memory(dev):
+        if idle and need > _free_vram(dev):
             for cm in idle:
                 _offload(cm)
             mm.soft_empty_cache()
-        if ours and need > mm.get_free_memory(dev):
-            mm.free_memory(need, dev, keep_loaded=[m for m in mm.current_loaded_models if m.model is not None and id(m.model.model) in batch])
+        if ours and need > (free := _free_vram(dev)):
+            logging.info(f"AmaFloat: unloading idle models ({need / 2**20:.0f} MiB needed, {free / 2**20:.0f} MiB free)")
+            mm.free_memory(1e30, dev, keep_loaded=[m for m in mm.current_loaded_models if m.model is not None and id(m.model.model) in batch])
 
 
 def _wrap_loader():
