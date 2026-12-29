@@ -304,7 +304,8 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Extra arguments (optionally after '--') are forwarded directly to\n"
-            "amafloat-run or amafloat-serve.\n\n"
+            "amafloat-run or amafloat-serve. For amafloat-run, --no-chat disables the\n"
+            "automatic --chat for prompts (explicit --chat takes precedence).\n\n"
             "Examples:\n"
             "  ./scripts/run_qwen4.py\n"
             "  ./scripts/run_qwen4.py --dry-run\n"
@@ -649,10 +650,13 @@ def main(argv: list[str] | None = None) -> int:
     # Forward extra args and sensible defaults for amafloat-run
     forwarded = list(extra)
     if not args.serve:
+        no_chat = "--no-chat" in forwarded
+        if no_chat:
+            forwarded = [arg for arg in forwarded if arg != "--no-chat"]
         non_interactive = ("--interactive", "--prompt", "--ppl", "--dump-logits", "--ref-logits", "--profile")
         if not flag_present(forwarded, *non_interactive):
             forwarded.append("--interactive")
-        elif flag_present(forwarded, "--prompt") and not flag_present(forwarded, "--chat", "--no-chat"):
+        elif flag_present(forwarded, "--prompt") and not no_chat and not flag_present(forwarded, "--chat"):
             forwarded.append("--chat")
 
     full_cmd = [str(bin_path), *cli_flags, *forwarded]

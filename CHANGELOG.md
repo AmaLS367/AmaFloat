@@ -7,6 +7,8 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+- The Qwen4 auto-launcher now consumes `--no-chat` instead of passing it to `amafloat-run`, allowing raw prompts.
+
 - **Gemma 4 assistant drafts (CUDA):** `--assistant <dir>` (`amafloat-run`, `amafloat-serve`) speeds up greedy decoding with
   Google's draft model for Gemma 4. Output stays byte-identical. Gemma 4 E2B `--hz` on an RTX 3050 decodes a story at
   44 tok/s, an explanation at 55 and code at 59, against 42-43. The draft model's confidence, corrected by how often it
