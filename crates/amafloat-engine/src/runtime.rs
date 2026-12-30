@@ -1249,6 +1249,16 @@ impl Runner {
         }
     }
 
+    /// Tokens to feed at once of a long prompt, between which a server can look at its other
+    /// requests: more where one pass over the experts serves them all (Qwen4 from the SSD).
+    pub fn prompt_chunk(&self) -> usize {
+        #[cfg(feature = "cuda")]
+        if let Runner::Q4(m) = self {
+            return m.prompt_chunk();
+        }
+        512
+    }
+
     /// Maximum number of positions (the KV cache length; unbounded for candle).
     pub fn context(&self) -> usize {
         match self {

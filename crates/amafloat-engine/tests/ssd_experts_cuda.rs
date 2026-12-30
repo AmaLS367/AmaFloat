@@ -11,14 +11,29 @@ use std::path::Path;
 
 use amafloat_engine::runtime::{self, Backend, Engine, EngineArgs, Runner};
 
-fn load(dir: &Path, hz: bool, kvz: bool, batched: bool, ssd: Option<(&Path, &str)>) -> anyhow::Result<Runner> {
+/// How prompts run: token by token, in batched chunks, or layer by layer (chunk size).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Prompt {
+    Tokens,
+    Chunks(usize),
+    Pass(usize),
+}
+use Prompt::*;
+
+fn load(dir: &Path, hz: bool, kvz: bool, prompt: Prompt, ssd: Option<(&Path, &str)>) -> anyhow::Result<Runner> {
     // SAFETY: the only test of this binary, and no other thread reads the environment now.
     unsafe {
         std::env::set_var("AMAF_Q4_SSD", ssd.map_or(Path::new(""), |s| s.0));
         std::env::set_var("AMAF_Q4_SSD_RAM", ssd.map_or("", |s| s.1));
         // Batched prompts round differently from single tokens, and by the size of the batch.
-        std::env::set_var("AMAF_PREFILL", if batched { "1" } else { "0" });
-        std::env::set_var("AMAF_PREFILL_T", "128");
+        let (on, t, pass) = match prompt {
+            Tokens => ("0", 128, "0"),
+            Chunks(t) => ("1", t, "0"),
+            Pass(t) => ("1", t, "150"),
+        };
+        std::env::set_var("AMAF_PREFILL", on);
+        std::env::set_var("AMAF_PREFILL_T", t.to_string());
+        std::env::set_var("AMAF_Q4_PF_PASS", pass);
         std::env::set_var("AMAF_Q4_EMBED_HOST", if ssd.is_some() { "1" } else { "0" });
     }
     let args = EngineArgs {
@@ -120,6 +135,32 @@ fn copy_experts_changed(dir: &Path) -> tempfile::TempDir {
     d
 }
 
+/// Layer by layer in one chunk: the logits of a batched chunk, bit by bit. In several: as close
+/// to token by token as chunks are (cuBLAS rounds by the size of the batch).
+fn layer_by_layer(dir: &Path) {
+    let logits = |hz, prompt| -> Vec<f32> {
+        let mut r = load(dir, hz, false, prompt, None).unwrap();
+        let ids: Vec<u32> = (0..400u32).map(|i| (i * i * 31 + i * 7 + 5) % 500).collect();
+        r.feed(&ids[..140]).unwrap();
+        let mut v = r.logits().unwrap();
+        r.feed(&ids[140..]).unwrap();
+        v.extend(r.logits().unwrap());
+        v
+    };
+    for hz in [false, true] {
+        let same = logits(hz, Chunks(150)).iter().zip(logits(hz, Pass(150))).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        // (260 tokens are two chunks, and two passes.)
+        assert_eq!(same, 0, "hz {hz}: one chunk per pass, other logits");
+        let want = logits(hz, Tokens);
+        let off = |v: Vec<f32>| {
+            (v.iter().zip(&want).map(|(a, b)| ((a - b) as f64).powi(2)).sum::<f64>() / want.iter().map(|b| (*b as f64).powi(2)).sum::<f64>()).sqrt()
+        };
+        let (chunks, pass) = (off(logits(hz, Chunks(32))), off(logits(hz, Pass(32))));
+        println!("hz {hz}: relative distance from token by token: chunks {chunks:.2e}, layer by layer {pass:.2e}");
+        assert!(pass < 2.0 * chunks + 1e-3, "hz {hz}: layer by layer {pass:.2e} off, chunks {chunks:.2e}");
+    }
+}
+
 #[test]
 fn experts_from_the_ssd() {
     if !cudarc::driver::CudaContext::device_count().is_ok_and(|n| n > 0) {
@@ -131,7 +172,10 @@ fn experts_from_the_ssd() {
     let dir = real.as_deref().unwrap_or(synthetic.path());
     let tmp = std::env::var_os("AMAF_TEST_DIR").map_or_else(tempfile::tempdir, tempfile::tempdir_in).unwrap();
     let ram = std::env::var("AMAF_TEST_SSD_RAM").unwrap_or("4".into());
-    for (hz, kvz, batched) in [(false, false, false), (true, false, false), (false, false, true), (true, false, true), (true, true, true)] {
+    layer_by_layer(dir);
+    for (hz, kvz, batched) in
+        [(false, false, Tokens), (true, false, Tokens), (true, false, Chunks(128)), (false, false, Pass(32)), (true, false, Pass(32)), (true, true, Pass(32))]
+    {
         let want = run(&mut load(dir, hz, kvz, batched, None).unwrap()).unwrap();
         let file = tmp.path().join(if hz { "hz" } else { "bf16" });
         // Written, then found again; a little memory, then enough for all experts; without and
@@ -150,11 +194,11 @@ fn experts_from_the_ssd() {
             let t0 = std::time::Instant::now();
             let got = run(&mut r).unwrap();
             let bad = (0..want.len()).filter(|&i| got[i] != want[i]).collect::<Vec<_>>();
-            assert!(bad.is_empty(), "hz {hz}, kvz {kvz}, batched {batched}, {ram} MiB, {vram} in VRAM: other logits at {bad:?}");
+            assert!(bad.is_empty(), "hz {hz}, kvz {kvz}, {batched:?}, {ram} MiB, {vram} in VRAM: other logits at {bad:?}");
             let Runner::Q4(m) = &r else { panic!("not Qwen4") };
             let (s, mem) = (m.ssd_stats().unwrap(), m.mem_bytes());
             println!(
-                "hz {hz}, kvz {kvz}, batched {batched}, {ram} MiB, {vram} in VRAM: {} KiB VRAM, {:.1} copies/token, {:.1} ms/token, {:.1}% hits, {:.2} ms/token waiting for the SSD, {} of {} guesses right",
+                "hz {hz}, kvz {kvz}, {batched:?}, {ram} MiB, {vram} in VRAM: {} KiB VRAM, {:.1} copies/token, {:.1} ms/token, {:.1}% hits, {:.2} ms/token waiting for the SSD, {} of {} guesses right",
                 mem.0 >> 10,
                 s.copies as f64 / s.tokens as f64,
                 t0.elapsed().as_secs_f64() * 1e3 / s.tokens as f64,
@@ -174,16 +218,16 @@ fn experts_from_the_ssd() {
     let other_stripped = copy_model(dir, true, true);
     // Only one weight of one expert differs (as after tuning the experts alone).
     let other_experts = copy_experts_changed(dir);
-    for (hz, batched) in [(false, false), (true, false), (false, true), (true, true)] {
+    for (hz, batched) in [(false, Tokens), (true, Tokens), (false, Pass(32)), (true, Pass(32))] {
         let want = run(&mut load(dir, hz, false, batched, None).unwrap()).unwrap();
         let file = tmp.path().join(if hz { "hz" } else { "bf16" });
         // SAFETY: as in `load`.
         unsafe { std::env::set_var("AMAF_Q4_SSD_GUESS", "1") };
         let mut r = load(stripped.path(), hz, false, batched, Some((&file, &ram))).unwrap();
         let got = run(&mut r).unwrap();
-        assert!(got == want, "stripped hz {hz}, batched {batched}: other logits");
+        assert!(got == want, "stripped hz {hz}, {batched:?}: other logits");
         // Missing expert file with stripped checkpoint fails cleanly and leaves no file behind.
-        let missing = tmp.path().join(format!("missing_{hz}_{batched}"));
+        let missing = tmp.path().join(format!("missing_{hz}_{batched:?}"));
         let err = match load(stripped.path(), hz, false, batched, Some((&missing, &ram))) {
             Ok(_) => panic!("stripped checkpoint without expert file must fail"),
             Err(e) => format!("{e:#}"),
@@ -201,11 +245,11 @@ fn experts_from_the_ssd() {
     }
     // Another layout's file is refused; damaged experts are an error, not a hang.
     let file = tmp.path().join("hz");
-    assert!(load(dir, false, false, true, Some((&file, "2048"))).is_err());
+    assert!(load(dir, false, false, Pass(32), Some((&file, "2048"))).is_err());
     let mut b = std::fs::read(&file).unwrap();
     let n = b.len();
     b[..n / 2].iter_mut().step_by(1000).for_each(|x| *x ^= 1);
     std::fs::write(&file, b).unwrap();
-    let e = load(dir, true, false, true, Some((&file, "2048"))).and_then(|mut r| run(&mut r)).unwrap_err();
+    let e = load(dir, true, false, Pass(32), Some((&file, "2048"))).and_then(|mut r| run(&mut r)).unwrap_err();
     assert!(format!("{e:#}").contains("damaged"), "{e:#}");
 }

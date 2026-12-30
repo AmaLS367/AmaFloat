@@ -38,7 +38,8 @@ RTX 3050 Laptop 4 GB (PCIe 4.0 x8), Intel Core i5-11400H, 16 GB RAM, Kingston NV
 
 - 🎯 **Her aşamada aynı metin.** Yerleştirme, tahmin ve kopya sırası yalnızca baytların *ne zaman* geldiğini değiştirir.
 - 🏆 **7.07 en iyi çalıştırmadır** (27 tokenlik istemden sonra 127 token). Dizüstünü serin tutan bekleme uykularıyla yaklaşık 6.7 bekleyin.
-- ⏳ **Açılış:** yükleme 34 s. 27 tokenlik istem ilk sürümde 6.1 s sürüyordu; 244 tokenlik istem toplu prefill ile 10 s sürer.
+- ⏳ **Açılış:** yükleme 34 s. 27 tokenlik istem ilk sürümde 6.1 s sürüyordu.
+- 📚 **Uzun istemler:** 3878 token 17.6 s'de (220 tok/s), 10477 token 55 s'de (190 tok/s, bağlam 10752, uzmanlar için 6000 MiB RAM ve 104 MiB VRAM) okunur.
 - 📦 **Disk:** 72 GiB `.amaf` kontrol noktası ve yaklaşık 100 s'de bir kez yazılan 44.8 GB'lık uzman dosyası.
 
 <a id="run-it"></a>
@@ -125,7 +126,7 @@ Qwen4, 2. katmana karma 2-gram ve 3-gram araması ekler: yaklaşık 40 GB'lık t
 
 ### Uzun istemler
 
-64 token ve üzeri bir istem katman katman toplu olarak işlenir; böylece her uzman token başına değil, toplu iş başına bir kez okunur. Bu sırada uzman önbelleğinin VRAM'i toplu arabelleklere ödünç verilir ve sonra geri alınır.
+64 token ve üzeri bir istem katman katman işlenir: binlerce token (bir geçiş) bir katmandan geçtikten sonra sıradaki katman başlar; böylece her uzman token başına değil, geçiş başına bir kez okunur. Bu sırada uzman önbelleğinin VRAM'i, daha uzun istemlerde `lm_head`'inki de, arabelleklere ödünç verilir ve sonra geri alınır.
 
 ### Dizüstünü serin tutmak
 

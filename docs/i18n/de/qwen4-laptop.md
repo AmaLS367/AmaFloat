@@ -38,7 +38,8 @@ RTX 3050 Laptop 4 GB (PCIe 4.0 x8), Intel Core i5-11400H, 16 GB RAM, Kingston NV
 
 - 🎯 **Derselbe Text auf jeder Stufe.** Platzierung, Raten und Kopierreihenfolge ändern nur, *wann* die Bytes ankommen.
 - 🏆 **7.07 ist der beste Lauf** (127 Tokens nach einem Prompt von 27). Mit den Wartepausen, die den Laptop kühler halten, sind etwa 6.7 zu erwarten.
-- ⏳ **Start:** 34 s Laden. Ein Prompt von 27 Tokens brauchte in der ersten Version 6.1 s; einer von 244 Tokens braucht mit gebatchtem Prefill 10 s.
+- ⏳ **Start:** 34 s Laden. Ein Prompt von 27 Tokens brauchte in der ersten Version 6.1 s.
+- 📚 **Lange Prompts:** 3878 Tokens werden in 17.6 s gelesen (220 tok/s), 10477 Tokens in 55 s (190 tok/s, Kontext 10752, 6000 MiB RAM und 104 MiB VRAM für Experten).
 - 📦 **Platte:** 72 GiB `.amaf`-Checkpoint plus eine 44.8 GB große Expertendatei, einmal in etwa 100 s geschrieben.
 
 <a id="run-it"></a>
@@ -125,7 +126,7 @@ Qwen4 ergänzt in Schicht 2 eine Suche nach gehashten 2- und 3-Grammen: 16 Zeile
 
 ### Lange Prompts
 
-Ein Prompt ab 64 Tokens läuft in Batches, Schicht für Schicht, sodass jeder Experte einmal pro Batch gelesen wird und nicht einmal pro Token. In dieser Zeit wird der VRAM des Expertencaches an die Batch-Puffer verliehen und danach zurückgeholt.
+Ein Prompt ab 64 Tokens läuft Schicht für Schicht: Tausende Tokens (ein Durchgang) durchlaufen eine Schicht, bevor die nächste beginnt, sodass jeder Experte einmal pro Durchgang gelesen wird und nicht einmal pro Token. In dieser Zeit wird der VRAM des Expertencaches, bei längeren Prompts auch der von `lm_head`, an die Puffer verliehen und danach zurückgeholt.
 
 ### Den Laptop kühl halten
 

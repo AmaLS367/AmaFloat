@@ -27,8 +27,10 @@ use crate::qwen4::{self, Config};
 use crate::snapshot::{Q4Part, SnapReader, Snapshot, StateBuf};
 use crate::ssd_q4::SsdExperts;
 pub use crate::ssd_q4::SsdStats;
+use pass::{PfProf, cfg, dq_blocks, gemm};
 
 mod lanes;
+mod pass;
 
 const OP_HCNORM: i32 = 8;
 const OP_MOE_UP: i32 = 9;
@@ -1329,6 +1331,8 @@ struct Q4Pf {
     regions: Vec<CudaSlice<u8>>,
     free: Vec<Option<CudaEvent>>,
     dma: Arc<CudaStream>,
+    /// Long prompts layer by layer, every expert read once (`pass.rs`).
+    pass: Option<pass::Pass>,
 }
 
 struct PfFuncs {
@@ -1350,6 +1354,7 @@ struct PfFuncs {
     qsa_attn: CudaFunction,
 }
 
+#[derive(Clone, Copy)]
 enum PfStep {
     /// Ops `[at, at + t)`: one GEMV per token.
     Gemm { at: usize, n: i32, k: i32, w: u64, hz: Option<HzInfo> },
@@ -1436,6 +1441,8 @@ pub struct Q4Fast {
     cache: Option<ExpertCache>,
     /// Experts streamed from the SSD (AMAF_Q4_SSD=<file>, written on first use).
     ssd: Option<SsdExperts>,
+    /// `mem.keep` indices of lm_head's large buffers in VRAM.
+    head_bufs: Vec<usize>,
     /// Steps since the routing counters were last read.
     since: usize,
     /// The decode table's lm_head op (verify tables copy it per token).
@@ -1873,7 +1880,10 @@ impl Q4Fast {
             Some(t) => (enc.mat(&mut mem, bf(t)?, h, true)?, None),
             None => (0, None),
         };
+        let head_at = mem.keep.len();
         let lm_head = if last { enc.mat_in(&mut mem, bf(rm(w, "lm_head.weight")?)?, h, false, head_host)? } else { 0 };
+        // Its large buffers: a long prompt borrows them (`pass.rs`).
+        let head_bufs = (head_at..mem.keep.len()).filter(|&i| matches!(&mem.keep[i], Buf::Dev(b) if b.len() >= 1 << 20)).collect();
         let mix = if last {
             hc(&mut mem, w, &format!("{p}.hyper_connection_mixer"), false)?
         } else {
@@ -2027,6 +2037,7 @@ impl Q4Fast {
             routes,
             cache: ecache,
             ssd: ssd.take(),
+            head_bufs,
             since: 0,
             lm,
             sms,
@@ -2050,6 +2061,11 @@ impl Q4Fast {
         self.maxt
     }
 
+    /// As `Runner::prompt_chunk`.
+    pub fn prompt_chunk(&self) -> usize {
+        self.pass_tokens().max(512)
+    }
+
     /// Feed a prompt chunk; returns the greedy next token after its last id. Every id but
     /// the last skips lm_head and the host round trip; from AMAF_Q4_PF_MIN (64) of them they
     /// run batched (`Q4Pf`, AMAF_PREFILL=0: never).
@@ -2057,37 +2073,28 @@ impl Q4Fast {
         ensure!(!ids.is_empty(), "empty chunk");
         let (head, last) = ids.split_at(ids.len() - 1);
         let batched = self.times.is_none() && head.len() >= env_or("AMAF_Q4_PF_MIN", 64usize) && std::env::var("AMAF_PREFILL").map_or(true, |v| v != "0");
-        // The VRAM of the experts from the SSD serves the batched prompt meanwhile: it reads them
-        // from host memory, once per chunk.
-        let lent = if batched && let Some(x) = &mut self.ssd {
-            self.stream.synchronize()?;
-            let n = x.drop_vram();
-            // Freed in stream order: free for others once the stream has got there.
-            self.stream.synchronize()?;
-            n
-        } else {
-            0
-        };
-        if lent > 0 {
-            self.pf_tried = false;
-        }
-        if batched && self.pf.is_none() && !self.pf_tried {
-            self.pf_tried = true;
-            if let Err(e) = self.prefill_setup() {
-                crate::runtime::note!("batched prefill off ({e:#}): prompts run token by token");
+        if batched && (self.ssd.is_some() || self.pass_tokens() > 0) {
+            // (Its buffers are for this prompt only: decoding needs the VRAM.)
+            if self.feed_passes(head)? {
+                return self.step(Some(last[0]));
+            }
+        } else if batched {
+            if self.pf.is_none() && !self.pf_tried {
+                self.pf_tried = true;
+                if let Err(e) = self.prefill_setup(None) {
+                    crate::runtime::note!("batched prefill off ({e:#}): prompts run token by token");
+                }
+            }
+            if let Some(t) = self.pf.as_ref().map(|p| p.t) {
+                ensure!(self.host_pos + ids.len() <= self.maxt, "context limit {} reached", self.maxt);
+                // Equal chunks: every chunk reads the experts once.
+                let nc = head.len().div_ceil(t);
+                for c in head.chunks(head.len().div_ceil(nc)) {
+                    self.prefill_chunk(c)?;
+                }
+                return self.step(Some(last[0]));
             }
         }
-        if batched && let Some(t) = self.pf.as_ref().map(|p| p.t) {
-            ensure!(self.host_pos + ids.len() <= self.maxt, "context limit {} reached", self.maxt);
-            // Equal chunks: every chunk reads the experts once.
-            let nc = head.len().div_ceil(t);
-            for c in head.chunks(head.len().div_ceil(nc)) {
-                self.prefill_chunk(c)?;
-            }
-            self.take_back(lent)?;
-            return self.step(Some(last[0]));
-        }
-        self.take_back(lent)?;
         if self.times.is_none() {
             // Expert cache: learn from the prompt too, every AMAF_EC_PREFILL tokens.
             let every = if self.cache.is_some() { env_or("AMAF_EC_PREFILL", 16usize).max(1) } else { usize::MAX };
@@ -2105,20 +2112,6 @@ impl Q4Fast {
         self.step(Some(last[0]))
     }
 
-    /// After a batched prompt: `lent` bytes of VRAM for the experts from the SSD again.
-    fn take_back(&mut self, lent: usize) -> Result<()> {
-        let Some(x) = self.ssd.as_mut().filter(|_| lent > 0) else { return Ok(()) };
-        self.stream.synchronize()?;
-        self.pf = None;
-        self.stream.synchronize()?;
-        let free = self._ctx.mem_get_info()?.0.saturating_sub(16 << 20);
-        // Without it the kernel reads them from host memory: slower, the same results.
-        if let Err(e) = x.add_vram(&self.stream, lent.min(free)) {
-            crate::runtime::note!("no VRAM for experts after the prompt ({e:#}): they stay in host memory");
-        }
-        Ok(())
-    }
-
     fn xls(&self) -> &[XLayer] {
         self.cache.as_ref().map_or(&self.xl, |c| &c.layers)
     }
@@ -2126,7 +2119,9 @@ impl Q4Fast {
     /// Set up batched prefill: chunks of up to AMAF_PREFILL_T tokens (default 2048, halved
     /// while the buffers would take more than half the free VRAM), staging regions for the
     /// experts outside VRAM (two, or one when two do not fit).
-    fn prefill_setup(&mut self) -> Result<()> {
+    /// `pass`: up to so many tokens layer by layer, with these VRAM blocks (address, bytes) to
+    /// use as well (None: chunk by chunk).
+    fn prefill_setup(&mut self, pass: Option<(usize, &[(u64, usize)])>) -> Result<()> {
         ensure!(self.ssd.as_ref().is_none_or(|x| x.holds_a_layer()), "no host memory for a layer's experts from the SSD");
         let s = self.stream.clone();
         fast::check_bf16_gemm(&self._ctx, &s)?;
@@ -2142,13 +2137,14 @@ impl Q4Fast {
         let ssd = self.ssd.is_some();
         let wb = if hz || ssd { env_or("AMAF_Q4_PF_WB", 16usize).max(1) } else { 0 };
         let mut wmax = if hz { gemms().filter_map(|o| self.hzinfo.get(&o.w)).map(|&(_, r, k, _)| r * k).max().unwrap_or(0).max(h * im) } else { 0 };
+        let dense = wmax;
         if hz || ssd {
             wmax = wmax.max(wb * 2 * im * h);
         }
         // Staging regions.
         let region = self.xls().iter().map(|l| l.pack.off.last().unwrap_or(&0) + l.pack.size.last().unwrap_or(&0)).max().unwrap_or(0);
-        let staged = self.cache.is_some() || self.xl.iter().any(|l| l.src != 0);
         let free = self._ctx.mem_get_info()?.0;
+        let staged = pass.is_none() && (self.cache.is_some() || self.xl.iter().any(|l| l.src != 0));
         // AMAF_Q4_PF_REGIONS=1: one staging region (tests; copies then wait for the previous layer).
         let nreg = if !staged {
             0
@@ -2157,7 +2153,7 @@ impl Q4Fast {
         } else {
             1
         };
-        ensure!(nreg * region + (256 << 20) < free, "no VRAM for an expert staging region ({} MiB)", region >> 20);
+        ensure!(nreg == 0 || nreg * region + (256 << 20) < free, "no VRAM for an expert staging region ({} MiB)", region >> 20);
         let free = free - nreg * region;
         // Per token.
         let strides = d.buf_bytes().map(|b| b.next_multiple_of(256));
@@ -2178,6 +2174,14 @@ impl Q4Fast {
             t /= 2;
         }
         ensure!(t * per_tok + fixed <= free, "not enough free VRAM");
+        // Layer by layer: small chunks, the rest of the VRAM for as many tokens as possible.
+        let plan = pass.and_then(|(want, lent)| self.pass_plan(want, lent, free, per_tok, dense, one));
+        if let Some(p) = &plan {
+            t = p.t;
+        }
+        ensure!(plan.is_some() || pass.is_none() || self.ssd.is_some(), "not enough free VRAM for a pass of {t} tokens");
+        let slots = plan.as_ref().map_or(0, |p| p.cap);
+        let wmax = plan.as_ref().map_or(wmax, |p| dense.max(p.w));
         let mut acts = Vec::new();
         for &st in &strides {
             acts.push(s.alloc_zeros::<u8>(t * st)?);
@@ -2296,7 +2300,9 @@ impl Q4Fast {
         if std::env::var_os("AMAF_PF_PROF").is_some() {
             eprintln!("q4 prefill: chunk {t}, {} steps, staging {nreg} x {} MiB, {} MiB per token", steps.len(), region >> 20, per_tok >> 10 >> 10);
         }
+        let pass = plan.map(|p| self.pass_setup(p, &tables[0][..body])).transpose()?;
         self.pf = Some(Q4Pf {
+            pass,
             t,
             blas: cudarc::cublas::CudaBlas::new(s.clone())?,
             f,
@@ -2312,9 +2318,9 @@ impl Q4Fast {
             emb,
             emb_st,
             erow,
-            x: s.alloc_zeros(t * xw)?,
-            y: s.alloc_zeros(t * yw)?,
-            a: s.alloc_zeros(t * aw)?,
+            x: s.alloc_zeros((t * xw).max(slots * h))?,
+            y: s.alloc_zeros((t * yw).max(slots * h.max(2 * im)))?,
+            a: s.alloc_zeros((t * aw).max(slots * im))?,
             w: s.alloc_zeros(wmax.max(1))?,
             wb,
             slot: s.alloc_zeros(t * topk)?,
@@ -2331,8 +2337,7 @@ impl Q4Fast {
     /// Where every expert is for the next chunk: its records (`[layer][gate_up | down][E]`;
     /// experts outside VRAM pointed at the staging region of their layer) and, per layer with
     /// such experts in order, the host ranges to copy (region = index % regions).
-    fn expert_plan(&self) -> (Vec<[u64; 6]>, Vec<(usize, Ranges)>) {
-        let pf = self.pf.as_ref().unwrap();
+    fn expert_plan(&self, pf: &Q4Pf) -> (Vec<[u64; 6]>, Vec<(usize, Ranges)>) {
         let hz = !self.hzinfo.is_empty();
         let ne = self.net.d.ne;
         let (mut recs, mut plan) = (Vec::new(), Vec::new());
@@ -2368,11 +2373,17 @@ impl Q4Fast {
 
     /// Run a prompt chunk batched (no logits): caches and states advance by `ids.len()`.
     fn prefill_chunk(&mut self, ids: &[u32]) -> Result<()> {
-        use cudarc::cublas::sys::{cublasComputeType_t, cublasGemmAlgo_t, cublasOperation_t, cudaDataType};
+        ensure!(self.host_pos + ids.len() <= self.maxt, "context limit {} reached", self.maxt);
+        self.prefill_lane()?;
+        let mut pf = self.pf.take().context("no batched prefill")?;
+        let r = if pf.pass.is_some() { self.prefill_pass(&mut pf, ids) } else { self.prefill_chunk_run(&mut pf, ids) };
+        self.pf = Some(pf);
+        r
+    }
+
+    fn prefill_chunk_run(&mut self, pf: &mut Q4Pf, ids: &[u32]) -> Result<()> {
         let n = ids.len();
         let p0 = self.host_pos;
-        ensure!(p0 + n <= self.maxt, "context limit {} reached", self.maxt);
-        self.prefill_lane()?;
         let s = self.stream.clone();
         let d = self.net.d;
         let (h, topk, im, ne) = (d.h, d.topk, d.im, d.ne);
@@ -2383,50 +2394,22 @@ impl Q4Fast {
             k.reserve(&s, need)?;
         }
         // The tokens, positions and n-gram rows.
-        let mut ctxs = Vec::with_capacity(n);
-        let mut ctx = self.ple_ctx;
-        for &t in ids {
-            ctxs.push(ctx);
-            ctx = [ctx[1], t];
-        }
-        {
-            let pf = self.pf.as_mut().unwrap();
-            s.memcpy_htod(ids, &mut pf.tok.slice_mut(0..n))?;
-            let posv: Vec<i32> = (0..n).map(|i| (p0 + i) as i32).collect();
-            s.memcpy_htod(&posv, &mut pf.pos.slice_mut(0..n))?;
-            if let (Some((w, _)), Some(e)) = (&self.erow, pf.erow.as_mut()) {
-                let mut rows = Vec::with_capacity(n * h);
-                for &t in ids {
-                    rows.extend_from_slice(&w.row(t as usize)?);
-                }
-                s.memcpy_htod(&rows, &mut e.slice_mut(0..n * h))?;
-            }
-            let st = pf.emb_st;
-            for ((p, _), e) in self.ples.iter().zip(pf.emb.iter_mut()) {
-                let rows = (0..n)
-                    .into_par_iter()
-                    .map(|i| -> Result<Vec<u16>> {
-                        let mut v = Vec::with_capacity(st);
-                        for r in p.ids(ctxs[i], ids[i], self.eos, self.hpn) {
-                            v.extend_from_slice(&p.row(r)?);
-                        }
-                        v.resize(st, 0);
-                        Ok(v)
-                    })
-                    .collect::<Result<Vec<_>>>()?
-                    .concat();
-                s.memcpy_htod(&rows, &mut e.slice_mut(0..rows.len()))?;
-            }
+        s.memcpy_htod(ids, &mut pf.tok.slice_mut(0..n))?;
+        let posv: Vec<i32> = (0..n).map(|i| (p0 + i) as i32).collect();
+        s.memcpy_htod(&posv, &mut pf.pos.slice_mut(0..n))?;
+        self.upload_embed(pf, ids)?;
+        let (rows, ctx) = self.ngram_rows(pf.emb_st, ids)?;
+        for (r, e) in rows.iter().zip(pf.emb.iter_mut()) {
+            s.memcpy_htod(r, &mut e.slice_mut(0..r.len()))?;
         }
         // Experts: copies in flight first.
         if let Some(c) = self.cache.as_mut() {
             c.finish(&s)?;
         }
-        let (mut recs, plan) = self.expert_plan();
+        let (mut recs, plan) = self.expert_plan(pf);
         if let Some(x) = &mut self.ssd {
             x.pass(n);
         }
-        let pf = self.pf.as_mut().unwrap();
         if hz {
             let flat: Vec<u64> = recs.iter().flatten().copied().collect();
             s.memcpy_htod(&flat, &mut pf.prec.slice_mut(0..flat.len()))?;
@@ -2448,132 +2431,12 @@ impl Q4Fast {
         let (x, y, a, wbuf) = (pf.x.device_ptr(&s).0, pf.y.device_ptr(&s).0, pf.a.device_ptr(&s).0, pf.w.device_ptr(&s).0);
         let (slot, cnt, list, prec) = (pf.slot.device_ptr(&s).0, pf.cnt.device_ptr(&s).0, pf.list.device_ptr(&s).0, pf.prec.device_ptr(&s).0);
         let handle = *pf.blas.handle();
-        // C[n][m] (f32, column-major m x n) = W[m][k] (bf16 rows) . X[n][k].
-        let gemm = |w: u64, m: i32, nn: i32, k: i32, xp: u64, yp: u64| -> Result<()> {
-            let (one, zero) = (1.0f32, 0.0f32);
-            // SAFETY: pointers to device buffers of at least these sizes.
-            unsafe {
-                cudarc::cublas::result::gemm_ex(
-                    handle,
-                    cublasOperation_t::CUBLAS_OP_T,
-                    cublasOperation_t::CUBLAS_OP_N,
-                    m,
-                    nn,
-                    k,
-                    &one as *const f32 as *const _,
-                    w as *const _,
-                    cudaDataType::CUDA_R_16BF,
-                    k,
-                    xp as *const _,
-                    cudaDataType::CUDA_R_16BF,
-                    k,
-                    &zero as *const f32 as *const _,
-                    yp as *mut _,
-                    cudaDataType::CUDA_R_32F,
-                    m,
-                    cublasComputeType_t::CUBLAS_COMPUTE_32F,
-                    cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
-                )?;
-            }
-            Ok(())
-        };
-        let dq_blocks = |slices: usize| ((slices * 32 * HZ_ROWS) as u32).div_ceil(128);
-        let prof = std::env::var_os("AMAF_PF_PROF").is_some();
-        let mut acc = [0f64; 9];
-        let ev = |s: &Arc<CudaStream>| -> Result<Option<CudaEvent>> {
-            Ok(if prof { Some(s.record_event(Some(cu::CUevent_flags::CU_EVENT_DEFAULT))?) } else { None })
-        };
-        let mut lastev = ev(&s)?;
-        macro_rules! tick {
-            ($i:expr) => {
-                if prof {
-                    let e = ev(&s)?;
-                    acc[$i] += lastev.as_ref().unwrap().elapsed_ms(e.as_ref().unwrap())? as f64;
-                    lastev = e;
-                }
-            };
-        }
-        let cfg = |g: (u32, u32), b: u32, sm: u32| LaunchConfig { grid_dim: (g.0, g.1, 1), block_dim: (b, 1, 1), shared_mem_bytes: sm };
+        let gemm = |w: u64, m: i32, nn: i32, k: i32, xp: u64, yp: u64| gemm(handle, w, m, nn, k, xp, yp);
+        let mut prof = PfProf::new(&s)?;
         let nt = n as i32;
-        // AMAF_Q4_PF_QSA=0: QSA token by token (A/B).
-        let qsa_on = std::env::var("AMAF_Q4_PF_QSA").map_or(true, |v| v != "0");
-        for st in &pf.steps {
-            match *st {
-                PfStep::Gemm { at, n: rows, k, w, hz: hzi } => {
-                    let ops = ops0 + at as u64 * osz;
-                    // SAFETY (launches below): arguments match the kernels; the tables point at live buffers.
-                    unsafe { s.launch_builder(&pf.f.stage).arg(&ops).arg(&x).launch(cfg((n as u32, 1), 256, self.smem))? };
-                    tick!(0);
-                    let wd = match hzi {
-                        None => w,
-                        Some((sl, _, _, split)) => {
-                            let sp = split as i32;
-                            unsafe { s.launch_builder(&pf.f.dequant).arg(&w).arg(&k).arg(&sp).arg(&wbuf).launch(cfg((dq_blocks(sl), 1), 128, 0))? };
-                            tick!(1);
-                            wbuf
-                        }
-                    };
-                    gemm(wd, rows, nt, k, x, y)?;
-                    tick!(2);
-                    unsafe { s.launch_builder(&pf.f.finish).arg(&ops).arg(&y).arg(&rows).launch(cfg(((rows as u32).div_ceil(256), n as u32), 256, 0))? };
-                    tick!(3);
-                }
-                PfStep::Seq { at, m: per } => {
-                    let ops = ops0 + at as u64 * osz;
-                    let nops = (per * n) as i32;
-                    let null = 0u64;
-                    unsafe {
-                        let mut b = s.launch_builder(&self.func);
-                        b.arg(&ops).arg(&nops).arg(&mut self.bar).arg(&self.bar_base).arg(&null).arg(&mut pf.cnts);
-                        b.launch_cooperative(cfg((self.grid, 1), 256, self.smem))?;
-                    }
-                    self.bar_base += (nops as u64 - 1) * self.grid as u64;
-                    tick!(4);
-                }
-                PfStep::Qsa { at } => {
-                    let ops = ops0 + at as u64 * osz;
-                    // Tokens with nc = (pos + 1) / R <= B attend to every complete group.
-                    let (r, b) = (d.ratio, d.budget_g);
-                    let j0 = if qsa_on { n.min(((b + 1) * r - 1).saturating_sub(p0)) } else { 0 };
-                    let st = 3i32;
-                    if j0 > 0 {
-                        let (g0, g1) = (p0 / r, (p0 + j0) / r);
-                        let (j0i, g0i) = (j0 as i32, g0 as i32);
-                        unsafe {
-                            s.launch_builder(&pf.f.qsa_kv).arg(&ops).arg(&st).launch(cfg((d.nkv as u32, j0 as u32), 256, self.smem))?;
-                            if g1 > g0 {
-                                s.launch_builder(&pf.f.qsa_comp).arg(&ops).arg(&st).arg(&g0i).launch(cfg(((g1 - g0) as u32, 1), 256, self.smem))?;
-                            }
-                            s.launch_builder(&pf.f.qsa_tail).arg(&ops).arg(&st).arg(&j0i).launch(cfg((1, 1), 256, 0))?;
-                            s.launch_builder(&pf.f.qsa_attn).arg(&ops).arg(&st).launch(cfg((d.nh as u32, j0 as u32), 256, self.smem))?;
-                        }
-                    }
-                    if j0 < n {
-                        let ops = ops + (3 * j0) as u64 * osz;
-                        let nops = (3 * (n - j0)) as i32;
-                        let null = 0u64;
-                        unsafe {
-                            let mut b = s.launch_builder(&self.func);
-                            b.arg(&ops).arg(&nops).arg(&mut self.bar).arg(&self.bar_base).arg(&null).arg(&mut pf.cnts);
-                            b.launch_cooperative(cfg((self.grid, 1), 256, self.smem))?;
-                        }
-                        self.bar_base += (nops as u64 - 1) * self.grid as u64;
-                    }
-                    tick!(4);
-                }
-                PfStep::Par { at } => {
-                    let ops = ops0 + at as u64 * osz;
-                    unsafe { s.launch_builder(&pf.f.par).arg(&ops).launch(cfg((d.ns as u32, n as u32), 256, self.smem))? };
-                    tick!(5);
-                }
-                PfStep::Delta { at, items, conv } => {
-                    let ops = ops0 + at as u64 * osz;
-                    unsafe {
-                        s.launch_builder(&pf.f.delta).arg(&ops).arg(&nt).launch(cfg((items, 1), 256, 0))?;
-                        s.launch_builder(&pf.f.delta_ring).arg(&ops).arg(&nt).launch(cfg((conv.div_ceil(256), 1), 256, 0))?;
-                    }
-                    tick!(5);
-                }
+        for i in 0..pf.steps.len() {
+            let st = pf.steps[i];
+            match st {
                 PfStep::Moe { at, layer } => {
                     let (up, dn) = (ops0 + at as u64 * osz, ops0 + (at + t) as u64 * osz);
                     let moe = &self.net.layers[layer].moe;
@@ -2584,12 +2447,12 @@ impl Q4Fast {
                     let counts = s.clone_dtoh(&pf.cnt)?;
                     let tk = n * topk;
                     unsafe { s.launch_builder(&pf.f.gather).arg(&up).arg(&slot).arg(&x).launch(cfg((tk as u32, 1), 128, 0))? };
-                    tick!(6);
+                    prof.tick(&s, 6)?;
                     let q = lq[layer];
                     if let Some(q) = q {
                         s.wait(ready[q].as_ref().unwrap())?;
                     }
-                    tick!(7);
+                    prof.tick(&s, 7)?;
                     // Used experts: (expert, first slot, slots).
                     let mut used = Vec::new();
                     let mut o = 0usize;
@@ -2681,12 +2544,14 @@ impl Q4Fast {
                         }
                     }
                     unsafe { s.launch_builder(&pf.f.scatter).arg(&dn).arg(&slot).arg(&(tk as i32)).arg(&y).launch(cfg(((tk + n) as u32, 1), 256, 0))? };
-                    tick!(8);
+                    prof.tick(&s, 8)?;
                 }
+                _ => self.pf_step(pf, st, n, p0, &mut prof)?,
             }
         }
-        if prof {
+        if prof.on() {
             s.synchronize()?;
+            let acc = prof.acc;
             eprintln!(
                 "q4 pf chunk {n}: stage {:.1} dequant {:.1} gemm {:.1} finish {:.1} seq {:.1} par+delta {:.1} route {:.1} dma wait {:.1} experts {:.1} ms",
                 acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7], acc[8]
@@ -2699,7 +2564,7 @@ impl Q4Fast {
             k.used = cnt;
         }
         self.ple_ctx = ctx;
-        let cap = self.pf.as_ref().unwrap().cap;
+        let cap = pf.cap;
         self.df_append(cap, n, p0)?;
         self.host_pos += n;
         self.since += n;
@@ -3417,7 +3282,7 @@ impl Q4Pipeline {
             let setup = self.stages.iter_mut().try_for_each(|m| -> Result<()> {
                 m._ctx.bind_to_thread()?;
                 ensure!(m._ctx.attribute(cu::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)? >= 8, "BF16 GEMM needs sm_80+");
-                m.prefill_setup()
+                m.prefill_setup(None)
             });
             if let Err(e) = setup {
                 crate::runtime::note!("Qwen4 multi-GPU batched prefill off ({e:#})");

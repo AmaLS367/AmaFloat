@@ -37,8 +37,9 @@ RTX 3050 Laptop 4 GB (PCIe 4.0 x8), Intel Core i5-11400H, 16 GB RAM, Kingston NV
 - 🎯 **Same text at every stage.** Placement, guessing and copy order only change *when* the bytes arrive.
 - 🏆 **7.07 is the best run** (127 tokens after a 27-token prompt). With the idle naps that keep the laptop
   cooler, expect about 6.7.
-- ⏳ **Start-up:** 34 s to load. A 27-token prompt took 6.1 s in the first version; a 244-token prompt takes
-  10 s with batched prefill.
+- ⏳ **Start-up:** 34 s to load. A 27-token prompt took 6.1 s in the first version.
+- 📚 **Long prompts:** 3878 tokens are read in 17.6 s (220 tok/s), 10,477 tokens in 55 s (190 tok/s, context
+  10752, 6000 MiB of RAM and 104 MiB of VRAM for experts).
 - 📦 **Disk:** 72 GiB of `.amaf` checkpoint plus a 44.8 GB expert file, written once in about 100 s.
 
 <a id="run-it"></a>
@@ -148,9 +149,9 @@ The tables are never loaded. The CPU reads those 16 rows from the mapped checkpo
 
 ### Long prompts
 
-A prompt of 64 tokens or more runs in batches, layer by layer, so each expert is read once per batch and
-not once per token. During that time the VRAM of the expert cache is lent to the batch buffers and taken
-back afterwards.
+A prompt of 64 tokens or more runs layer by layer: thousands of tokens (a pass) go through one layer before
+the next one starts, so each expert is read once per pass and not once per token. During that time the VRAM
+of the expert cache, and for longer prompts that of `lm_head`, is lent to the buffers and taken back afterwards.
 
 ### Keeping the laptop cool
 

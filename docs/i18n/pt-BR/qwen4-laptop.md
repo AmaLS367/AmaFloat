@@ -38,7 +38,8 @@ RTX 3050 Laptop 4 GB (PCIe 4.0 x8), Intel Core i5-11400H, 16 GB de RAM, Kingston
 
 - 🎯 **O mesmo texto em todas as etapas.** Posicionamento, palpites e ordem das cópias só mudam *quando* os bytes chegam.
 - 🏆 **7.07 é a melhor execução** (127 tokens após um prompt de 27). Com as pausas na espera que deixam o notebook mais frio, espere cerca de 6.7.
-- ⏳ **Inicialização:** 34 s para carregar. Um prompt de 27 tokens levava 6.1 s na primeira versão; um de 244 tokens leva 10 s com prefill em lote.
+- ⏳ **Inicialização:** 34 s para carregar. Um prompt de 27 tokens levava 6.1 s na primeira versão.
+- 📚 **Prompts longos:** 3878 tokens são lidos em 17.6 s (220 tok/s) e 10477 tokens em 55 s (190 tok/s, contexto 10752, 6000 MiB de RAM e 104 MiB de VRAM para especialistas).
 - 📦 **Disco:** 72 GiB de checkpoint `.amaf` mais um arquivo de especialistas de 44.8 GB, gravado uma vez em cerca de 100 s.
 
 <a id="run-it"></a>
@@ -125,7 +126,7 @@ O Qwen4 adiciona na camada 2 uma consulta a 2-gramas e 3-gramas com hash: 16 lin
 
 ### Prompts longos
 
-Um prompt de 64 tokens ou mais roda em lotes, camada por camada, então cada especialista é lido uma vez por lote e não uma vez por token. Nesse período a VRAM do cache de especialistas é emprestada aos buffers do lote e devolvida depois.
+Um prompt de 64 tokens ou mais roda camada por camada: milhares de tokens (uma passada) atravessam uma camada antes de a próxima começar, então cada especialista é lido uma vez por passada e não uma vez por token. Nesse período a VRAM do cache de especialistas, e em prompts mais longos também a do `lm_head`, é emprestada aos buffers e devolvida depois.
 
 ### Mantendo o notebook frio
 

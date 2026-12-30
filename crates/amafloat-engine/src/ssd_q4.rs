@@ -122,6 +122,8 @@ pub(crate) struct SsdExperts {
     /// slot is not refilled within the step that read it: the GPU may be reading it, or still
     /// hold its old bytes in a cache.
     used: Vec<u64>,
+    /// The last so many slots hold something else (`park`).
+    parked: usize,
     /// Per slot whether it has a read currently in flight (mirrors `flying` for O(1) checks).
     flying_slot: Vec<bool>,
     /// Per expert its uses, recent ones weighing more (`gain` grows by 1 / decay per token).
@@ -204,6 +206,7 @@ impl SsdExperts {
             who: vec![NONE; n],
             used: vec![0; n],
             flying_slot: vec![false; n],
+            parked: 0,
             score: vec![0.0; all],
             gain: 1.0,
             decay,
@@ -253,6 +256,11 @@ impl SsdExperts {
 
     pub(crate) fn file(&self) -> &ExpertFile {
         self.reader.file()
+    }
+
+    /// Bytes of a slot: the largest expert, padded.
+    pub(crate) fn stride(&self) -> usize {
+        self.stride
     }
 
     pub(crate) fn mailbox(&self) -> u64 {
@@ -306,9 +314,42 @@ impl SsdExperts {
         self.gain /= self.decay.powi(n.min(64) as i32);
     }
 
+    /// Host memory for `bytes` of something else until `unpark` (the GPU idle, no VRAM slots):
+    /// the last slots, whose experts are forgotten. None: too few slots would be left.
+    pub(crate) fn park(&mut self, bytes: usize) -> Option<*mut u8> {
+        let k = bytes.div_ceil(self.stride);
+        // Two layers: one in use, one read ahead.
+        if self.vram.is_some() || self.parked > 0 || self.who.len() < k + 2 * self.ne + self.topk {
+            return None;
+        }
+        let first = self.who.len() - k;
+        for f in std::mem::take(&mut self.flying) {
+            let s = self.slot[f.0];
+            if s != NONE && s as usize >= first {
+                // Whether it succeeds does not matter: nobody waits for this expert.
+                let _ = f.1.wait();
+                self.flying_slot[s as usize] = false;
+            } else {
+                self.flying.push(f);
+            }
+        }
+        for s in first..self.who.len() {
+            if self.who[s] != NONE {
+                self.clear(self.who[s] as usize);
+            }
+        }
+        self.parked = k;
+        // SAFETY: inside the slots.
+        Some(unsafe { (self.slots.host_ptr() as *mut u8).add(self.slots_off + first * self.stride) })
+    }
+
+    pub(crate) fn unpark(&mut self) {
+        self.parked = 0;
+    }
+
     /// Whether every expert of a layer, and of the next one, has a slot: batched prompts.
     pub(crate) fn holds_a_layer(&self) -> bool {
-        self.who.len() >= self.ne + self.topk
+        self.who.len() - self.parked >= self.ne + self.topk
     }
 
     /// A layer of a batched prompt of `n` tokens: start reading the experts it uses (expert,
@@ -557,7 +598,7 @@ impl SsdExperts {
         };
         // The best slot first, `busy` only when it matters: it is slower.
         let mut best: Option<(f64, usize)> = None;
-        for s in 0..self.who.len() {
+        for s in 0..self.who.len() - self.parked {
             let r = rank(s);
             if best.is_none_or(|b| r < b.0) && !busy(s) {
                 best = Some((r, s));

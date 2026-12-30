@@ -539,7 +539,7 @@ impl Worker {
             self.stash(true)?;
         }
         // Chunks end at the state to save.
-        let end = save_at.filter(|&s| s > done).unwrap_or(len).min(done + 512);
+        let end = save_at.filter(|&s| s > done).unwrap_or(len).min(done + self.r.prompt_chunk());
         let chunk = &job.prompt[done..end];
         let next = self.r.feed(chunk)?;
         self.fed.extend_from_slice(chunk);

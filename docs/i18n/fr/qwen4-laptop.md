@@ -38,7 +38,8 @@ RTX 3050 Laptop 4 GB (PCIe 4.0 x8), Intel Core i5-11400H, 16 GB de RAM, Kingston
 
 - 🎯 **Le même texte à chaque étape.** Placement, prédiction et ordre des copies ne changent que *le moment* où les octets arrivent.
 - 🏆 **7.07 est la meilleure exécution** (127 tokens après un prompt de 27). Avec les pauses d'attente qui gardent le portable plus frais, comptez environ 6.7.
-- ⏳ **Démarrage :** 34 s de chargement. Un prompt de 27 tokens prenait 6.1 s dans la première version ; un prompt de 244 tokens prend 10 s avec le prefill par lots.
+- ⏳ **Démarrage :** 34 s de chargement. Un prompt de 27 tokens prenait 6.1 s dans la première version.
+- 📚 **Longs prompts :** 3878 tokens sont lus en 17.6 s (220 tok/s), 10477 tokens en 55 s (190 tok/s, contexte 10752, 6000 MiB de RAM et 104 MiB de VRAM pour les experts).
 - 📦 **Disque :** 72 GiB de checkpoint `.amaf` plus un fichier d'experts de 44.8 GB, écrit une fois en environ 100 s.
 
 <a id="run-it"></a>
@@ -125,7 +126,7 @@ Qwen4 ajoute à la couche 2 une recherche de 2-grammes et 3-grammes hachés : 16
 
 ### Longs prompts
 
-Un prompt de 64 tokens ou plus est traité par lots, couche par couche : chaque expert est lu une fois par lot et non une fois par token. Pendant ce temps la VRAM du cache d'experts est prêtée aux tampons du lot puis reprise.
+Un prompt de 64 tokens ou plus est traité couche par couche : des milliers de tokens (une passe) traversent une couche avant que la suivante ne commence, donc chaque expert est lu une fois par passe et non une fois par token. Pendant ce temps la VRAM du cache d'experts, et pour les prompts plus longs celle de `lm_head`, est prêtée aux tampons puis reprise.
 
 ### Garder le portable au frais
 
