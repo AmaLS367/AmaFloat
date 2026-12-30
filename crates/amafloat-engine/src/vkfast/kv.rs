@@ -174,4 +174,3 @@ pub(crate) fn rope_table_scaled(vk: &Gpu, inv_freq: &[f32], ctx: usize, ms: f32)
         .collect();
     vk.upload(&t)
 }
-

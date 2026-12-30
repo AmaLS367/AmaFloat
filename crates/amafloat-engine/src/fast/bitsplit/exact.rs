@@ -70,7 +70,6 @@ pub(super) struct Replay {
 /// A prefill kernel over a layer's ops: function, blocks, threads per block.
 pub(in crate::fast) type Launch = (CudaFunction, u32, u32);
 
-
 pub(super) fn shift(v: &mut u64, from: u64, len: u64, to: u64) {
     if *v >= from && *v < from + len {
         *v = *v - from + to;

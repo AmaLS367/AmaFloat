@@ -10,32 +10,32 @@
 mod bitsplit;
 pub use bitsplit::SplitStats;
 pub mod dory;
-mod lanes;
-mod offload;
-pub(crate) mod pipeline;
 mod draft;
 mod eager;
 mod kv;
+mod lanes;
 mod load;
 mod mat;
 mod mega;
+mod offload;
+pub(crate) mod pipeline;
 mod prefill;
 mod spec;
 mod state;
-pub use draft::CapBuf;
-use kv::*;
-pub(crate) use kv::{KvzPool, restore_rows, save_rows};
-use mat::*;
-pub(crate) use mat::Pinned;
-use prefill::*;
-use spec::*;
 use crate::bitsplit::SplitMode;
 use crate::kvz::{self, Layout};
 pub use crate::snapshot::Snapshot;
 use crate::snapshot::{KvRows, SnapReader, StateBuf};
+pub use draft::CapBuf;
+use kv::*;
+pub(crate) use kv::{KvzPool, restore_rows, save_rows};
+pub(crate) use mat::Pinned;
+use mat::*;
 pub(crate) use offload::available_ram;
 pub use pipeline::Pipeline;
 use pipeline::Shard;
+use prefill::*;
+use spec::*;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
@@ -227,7 +227,6 @@ struct Kernels {
     embed_hz8: CudaFunction,
 }
 
-
 struct DeltaLayer {
     w_in: Mat, // [qkv | z | b | a] x hidden
     w_out: Mat,
@@ -295,7 +294,6 @@ struct GemmaState {
     embed_scale: f32,
     softcap: f32,
 }
-
 
 /// LFM3 gated short convolution: proj = [B | C | x] = w_in h.
 struct ConvLayer {
@@ -674,8 +672,6 @@ pub(crate) const OUT_BF16: i32 = 0;
 const OUT_RES: i32 = 1;
 pub(crate) const OUT_LOGITS: i32 = 2;
 
-
-
 struct Mega {
     passes: Vec<pipeline::Phase>,
     /// The build's name (build.rs), e.g. `mega_hz2_anyk`.
@@ -711,12 +707,10 @@ struct Mega {
     pf_mhc: Option<CudaFunction>,
 }
 
-
 /// Tokens per verify of the `_spec` builds (mega.cu SPEC_T).
 pub const SPEC_T: usize = 4;
 /// Most tokens per verify the capture rows hold (`cap_step`).
 pub(crate) const CAP_TOKENS: usize = 16;
-
 
 /// `FastModel::state_views`.
 fn states_of(layers: &mut [Layer]) -> Vec<&mut CudaSlice<f32>> {
@@ -736,7 +730,6 @@ fn grid(n: i32, sms: u32) -> LaunchConfig {
     LaunchConfig { grid_dim: (blocks, 1, 1), block_dim: (BLOCK, 1, 1), shared_mem_bytes: 0 }
 }
 
-
 impl FastModel {
     pub fn weight_bytes(&self) -> usize {
         let l: usize = self
@@ -753,7 +746,6 @@ impl FastModel {
         let v: usize = self.variants.iter().flatten().map(|(_, _, m)| m.bytes()).sum();
         l + t + v + self.embed.as_ref().map_or(0, Mat::bytes) + self.lm_head.as_ref().map_or(0, Mat::bytes)
     }
-
 
     /// Megakernel grid size and op count, if enabled.
     pub fn mega_info(&self) -> Option<(u32, i32)> {
@@ -787,7 +779,6 @@ impl FastModel {
         m.bar_base += (nops as u64 - 1) * m.grid as u64;
         Ok(())
     }
-
 
     /// Clear recurrent state and KV position.
     pub fn reset(&mut self) -> Result<()> {

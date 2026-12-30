@@ -231,4 +231,3 @@ pub(super) fn w1p(w: &[f32], len: usize) -> Vec<f32> {
 pub(super) fn kv_bytes_of(c: &Config, maxt: usize, kvz: bool) -> usize {
     c.num_key_value_heads * maxt * if kvz { c.head_dim * 3 / 2 + 8 } else { c.head_dim * 2 }
 }
-

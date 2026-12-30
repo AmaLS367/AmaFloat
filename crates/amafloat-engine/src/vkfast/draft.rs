@@ -144,7 +144,6 @@ impl VkModel {
         Ok(())
     }
 
-
     /// KV caches as (buffer, KV heads, head_dim), each [heads][ctx][head_dim] bf16; Gemma's
     /// KV-shared layers left out.
     pub(super) fn kv_bufs(&self) -> Vec<(&Buffer, usize, usize)> {
@@ -222,5 +221,4 @@ impl VkModel {
         let t = self.vk.read::<u32>(&self.state, 1)?;
         self.vk.write_at(&self.state, 0, &[t[0], s.pos as u32])
     }
-
 }

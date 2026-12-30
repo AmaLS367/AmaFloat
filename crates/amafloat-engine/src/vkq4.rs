@@ -10,8 +10,8 @@
 //! GEMVs run without split-K (whole row groups). `--kv-host`: KV caches in host-visible
 //! memory; `--kvz`: lossless compressed KV caches (vkfast.rs `VkKvz`).
 
-mod lanes;
 mod experts;
+mod lanes;
 mod load;
 mod net;
 use experts::*;
@@ -714,4 +714,3 @@ impl VkQ4 {
 fn ple_rows(p: &qwen4::Ple, ids: &[usize]) -> Result<Vec<u16>> {
     Ok(ids.par_iter().map(|&r| p.row(r).map(|v| v.into_owned())).collect::<Result<Vec<_>>>()?.concat())
 }
-

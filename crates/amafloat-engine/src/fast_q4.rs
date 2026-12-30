@@ -32,12 +32,12 @@ use crate::ssd_q4::SsdExperts;
 pub use crate::ssd_q4::SsdStats;
 use pass::{PfProf, cfg, dq_blocks, gemm};
 
-mod lanes;
-mod pass;
 mod experts;
+mod lanes;
 mod load;
 mod mem;
 mod net;
+mod pass;
 mod pipeline;
 mod prefill;
 mod spec;
@@ -58,7 +58,6 @@ const OP_PLE4: i32 = 14;
 const OP_ASK: i32 = 18;
 const IN_HCMIX: i32 = 7;
 const IN_HCUP: i32 = 8;
-
 
 struct Hc {
     norm: u64,
@@ -249,7 +248,6 @@ struct Net {
     cap_ids: Vec<usize>,
 }
 
-
 pub struct Q4Fast {
     _ctx: Arc<CudaContext>,
     net: Net,
@@ -322,7 +320,6 @@ pub struct Q4Fast {
     lanes: Option<lanes::Lanes>,
 }
 
-
 #[derive(Clone, Copy, Debug)]
 pub enum ExpertMem {
     /// As many MoE layers' experts in VRAM as fit in this many bytes, the rest in host memory.
@@ -330,7 +327,6 @@ pub enum ExpertMem {
     /// Fill VRAM, keeping this many bytes free.
     Auto { reserve: usize },
 }
-
 
 impl Q4Fast {
     /// Bytes in VRAM and in mapped host memory (weights, caches, buffers).
@@ -346,7 +342,6 @@ impl Q4Fast {
     pub fn prompt_chunk(&self) -> usize {
         self.pass_tokens().max(512)
     }
-
 
     /// Upload `t` (and its n-gram rows) and launch the full table, or with `pre` the
     /// prefill table (no lm_head).
@@ -447,7 +442,6 @@ impl Q4Fast {
     pub fn cuda(&self) -> (Arc<CudaContext>, Arc<CudaStream>) {
         (self._ctx.clone(), self.stream.clone())
     }
-
 
     /// Expert selections served from VRAM, all selections, experts copied into the cache.
     pub fn expert_stats(&self) -> Option<(u64, u64, u64)> {

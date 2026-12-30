@@ -706,7 +706,6 @@ impl DoryFast {
         }
         Ok(next)
     }
-
 }
 
 impl Drop for DoryFast {

@@ -31,8 +31,8 @@ pub(super) const PLE_ROWS: usize = crate::bitsplit::MAX_CHECK * SPEC_T;
 const HOST_RESERVE: usize = 1 << 30;
 mod exact;
 mod mat;
-use exact::*;
 pub(super) use exact::Checked;
+use exact::*;
 use mat::*;
 pub(super) use mat::{Part, PleFile, SplitMat, check_host_ram};
 
@@ -126,7 +126,6 @@ struct Run {
     n: usize,
     ids: Vec<u32>,
 }
-
 
 impl Split {
     /// `module`: the draft's build; `embed` as in `exact`.
@@ -691,7 +690,6 @@ impl Split {
         Ok(w)
     }
 }
-
 
 #[cfg(test)]
 mod tests {

@@ -148,4 +148,3 @@ impl Filter {
         (content, reasoning)
     }
 }
-

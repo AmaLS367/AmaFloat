@@ -15,7 +15,18 @@ impl FastModel {
     /// `norm_in` (the final norm, or the head's own for chained drafts), token id at `tok`,
     /// entry slot at `pos`. Scratch: h2, act, proj; the head's residual stream is `tmp`. With
     /// `head`, the draft lm_head writes the draft to ab.mtok (and increments ab.mpos).
-    pub(super) fn mtp_ops(&self, ab: &Acts, h_in: u64, norm_in: u64, tok: u64, pos: u64, head: bool, pv: u64, pi: u64, done: u64) -> (Vec<Op>, Vec<&'static str>) {
+    pub(super) fn mtp_ops(
+        &self,
+        ab: &Acts,
+        h_in: u64,
+        norm_in: u64,
+        tok: u64,
+        pos: u64,
+        head: bool,
+        pv: u64,
+        pi: u64,
+        done: u64,
+    ) -> (Vec<Op>, Vec<&'static str>) {
         let t = self.mtp.as_ref().unwrap();
         let s = &self.stream;
         let c = &self.d;

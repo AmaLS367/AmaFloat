@@ -305,7 +305,15 @@ impl VkModel {
         Self::finish_g(vk, hz, d, layers, embed, None, final_norm, ropes, qmax.max(h), Some(gs))
     }
 
-    pub(super) fn new_q35(vk: Gpu, cfg: &crate::qwen35::Config, tied: bool, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
+    pub(super) fn new_q35(
+        vk: Gpu,
+        cfg: &crate::qwen35::Config,
+        tied: bool,
+        hz: bool,
+        kvz: bool,
+        ctx: Option<usize>,
+        w: &HashMap<String, RawTensor>,
+    ) -> Result<Self> {
         ensure!(cfg.linear_key_head_dim == 128 && cfg.linear_value_head_dim == 128, "delta kernel assumes 128-dim heads");
         ensure!(cfg.linear_num_value_heads.is_multiple_of(cfg.linear_num_key_heads), "value heads not a multiple of key heads");
         ensure!(cfg.head_dim == 256 && cfg.linear_conv_kernel_dim == 4, "unsupported attention/conv shape");
@@ -510,13 +518,21 @@ impl VkModel {
         m.build()?;
         Ok(m)
     }
-
 }
 
 /// Row-concatenated BF16 matrices, columns zero-padded from `k_dim` to `kd` (and each part's
 /// rows to `rows` with zero rows); Huffman-coded under `hz` (slices for `warps`).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn load_mat(vk: &Gpu, w: &HashMap<String, RawTensor>, hz: bool, warps: usize, names: &[String], k_dim: usize, kd: usize, rows: Option<usize>) -> Result<VMat> {
+pub(super) fn load_mat(
+    vk: &Gpu,
+    w: &HashMap<String, RawTensor>,
+    hz: bool,
+    warps: usize,
+    names: &[String],
+    k_dim: usize,
+    kd: usize,
+    rows: Option<usize>,
+) -> Result<VMat> {
     let mut v = Vec::new();
     for name in names {
         let part = w.get(name).with_context(|| format!("missing tensor {name}"))?.bf16()?;

@@ -518,5 +518,4 @@ impl VkModel {
         labels.push("feed");
         (ops, labels)
     }
-
 }

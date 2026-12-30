@@ -477,5 +477,4 @@ impl VkQ4 {
         self.src = Some((net, b));
         Ok(())
     }
-
 }

@@ -151,7 +151,14 @@ pub(super) enum Gates<'a> {
 }
 
 /// The experts of a layer as they go to the file, one by one to `put`; its `small` blob.
-pub(super) fn pack_layer(enc: &Enc, c: &Config, u: (usize, usize), gates: Gates, dn: &[u16], mut put: impl FnMut(&[u8], [u64; 4]) -> Result<()>) -> Result<Vec<u8>> {
+pub(super) fn pack_layer(
+    enc: &Enc,
+    c: &Config,
+    u: (usize, usize),
+    gates: Gates,
+    dn: &[u16],
+    mut put: impl FnMut(&[u8], [u64; 4]) -> Result<()>,
+) -> Result<Vec<u8>> {
     let (ne, h, im) = (c.num_experts, c.hidden_size, c.moe_intermediate_size);
     let (sg, sd) = (2 * im * h, h * im);
     ensure!(dn.len() == ne * sd && !matches!(gates, Gates::Values(g) if g.len() != ne * sg), "expert sizes");

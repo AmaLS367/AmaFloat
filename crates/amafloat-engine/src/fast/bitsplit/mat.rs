@@ -179,7 +179,6 @@ pub(super) struct Chunk {
 /// buffer, first row and rows.
 pub(super) type Planned = (usize, usize, usize, usize);
 
-
 /// Gemma's per-layer embedding table left in its file (4.5 GB in E2B), read a token's row at a
 /// time into page-locked memory.
 pub(in crate::fast) struct PleFile {
@@ -216,7 +215,6 @@ impl PleFile {
         Ok(())
     }
 }
-
 
 impl SplitMat {
     /// Page-locked host RAM.

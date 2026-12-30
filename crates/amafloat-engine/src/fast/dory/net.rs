@@ -237,4 +237,3 @@ impl Store {
         Ok(W { ptr, n: n as i32, k: k as i32, sp: sp as i32 })
     }
 }
-

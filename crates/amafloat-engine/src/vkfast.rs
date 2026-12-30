@@ -383,7 +383,6 @@ fn bf16_bits(x: f32) -> u16 {
     amafloat_gpu::reference::f2bf(x)
 }
 
-
 impl VkModel {
     /// The op table and both graphs.
     fn build(&mut self) -> Result<()> {
@@ -494,8 +493,6 @@ impl VkModel {
             .chain(self.gemma.iter().flat_map(|g| std::iter::once(&g.proj).chain(g.ple.iter().flat_map(|p| [&p.gate, &p.proj]))))
             .map(VMat::inner)
     }
-
-
 
     fn read_state(&self) -> (u32, usize) {
         let b = self.readback.host().unwrap();
@@ -651,7 +648,6 @@ impl VkModel {
         Ok(tok)
     }
 
-
     /// Rewind works without recurrent state (Llama-like models, Gemma 4).
     pub fn can_rewind(&self) -> bool {
         self.layers.iter().all(|l| matches!(l.mixer, Mixer::Std(_) | Mixer::Gemma(_) | Mixer::Gated(_)))
@@ -694,4 +690,3 @@ impl VkModel {
         self.pf.as_ref().map(Prefill::stats)
     }
 }
-

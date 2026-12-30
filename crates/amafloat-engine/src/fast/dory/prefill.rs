@@ -53,7 +53,6 @@ pub(super) enum Step {
 /// Queries per warp of pf_attn_q at head_dim 128.
 pub(super) const PF_QW: u32 = 4;
 
-
 impl DoryFast {
     /// Feed a prompt chunk; returns the greedy next token after its last id. All ids but the
     /// last run batched (AMAF_PREFILL=0: one by one).

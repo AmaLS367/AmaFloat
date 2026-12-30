@@ -235,7 +235,6 @@ pub fn validate_gpus(ids: &[usize]) -> Result<()> {
     Ok(())
 }
 
-
 /// Weight paths, a directory standing for its sorted *.amaf files.
 pub fn expand_weights(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
