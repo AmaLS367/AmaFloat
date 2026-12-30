@@ -54,11 +54,12 @@ impl VkModel {
             loops: c.loops,
             sandwich: lfm || muse.is_some(),
             kvz,
+            xcap: xcap(&vk),
             rope_mode: c.rope_mode(),
             muse: c.muse.as_ref().map(|m| (m.post_eps as f32, m.output_multiplier, m.softcap as i32)),
         };
         ensure!(!hz || c.vocab_size.is_multiple_of(HZ_ROWS), "vocab_size must be a multiple of {HZ_ROWS} for --hz");
-        ensure!(d.ip * 2 <= 8 * 6144 && d.hp <= 8192, "GEMV input too wide for the shared-memory staging");
+        ensure!(d.hp <= 8192, "hidden size {} above 8192", d.hidden);
         let warps = vk.cores as usize * WG_PER_CORE * 8;
         let g = |n: &str| w.get(n).with_context(|| format!("missing tensor {n}"));
         let load = |names: &[String], k_dim: usize, kd: usize| load_mat(&vk, w, hz, warps, names, k_dim, kd, None);
@@ -219,6 +220,7 @@ impl VkModel {
             loops: 1,
             sandwich: false,
             kvz,
+            xcap: xcap(&vk),
             rope_mode: 0,
             muse: None,
         };
@@ -344,6 +346,7 @@ impl VkModel {
             loops: 1,
             sandwich: false,
             kvz,
+            xcap: xcap(&vk),
             rope_mode: 0,
             muse: None,
         };
@@ -489,6 +492,7 @@ impl VkModel {
             proj: vk.alloc(max_in * 2)?,
             act: vk.alloc(act * 2)?,
             ebuf: vk.alloc(d.hp * 2)?,
+            xstage: None,
             logits: vk.alloc(d.vocab * 4)?,
             state: vk.alloc(16)?,
             readback: vk.alloc_host(16, false)?,

@@ -36,7 +36,7 @@ use crate::spec::accept;
 use crate::vkdflash::{DflashConfig, VkDflash, VkEmbed, VkHead};
 use crate::vkprefill::row_stride;
 use crate::vkprefill::{Act, BodyOp, Prefill};
-use crate::vkspec::{SPEC_T, VkSpec};
+use crate::vkspec::{SPEC_T, VkSpec, stage_kernel};
 
 /// Op table entry (layout of `Op` in ops.comp).
 #[repr(C)]
@@ -306,6 +306,8 @@ struct Dims {
     sandwich: bool,
     /// KVZ caches.
     kvz: bool,
+    /// Bytes of GEMV input staged in shared memory at most.
+    xcap: usize,
     /// OP_ATTN_STD RoPE bits (Phi-3 rotary dims << 16; llama::Config::rope_mode).
     rope_mode: i32,
     /// Muse Glimmer: (post-norm eps, logit multiplier, softcap).
@@ -349,6 +351,8 @@ pub struct VkModel {
     proj: Buffer,
     act: Buffer,
     ebuf: Buffer,
+    /// Staged input of the GEMVs too wide for shared memory (`Dims::xcap`), if any.
+    xstage: Option<Buffer>,
     logits: Buffer,
     /// [tok, pos, prompt end] (u32, i32, i32), device local.
     state: Buffer,
@@ -383,6 +387,13 @@ fn bf16_bits(x: f32) -> u16 {
     amafloat_gpu::reference::f2bf(x)
 }
 
+/// `Dims::xcap`: the device's shared memory less the GEMV's LUT and reduction arrays.
+/// AMAF_VK_XCAP: at most this many bytes, as on a GPU with less (tests).
+fn xcap(vk: &Gpu) -> usize {
+    let cap = vk.max_shared().saturating_sub(2048);
+    std::env::var("AMAF_VK_XCAP").ok().and_then(|v| v.parse().ok()).map_or(cap, |v: usize| v.min(cap))
+}
+
 impl VkModel {
     /// The op table and both graphs.
     fn build(&mut self) -> Result<()> {
@@ -391,6 +402,13 @@ impl VkModel {
             ops.iter_mut().filter(|o| matches!(o.ty, OP_ATTN_STD | OP_ATTN | OP_ATTN_G)).for_each(|o| o.p[6] = k.ctl.addr);
         }
         let attn = if self.kvz.is_some() { "op_attn_std_kvz" } else { "op_attn_std" };
+        // GEMVs whose input does not fit in shared memory read it from `xstage`.
+        let wide = |o: &VkOp| o.ty == OP_GEMV && o.k as usize * 2 > self.d.xcap;
+        if let Some(k) = ops.iter().filter(|o| wide(o)).map(|o| o.k as usize).max() {
+            let b = self.vk.alloc(k * 2)?;
+            ops.iter_mut().filter(|o| wide(o)).for_each(|o| o.p[5] = b.addr);
+            self.xstage = Some(b);
+        }
         let table = self.vk.upload(&ops)?;
         self.vk.free_stage();
         let wgs = (self.vk.cores as usize * WG_PER_CORE).max(1);
@@ -402,7 +420,14 @@ impl VkModel {
                     let hzm = self.op_mat_hz(op);
                     let units = if hzm { self.slices_of(op.w) } else { (op.n as usize).div_ceil(HZ_ROWS) };
                     let groups = units.div_ceil(8).clamp(1, wgs) as u32;
-                    (if hzm { "op_gemv_hz" } else { "op_gemv" }, [(op.k as u32 / 8).max(1), op.in_mode as u32, op.out_mode as u32], groups)
+                    let kernel = match (hzm, wide(op)) {
+                        (false, false) => "op_gemv",
+                        (true, false) => "op_gemv_hz",
+                        (false, true) => "op_gemv_xg",
+                        (true, true) => "op_gemv_hz_xg",
+                    };
+                    let xs = if wide(op) { 1 } else { (op.k as u32 / 8).max(1) };
+                    (kernel, [xs, op.in_mode as u32, op.out_mode as u32], groups)
                 }
                 OP_ATTN_STD | OP_ATTN | OP_ATTN_G => (attn, [1, 0, 0], op.i0 as u32),
                 OP_DELTA => ("op_delta", [1, 0, 0], (op.i0 * 4) as u32),
@@ -423,6 +448,9 @@ impl VkModel {
             }
             for &i in sel {
                 let s = &steps[i];
+                if let Some(kernel) = stage_kernel(s.kernel) {
+                    v.push(Step::Op { kernel, spec: s.spec, idx: s.idx as i32, groups: 1 });
+                }
                 v.push(Step::Op { kernel: s.kernel, spec: s.spec, idx: s.idx as i32, groups: s.groups });
             }
             v.push(Step::Copy { src: &self.state, src_off: 0, dst: &self.readback, dst_off: 0, size: 16 });

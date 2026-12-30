@@ -17,6 +17,8 @@ const VARIANTS: &[(&str, &str, &str, &[&str])] = &[
     // Decode ops of the per-op Vulkan engine (amafloat-engine vkfast.rs).
     ("op_gemv", "ops.comp", "K_GEMV", &[]),
     ("op_gemv_hz", "ops.comp", "K_GEMV", &["HZ"]),
+    ("op_gemv_xg", "ops.comp", "K_GEMV", &["XG"]),
+    ("op_gemv_hz_xg", "ops.comp", "K_GEMV", &["HZ", "XG"]),
     ("op_gemv_t4", "ops.comp", "K_GEMV", &["SPEC=4"]),
     ("op_gemv_hz_t4", "ops.comp", "K_GEMV", &["HZ", "SPEC=4"]),
     ("op_gemv_t2", "ops.comp", "K_GEMV", &["SPEC=2"]),

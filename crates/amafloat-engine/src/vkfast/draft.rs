@@ -25,6 +25,7 @@ impl VkModel {
     pub(super) fn token_acts(&self) -> Vec<Act> {
         let mut acts = vec![&self.h, &self.h2, &self.tmp, &self.proj, &self.act, &self.ebuf, &self.logits];
         acts.extend(self.cap.as_ref());
+        acts.extend(self.xstage.as_ref());
         if let Some(g) = &self.gemma {
             acts.extend([&g.raw, &g.buf, &g.tmp]);
         }

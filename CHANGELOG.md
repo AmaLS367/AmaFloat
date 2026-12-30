@@ -7,6 +7,10 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+- **Metal: models with wide MLPs start**, such as Muse Glimmer 1.5 30B (`K` = 19968). Their matrix inputs did not fit in the
+  32 KB of threadgroup memory of Apple GPUs, so building the pipelines failed; such inputs are now staged in device memory.
+  The same applies to Vulkan GPUs with little shared memory
+  ([#51](https://github.com/AmaLS367/AmaFloat/issues/51)).
 - **DFlash 2 drafts take less VRAM and run faster:** the drafter reads the target's own embedding and `lm_head` instead of
   copying them (CUDA and Vulkan), and its selector tables stay in host memory. On CUDA, `--hz` now also keeps the drafter's
   large matrices compressed in VRAM. Nanbeige4.3-3B with `--dflash` on a T4 takes 10.6 GB instead of 12.1 as BF16 and 7.9 GB

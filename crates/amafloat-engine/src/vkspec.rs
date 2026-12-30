@@ -103,8 +103,12 @@ fn batched(ty: i32) -> bool {
 /// Such an op over `t` tokens (its table copies from `base`; the first `live` ones matter): one
 /// pass over a GEMV's weights where the inputs (and the LUT and reduction arrays) of all `t`
 /// fit in shared memory, else workgroup y = token.
-pub(crate) fn batched_step<'a>(vk: &Gpu, b: &BodyOp, base: usize, t: usize, live: usize) -> Step<'a> {
-    if b.op.ty == OP_GEMV && 2 * t * b.op.k as usize + 2048 <= vk.spec_shared() {
+pub(crate) fn batched_step<'a>(vk: &Gpu, b: &BodyOp, base: usize, t: usize, live: usize) -> Vec<Step<'a>> {
+    if let Some(kernel) = stage_kernel(b.kernel) {
+        let grid = |kernel, gx| Step::OpGrid { kernel, spec: b.spec, idx: base as i32, groups: [gx, live as u32] };
+        return vec![grid(kernel, 1), grid(b.kernel, b.groups)];
+    }
+    let step = if b.op.ty == OP_GEMV && 2 * t * b.op.k as usize + 2048 <= vk.spec_shared() {
         let kernel = match (b.kernel == "op_gemv_hz", t) {
             (true, 2) => "op_gemv_hz_t2",
             (true, _) => "op_gemv_hz_t4",
@@ -114,7 +118,14 @@ pub(crate) fn batched_step<'a>(vk: &Gpu, b: &BodyOp, base: usize, t: usize, live
         Step::Op { kernel, spec: [b.spec[0] * t as u32, b.spec[1], b.spec[2]], idx: base as i32, groups: b.groups }
     } else {
         Step::OpGrid { kernel: b.kernel, spec: b.spec, idx: base as i32, groups: [b.groups, live as u32] }
-    }
+    };
+    vec![step]
+}
+
+/// The kernel that stages the input of a GEMV reading it from device memory (`_xg`), to run
+/// before it.
+pub(crate) fn stage_kernel(gemv: &str) -> Option<&'static str> {
+    gemv.ends_with("_xg").then_some("op_gemv_pfs")
 }
 
 /// Where the caches and recurrent states of several sequences are: `[lane][cache]` device
@@ -204,7 +215,7 @@ impl VkBatch {
         let mut j = 0;
         while j < body.len() {
             if batched(body[j].op.ty) {
-                v.push(batched_step(vk, &body[j], j * t, t, n));
+                v.extend(batched_step(vk, &body[j], j * t, t, n));
                 j += 1;
                 continue;
             }
@@ -281,7 +292,7 @@ impl VkSpec {
         while j < body.len() {
             let b = &body[j];
             if batched(b.op.ty) {
-                v.push(batched_step(vk, b, j * t, t, t));
+                v.extend(batched_step(vk, b, j * t, t, t));
                 j += 1;
                 continue;
             }

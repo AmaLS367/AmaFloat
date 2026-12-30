@@ -257,6 +257,18 @@ impl Gpu {
         }
     }
 
+    /// Shared (threadgroup) memory per workgroup.
+    pub fn max_shared(&self) -> usize {
+        match &self.imp {
+            #[cfg(feature = "vulkan")]
+            Imp::Vk(d) => d.max_shared as usize,
+            #[cfg(all(feature = "metal", target_vendor = "apple"))]
+            Imp::Mtl(d) => d.max_threadgroup_memory,
+            #[cfg(all(feature = "metal-emu", not(target_vendor = "apple")))]
+            Imp::Emu(_) => emu::MAX_THREADGROUP_MEMORY,
+        }
+    }
+
     /// Warps (32-lane groups) the device keeps busy: pass to [`crate::suggest_slices`].
     pub fn warps(&self) -> usize {
         on!(self, d => d.warps())

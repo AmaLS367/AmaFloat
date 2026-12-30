@@ -113,6 +113,9 @@ pub struct Graph {
     pub len: usize,
 }
 
+/// `maxThreadgroupMemoryLength` of Apple GPUs.
+pub const MAX_THREADGROUP_MEMORY: usize = 32768;
+
 pub struct Emu {
     pub name: String,
     pub cores: u32,

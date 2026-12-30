@@ -325,7 +325,7 @@ impl Prefill {
             }
             match op.ty {
                 OP_GEMV => {
-                    let (n, k) = (op.n as usize, op.k as usize);
+                    let n = op.n as usize;
                     let w = if b.hz {
                         let d = deq_addr.context("prefill: missing dequant buffer")?;
                         plan.push(PStep::Whole { kernel: "op_dequant", idx: ops.len(), gx: self.wgs, tiles: false });
@@ -335,7 +335,7 @@ impl Prefill {
                         op.w
                     };
                     let io = [b.spec[1], b.spec[2]];
-                    plan.push(PStep::Grid { kernel: "op_gemv_pfs", spec: [(k as u32 / 8).max(1), io[0], io[1]], idx: base, gx: 1 });
+                    plan.push(PStep::Grid { kernel: "op_gemv_pfs", spec: [1, io[0], io[1]], idx: base, gx: 1 });
                     plan.push(PStep::Whole { kernel: "op_gemm", idx: ops.len(), gx: n.div_ceil(64) as u32, tiles: true });
                     ops.push(VkOp {
                         ty: OP_GEMV,

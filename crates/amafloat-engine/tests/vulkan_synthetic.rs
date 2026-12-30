@@ -340,21 +340,44 @@ fn muse_glimmer_4_layers() {
         return;
     }
     let d = muse_like();
+    muse_matches(d.path(), true, 24);
+}
+
+/// An MLP wider than shared memory holds (#51: Muse Glimmer 30B on Metal): its input is staged
+/// in device memory, in the decode, the batched prefill and the verify.
+#[test]
+fn muse_glimmer_wide_mlp() {
+    if !have_vulkan() {
+        return;
+    }
+    let api = if backend() == Backend::Metal { amafloat_gpu::device::Api::Metal } else { amafloat_gpu::device::Api::Vulkan };
+    let shared = amafloat_gpu::device::Gpu::new(api, None).unwrap().max_shared();
+    // The input alone (2 bytes a value) fills the shared memory.
+    let d = muse_with_mlp((shared / 2).next_multiple_of(256));
+    muse_matches(d.path(), false, 4);
+    // (Slow in the Metal emulator.)
+    if backend() == Backend::Vulkan {
+        verify_same(d.path());
+    }
+}
+
+/// BF16, --hz and KVZ of the Muse-like model in `d` agree; `cuda`: with the megakernel too.
+fn muse_matches(d: &Path, #[cfg_attr(not(feature = "cuda"), allow(unused_variables))] cuda: bool, steps: usize) {
     #[cfg(feature = "cuda")]
-    {
+    if cuda {
         let prompt: Vec<u32> = PROMPT.iter().map(|&b| b as u32).collect();
-        let mut cr = runtime::load(&EngineArgs { backend: Some(Backend::Cuda), ..args(d.path(), Engine::Fast, false) }).unwrap().runner;
+        let mut cr = runtime::load(&EngineArgs { backend: Some(Backend::Cuda), ..args(d, Engine::Fast, false) }).unwrap().runner;
         let (toks, cl) = greedy(&mut cr, 40);
         drop(cr);
-        compare(d.path(), &prompt, &toks, &cl, 0.1);
+        compare(d, &prompt, &toks, &cl, 0.1);
     }
     // Without CUDA: BF16, --hz and KVZ agree, and the logits are finite, softcapped and not constant.
-    let mut vr = runtime::load(&args(d.path(), Engine::Fast, false)).unwrap().runner;
-    let (toks, vl) = greedy(&mut vr, 24);
-    let mut hr = runtime::load(&args(d.path(), Engine::Fast, true)).unwrap().runner;
-    let (ht, hl) = greedy(&mut hr, 24);
+    let mut vr = runtime::load(&args(d, Engine::Fast, false)).unwrap().runner;
+    let (toks, vl) = greedy(&mut vr, steps);
+    let mut hr = runtime::load(&args(d, Engine::Fast, true)).unwrap().runner;
+    let (ht, hl) = greedy(&mut hr, steps);
     assert!(toks == ht && vl == hl, "BF16 and --hz differ");
-    let (zt, zl) = greedy(&mut runtime::load(&args_kvz(d.path(), true)).unwrap().runner, 24);
+    let (zt, zl) = greedy(&mut runtime::load(&args_kvz(d, true)).unwrap().runner, steps);
     assert!(zt == toks && zl == vl, "KVZ logits differ from the plain cache");
     assert!(vl.iter().flatten().all(|x| x.is_finite() && x.abs() <= 20.0) && vl[0].iter().any(|&x| x != vl[0][0]));
 }

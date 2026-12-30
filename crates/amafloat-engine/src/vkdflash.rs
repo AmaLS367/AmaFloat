@@ -13,7 +13,7 @@ pub use crate::dflash_config::DflashConfig;
 use crate::loader::RawTensor;
 use crate::vkfast::{IN_PLAIN, OP_GEMV, OUT_LOGITS, VkOp};
 use crate::vkprefill::BodyOp;
-use crate::vkspec::{SPEC_T, batched_step};
+use crate::vkspec::{SPEC_T, batched_step, stage_kernel};
 
 /// The target's input embedding, rows of `k` values.
 pub(crate) enum VkEmbed<'a> {
@@ -392,6 +392,7 @@ impl VkDflash {
         // (table index, op) of each pass over a compressed lm_head.
         let mut hz = Vec::new();
         if let VkHead::Hz(b) = &head {
+            ensure!(stage_kernel(b.kernel).is_none(), "--dflash: the lm_head input does not fit in shared memory");
             let x = padded.as_ref().map_or(0, |p| p.addr);
             for _ in 0..passes {
                 let base = r.ops.len();
@@ -428,7 +429,7 @@ impl VkDflash {
             let row = (h * 2) as u64;
             steps.extend((0..rows as u64).map(|i| Step::Copy { src: &out, src_off: (i + 1) * row, dst: p, dst_off: i * k, size: row }));
         }
-        steps.extend(hz.iter().map(|(base, b)| batched_step(vk, b, *base, SPEC_T, SPEC_T)));
+        steps.extend(hz.iter().flat_map(|(base, b)| batched_step(vk, b, *base, SPEC_T, SPEC_T)));
         steps.extend(tail);
         steps.push(Step::Copy { src: &toks, src_off: 0, dst: &readback, dst_off: 0, size: (rows * 4) as u64 });
         let graph = vk.record(table.addr, &steps)?;

@@ -114,7 +114,7 @@ Point any OpenAI client to `http://127.0.0.1:8080/v1` (the same server also hand
 | :--- | :--- | :--- |
 | **CUDA** (`sm_75+`) | ✅ Supported | Persistent megakernel (`amafloat-run` / `amafloat-serve`), speculative decoding (`--spec` / `--mtp` / `--dflash`; `--spec` / `--dflash` also on Vulkan), and `mistral.rs --isq amaf`. One build runs on any NVIDIA GPU from Turing up (T4, A10/A10G, A100, L4, H100, B200, RTX 20xx–50xx) via `sm_75` PTX (`sm_70` V100 untested with CUDA 12). **Pascal** (GTX 10xx, P100) has its own build: [`sm_60` with CUDA 12](docs/older-gpus.md), 🧪 not run on such a GPU yet. |
 | **Vulkan** (`1.2`) | ✅ Supported | Powers `pip install amafloat` & standalone ZIPs (`--backend vulkan` on AMD, Intel, NVIDIA): Llama-like, LFM3, Nanbeige, Phi-3/3.5/4-mini, Qwen3.5, SenseNova-Loop, Gemma 4, Muse Glimmer 1.5, Qwen4 MoE with host-visible experts; BF16, `--hz`, `--kvz`, batched prefill, snapshots ([details](#vulkan-engine)). |
-| **Metal** (`Metal 3`) | 🧪 Implemented, not run on hardware | Apple Silicon (`--backend metal`): same engine and generated MSL kernels (`ops.comp` → SPIR-V → MSL), all Vulkan models and options ([details](#metal-engine)). Verified by CPU MSL emulation and `aarch64-apple-darwin` compilation. |
+| **Metal** (`Metal 3`) | 🧪 Runs on Apple Silicon, not tuned yet | Apple Silicon (`--backend metal`): same engine and generated MSL kernels (`ops.comp` → SPIR-V → MSL), all Vulkan models and options ([details](#metal-engine)). On an M3 Max BF16 and `--hz` give identical logits ([#49](https://github.com/AmaLS367/AmaFloat/issues/49), [#50](https://github.com/AmaLS367/AmaFloat/issues/50)). |
 | **CPU** | ✅ Supported | `mistral.rs --cpu --dtype bf16 --isq amaf` (~46% RAM reduction over shared `HgemvLayout`), `amafloat-run --engine candle --cpu`, and `amafloat bench`. |
 | **PyTorch / ComfyUI** | ✅ Supported | `amafloat-torch` (`crates/amafloat-torch`, `import amafloat`) + [`comfyui/`](comfyui) nodes for `diffusers` / Wan2.1 / SANA ([details](#diffusion)). |
 
@@ -586,7 +586,7 @@ target/release/vk-check --model models/qwen3-0.6b --chat --both   # compare agai
 ### Metal Engine (`amafloat-run --backend metal`)
 
 > [!NOTE]
-> Built and verified without a Mac: the generated MSL 3.0 runs in a CPU emulator and the Metal host code compiles for `aarch64-apple-darwin`. Not yet run on Apple hardware — Apple Silicon benchmarks & tuning are welcome!
+> Developed without a Mac: the generated MSL 3.0 is tested in a CPU emulator and the Metal host code is compiled for `aarch64-apple-darwin`. The first runs on real hardware (M3 Max, Qwen3-0.6B and Qwen3-8B) give identical logits for BF16 and `--hz`; `--hz` saves 28–30% of the weight memory but decodes at 35–42% of the BF16 speed ([results](docs/community-benchmarks.md#12-apple-m3-max)). Benchmarks & tuning are welcome!
 
 Shares the exact same Rust engine (`vkfast.rs`, `vkq4.rs`, `vkprefill.rs`) over `amafloat-gpu`'s `device.rs` API, with `ops.comp` compiled at build time (`glslc` → `spirv-cross --force-temporary` → MSL 3.0). On unified-memory Apple Silicon, all buffers use shared storage (zero-copy Qwen4 experts, `--kv-host`, and prefill scratch). Supports all Vulkan models and flags (`--hz`, `--kvz`, batched prefill, snapshots, `amafloat-serve`).
 
@@ -607,7 +607,7 @@ target/release/amafloat-run --model models/qwen3-0.6b --hz --chat --prompt "Hi" 
 <details>
 <summary><strong>Metal emulator &amp; macOS build notes</strong></summary>
 
-- Threadgroup memory is 32 KB on Apple GPUs (input staged as bf16 fits `K` up to ~14k, covering most models up to 8B). `AMAF_MTL_CORES` overrides guessed GPU core count; `AMAF_MTL_U64=1` selects 64-bit stream builds.
+- Threadgroup memory is 32 KB on Apple GPUs (a matrix input staged as bf16 fits up to `K` = 15360; wider ones, such as the MLP of Muse Glimmer 30B, are staged in device memory). `AMAF_MTL_CORES` overrides guessed GPU core count; `AMAF_MTL_U64=1` selects 64-bit stream builds.
 - Linux CPU emulator check: `AMAF_TEST_BACKEND=metal cargo test --release -p amafloat-engine --no-default-features --features metal-emu --test vulkan_synthetic`.
 
 </details>
@@ -724,7 +724,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 
 ### Waiting for hardware
 
-- [ ] Metal: run and tune on Apple Silicon, multi-token GEMVs for `--parallel`
+- [ ] Metal: tune on Apple Silicon, multi-token GEMVs for `--parallel`
 - [ ] Vulkan: tune on AMD (Strix Halo, [#25](https://github.com/AmaLS367/AmaFloat/issues/25); RX 9070, [#48](https://github.com/AmaLS367/AmaFloat/issues/48))
 
 ### Research

@@ -231,7 +231,12 @@ pub fn qwen4_like(zero_kv: bool) -> tempfile::TempDir {
 
 /// Muse Glimmer: sandwich norms, gated attention, 3 sliding layers and a full one.
 pub fn muse_like() -> tempfile::TempDir {
-    let (h, f, nh, nkv, hd) = (256, 768, 4, 2, 64);
+    muse_with_mlp(768)
+}
+
+/// `muse_like` with MLPs of width `f`.
+pub fn muse_with_mlp(f: usize) -> tempfile::TempDir {
+    let (h, nh, nkv, hd) = (256, 4, 2, 64);
     let mut r = Rng(6);
     let mut st = St::default();
     let m = "model.language_model";
