@@ -29,8 +29,8 @@ use crate::snapshot::{KvRows, SnapReader, StateBuf};
 pub use draft::CapBuf;
 use kv::*;
 pub(crate) use kv::{KvzPool, restore_rows, save_rows};
-pub(crate) use mat::Pinned;
 use mat::*;
+pub(crate) use mat::{HzWeights, Pinned};
 pub(crate) use offload::available_ram;
 pub use pipeline::Pipeline;
 use pipeline::Shard;
@@ -333,7 +333,8 @@ struct MtpHead {
     w_gate_up: Mat,
     w_down: Mat,
     norm: CudaSlice<f32>,
-    head: Mat,
+    /// The lm_head's first `vocab` rows; None: read from the target's own BF16 matrix.
+    head: Option<Mat>,
     vocab: usize,
     /// Draft after each token of a table (verify: SPEC_T), its throwaway position counters,
     /// and the decode table's draft logits.
@@ -741,8 +742,10 @@ impl FastModel {
             })
             .sum::<usize>()
             + self.gemma.as_ref().and_then(|g| g.proj.as_ref()).map_or(0, Mat::bytes);
-        let t =
-            self.mtp.as_ref().map_or(0, |t| [&t.fc_e, &t.fc_h, &t.attn.w_in, &t.attn.w_out, &t.w_gate_up, &t.w_down, &t.head].iter().map(|m| m.bytes()).sum());
+        let t = self
+            .mtp
+            .as_ref()
+            .map_or(0, |t| [&t.fc_e, &t.fc_h, &t.attn.w_in, &t.attn.w_out, &t.w_gate_up, &t.w_down].into_iter().chain(&t.head).map(|m| m.bytes()).sum());
         let v: usize = self.variants.iter().flatten().map(|(_, _, m)| m.bytes()).sum();
         l + t + v + self.embed.as_ref().map_or(0, Mat::bytes) + self.lm_head.as_ref().map_or(0, Mat::bytes)
     }

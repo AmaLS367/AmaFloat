@@ -47,6 +47,7 @@ fn check(model: &Path, draft: &Path, captures: fn(&Runner, CapBuf, usize) -> Vec
     unsafe { std::env::set_var("AMAF_HZ_SPLIT", "0") };
     let prompt: Vec<u32> = (0..100).map(|i| (i * 37 + 11) % 500).collect();
     let row = 2 * 256;
+    let mut bf16: Vec<u32> = Vec::new();
     for hz in [false, true] {
         let load = |d: bool| {
             let a = EngineArgs { backend: Some(Backend::Cuda), dflash: d.then(|| draft.to_path_buf()), ..args(model, hz) };
@@ -85,9 +86,21 @@ fn check(model: &Path, draft: &Path, captures: fn(&Runner, CapBuf, usize) -> Vec
         let mut r = load(true);
         r.feed(&prompt).unwrap();
         let mut after = captures(&r, CapBuf::Step, 1);
+        let mut plain_drafts = Vec::new();
         for &t in &toks[..36] {
+            plain_drafts.extend(r.dflash_drafts(t).unwrap());
             r.feed(&[t]).unwrap();
             after.extend(captures(&r, CapBuf::Step, 1));
+        }
+        // The compressed embedding and lm_head draft what the BF16 ones do (but for near-ties: the
+        // sums run in another order).
+        assert_eq!(plain_drafts.len(), 36 * 3);
+        if hz {
+            let same = plain_drafts.iter().zip(&bf16).filter(|(a, b)| a == b).count();
+            eprintln!("{}: {same} of 108 --hz drafts as BF16", model.display());
+            assert!(same >= 97, "hz drafts: {same} of 108 as BF16");
+        } else {
+            bf16 = plain_drafts;
         }
         let at = |pos: usize, n: usize| &after[(pos + 1 - prompt.len()) * row..(pos + 1 - prompt.len() + n) * row];
         let mut r = load(true);
@@ -96,7 +109,7 @@ fn check(model: &Path, draft: &Path, captures: fn(&Runner, CapBuf, usize) -> Vec
         let (mut got, mut prev, mut drafted) = (vec![toks[0]], toks[0], 0);
         while got.len() < 30 {
             let drafts = r.dflash_drafts(prev).unwrap();
-            assert_eq!(drafts.len(), 7, "drafter out of step (hz {hz})");
+            assert_eq!(drafts.len(), 3, "drafter out of step (hz {hz})");
             let pos = prompt.len() + got.len() - 1;
             let t = r.spec_tokens();
             let out = r.verify(prev, &drafts[..t - 1]).unwrap();
@@ -110,7 +123,7 @@ fn check(model: &Path, draft: &Path, captures: fn(&Runner, CapBuf, usize) -> Vec
         // Short chunks run token by token without the lm_head: the drafter stays in step.
         let mut r = load(true);
         let t = r.feed(&prompt[..40]).unwrap();
-        assert_eq!(r.dflash_drafts(t).unwrap().len(), 7);
+        assert_eq!(r.dflash_drafts(t).unwrap().len(), 3);
         // Right drafts must be accepted and keep the captures: feed the reference back.
         let mut r = load(true);
         r.feed(&prompt).unwrap();
@@ -118,7 +131,7 @@ fn check(model: &Path, draft: &Path, captures: fn(&Runner, CapBuf, usize) -> Vec
         assert_eq!(out, toks[1..5]);
         let pos = prompt.len();
         assert!(captures(&r, CapBuf::Step, 4) == at(pos, 4), "accepted captures differ (hz {hz})");
-        assert_eq!(r.dflash_drafts(out[3]).unwrap().len(), 7);
+        assert_eq!(r.dflash_drafts(out[3]).unwrap().len(), 3);
     }
 }
 

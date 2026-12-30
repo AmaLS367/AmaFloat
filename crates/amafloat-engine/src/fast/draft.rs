@@ -124,7 +124,7 @@ impl FastModel {
                 n: t.vocab as i32,
                 k: hidden,
                 f0: eps,
-                w: t.head.ptr(s),
+                w: t.head.as_ref().or(self.lm_head.as_ref()).or(self.embed.as_ref()).unwrap().ptr(s),
                 x: ab.tmp,
                 y: ab.dlog,
                 p: [ab.mtok, ab.mpos, a(&t.norm), pv, pi, done, 0],
@@ -181,19 +181,65 @@ impl FastModel {
         (self._ctx.clone(), self.stream.clone())
     }
 
-    /// Feed the captures to the DFlash drafter `d` (its target layers captured: `enable_capture`),
-    /// from the next token on. Needs the megakernel.
-    pub fn attach_dflash(&mut self, d: crate::dflash::Dflash) -> Result<()> {
+    /// Load the DFlash drafter (`w`: its tensors) and feed it the captures from the next token on
+    /// (its target layers captured: `enable_capture`). It reads this model's embedding and
+    /// lm_head; `head`: the BF16 lm_head where another GPU has it (`needs_head`).
+    pub fn attach_dflash(&mut self, cfg: crate::dflash::DflashConfig, w: &HashMap<String, RawTensor>, head: Option<&[u16]>) -> Result<()> {
+        use crate::dflash::{Dflash, Head, HzHead};
         ensure!(self.mega.is_some(), "a DFlash draft model needs the megakernel");
-        ensure!(self.cap_ids == d.cfg.target_layer_ids, "the captured layers are not the draft model's");
+        ensure!(self.cap_ids == cfg.target_layer_ids, "the captured layers are not the draft model's");
         ensure!(self.host_pos == 0, "attach_dflash at position {}", self.host_pos);
+        let layers = if self.shard.split() { self.shard.total } else { self.layers.len() } * self.d.loops;
+        cfg.check_target(self.d.hidden, self.d.vocab, layers)?;
+        let t = self.spec_tokens();
+        let s = self.stream.clone();
+        let head = if self.needs_head() {
+            let v = head.context("--dflash: the lm_head is on another GPU")?;
+            ensure!(v.len() == cfg.vocab * cfg.hidden, "target lm_head: {} values, expected {} x {}", v.len(), cfg.vocab, cfg.hidden);
+            Head::Own(s.clone_htod(v)?)
+        } else {
+            match self.lm_head.as_ref().or(self.embed.as_ref()).context("no lm_head")?.inner() {
+                Mat::Bf(m) if self.d.hp == self.d.hidden => Head::Bf16(m.device_ptr(&s).0),
+                Mat::Hz(_) => {
+                    let o = self.mega.as_ref().and_then(|m| m.host.0.iter().find(|o| o.ty == OP_GEMV && o.out_mode == OUT_LOGITS));
+                    let sp = self.spec.as_ref().context("--dflash with --hz needs the verify build (AMAF_SPEC_DBG=1 prints why it is off)")?;
+                    Head::Hz(HzHead::new(&s, &sp.module, t, self.sms, o.context("no lm_head op")?)?)
+                }
+                _ => anyhow::bail!("--dflash: weights in BF16 or --hz only"),
+            }
+        };
+        let embed = self.draft_embed()?;
+        let hz = matches!(embed, crate::assist::Embed::Hz { .. });
+        let max_ctx = self.d.ctx + cfg.block;
+        // Without a verify build nobody drafts.
+        let d = Dflash::sharing(&self._ctx, &s, cfg, w, embed, head, max_ctx, t.saturating_sub(1), hz)?;
         self.dflash = Some(Box::new(d));
         Ok(())
     }
 
+    /// Whether `attach_dflash` needs a copy of the lm_head: it is on another GPU.
+    pub fn needs_head(&self) -> bool {
+        !self.shard.head
+    }
+
+    /// The embedding for a draft model.
+    fn draft_embed(&self) -> Result<crate::assist::Embed> {
+        use crate::assist::Embed;
+        let (s, k) = (&self.stream, self.d.hp);
+        Ok(match self.embed.as_ref().context("no embedding")?.inner() {
+            Mat::Bf(w) => Embed::Bf16 { w: w.device_ptr(s).0, k },
+            Mat::Hz(h) => {
+                let f = self.mega.as_ref().and_then(|m| m.embed_row.clone()).context("no hz_embed in this megakernel build")?;
+                f.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, hz_row_smem(k) as i32)?;
+                Embed::Hz { desc: h.desc.device_ptr(s).0, k, f }
+            }
+            _ => anyhow::bail!("a draft model: weights in BF16 or --hz only"),
+        })
+    }
+
     /// Load the Gemma 4 assistant in `dir`: `assist_drafts` drafts with it.
     pub fn attach_assistant(&mut self, dir: &std::path::Path) -> Result<()> {
-        use crate::assist::{Assistant, Embed, Kv, Target};
+        use crate::assist::{Assistant, Kv, Target};
         let g = self.gemma.as_ref().context("the assistant is a draft model for Gemma 4")?;
         ensure!(!self.shard.split() && !self.kvz_on && self.lanes.is_none(), "the assistant: one GPU, no --kvz, no --parallel");
         let m = self.mega.as_ref().context("the assistant needs the megakernel")?;
@@ -204,16 +250,7 @@ impl FastModel {
             Ok(Kv { k: o.p[4], v: o.p[5], heads: o.i1 as usize, hd: o.i2 as usize, rows: o.n as usize, window: o.k as usize, inv_freq: o.p[2] })
         };
         let head = m.host.0.iter().find(|o| o.ty == OP_GEMV && o.out_mode == OUT_LOGITS).context("no lm_head op")?;
-        let k = self.d.hp;
-        let embed = match self.embed.as_ref().context("no embedding")?.inner() {
-            Mat::Bf(w) => Embed::Bf16 { w: w.device_ptr(&s).0, k },
-            Mat::Hz(h) => {
-                let f = m.embed_row.clone().context("no hz_embed in this megakernel build")?;
-                f.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, hz_row_smem(k) as i32)?;
-                Embed::Hz { desc: h.desc.device_ptr(&s).0, k, f }
-            }
-            _ => anyhow::bail!("the assistant: weights in BF16 or --hz only"),
-        };
+        let embed = self.draft_embed()?;
         let t = Target {
             hidden: self.d.hidden,
             vocab: self.d.vocab,
@@ -270,7 +307,7 @@ impl FastModel {
     }
 
     /// Draft tokens after `prev` (the token the last step / verify returned) from the DFlash
-    /// drafter: `block_size - 1` of them, or none without a drafter in step with the position.
+    /// drafter: as many as a verify checks, or none without a drafter in step with the position.
     pub fn dflash_drafts(&mut self, prev: u32) -> Result<Vec<u32>> {
         let pos = self.host_pos;
         let Some(d) = self.dflash.as_mut() else { return Ok(Vec::new()) };

@@ -36,18 +36,19 @@ pub(super) struct Q4Spec {
     pub(super) cap: u64,
 }
 
-/// Placement of the routed experts.
-
 impl Q4Fast {
-    /// Feed the draft model `d`, from position 0 on, the attention-side inputs of its target
-    /// layers.
-    pub fn attach_dflash(&mut self, d: crate::dflash::Dflash) -> Result<()> {
+    /// Load the DFlash drafter (`w`: its tensors) and feed it, from position 0 on, the
+    /// attention-side inputs of its target layers. It reads this model's embedding and lm_head.
+    pub fn attach_dflash(&mut self, cfg: crate::dflash::DflashConfig, w: &HashMap<String, RawTensor>) -> Result<()> {
+        use crate::assist::Embed;
+        use crate::dflash::{Dflash, Head, HzHead};
         ensure!(self.host_pos == 0 && self.spec.is_none() && self.pf.is_none(), "attach_dflash before the first token");
         ensure!(self.ssd.is_none(), "--dflash: not with experts on the SSD");
+        ensure!(self.net.embed != 0 && self.lm.w != 0, "--dflash: the embedding and the lm_head must be in VRAM (AMAF_Q4_EMBED_HOST)");
         let h = self.net.d.h;
-        d.check_target(h, self.logits.len(), self.net.layers.len())?;
+        cfg.check_target(h, self.logits.len(), self.net.layers.len())?;
         ensure!(h.is_multiple_of(128), "--dflash: hidden size {h} is not a multiple of 128");
-        let ids = d.cfg.target_layer_ids.clone();
+        let ids = cfg.target_layer_ids.clone();
         let row = ids.len() * h * 2;
         let cap = self.stream.alloc_zeros::<u16>(fast::CAP_TOKENS * row / 2)?;
         self.net.d.cap = row;
@@ -63,6 +64,18 @@ impl Q4Fast {
         self.stream.memcpy_htod(bytes, &mut self.ops.slice_mut(0..bytes.len()))?;
         self.stream.memcpy_htod(bytes, &mut self.pre_ops.slice_mut(0..bytes.len()))?;
         self.cap_step = Some(cap);
+        let (s, t) = (self.stream.clone(), self.spec_tokens());
+        let (embed, head) = if self.hzinfo.is_empty() {
+            (Embed::Bf16 { w: self.net.embed, k: h }, Head::Bf16(self.lm.w))
+        } else {
+            let f = self.embed_row.clone().context("no hz_embed in this megakernel build")?;
+            f.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, fast::hz_row_smem(h) as i32)?;
+            let sp = self.spec.as_ref().context("--dflash with --hz needs the verify build (AMAF_SPEC_DBG=1 prints why it is off)")?;
+            (Embed::Hz { desc: self.net.embed, k: h, f }, Head::Hz(HzHead::new(&s, &sp.module, t, self.sms, &self.lm)?))
+        };
+        let max_ctx = self.maxt + cfg.block;
+        // Without a verify build nobody drafts.
+        let d = Dflash::sharing(&self._ctx, &s, cfg, w, embed, head, max_ctx, t.saturating_sub(1), !self.hzinfo.is_empty())?;
         self.dflash = Some(Box::new(d));
         Ok(())
     }
@@ -105,8 +118,8 @@ impl Q4Fast {
         Ok(out)
     }
 
-    /// Draft tokens after `prev` (the token the last step / verify returned): `block_size - 1`
-    /// of them, or none without a drafter in step with the position.
+    /// Draft tokens after `prev` (the token the last step / verify returned): as many
+    /// as a verify checks, or none without a drafter in step with the position.
     pub fn dflash_drafts(&mut self, prev: u32) -> Result<Vec<u32>> {
         let (pos, maxt) = (self.host_pos, self.maxt);
         let Some(d) = self.dflash.as_mut() else { return Ok(Vec::new()) };

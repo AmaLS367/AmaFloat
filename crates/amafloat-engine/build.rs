@@ -143,6 +143,8 @@ fn main() {
         ("hgemv", "hgemv", ""),
         // DFlash 2 draft models (dflash.rs).
         ("dflash", "dflash", ""),
+        // Their matrices with --hz: 8 rows, one pass over the weights.
+        ("dflash_hz", "mega", "-DHZ -DHZ2 -DSPEC=8 -DSPEC_XG -DDF8"),
         // The Gemma 4 assistant (assist.rs).
         ("assist", "assist", ""),
         // Prefill attention on tensor cores (bf16 mma): sm_80+, loaded only on such GPUs.
@@ -152,7 +154,7 @@ fn main() {
     // Dory and --bit-split do not take them.
     let kvz: Vec<(String, &str, String)> = builds
         .iter()
-        .filter(|b| b.1 == "mega" && !b.0.contains("_dory") && !b.0.contains("_bs") && !b.0.contains("_bg"))
+        .filter(|b| b.1 == "mega" && !b.0.contains("_dory") && !b.0.contains("_bs") && !b.0.contains("_bg") && b.0 != "dflash_hz")
         .map(|&(name, src, defs)| (format!("{name}_kvz"), src, format!("{defs} -DKVZ")))
         .collect();
     let builds: Vec<(String, &str, String)> = builds.iter().map(|&(n, s, d)| (n.to_string(), s, d.to_string())).chain(kvz).collect();

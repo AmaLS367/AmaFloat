@@ -107,12 +107,14 @@ void main() {
     for (uint i = gl_LocalInvocationIndex; i < n; i += NT) stbf(op.y, row + i, ldbf(op.w, i) * bfr(ldbf(op.x, row + i) * inv));
 }
 #elif KERNEL == K_GATHER
-// Embedding rows: y[r] = w[ids[r]] (K values), ids at p0: the anchor (state), then i0 (mask).
+// Embedding rows: y[r] = w[ids[r]] (K values, w rows of i1): the anchor (state), then i0 (mask).
+// in_mode 1: w holds just the anchor's row and the mask's.
 void main() {
     op = ROps(pc.ops).o[pc.idx];
     const uint r = gl_WorkGroupID.x, n = uint(op.K);
-    const uint id = r == 0u ? uint(state(ST_ANCHOR)) : uint(op.i0);
-    for (uint i = gl_LocalInvocationIndex; i < n; i += NT) RBF(op.y).v[r * n + i] = RBF(op.w).v[id * n + i];
+    uint id = r == 0u ? uint(state(ST_ANCHOR)) : uint(op.i0);
+    if (op.in_mode != 0) id = min(r, 1u);
+    for (uint i = gl_LocalInvocationIndex; i < n; i += NT) RBF(op.y).v[r * n + i] = RBF(op.w).v[id * uint(op.i1) + i];
 }
 #elif KERNEL == K_CONV
 // Grouped dynamic causal conv (kernel size 2) over the rows of one block: x rows of K,
@@ -253,7 +255,7 @@ void main() {
     for (uint i = gl_WorkGroupID.x * NT + gl_LocalInvocationIndex; i < uint(op.N); i += gl_NumWorkGroups.x * NT) stbf(op.y, i, RF32(op.x).v[i]);
 }
 #elif KERNEL == K_TOPK
-// Top k = i0 (<= 32) of each row of logits x (f32 [rows][N], rounded to bf16, times f1, then
+// Top k = i0 (<= 32) of each row of logits x (f32, N values, rows of i1; rounded to bf16, times f1, then
 // tanh-capped at f2): largest first, ties by lower id, to p0 (values) / p1 (ids).
 // Workgroup per row; 128 threads keep lists.
 #define KMAX 32
@@ -270,7 +272,7 @@ void main() {
     uint n = 0u;
     if (t < TKT) {
         for (uint i = t; i < v; i += TKT) {
-            float x = bfr(RF32(op.x).v[row * v + i]);
+            float x = bfr(RF32(op.x).v[row * uint(op.i1) + i]);
             if (op.f1 != 1.0) x = bfr(x * op.f1);
             if (op.f2 > 0.0) x = bfr(bfr(tanh(bfr(x / op.f2))) * op.f2);
             uint j;

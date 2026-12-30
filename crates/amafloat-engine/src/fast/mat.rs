@@ -229,6 +229,25 @@ impl MatLayout {
     }
 }
 
+/// A Huffman-coded matrix (v2 layout) for the kernels of a draft model.
+pub(crate) struct HzWeights {
+    _mat: Mat,
+    /// `struct HMat` on the device, split-K slices (0: whole row groups).
+    pub(crate) desc: u64,
+    pub(crate) sp: usize,
+}
+
+impl HzWeights {
+    /// `v`: BF16 rows of `k` values; `sms`: the GPU's SM count.
+    pub(crate) fn new(s: &Arc<CudaStream>, v: Vec<u16>, k: usize, sms: u32) -> Result<Self> {
+        let lay = MatLayout { hz: true, hz2: true, compact: false, nw: sms as usize * 16, gps: 16, split: 1, host: None, bits: None };
+        let (mat, _) = lay.upload(s, v, k, false)?;
+        let Mat::Hz(m) = &mat else { anyhow::bail!("not compressed") };
+        let (desc, sp) = (m.desc.device_ptr(s).0, if m.split { m.slices } else { 0 });
+        Ok(Self { _mat: mat, desc, sp })
+    }
+}
+
 /// Page-locked host buffer, mapped into the device address space.
 pub(crate) struct Pinned {
     pub(super) host: *mut std::ffi::c_void,

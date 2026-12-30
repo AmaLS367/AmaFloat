@@ -1,48 +1,37 @@
 //! Engine selection, compatibility checks, draft loading, and model construction.
 use super::*;
 
-/// A DFlash draft model read from `--dflash`, with the target's BF16 input embedding and
-/// lm_head (`lm_head.weight`, or the embedding when tied), before it goes to the GPU.
+/// A DFlash draft model read from `--dflash`, before it goes to the GPU.
 #[cfg(any(feature = "cuda", feature = "gpu"))]
 struct Draft {
     dir: PathBuf,
     cfg: crate::dflash_config::DflashConfig,
     weights: HashMap<String, loader::RawTensor>,
-    embed: Vec<u16>,
-    head: Vec<u16>,
 }
 
 #[cfg(any(feature = "cuda", feature = "gpu"))]
 impl Draft {
-    fn load(dir: &Path, target: &HashMap<String, loader::RawTensor>, embed: &str) -> Result<Self> {
+    fn load(dir: &Path) -> Result<Self> {
         let cfg = crate::dflash_config::DflashConfig::from_file(&dir.join("config.json"))?;
         // .amaf files of the draft model when the directory has them, else its safetensors.
         let dir_buf = dir.to_path_buf();
         let files = expand_weights(std::slice::from_ref(&dir_buf)).or_else(|_| amafloat_core::safetensors::find_files(dir))?;
         let weights = loader::load_raw(&files, "")?;
-        let bf = |k: &str| -> Result<Vec<u16>> { target.get(k).with_context(|| format!("--dflash: the model has no {k}"))?.bf16() };
-        let embed = bf(embed)?;
-        let head = if target.contains_key("lm_head.weight") { bf("lm_head.weight")? } else { embed.clone() };
-        Ok(Self { dir: dir_buf, cfg, weights, embed, head })
+        Ok(Self { dir: dir_buf, cfg, weights })
     }
 
-    /// VRAM to keep free for it: its weights, the two target matrices, caches and scratch.
-    fn bytes(&self) -> usize {
-        let w: usize = self.weights.values().map(|t| 2 * t.shape.iter().product::<usize>()).sum();
-        w + 2 * (self.embed.len() + self.head.len()) + (768 << 20)
+    /// VRAM to keep free for it with a context of `ctx`: weights, KV caches, attention partials
+    /// (per 256 keys), other scratch. (The embedding and the lm_head are the target's, the
+    /// selector's codebooks in host memory.)
+    fn bytes(&self, ctx: usize) -> usize {
+        let c = &self.cfg;
+        let w: usize = self.weights.iter().filter(|(n, _)| !n.contains("codebook")).map(|(_, t)| 2 * t.shape.iter().product::<usize>()).sum();
+        let kv = 4 * c.layers * c.kv_heads * c.head_dim * (ctx + c.block);
+        w + kv + 4 * c.heads * c.block * (c.head_dim + 2) * (ctx + c.block).div_ceil(256) + (128 << 20)
     }
 
-    #[cfg(feature = "cuda")]
-    fn build(
-        self,
-        ctx: &std::sync::Arc<cudarc::driver::CudaContext>,
-        stream: &std::sync::Arc<cudarc::driver::CudaStream>,
-        target_ctx: usize,
-    ) -> Result<crate::dflash::Dflash> {
-        let (layers, block) = (self.cfg.layers, self.cfg.block);
-        let d = crate::dflash::Dflash::new(ctx, stream, self.cfg, &self.weights, &self.embed, &self.head, target_ctx + block)?;
-        println!("dflash: {} ({layers} layers, block {block})", self.dir.display());
-        Ok(d)
+    fn loaded(&self) -> String {
+        format!("dflash: {} ({} layers, block {})", self.dir.display(), self.cfg.layers, self.cfg.block)
     }
 }
 
@@ -159,7 +148,7 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
             let draft = match &a.dflash {
                 Some(dir) => {
                     anyhow::ensure!(!a.kvz && !a.mtp, "--dflash: without --kvz / --mtp");
-                    Some(Draft::load(dir, &w, "model.language_model.embed_tokens.weight")?)
+                    Some(Draft::load(dir)?)
                 }
                 None => None,
             };
@@ -175,13 +164,15 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                 std::mem::take(&mut w),
                 a.expert_vram.map(|m| m << 20),
                 // Device memory the drafter and the lanes will take.
-                (a.reserve << 20) + draft.as_ref().map_or(0, Draft::bytes) + VkQ4::lanes_bytes(cfg, a.ctx.unwrap_or(4096), a.kv_host, a.kvz, a.offload.lanes),
+                (a.reserve << 20)
+                    + draft.as_ref().map_or(0, |d| d.bytes(a.ctx.unwrap_or(4096)))
+                    + VkQ4::lanes_bytes(cfg, a.ctx.unwrap_or(4096), a.kv_host, a.kvz, a.offload.lanes),
             )?;
             if let Some(d) = draft {
                 m.enable_capture(&d.cfg.target_layer_ids)?;
-                let (layers, block) = (d.cfg.layers, d.cfg.block);
-                m.attach_dflash(d.cfg, &d.weights, &d.embed, &d.head)?;
-                status!("dflash: {} ({layers} layers, block {block})", d.dir.display());
+                let loaded = d.loaded();
+                m.attach_dflash(d.cfg, &d.weights)?;
+                status!("{loaded}");
             }
             let (d, h) = m.mem_bytes();
             let (nops, nsteps) = m.graph_info();
@@ -207,9 +198,8 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
             let draft = match &a.dflash {
                 Some(dir) => {
                     anyhow::ensure!(!a.kvz && !a.mtp, "--dflash: without --kvz / --mtp");
-                    let Arch::Llama(c) = &arch else { anyhow::bail!("--dflash on {}: Llama-like and Muse Glimmer target models only", api.name()) };
-                    let muse = c.family == llama::Family::Muse;
-                    Some(Draft::load(dir, &w, if muse { "model.language_model.embed_tokens.weight" } else { "model.embed_tokens.weight" })?)
+                    anyhow::ensure!(matches!(arch, Arch::Llama(_)), "--dflash on {}: Llama-like and Muse Glimmer target models only", api.name());
+                    Some(Draft::load(dir)?)
                 }
                 None => None,
             };
@@ -217,9 +207,9 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
             drop(w);
             if let Some(d) = draft {
                 m.enable_capture(&d.cfg.target_layer_ids)?;
-                let (layers, block) = (d.cfg.layers, d.cfg.block);
-                m.attach_dflash(d.cfg, &d.weights, &d.embed, &d.head)?;
-                status!("dflash: {} ({layers} layers, block {block})", d.dir.display());
+                let loaded = d.loaded();
+                m.attach_dflash(d.cfg, &d.weights)?;
+                status!("{loaded}");
             }
             let (nops, nsteps) = m.graph_info();
             status!(
@@ -255,24 +245,23 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                     &a.gpu_layers,
                 )?)
             } else {
-                // The draft model and its copies of the embedding and lm_head, loaded before the
-                // target takes the VRAM.
+                // Read first: the experts leave room for it.
                 let draft = match &a.dflash {
-                    Some(dir) => Some(Draft::load(dir, &w, "model.language_model.embed_tokens.weight")?),
+                    Some(dir) => Some(Draft::load(dir)?),
                     None => None,
                 };
                 let lanes = Q4Fast::lanes_bytes(cfg, a.ctx.unwrap_or(4096), a.kv_host, a.kvz, a.offload.lanes);
-                let extra = draft.as_ref().map_or(0, |d| d.bytes()) + lanes;
+                let extra = draft.as_ref().map_or(0, |d| d.bytes(a.ctx.unwrap_or(4096))) + lanes;
                 let em = match em {
                     ExpertMem::Auto { reserve } => ExpertMem::Auto { reserve: reserve + extra },
                     ExpertMem::Vram(b) => ExpertMem::Vram(b),
                 };
                 let mut m = Q4Fast::new(cfg, a.hz, a.ctx.unwrap_or(4096), w, em, a.expert_cache, a.kv_host, a.kvz)?;
                 if let Some(draft) = draft {
-                    let (ctx, stream) = m.cuda();
-                    ctx.bind_to_thread()?;
-                    let ctx_len = m.context();
-                    m.attach_dflash(draft.build(&ctx, &stream, ctx_len)?)?;
+                    m.cuda().0.bind_to_thread()?;
+                    let loaded = draft.loaded();
+                    m.attach_dflash(draft.cfg, &draft.weights)?;
+                    status!("{loaded}");
                 }
                 let (d, h) = m.mem_bytes();
                 let mib = |b: usize| b as f64 / (1 << 20) as f64;
@@ -338,7 +327,7 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                     let Arch::Llama(c) = &arch else { anyhow::bail!("--dflash: Llama-like, Muse Glimmer and Qwen4 target models only") };
                     let muse = c.family == llama::Family::Muse;
                     anyhow::ensure!(!muse || a.gpus.is_empty(), "--dflash: Muse Glimmer on one GPU only");
-                    Some(Draft::load(dir, &w, if muse { "model.language_model.embed_tokens.weight" } else { "model.embed_tokens.weight" })?)
+                    Some(Draft::load(dir)?)
                 }
                 None => None,
             };
@@ -347,7 +336,7 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                 Runner::Pipeline(crate::fast::Pipeline::new(&arch, a.hz, a.kvz, a.ctx, &w, &a.gpus, &a.gpu_layers, capture)?)
             } else {
                 if let Some(o) = &mut offload {
-                    o.extra = dflash.as_ref().map_or(0, Draft::bytes);
+                    o.extra = dflash.as_ref().map_or(0, |d| d.bytes(a.ctx.unwrap_or(4096)));
                 }
                 let mut m = match bit_split {
                     Some(o) => FastModel::new_split(&arch, a.ctx, &w, o.mode)?,
@@ -416,10 +405,12 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                     Runner::Pipeline(p) => p.root(),
                     _ => unreachable!(),
                 };
-                let (ctx, stream) = m.cuda();
-                ctx.bind_to_thread()?;
-                let ctx_len = m.context();
-                m.attach_dflash(draft.build(&ctx, &stream, ctx_len)?)?;
+                m.cuda().0.bind_to_thread()?;
+                let loaded = draft.loaded();
+                // Several GPUs: an untied lm_head is on the last one, the drafter on the first.
+                let head = if m.needs_head() { Some(w.get("lm_head.weight").context("--dflash: the model has no lm_head.weight")?.bf16()?) } else { None };
+                m.attach_dflash(draft.cfg, &draft.weights, head.as_deref())?;
+                status!("{loaded}");
             }
             runner
         }

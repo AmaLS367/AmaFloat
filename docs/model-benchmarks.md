@@ -195,6 +195,7 @@ and `--dflash` are separate modes, each against plain decoding of the same targe
 
 - 📏 Greedy, `--chat`, 400 tokens, `--ctx 2048`, graphics clock locked at 1590 MHz, one run per cell (plain and
   `--spec` match an earlier 2-round run within 1 %). VRAM: 8.4 GB plain, 12.1 GB with the drafter (BF16).
+  Since then the drafter no longer copies the embedding and `lm_head`: 10.6 GB with BF16, 7.9 GB with `--hz`.
 - 🔩 **Two T4 fixes made this work:** the 4-token verify of the MLP down projection (4 × 10752 BF16 inputs,
   86 KB) exceeded the T4's 64 KB of shared memory, so the tokens that do not fit are staged in global memory
   (the `_xg` verify builds, same summation order); and cuBLAS BF16 GEMMs on `sm_75` (no BF16 tensor cores)

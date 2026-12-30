@@ -405,7 +405,14 @@ impl FastModel {
                     let (w_in, n_in) = load_mat(&[format!("{a}.q_proj.weight"), format!("{a}.k_proj.weight"), format!("{a}.v_proj.weight")], h, false, None)?;
                     let vocab: usize = std::env::var("AMAF_MTP_VOCAB").ok().map(|v| v.parse()).transpose()?.unwrap_or(32768);
                     let vocab = (vocab.min(cfg.vocab_size) / HZ_ROWS * HZ_ROWS).max(HZ_ROWS);
-                    let emb = g(if *tied { "model.language_model.embed_tokens.weight" } else { "lm_head.weight" })?.bf16()?;
+                    // A BF16 target on this GPU: its matrix starts with these rows.
+                    let shared = matches!(if *tied { embed.as_ref() } else { lm_head.as_ref() }, Some(Mat::Bf(_)));
+                    let head = if shared {
+                        None
+                    } else {
+                        let v = g(if *tied { "model.language_model.embed_tokens.weight" } else { "lm_head.weight" })?.bf16()?;
+                        Some(from_bf16(v[..vocab * h].to_vec(), h, false)?.0)
+                    };
                     mtp = Some(MtpHead {
                         fc_e: from_bf16(half(0), h, false)?.0,
                         fc_h: from_bf16(half(h), h, false)?.0,
@@ -425,7 +432,7 @@ impl FastModel {
                         w_gate_up: load_mat(&["mtp.layers.0.mlp.gate_proj.weight".into(), "mtp.layers.0.mlp.up_proj.weight".into()], h, false, None)?.0,
                         w_down: load_mat(&["mtp.layers.0.mlp.down_proj.weight".into()], cfg.intermediate_size, false, None)?.0,
                         norm: norm1("mtp.norm.weight")?,
-                        head: from_bf16(emb[..vocab * h].to_vec(), h, false)?.0,
+                        head,
                         vocab,
                         mtok: stream.alloc_zeros(SPEC_T)?,
                         mpos: stream.alloc_zeros(SPEC_T)?,

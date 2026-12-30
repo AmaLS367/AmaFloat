@@ -7,6 +7,13 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+- **DFlash 2 drafts take less VRAM and run faster:** the drafter reads the target's own embedding and `lm_head` instead of
+  copying them (CUDA and Vulkan), and its selector tables stay in host memory. On CUDA, `--hz` now also keeps the drafter's
+  large matrices compressed in VRAM. Nanbeige4.3-3B with `--dflash` on a T4 takes 10.6 GB instead of 12.1 as BF16 and 7.9 GB
+  with `--hz`; a faster attention kernel brings BF16 chat / code / math from 24.4 / 33.5 / 35.7 to 25.7 / 35.1 / 36.9 tok/s.
+  The output is unchanged.
+- `--mtp` with BF16 weights and Dory 2.0 with tied embeddings no longer hold a second copy of the `lm_head`
+  (64 MiB less for Qwen3.5-0.8B with `--mtp`).
 - **Speculative decoding for sampled requests:** `--spec`, `--mtp`, `--dflash` and `--assistant` in `amafloat-serve` used to
   work for greedy requests only. Now they also speed up requests with a temperature, penalties, structured output, logit bias
   or logprobs. Every token is drawn from the exact logits, so a seed gives the same answer as without speculation.

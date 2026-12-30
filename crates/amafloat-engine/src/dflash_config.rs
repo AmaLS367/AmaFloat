@@ -107,4 +107,16 @@ impl DflashConfig {
         ensure!(!c.target_layer_ids.is_empty(), "empty target_layer_ids");
         Ok(c)
     }
+
+    /// The target this drafter can run on: its hidden size, vocabulary and unrolled layer count.
+    pub fn check_target(&self, hidden: usize, vocab: usize, unrolled_layers: usize) -> Result<()> {
+        ensure!(hidden == self.hidden, "draft model hidden size {} != target hidden size {hidden}", self.hidden);
+        ensure!(vocab == self.vocab, "draft model vocab {} != target vocab {vocab}", self.vocab);
+        if let Some(&m) = self.target_layer_ids.iter().max()
+            && m >= unrolled_layers
+        {
+            anyhow::bail!("draft model target layer {m} >= the target's {unrolled_layers} layers");
+        }
+        Ok(())
+    }
 }

@@ -41,29 +41,32 @@ fn rows(v: &serde_json::Value) -> Vec<u16> {
 }
 
 /// The fixture's drafter on the GPU, with the target's embedding and lm_head.
-fn drafter(ctx: &Arc<CudaContext>, s: &Arc<CudaStream>, f: &Path) -> (Dflash, DflashConfig) {
+fn drafter(ctx: &Arc<CudaContext>, s: &Arc<CudaStream>, f: &Path, hz: bool) -> (Dflash, DflashConfig) {
     let cfg = DflashConfig::from_file(&f.join("draft/config.json")).unwrap();
     let w = loader::load_raw(&[f.join("draft/model.safetensors")], "").unwrap();
     let t = loader::load_raw(&[f.join("target.safetensors")], "").unwrap();
     let (embed, head) = (t["model.embed_tokens.weight"].bf16().unwrap(), t["lm_head.weight"].bf16().unwrap());
-    (Dflash::new(ctx, s, cfg.clone(), &w, &embed, &head, 256).unwrap(), cfg)
+    (Dflash::new(ctx, s, cfg.clone(), &w, &embed, &head, 256, hz).unwrap(), cfg)
 }
 
 #[test]
 fn drafter_matches_reference() {
-    check_reference(&fixture(), 1.25);
+    check_reference(&fixture(), 1.25, false);
+    check_reference(&fixture(), 1.25, true);
 }
 
 /// Causal sliding-window layers, softcapped and scaled logits.
 #[test]
 fn sliding_drafter_matches_reference() {
     // Hidden bound 1.5 (measured 1.45; a window off by one is 13x the BF16 error).
-    check_reference(&fixture().with_file_name("dflash2_sliding"), 1.5);
+    for hz in [false, true] {
+        check_reference(&fixture().with_file_name("dflash2_sliding"), 1.5, hz);
+    }
 }
 
-fn check_reference(f: &Path, bound: f32) {
+fn check_reference(f: &Path, bound: f32, hz: bool) {
     let Some((ctx, s)) = device() else { return };
-    let (mut d, cfg) = drafter(&ctx, &s, f);
+    let (mut d, cfg) = drafter(&ctx, &s, f, hz);
     let fx: serde_json::Value = serde_json::from_slice(&std::fs::read(f.join("cycles.json")).unwrap()).unwrap();
     let append = |d: &mut Dflash, v: &serde_json::Value| {
         let r = rows(v);
@@ -110,14 +113,14 @@ fn check_reference(f: &Path, bound: f32) {
 #[test]
 fn config_mismatch_rejected() {
     let Some((ctx, s)) = device() else { return };
-    let (d, cfg) = drafter(&ctx, &s, &fixture());
-    assert!(d.check_target(cfg.hidden, cfg.vocab, cfg.num_target_layers).is_ok());
-    let e = d.check_target(cfg.hidden + 1, cfg.vocab, cfg.num_target_layers).unwrap_err().to_string();
+    let (_, cfg) = drafter(&ctx, &s, &fixture(), false);
+    assert!(cfg.check_target(cfg.hidden, cfg.vocab, cfg.num_target_layers).is_ok());
+    let e = cfg.check_target(cfg.hidden + 1, cfg.vocab, cfg.num_target_layers).unwrap_err().to_string();
     assert!(e.contains("hidden"), "{e}");
-    let e = d.check_target(cfg.hidden, cfg.vocab + 7, cfg.num_target_layers).unwrap_err().to_string();
+    let e = cfg.check_target(cfg.hidden, cfg.vocab + 7, cfg.num_target_layers).unwrap_err().to_string();
     assert!(e.contains("vocab"), "{e}");
     let max_id = *cfg.target_layer_ids.iter().max().unwrap();
-    let e = d.check_target(cfg.hidden, cfg.vocab, max_id).unwrap_err().to_string();
+    let e = cfg.check_target(cfg.hidden, cfg.vocab, max_id).unwrap_err().to_string();
     assert!(e.contains("layer"), "{e}");
 }
 
@@ -522,5 +525,84 @@ fn verify_global_staging_matches_decode() {
             seq.extend(v.verify(seq[i], &drafts).unwrap());
         }
         assert_eq!(seq[..], truth[..seq.len()], "hz {hz}: verified tokens");
+    }
+}
+
+/// Drafting time of a drafter of Nanbeige's shape (random weights, a small vocabulary) at a few
+/// context lengths: AMAF_DF_PROF=1 cargo test ... -- --ignored bench_draft --nocapture
+#[test]
+#[ignore = "benchmark: 1.6 GB of VRAM"]
+fn bench_draft() {
+    let Some((ctx, s)) = device() else { return };
+    let (h, im, nh, nkv, hd, v, layers) = (3072usize, 10752, 48usize, 8usize, 128usize, 16384usize, 5usize);
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = json!({"architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "block_size": 8, "hidden_size": h, "intermediate_size": im,
+        "num_attention_heads": nh, "num_key_value_heads": nkv, "head_dim": hd, "num_hidden_layers": layers, "vocab_size": v,
+        "num_target_layers": 44, "rms_norm_eps": 1e-5, "rope_theta": 1e6, "layer_types": vec!["full_attention"; layers],
+        "dflash_config": {"conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 1, "selector_rank": 256, "selector_top_k": 16,
+            "target_layer_ids": [1, 10, 22, 32, 40]}});
+    std::fs::write(dir.path().join("config.json"), cfg.to_string()).unwrap();
+    let cfg = DflashConfig::from_file(&dir.path().join("config.json")).unwrap();
+    let mut seed = 7u32;
+    let mut t = |shape: &[usize], scale: f32| {
+        let n: usize = shape.iter().product();
+        let data: Vec<u8> = (0..n)
+            .flat_map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                bf16(((seed >> 8) as f32 / (1 << 24) as f32 - 0.5) * scale).to_le_bytes()
+            })
+            .collect();
+        (shape.to_vec(), data)
+    };
+    let mut w: Vec<(String, (Vec<usize>, Vec<u8>))> = Vec::new();
+    for l in 0..layers {
+        let p = format!("layers.{l}");
+        for (n, sh) in [
+            ("input_layernorm.weight", vec![h]),
+            ("post_attention_layernorm.weight", vec![h]),
+            ("self_attn.q_proj.weight", vec![nh * hd, h]),
+            ("self_attn.k_proj.weight", vec![nkv * hd, h]),
+            ("self_attn.v_proj.weight", vec![nkv * hd, h]),
+            ("self_attn.o_proj.weight", vec![h, nh * hd]),
+            ("self_attn.q_norm.weight", vec![hd]),
+            ("self_attn.k_norm.weight", vec![hd]),
+            ("mlp.gate_proj.weight", vec![im, h]),
+            ("mlp.up_proj.weight", vec![im, h]),
+            ("mlp.down_proj.weight", vec![h, im]),
+            ("attention_conv.kernel_projection.weight", vec![4 * h / 16, h]),
+            ("mlp_conv.kernel_projection.weight", vec![4 * h / 16, h]),
+            ("attention_conv.base_kernel", vec![2, 2, h]),
+            ("mlp_conv.base_kernel", vec![2, 2, h]),
+        ] {
+            w.push((format!("{p}.{n}"), t(&sh, 0.05)));
+        }
+    }
+    for (n, sh) in [
+        ("fc.weight", vec![h, 5 * h]),
+        ("hidden_norm.weight", vec![h]),
+        ("norm.weight", vec![h]),
+        ("candidate_selector.hidden_projection.weight", vec![256, h]),
+        ("candidate_selector.predecessor_codebook", vec![v, 256]),
+        ("candidate_selector.successor_codebook", vec![v, 256]),
+    ] {
+        w.push((n.into(), t(&sh, 0.05)));
+    }
+    let w: std::collections::HashMap<_, _> =
+        w.into_iter().map(|(n, (shape, d))| (n, loader::RawTensor { dtype: "BF16".into(), shape, bytes: loader::Bytes::Owned(d), file: None })).collect();
+    let e: Vec<u16> = (0..v * h).map(|i| bf16(((i * 7919 % 1000) as f32 - 500.0) * 1e-4)).collect();
+    let mut d = Dflash::new(&ctx, &s, cfg, &w, &e, &e, 8200, std::env::var_os("BENCH_HZ").is_some()).unwrap();
+    let feats = s.clone_htod(&vec![bf16(0.1); 256 * 5 * h]).unwrap();
+    for len in [256usize, 1024, 4096, 8192] {
+        while d.len() < len {
+            let at = d.len();
+            d.append(feats.device_ptr(&s).0, 256, at).unwrap();
+        }
+        d.propose(5, len).unwrap();
+        s.synchronize().unwrap();
+        let t0 = std::time::Instant::now();
+        for i in 0..50 {
+            d.propose(5 + i, len).unwrap();
+        }
+        println!("context {len}: {:.3} ms per draft", t0.elapsed().as_secs_f64() * 1e3 / 50.0);
     }
 }

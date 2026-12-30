@@ -18,8 +18,8 @@ extern "C" __global__ void df_rmsnorm(const bf16* x, bf16* y, const bf16* w, int
 }
 
 // Embedding rows: out[r] = embed[ids[r]] (n values each). Block per row.
-extern "C" __global__ void df_gather(const bf16* embed, const unsigned* ids, bf16* out, int n) {
-    const bf16* src = embed + (size_t)ids[blockIdx.x] * n;
+extern "C" __global__ void df_gather(const bf16* embed, int stride, const unsigned* ids, bf16* out, int n) {
+    const bf16* src = embed + (size_t)ids[blockIdx.x] * stride;
     for (int i = threadIdx.x; i < n; i += blockDim.x) out[(size_t)blockIdx.x * n + i] = src[i];
 }
 
@@ -133,6 +133,125 @@ extern "C" __global__ void df_attn(const bf16* q, const bf16* kc, const bf16* vc
     }
 }
 
+// df_attn for hd = 32 * LD: a block takes DF_CH keys of one K / V head for `hs` of the query heads
+// that share it, a warp its DF_WR rows (row = head in the group * nq + b) in tiles of DF_TL keys.
+// Scores: a lane has two keys of the tile, 8 dims per load; values: a lane has LD dims. Partials
+// as df_attn's. Grid (nh / hs, splits), block 256; hs * nq <= 8 * DF_WR.
+#define DF_TL 64
+#define DF_WR 8
+template <int LD>
+__device__ __forceinline__ void df_attn_t(const bf16* q, const bf16* kc, const bf16* vc, int nq, int nh, int nkv, int cap, int nkeys,
+                                          float scale, float* pm, float* pl, float* pacc, int qpos, int causal, int window, int kbase, int hs) {
+    constexpr int hd = 32 * LD;
+    extern __shared__ __align__(16) unsigned char sm[];
+    const int rows = hs * nq, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    unsigned* qs = reinterpret_cast<unsigned*>(sm);  // [rows][hd / 2], packed bf16
+    float* p = reinterpret_cast<float*>(sm + (size_t)rows * hd * 2) + warp * DF_WR * DF_TL;
+    const int h0 = blockIdx.x * hs, sp = blockIdx.y, ns = gridDim.y;
+    const int kh = h0 / (nh / nkv), k0 = kbase + sp * DF_CH, nk = min(DF_CH, nkeys - k0);
+    for (int i = t; i < rows * (hd / 2); i += 256) {
+        const int r = i / (hd / 2), c = i % (hd / 2);
+        qs[i] = reinterpret_cast<const unsigned*>(q + ((size_t)(r % nq) * nh + h0 + r / nq) * hd)[c];
+    }
+    __syncthreads();
+    const bf16* kb = kc + ((size_t)kh * cap + k0) * hd;
+    const bf16* vb = vc + ((size_t)kh * cap + k0) * hd;
+    const int r0 = warp * DF_WR, nr = min(DF_WR, rows - r0);
+    float m[DF_WR], l[DF_WR], acc[DF_WR][LD];
+#pragma unroll
+    for (int r = 0; r < DF_WR; r++) {
+        m[r] = -INFINITY, l[r] = 0.0f;
+#pragma unroll
+        for (int d = 0; d < LD; d++) acc[r][d] = 0.0f;
+    }
+    for (int j0 = 0; j0 < nk && nr > 0; j0 += DF_TL) {
+#pragma unroll
+        for (int i = 0; i < DF_TL / 32; i++) {
+            const int j = j0 + i * 32 + lane;
+            float s[DF_WR];
+#pragma unroll
+            for (int r = 0; r < DF_WR; r++) s[r] = 0.0f;
+            if (j < nk) {
+                for (int c = 0; c < hd / 8; c++) {
+                    const uint4 kv = __ldcg(reinterpret_cast<const uint4*>(kb + (size_t)j * hd) + c);
+                    const unsigned kw[4] = {kv.x, kv.y, kv.z, kv.w};
+#pragma unroll
+                    for (int r = 0; r < DF_WR; r++) {
+                        if (r >= nr) continue;
+                        const uint4 qv = reinterpret_cast<const uint4*>(qs + (size_t)(r0 + r) * (hd / 2))[c];
+                        const unsigned qw[4] = {qv.x, qv.y, qv.z, qv.w};
+#pragma unroll
+                        for (int e = 0; e < 4; e++) {
+                            s[r] = fmaf(__uint_as_float(qw[e] << 16), __uint_as_float(kw[e] << 16), s[r]);
+                            s[r] = fmaf(__uint_as_float(qw[e] & 0xffff0000u), __uint_as_float(kw[e] & 0xffff0000u), s[r]);
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < DF_WR; r++) {
+                if (r >= nr) continue;
+                const int qp = qpos + (r0 + r) % nq, jp = k0 + j;
+                const bool hid = j >= nk || (causal && jp > qp) || (window > 0 && (qp - jp >= window || jp - qp >= window));
+                p[r * DF_TL + i * 32 + lane] = hid ? -INFINITY : s[r] * scale;
+            }
+        }
+        __syncwarp();
+        // Softmax over the keys so far: a tile with a new maximum scales the sums down.
+#pragma unroll
+        for (int r = 0; r < DF_WR; r++) {
+            if (r >= nr) continue;
+            float* pr = p + r * DF_TL + lane;
+            float mt = fmaxf(pr[0], pr[32]);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, o));
+            const float mn = fmaxf(m[r], mt), f = m[r] > -INFINITY ? expf(m[r] - mn) : 0.0f;
+            const float e0 = pr[0] > -INFINITY ? expf(pr[0] - mn) : 0.0f, e1 = pr[32] > -INFINITY ? expf(pr[32] - mn) : 0.0f;
+            pr[0] = e0, pr[32] = e1;
+            m[r] = mn, l[r] = l[r] * f + warp_sum(e0 + e1);
+#pragma unroll
+            for (int d = 0; d < LD; d++) acc[r][d] *= f;
+        }
+        __syncwarp();
+        const int tl = min(DF_TL, nk - j0);
+        for (int j = 0; j < tl; j++) {
+            float v[LD];
+            const unsigned* vr = reinterpret_cast<const unsigned*>(vb + (size_t)(j0 + j) * hd) + lane * (LD / 2);
+#pragma unroll
+            for (int d = 0; d < LD / 2; d++) {
+                const unsigned u = __ldcg(vr + d);
+                v[2 * d] = __uint_as_float(u << 16), v[2 * d + 1] = __uint_as_float(u & 0xffff0000u);
+            }
+#pragma unroll
+            for (int r = 0; r < DF_WR; r++) {
+                if (r >= nr) continue;
+                const float w = p[r * DF_TL + j];
+#pragma unroll
+                for (int d = 0; d < LD; d++) acc[r][d] = fmaf(w, v[d], acc[r][d]);
+            }
+        }
+        __syncwarp();
+    }
+#pragma unroll
+    for (int r = 0; r < DF_WR; r++) {
+        if (r >= nr) continue;
+        const int h = h0 + (r0 + r) / nq, b = (r0 + r) % nq;
+        const size_t at = ((size_t)h * ns + sp) * nq + b;
+        if (lane == 0) pm[at] = m[r], pl[at] = l[r];
+#pragma unroll
+        for (int d = 0; d < LD; d++) pacc[at * hd + lane * LD + d] = acc[r][d];
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) df_attn_tiled(const bf16* q, const bf16* kc, const bf16* vc, int nq, int nh, int nkv, int hd,
+                                                                int cap, int nkeys, float scale, float* pm, float* pl, float* pacc, int qpos,
+                                                                int causal, int window, int kbase, int hs) {
+    if (hd == 64)
+        df_attn_t<2>(q, kc, vc, nq, nh, nkv, cap, nkeys, scale, pm, pl, pacc, qpos, causal, window, kbase, hs);
+    else  // 128
+        df_attn_t<4>(q, kc, vc, nq, nh, nkv, cap, nkeys, scale, pm, pl, pacc, qpos, causal, window, kbase, hs);
+}
+
 // Merge the splits: out[b][h][d] (bf16). Grid (nh, nq), block hd.
 extern "C" __global__ void df_attn_merge(const float* pm, const float* pl, const float* pacc, bf16* out, int nq, int nh, int hd,
                                          int ns) {
@@ -153,19 +272,22 @@ extern "C" __global__ void df_attn_merge(const float* pm, const float* pl, const
 #define DF_TOPK 32
 #define DF_TKT 128  // df_topk threads
 
-// Top k (<= DF_TOPK) of each row of logits (f32 [rows][v], rounded to bf16 as the BF16
-// reference's): largest first, ties by lower id. Block per row, DF_TKT threads.
-extern "C" __global__ void df_topk(const float* logits, int v, int k, float* vals, unsigned* ids, float mult, float cap) {
+// Top k (<= DF_TOPK) of each row of logits (f32, v values, rows `stride` apart, rounded to bf16
+// as the BF16 reference's): largest first, ties by lower id. Grid (rows, parts), DF_TKT threads:
+// a block takes every parts-th run of DF_TKT values; vals, ids [row][part][k], merged by
+// df_topk_merge.
+extern "C" __global__ void df_topk(const float* logits, long long stride, int v, int k, float* vals, unsigned* ids, float mult, float cap) {
     __shared__ float cv[DF_TKT * DF_TOPK];
     __shared__ unsigned ci[DF_TKT * DF_TOPK];
     __shared__ float rv[DF_TKT];
     __shared__ unsigned ri[DF_TKT];
-    const float* lr = logits + (size_t)blockIdx.x * v;
+    const float* lr = logits + blockIdx.x * stride;
     const int t = threadIdx.x;
     float lv[DF_TOPK];
     unsigned li[DF_TOPK];
     int n = 0;
-    for (int i = t; i < v; i += blockDim.x) {
+    const int parts = gridDim.y, out = (blockIdx.x * parts + blockIdx.y) * k;
+    for (int i = blockIdx.y * DF_TKT + t; i < v; i += parts * DF_TKT) {
         float x = bfr(lr[i]);
         if (mult != 1.0f) x = bfr(x * mult);
         if (cap > 0.0f) x = bfr(bfr(tanhf(bfr(x / cap))) * cap);
@@ -196,10 +318,40 @@ extern "C" __global__ void df_topk(const float* logits, int v, int k, float* val
         }
         const unsigned win = ri[0];
         if (t == 0) {
-            vals[(size_t)blockIdx.x * k + r] = rv[0];
-            ids[(size_t)blockIdx.x * k + r] = win;
+            vals[out + r] = rv[0];
+            ids[out + r] = win;
         }
         if (head < k && ci[t * k + head] == win) head++;
+        __syncthreads();
+    }
+}
+
+// The top k of `n` candidates per row (df_topk's parts). Block per row, 256 threads.
+extern "C" __global__ void df_topk_merge(const float* pv, const unsigned* pi, int n, int k, float* vals, unsigned* ids) {
+    __shared__ float rv[256];
+    __shared__ unsigned ri[256];
+    const int t = threadIdx.x;
+    const size_t at = (size_t)blockIdx.x * n;
+    unsigned done = 0;  // bit i: candidate t + 256 i is out
+    for (int r = 0; r < k; r++) {
+        float v = -INFINITY;
+        unsigned id = 0xffffffffu;
+        int mine = -1;
+        for (int j = t, i = 0; j < n; j += 256, i++) {
+            if (done >> i & 1) continue;
+            const float x = pv[at + j];
+            const unsigned y = pi[at + j];
+            if (mine < 0 || x > v || (x == v && y < id)) v = x, id = y, mine = i;
+        }
+        rv[t] = v, ri[t] = id;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (t < s && (rv[t + s] > rv[t] || (rv[t + s] == rv[t] && ri[t + s] < ri[t]))) rv[t] = rv[t + s], ri[t] = ri[t + s];
+            __syncthreads();
+        }
+        const unsigned win = ri[0];
+        if (t == 0) vals[(size_t)blockIdx.x * k + r] = rv[0], ids[(size_t)blockIdx.x * k + r] = win;
+        if (mine >= 0 && id == win) done |= 1u << mine;
         __syncthreads();
     }
 }

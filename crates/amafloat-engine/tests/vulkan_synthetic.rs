@@ -881,6 +881,7 @@ fn dflash_same(dir: &Path, ids: &[usize]) {
         return;
     }
     let drafter = common::drafter(ids);
+    let mut bf16: Vec<Vec<u32>> = Vec::new();
     for hz in [false, true] {
         let (want, _) = greedy(&mut runtime::load(&args(dir, Engine::Fast, hz)).unwrap().runner, 40);
         let mut a = args(dir, Engine::Fast, hz);
@@ -896,6 +897,14 @@ fn dflash_same(dir: &Path, ids: &[usize]) {
             plain.push(r.next(*plain.last().unwrap()).unwrap());
         }
         assert_eq!(plain[..36], want[..36], "hz {hz}: plain steps");
+        // The compressed embedding and lm_head draft what the BF16 ones do (but for near-ties: the
+        // sums run in another order).
+        if hz {
+            let same = drafts.iter().flatten().zip(bf16.iter().flatten()).filter(|(a, b)| a == b).count();
+            assert!(same >= 36 * 3 * 9 / 10, "hz drafts: {same} of {} as BF16", 36 * 3);
+        } else {
+            bf16.clone_from(&drafts);
+        }
         r.reset().unwrap();
         let mut got = vec![r.feed(&prompt).unwrap()];
         assert_eq!(r.spec_tokens(), 4);

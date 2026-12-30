@@ -33,7 +33,7 @@ use crate::loader::RawTensor;
 use crate::sampling::Choose;
 use crate::snapshot::{KvRows, Snapshot, StateBuf};
 use crate::spec::accept;
-use crate::vkdflash::{DflashConfig, VkDflash};
+use crate::vkdflash::{DflashConfig, VkDflash, VkEmbed, VkHead};
 use crate::vkprefill::row_stride;
 use crate::vkprefill::{Act, BodyOp, Prefill};
 use crate::vkspec::{SPEC_T, VkSpec};

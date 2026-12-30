@@ -778,11 +778,9 @@ mod tests {
             let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dflash2/draft");
             let cfg = crate::dflash::DflashConfig::from_file(&dir.join("config.json"))?;
             let dw = crate::loader::load_raw(&[dir.join("model.safetensors")], "")?;
-            let embed = w["model.embed_tokens.weight"].bf16()?;
-            let (ctx, s) = p.root().cuda();
-            ctx.bind_to_thread()?;
-            let d = crate::dflash::Dflash::new(&ctx, &s, cfg, &dw, &embed, &embed, 256)?;
-            p.root().attach_dflash(d)?;
+            let head = w.get("lm_head.weight").unwrap_or(&w["model.embed_tokens.weight"]).bf16()?;
+            p.root().cuda().0.bind_to_thread()?;
+            p.root().attach_dflash(cfg, &dw, Some(&head))?;
         }
         assert_eq!(p.stages.iter().map(FastModel::weight_bytes).sum::<usize>(), bytes);
         let check = |p: &Pipeline, i: usize, tok: u32| -> Result<()> {

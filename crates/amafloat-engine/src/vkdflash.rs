@@ -1,16 +1,33 @@
 //! The DFlash 2 drafter (dflash.rs) on the Vulkan engine: the same passes, the small kernels
 //! in shaders/dflash.comp and the matrix products in the batched prefill's GEMM (`op_gemm`).
 //! A block pass is one recorded graph; a context append one graph per row count. Weights are
-//! BF16. Not built for Metal.
+//! BF16; the embedding and the lm_head are the target's own, BF16 or compressed (`--hz`). Not
+//! built for Metal.
 
 use std::collections::HashMap;
 
-use amafloat_gpu::device::{Buffer, Gpu, Graph, Step};
-use anyhow::{Context, Result, bail, ensure};
+use amafloat_gpu::device::{Buffer, Gpu, Graph, HgemvGpu, Step};
+use anyhow::{Context, Result, ensure};
 
 pub use crate::dflash_config::DflashConfig;
 use crate::loader::RawTensor;
-use crate::vkfast::VkOp;
+use crate::vkfast::{IN_PLAIN, OP_GEMV, OUT_LOGITS, VkOp};
+use crate::vkprefill::BodyOp;
+use crate::vkspec::{SPEC_T, batched_step};
+
+/// The target's input embedding, rows of `k` values.
+pub(crate) enum VkEmbed<'a> {
+    Bf16 { w: u64, k: usize },
+    Hz(&'a HgemvGpu),
+}
+
+/// The target's lm_head.
+pub(crate) enum VkHead<'a> {
+    /// `[vocab][hidden]`.
+    Bf16(u64),
+    /// Compressed: the decode's lm_head op.
+    Hz(&'a BodyOp),
+}
 
 /// Keys per attention split (dflash.comp K_ATTN).
 const ATTN_CH: usize = 256;
@@ -121,14 +138,38 @@ pub struct VkDflash {
     _ti: Buffer,
     _toks: Buffer,
     readback: Buffer,
+    /// Drafts per proposal.
+    drafts: usize,
     max_ctx: usize,
     len: usize,
 }
 
 impl VkDflash {
     /// `w`: the drafter's tensors (checkpoint names); `embed`, `head`: the target's input
-    /// embedding and lm_head, BF16 `[vocab][hidden]`. `max_ctx`: context positions.
+    /// embedding and lm_head, BF16 `[vocab][hidden]`. `max_ctx`: context positions. Copies both
+    /// matrices; `block_size - 1` drafts per proposal.
     pub fn new(vk: &Gpu, cfg: DflashConfig, w: &HashMap<String, RawTensor>, embed: &[u16], head: &[u16], max_ctx: usize) -> Result<Self> {
+        let n = cfg.vocab * cfg.hidden;
+        ensure!(embed.len() == n, "target embedding: {} values, expected {} x {}", embed.len(), cfg.vocab, cfg.hidden);
+        ensure!(head.len() == n, "target lm_head: {} values, expected {} x {}", head.len(), cfg.vocab, cfg.hidden);
+        let (e, l) = (vk.upload(embed)?, vk.upload(head)?);
+        let (k, drafts) = (cfg.hidden, cfg.block - 1);
+        let mut d = Self::sharing(vk, cfg, w, VkEmbed::Bf16 { w: e.addr, k }, VkHead::Bf16(l.addr), max_ctx, drafts)?;
+        d._keep.extend([e, l]);
+        Ok(d)
+    }
+
+    /// As `new`, on the target's own matrices, which must outlive the drafter; the first `drafts`
+    /// of a block's tokens (as many as a verify checks).
+    pub(crate) fn sharing(
+        vk: &Gpu,
+        cfg: DflashConfig,
+        w: &HashMap<String, RawTensor>,
+        embed: VkEmbed,
+        head: VkHead,
+        max_ctx: usize,
+        drafts: usize,
+    ) -> Result<Self> {
         let c = &cfg;
         let (h, hd, nh, nkv, im, bk) = (c.hidden, c.head_dim, c.heads, c.kv_heads, c.inter, c.block);
         ensure!(h.is_multiple_of(8) && im.is_multiple_of(8) && (nh * hd).is_multiple_of(8), "--dflash: dims must be multiples of 8");
@@ -144,8 +185,7 @@ impl VkDflash {
             ensure!(v.len() == n, "draft model: {name} has {} values, expected {n}", v.len());
             vk.upload(&v)
         };
-        ensure!(embed.len() == c.vocab * h, "target embedding: {} values, expected {} x {h}", embed.len(), c.vocab);
-        ensure!(head.len() == c.vocab * h, "target lm_head: {} values, expected {} x {h}", head.len(), c.vocab);
+        let drafts = drafts.clamp(1, bk - 1);
         let kv_len = nkv * max_ctx * hd;
         let mut layers = Vec::with_capacity(c.layers);
         for l in 0..c.layers {
@@ -170,11 +210,23 @@ impl VkDflash {
                 vc: vk.alloc(kv_len * 2)?,
             });
         }
-        let cb = |name: &str| up(name, c.vocab * c.rank).or_else(|_| up(&format!("{name}.weight"), c.vocab * c.rank));
+        // The selector's codebooks stay in host memory: a draft reads a row per candidate.
+        let cb = |name: &str| -> Result<Buffer> {
+            let t = w.get(name).or_else(|| w.get(&format!("{name}.weight"))).with_context(|| format!("draft model: no {name}"))?;
+            let (v, n) = (t.bf16()?, c.vocab * c.rank);
+            ensure!(v.len() == n, "draft model: {name} has {} values, expected {n}", v.len());
+            let mut b = vk.alloc_host(n * 2, false)?;
+            b.host_mut().context("draft: codebook not mapped")?[..n * 2].copy_from_slice(bytemuck::cast_slice(&v));
+            Ok(b)
+        };
         let (fc, hidden_norm, norm) = (up("fc.weight", h * nf * h)?, up("hidden_norm.weight", h)?, up("norm.weight", h)?);
         let hproj = up("candidate_selector.hidden_projection.weight", c.rank * h)?;
         let (pred_cb, succ_cb) = (cb("candidate_selector.predecessor_codebook")?, cb("candidate_selector.successor_codebook")?);
-        let (embed, head) = (vk.upload(embed)?, vk.upload(head)?);
+        // A compressed embedding: the rows of the anchor and the mask token are decoded first.
+        let (ids, pair) = match &embed {
+            VkEmbed::Bf16 { .. } => (None, None),
+            VkEmbed::Hz(g) => (Some(vk.upload(&[0u32, c.mask_token])?), Some(vk.alloc(2 * g.k * 2)?)),
+        };
         // transformers' default RoPE: inv_freq = 1 / theta^(2i / hd), in f32.
         let inv: Vec<f32> = (0..hd / 2).map(|i| 1.0 / (c.rope_theta as f32).powf((2 * i) as f32 / hd as f32)).collect();
         let inv_freq = vk.upload(&inv)?;
@@ -190,7 +242,22 @@ impl VkDflash {
         let all = (max_ctx + bk).div_ceil(ATTN_CH);
         let splits = if c.window > 0 { all.min((c.window + bk + ATTN_CH).div_ceil(ATTN_CH) + 1) } else { all };
         let (pm, pl, pacc) = (vk.alloc(nh * splits * bk * 4)?, vk.alloc(nh * splits * bk * 4)?, vk.alloc(nh * splits * bk * hd * 4)?);
-        let logits = vk.alloc((bk - 1) * c.vocab * 4)?;
+        // A compressed lm_head reads SPEC_T rows at once, zero-padded to its K.
+        let passes = match &head {
+            VkHead::Bf16(_) => 0,
+            VkHead::Hz(_) => drafts.div_ceil(SPEC_T),
+        };
+        // (Its kernel also writes the rows that pad the vocabulary to a multiple of 4.)
+        let lrow = if passes > 0 { c.vocab.next_multiple_of(4) } else { c.vocab };
+        let logits = vk.alloc(drafts.max(passes * SPEC_T) * lrow * 4)?;
+        let padded = match &head {
+            VkHead::Hz(b) => {
+                let p = vk.alloc(passes * SPEC_T * b.op.k as usize * 2)?;
+                vk.fill_zero(&p)?;
+                Some(p)
+            }
+            VkHead::Bf16(_) => None,
+        };
         let (tv, ti) = (vk.alloc((bk - 1) * c.top_k * 4)?, vk.alloc((bk - 1) * c.top_k * 4)?);
         let (gp, toks) = (vk.alloc((bk - 1) * c.rank * 4)?, vk.alloc((bk - 1) * 4)?);
         let readback = vk.alloc_host((bk - 1) * 4, false)?;
@@ -233,7 +300,20 @@ impl VkDflash {
             };
             r.op("op_df_norm_rope", [bk, heads], op);
         };
-        let gather = VkOp { k: h as i32, i0: c.mask_token as i32, w: embed.addr, y: hs.addr, p: [0, 0, 0, 0, 0, 0, 0, st], ..Default::default() };
+        let (ew, ek) = match (&embed, &pair) {
+            (VkEmbed::Bf16 { w, k }, _) => (*w, *k),
+            (VkEmbed::Hz(g), p) => (p.as_ref().map_or(0, |p| p.addr), g.k),
+        };
+        let gather = VkOp {
+            k: h as i32,
+            i0: c.mask_token as i32,
+            i1: ek as i32,
+            in_mode: pair.is_some() as i32,
+            w: ew,
+            y: hs.addr,
+            p: [0, 0, 0, 0, 0, 0, 0, st],
+            ..Default::default()
+        };
         r.op("op_df_gather", [bk, 1], gather);
         let mb = word(M_BLOCK);
         for l in &layers {
@@ -278,12 +358,18 @@ impl VkDflash {
             conv(&mut r, o.addr, l.base_mlp.addr, true, hs.addr);
         }
         rms(&mut r, hs.addr, out.addr, norm.addr);
-        // Draft rows 1 .. block: logits over the target's lm_head, top-k, selector walk.
-        let (rows, out1, md) = (bk - 1, out.addr + (h * 2) as u64, word(M_DRAFTS));
-        r.gemm_f32(out1, head.addr, logits.addr, (rows, c.vocab, h), md);
+        // Draft rows 1 ..= drafts: logits over the target's lm_head, top-k, selector walk.
+        let (rows, out1, md) = (drafts, out.addr + (h * 2) as u64, word(M_DRAFTS));
+        // Dispatches before the lm_head.
+        let before = r.steps.len();
+        match &head {
+            VkHead::Bf16(w) => r.gemm_f32(out1, *w, logits.addr, (rows, c.vocab, h), md),
+            VkHead::Hz(_) => {} // its ops follow at the end of the table
+        }
         let topk = VkOp {
             n: c.vocab as i32,
             i0: c.top_k as i32,
+            i1: lrow as i32,
             f1: c.output_multiplier,
             f2: c.softcap,
             x: logits.addr,
@@ -303,13 +389,53 @@ impl VkDflash {
             ..Default::default()
         };
         r.op("op_df_select", [1, 1], select);
+        // (table index, op) of each pass over a compressed lm_head.
+        let mut hz = Vec::new();
+        if let VkHead::Hz(b) = &head {
+            let x = padded.as_ref().map_or(0, |p| p.addr);
+            for _ in 0..passes {
+                let base = r.ops.len();
+                for t in hz.len() * SPEC_T..(hz.len() + 1) * SPEC_T {
+                    r.ops.push(VkOp {
+                        ty: OP_GEMV,
+                        in_mode: IN_PLAIN,
+                        out_mode: OUT_LOGITS,
+                        n: b.op.n,
+                        k: b.op.k,
+                        i2: b.op.i2,
+                        w: b.op.w,
+                        x: x + (t * b.op.k as usize * 2) as u64,
+                        y: logits.addr + (t * lrow * 4) as u64,
+                        ..Default::default()
+                    });
+                }
+                let op = r.ops[base];
+                let spec = [b.spec[0], IN_PLAIN as u32, OUT_LOGITS as u32];
+                hz.push((base, BodyOp { op, kernel: b.kernel, spec, groups: b.groups, hz: true }));
+            }
+        }
         let table = vk.upload(&r.ops)?;
-        let mut steps = r.steps();
+        let mut steps = Vec::new();
+        if let (VkEmbed::Hz(g), Some(ids), Some(pair)) = (&embed, &ids, &pair) {
+            steps.push(Step::Copy { src: &state, src_off: 4 * ST_ANCHOR as u64, dst: ids, dst_off: 0, size: 4 });
+            steps.push(Step::Desc(vk.gather(g, ids, 2, pair, None)));
+        }
+        let mut rest = r.steps();
+        let tail = rest.split_off(before);
+        steps.extend(rest);
+        if let Some(p) = &padded {
+            let k = (r.ops[hz[0].0].k * 2) as u64;
+            let row = (h * 2) as u64;
+            steps.extend((0..rows as u64).map(|i| Step::Copy { src: &out, src_off: (i + 1) * row, dst: p, dst_off: i * k, size: row }));
+        }
+        steps.extend(hz.iter().map(|(base, b)| batched_step(vk, b, *base, SPEC_T, SPEC_T)));
+        steps.extend(tail);
         steps.push(Step::Copy { src: &toks, src_off: 0, dst: &readback, dst_off: 0, size: (rows * 4) as u64 });
         let graph = vk.record(table.addr, &steps)?;
         drop(steps);
         // The block graph's buffers live as long as it does.
-        let keep = vec![hs, x, xc, dynb, q, kb, vb, att, o, a, pm, pl, pacc, logits, gp, norm, hproj, pred_cb, succ_cb, embed, head];
+        let mut keep = vec![hs, x, xc, dynb, q, kb, vb, att, o, a, pm, pl, pacc, logits, gp, norm, hproj, pred_cb, succ_cb];
+        keep.extend(ids.into_iter().chain(pair).chain(padded));
         Ok(VkDflash {
             block: (graph, table),
             appends: HashMap::new(),
@@ -331,23 +457,11 @@ impl VkDflash {
             _ti: ti,
             _toks: toks,
             readback,
+            drafts,
             max_ctx,
             len: 0,
             cfg,
         })
-    }
-
-    /// The target this drafter can run on: its hidden size, vocabulary and unrolled layer count.
-    pub fn check_target(&self, hidden: usize, vocab: usize, unrolled_layers: usize) -> Result<()> {
-        let c = &self.cfg;
-        ensure!(hidden == c.hidden, "draft model hidden size {} != target hidden size {hidden}", c.hidden);
-        ensure!(vocab == c.vocab, "draft model vocab {} != target vocab {vocab}", c.vocab);
-        if let Some(&m) = c.target_layer_ids.iter().max()
-            && m >= unrolled_layers
-        {
-            bail!("draft model target layer {m} >= the target's {unrolled_layers} layers");
-        }
-        Ok(())
     }
 
     /// Context positions in the drafter's KV cache.
@@ -442,20 +556,20 @@ impl VkDflash {
         self.propose(vk, prev, pos)
     }
 
-    /// Draft `block_size - 1` tokens after `anchor`, the token at position `pos` (= the
-    /// context length: the anchor itself is not in the context yet).
+    /// Draft tokens after `anchor`, the token at position `pos` (= the context length: the anchor
+    /// itself is not in the context yet).
     pub fn propose(&mut self, vk: &Gpu, anchor: u32, pos: usize) -> Result<Vec<u32>> {
         ensure!(pos == self.len, "draft at position {pos}, context has {}", self.len);
         ensure!(pos + self.cfg.block <= self.max_ctx, "draft context full ({} positions)", self.max_ctx);
         let c = &self.cfg;
         // Keys behind every block token's window are skipped, whole splits at a time.
         let kbase = if c.window > 0 { (pos + 1).saturating_sub(c.window) / ATTN_CH * ATTN_CH } else { 0 };
-        let st = [anchor, pos as u32, kbase as u32, 0, c.block as u32, c.block as u32 - 1];
+        let st = [anchor, pos as u32, kbase as u32, 0, c.block as u32, self.drafts as u32];
         vk.write_at(&self.state, 4 * ST_ANCHOR, &st[..3])?;
         vk.write_at(&self.state, 4 * M_BLOCK, &st[4..])?;
         vk.submit(&[(&self.block.0, 1)])?;
         let b = self.readback.host().context("draft: readback not mapped")?;
-        Ok(b[..(c.block - 1) * 4].as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)).collect())
+        Ok(b[..self.drafts * 4].as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)).collect())
     }
 
     /// The last `propose`'s draft rows (after the final norm), `[block - 1][hidden]`.

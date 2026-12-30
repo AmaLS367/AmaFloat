@@ -29,7 +29,7 @@ use crate::qwen4::{self, Config};
 use crate::sampling::Choose;
 use crate::snapshot::{Q4Part, Snapshot, StateBuf};
 use crate::spec::accept;
-use crate::vkdflash::{DflashConfig, VkDflash};
+use crate::vkdflash::{DflashConfig, VkDflash, VkEmbed, VkHead};
 use crate::vkfast::Rows;
 use crate::vkfast::{
     HZ_LB, HZ_ROWS, IN_GATED, IN_PLAIN, OP_ARGMAX, OP_DELTA, OP_FEED, OP_GEMV, OUT_BF16, OUT_LOGITS, VkKvz, VkOp, WG_PER_CORE, kv_bytes, restore_kv,
@@ -350,15 +350,20 @@ impl VkQ4 {
         self.build(net, b)
     }
 
-    /// Load the DFlash drafter (`w`: its tensors; `embed`, `head`: this model's BF16 input
-    /// embedding and lm_head), fed from the next token on (`enable_capture` first).
-    pub fn attach_dflash(&mut self, cfg: DflashConfig, w: &HashMap<String, RawTensor>, embed: &[u16], head: &[u16]) -> Result<()> {
+    /// Load the DFlash drafter (`w`: its tensors), fed from the next token on (`enable_capture`
+    /// first). It reads this model's embedding and lm_head.
+    pub fn attach_dflash(&mut self, cfg: DflashConfig, w: &HashMap<String, RawTensor>) -> Result<()> {
         ensure!(self.cap_ids == cfg.target_layer_ids, "the captured layers are not the draft model's");
         ensure!(self.host_pos == 0, "attach_dflash at position {}", self.host_pos);
         let max_ctx = self.d.maxt + cfg.block;
-        let layers = self.src.as_ref().map_or(0, |s| s.0.layers.len());
-        let d = VkDflash::new(&self.vk, cfg, w, embed, head, max_ctx)?;
-        d.check_target(self.d.h, self.d.vocab, layers)?;
+        let net = &self.src.as_ref().context("no model")?.0;
+        cfg.check_target(self.d.h, self.d.vocab, net.layers.len())?;
+        let head = self.verify_body.iter().find(|b| b.op.ty == OP_GEMV && b.op.out_mode == OUT_LOGITS).context("no lm_head op")?;
+        let (embed, head) = match &self.embed_hz {
+            Some(g) => (VkEmbed::Hz(g), VkHead::Hz(head)),
+            None => (VkEmbed::Bf16 { w: net.embed, k: self.d.h }, VkHead::Bf16(head.op.w)),
+        };
+        let d = VkDflash::sharing(&self.vk, cfg, w, embed, head, max_ctx, SPEC_T - 1)?;
         self.dflash = Some(Box::new(d));
         Ok(())
     }

@@ -83,15 +83,20 @@ impl VkModel {
         self.build()
     }
 
-    /// Load the DFlash drafter (`w`: its tensors; `embed`, `head`: this model's BF16 input
-    /// embedding and lm_head) and feed it the captures from the next token on
-    /// (its target layers captured: `enable_capture`).
-    pub fn attach_dflash(&mut self, cfg: DflashConfig, w: &HashMap<String, RawTensor>, embed: &[u16], head: &[u16]) -> Result<()> {
+    /// Load the DFlash drafter (`w`: its tensors) and feed it the captures from the next token on
+    /// (its target layers captured: `enable_capture`). It reads this model's embedding and lm_head.
+    pub fn attach_dflash(&mut self, cfg: DflashConfig, w: &HashMap<String, RawTensor>) -> Result<()> {
         ensure!(self.cap_ids == cfg.target_layer_ids, "the captured layers are not the draft model's");
         ensure!(self.host_pos == 0, "attach_dflash at position {}", self.host_pos);
         let max_ctx = self.d.ctx + cfg.block;
-        let d = VkDflash::new(&self.vk, cfg, w, embed, head, max_ctx)?;
-        d.check_target(self.d.hidden, self.d.vocab, self.layers.len() * self.d.loops)?;
+        cfg.check_target(self.d.hidden, self.d.vocab, self.layers.len() * self.d.loops)?;
+        let head = self.verify_body.iter().find(|b| b.op.ty == OP_GEMV && b.op.out_mode == OUT_LOGITS).context("no lm_head op")?;
+        let head = if self.op_mat_hz(&head.op) { VkHead::Hz(head) } else { VkHead::Bf16(head.op.w) };
+        let embed = match self.embed.inner() {
+            VMat::Hz { g, .. } => VkEmbed::Hz(g),
+            m => VkEmbed::Bf16 { w: m.addr(), k: self.d.hp },
+        };
+        let d = VkDflash::sharing(&self.vk, cfg, w, embed, head, max_ctx, SPEC_T - 1)?;
         self.dflash = Some(Box::new(d));
         Ok(())
     }
@@ -116,7 +121,7 @@ impl VkModel {
     }
 
     /// Draft tokens after `prev` (the token the last step / verify returned) from the DFlash
-    /// drafter: `block_size - 1` of them, or none without a drafter in step with the position.
+    /// drafter: as many as a verify checks, or none without a drafter in step with the position.
     pub fn dflash_drafts(&mut self, prev: u32) -> Result<Vec<u32>> {
         let pos = self.host_pos;
         self.dflash.as_mut().map_or(Ok(Vec::new()), |d| d.drafts(&self.vk, prev, pos))

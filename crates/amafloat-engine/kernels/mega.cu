@@ -420,6 +420,7 @@ __device__ __forceinline__ float hz_val(unsigned lw, unsigned en, int e) {
     return __uint_as_float(__byte_perm(lw, en, 0x5066 | (e << 8)));
 }
 
+
 // Four codes from each of the HR streams of a lane, interleaved across streams so
 // the HR dependency chains overlap, multiplied into f[r] in dot8's order (FIRST:
 // elements 0..3 of a chunk, f = x1 w1 first; else elements 4..7). sb = this lane's
@@ -1449,6 +1450,9 @@ __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
 template <bool XG>
 __device__ __forceinline__ float* xtok(const Op& op, float* xs, int t) {
     if (!XG || t < op.xg_t) return xs + t * (op.K >> 1);
+#ifdef DF8
+    return (float*)((const bf16*)op.x + (size_t)t * op.K);
+#endif
     return (float*)((char*)op.xg + ((size_t)blockIdx.x * (SPEC_T - op.xg_t) + (t - op.xg_t)) * (size_t)op.K * 2);
 }
 
@@ -1470,12 +1474,19 @@ __device__ __forceinline__ void stage_all(const Op& op, float* xs, float* red) {
             uint4 a[SPEC_T], b[SPEC_T];
 #pragma unroll
             for (int tk = 0; tk < SPEC_T; tk++) {
+#ifdef DF8  // the rows of x are K values apart; what is not staged is read from there (xtok)
+                a[tk] = !XG || tk < op.xg_t ? __ldcg((const uint4*)op.x + (size_t)tk * kc + c) : make_uint4(0, 0, 0, 0);
+                continue;
+#endif
                 const uint4* x = TOKP(const uint4*, op.x, tk);
                 a[tk] = __ldcg(x + c);
                 if (IN == IN_SWIGLU) b[tk] = __ldcg(x + kc + c);
             }
 #pragma unroll
             for (int tk = 0; tk < SPEC_T; tk++) {
+#ifdef DF8
+                if (XG && tk >= op.xg_t) continue;
+#endif
                 float f[8], u[8];
                 unpack8(a[tk], f);
                 if (IN == IN_SWIGLU) {
@@ -3297,6 +3308,7 @@ __device__ void argmax_op(const Op& op) {
 #ifndef SPEC_MINB
 #define SPEC_MINB 2
 #endif
+#ifndef DF8
 extern "C" __global__ void __launch_bounds__(NT, SPEC_MINB) mega_step(const Op* ops, int nops, unsigned long long* bar,
                                                           unsigned long long bar_base, unsigned long long* times,
                                                           unsigned* cnts) {
@@ -3462,6 +3474,26 @@ extern "C" __global__ void __launch_bounds__(NT, SPEC_MINB) mega_step(const Op* 
         if (times && blockIdx.x == 0 && threadIdx.x == 0) times[i + 1] = gtime();
     }
 }
+#else
+// The matrices of a DFlash drafter with --hz (dflash.rs): SPEC_T rows of K values at x, op.ts bytes
+// between the rows of y. op.xg_t rows staged in shared memory, the others read from x.
+extern "C" __global__ void __launch_bounds__(NT) df_hz_gemm(const Op* op, unsigned* cnt) {
+    extern __shared__ float sm[];
+    __shared__ float red[SPEC_T * WPB > 32 ? SPEC_T * WPB : 32];
+    if (op->xg_t < SPEC_T) gemv_hz_t<IN_PLAIN, OUT_BF16, true>(*op, sm, red, cnt);
+    else gemv_hz_t<IN_PLAIN, OUT_BF16>(*op, sm, red, cnt);
+}
+#endif
+
+#if defined(SPEC) && SPEC_T == 4 && defined(HZ) && !defined(KVZ) && !defined(DORY)
+// A compressed lm_head times SPEC_T rows of another model (a drafter's: dflash.rs), one pass over
+// its weights as in verify. op: the verify's lm_head op with IN_PLAIN, x / y / p of the caller.
+extern "C" __global__ void __launch_bounds__(NT) hz_rows(const Op* op, unsigned* cnt) {
+    extern __shared__ float sm[];
+    __shared__ float red[SPEC_T * WPB > 32 ? SPEC_T * WPB : 32];
+    gemv_hz_t<IN_PLAIN, OUT_LOGITS>(*op, sm, red, cnt);
+}
+#endif
 
 #ifndef SPEC  // verify builds stage packed inputs: their prefill kernels would be wrong
 // ---------------------------------------------------------------------------

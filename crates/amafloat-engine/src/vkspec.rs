@@ -103,7 +103,7 @@ fn batched(ty: i32) -> bool {
 /// Such an op over `t` tokens (its table copies from `base`; the first `live` ones matter): one
 /// pass over a GEMV's weights where the inputs (and the LUT and reduction arrays) of all `t`
 /// fit in shared memory, else workgroup y = token.
-fn batched_step<'a>(vk: &Gpu, b: &BodyOp, base: usize, t: usize, live: usize) -> Step<'a> {
+pub(crate) fn batched_step<'a>(vk: &Gpu, b: &BodyOp, base: usize, t: usize, live: usize) -> Step<'a> {
     if b.op.ty == OP_GEMV && 2 * t * b.op.k as usize + 2048 <= vk.spec_shared() {
         let kernel = match (b.kernel == "op_gemv_hz", t) {
             (true, 2) => "op_gemv_hz_t2",

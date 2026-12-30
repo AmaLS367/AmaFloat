@@ -433,6 +433,7 @@ impl Q4Fast {
             None
         };
         let func = module.load_function("mega_step")?;
+        let embed_row = module.load_function("hz_embed").ok();
         let kc = |k: usize| k / 8;
         let hz_row = 32 * 4 * ((HZ_EVERY * kc(h)).div_ceil(32) * 2 + 5) + 512;
         let tmax = budget_g * ratio + ratio;
@@ -538,6 +539,7 @@ impl Q4Fast {
             lm,
             sms,
             acts,
+            embed_row,
             dflash: None,
             cap_step: None,
             spec: None,

@@ -309,6 +309,8 @@ pub struct Q4Fast {
     sms: u32,
     /// The decode table's activation buffers.
     acts: [u64; 11],
+    /// `hz_embed` (`--hz` builds), for the draft model.
+    embed_row: Option<CudaFunction>,
     /// DFlash draft model fed the captures (`attach_dflash`) and the capture rows of the
     /// last decode step (row 0) or verify (a row per accepted token).
     dflash: Option<Box<crate::dflash::Dflash>>,
@@ -320,6 +322,7 @@ pub struct Q4Fast {
     lanes: Option<lanes::Lanes>,
 }
 
+/// Placement of the routed experts.
 #[derive(Clone, Copy, Debug)]
 pub enum ExpertMem {
     /// As many MoE layers' experts in VRAM as fit in this many bytes, the rest in host memory.
