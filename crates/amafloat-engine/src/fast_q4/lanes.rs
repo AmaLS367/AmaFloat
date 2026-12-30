@@ -262,9 +262,15 @@ impl Q4Fast {
     pub fn batch_logits(&self, lane: usize) -> Result<Vec<f32>> {
         let l = self.lanes.as_ref().context("lanes are not set up")?;
         let slot = l.last.iter().position(|&k| k == lane).with_context(|| format!("lane {lane} was not in the last batch"))?;
-        let sp = self.spec.as_ref().context("no batch step yet")?;
-        let at = (slot * sp.ts + sp.logits) / 2;
-        let b = self.stream.clone_dtoh(&sp.region.slice(at..at + self.logits.len() * 2))?;
+        self.spec.as_ref().context("no batch step yet")?.logits_of(&self.stream, slot, self.logits.len())
+    }
+}
+
+impl Q4Spec {
+    /// The logits of token `slot` of the last launch.
+    pub(super) fn logits_of(&self, s: &Arc<CudaStream>, slot: usize, vocab: usize) -> Result<Vec<f32>> {
+        let at = (slot * self.ts + self.logits) / 2;
+        let b = s.clone_dtoh(&self.region.slice(at..at + vocab * 2))?;
         Ok(b.as_chunks::<2>().0.iter().map(|x| f32::from_bits(x[0] as u32 | (x[1] as u32) << 16)).collect())
     }
 }

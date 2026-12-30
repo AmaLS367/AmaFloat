@@ -153,7 +153,7 @@ prefill and decode speed.
 | `--weights <path>...` | the model's `*.safetensors` | `.amaf` files, or a directory of `.amaf` shards |
 | `--hz` | off | Keep the weights compressed in VRAM (recommended). Without it the weights are BF16 in VRAM |
 | `--kvz` | off | Lossless compressed KV cache (`~0.77–0.81×` KV VRAM) on Llama-like, LFM3, Qwen3.5, SenseNova-Loop, Gemma 4, Muse Glimmer, and Qwen4; not Dory 2.0 |
-| `--spec` | off | Speculative decoding of greedy requests with prompt-lookup drafts (CUDA megakernel; Vulkan for attention-only Llama-like models and Qwen4 without `--kvz`; byte-identical output) |
+| `--spec` | off | Speculative decoding with prompt-lookup drafts, for greedy and sampled requests, structured output and logprobs (CUDA megakernel; Vulkan for attention-only Llama-like models and Qwen4 without `--kvz`; the same output as without it, for the same seed) |
 | `--mtp` | off | Qwen3.5 and SenseNova-Loop only (CUDA megakernel, implies `--spec`, not with `--kvz`): draft with the `mtp.*` head |
 | `--dflash <dir>` | off | DFlash 2 draft model (`config.json` + `.amaf` or `.safetensors`) for Llama-like targets such as Nanbeige 4.3, and Muse Glimmer / Qwen4 on one GPU (CUDA megakernel or Vulkan, implies `--spec`, not with `--kvz` / `--mtp`) |
 | `--assistant <dir>` | off | Google's Gemma 4 assistant (`google/gemma-4-E2B-it-assistant` / `-E4B-`) as the draft model for the Gemma 4 it belongs to (CUDA megakernel on one GPU, implies `--spec`, not with `--kvz` / `--bit-split` / `--parallel`) |
@@ -769,7 +769,7 @@ uv run scripts/test_serve.py            # -k <name> for one test, --model <dir> 
 - Text only: no images or audio.
 - At most four requests are generated at a time (`--parallel`), and not with `--mtp`, `--dflash`, `--assistant`, `--gpus` or Qwen4's experts streamed from the SSD (`AMAF_Q4_SSD`): there requests run one by one. The `n` choices of a request run one after the other.
 - Prompt scoring (`echo` with `logprobs`) makes the other requests wait until the prompt is scored.
-- Speculative decoding is supported for greedy requests: `--spec` / `--mtp` / `--dflash` on the CUDA megakernel; `--spec` / `--dflash` also on Vulkan (attention-only Llama-like models, Muse Glimmer for `--dflash`, and Qwen4; without `--kvz`; a 4-token verify costs about 1.4–1.5 steps on an RTX 3050). With `--dflash`, a conversation restored from the RAM cache (engines that cannot rewind) decodes without drafts until the next new conversation.
+- Speculative decoding covers greedy and sampled requests (temperature, penalties, grammars, logit bias, logprobs), as long as one request is generated at a time. Every token is drawn from the exact logits and a draft counts only if it is the token drawn, so a seed gives the same answer with and without it. The higher the temperature, the fewer drafts are right. `--spec` / `--mtp` / `--dflash` on the CUDA megakernel; `--spec` / `--dflash` also on Vulkan (attention-only Llama-like models, Muse Glimmer for `--dflash`, and Qwen4; without `--kvz`; a 4-token verify costs about 1.4–1.5 steps on an RTX 3050). With `--dflash`, a conversation restored from the RAM cache (engines that cannot rewind) decodes without drafts until the next new conversation.
 - Metal (`--backend metal`) is verified in CPU emulation and `aarch64-apple-darwin` builds, not yet tuned on Apple Silicon hardware. `--engine candle --cpu` runs on the CPU, but it is a slow reference implementation.
 
 <a id="11-troubleshooting"></a>

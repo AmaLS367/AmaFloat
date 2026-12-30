@@ -73,6 +73,12 @@ impl Rows {
         Ok(Step::Desc(vk.gather(g, &self.ids, n, &self.bufs[e], None)))
     }
 
+    /// `len` floats of token `i`'s copy of the activation buffer at `addr`.
+    fn read(&self, vk: &Gpu, addr: u64, i: usize, len: usize) -> Result<Vec<f32>> {
+        let (b, stride) = self.find(addr).context("no such buffer")?;
+        Ok(bytemuck::pod_collect_to_vec(&vk.read_ranges(&self.bufs[b], &[(i * stride, len * 4)])?))
+    }
+
     fn read_back(&self) -> Step<'_> {
         Step::Copy { src: &self.state, src_off: 0, dst: &self.readback, dst_off: 0, size: 16 * SPEC_T as u64 }
     }
@@ -219,8 +225,7 @@ impl VkBatch {
 
     /// Token `i`'s copy of the activation buffer at `addr` (`len` f32).
     pub(crate) fn read(&self, vk: &Gpu, addr: u64, i: usize, len: usize) -> Result<Vec<f32>> {
-        let (b, stride) = self.rows.find(addr).context("no such buffer")?;
-        Ok(bytemuck::pod_collect_to_vec(&vk.read_ranges(&self.rows.bufs[b], &[(i * stride, len * 4)])?))
+        self.rows.read(vk, addr, i, len)
     }
 }
 
@@ -342,6 +347,11 @@ impl VkSpec {
 
     pub(crate) fn rows_mut(&mut self, addr: u64) -> Option<&mut Buffer> {
         self.rows.find(addr).map(|(i, _)| &mut self.rows.bufs[i])
+    }
+
+    /// `len` floats of token `i`'s copy of the activation buffer at `addr` after the last `run`.
+    pub(crate) fn read(&self, vk: &Gpu, addr: u64, i: usize, len: usize) -> Result<Vec<f32>> {
+        self.rows.read(vk, addr, i, len)
     }
 
     /// Run `tok` (`SPEC_T` ids) at positions p0..; returns the greedy token after each.

@@ -10,6 +10,7 @@ use common::*;
 use std::path::Path;
 
 use amafloat_engine::runtime::{self, Backend, Engine, EngineArgs, Runner};
+use amafloat_engine::sampling::{Sampler, SamplingParams};
 use serde_json::json;
 
 /// Qwen3-like: 2 layers, H 256, 4 heads x 64 (2 KV heads), FFN 512.
@@ -696,7 +697,61 @@ fn verify_on(be: Backend, dir: &Path) {
         let n = got.len();
         let next = r.feed(&[got[n - 1]]).unwrap();
         assert_eq!(next, want[n], "hz {hz}: step after verify");
+        sampled_on(&mut r, &format!("hz {hz}"));
     }
+}
+
+/// Sampled tokens of plain steps and of verifies with wrong, partly right and right drafts (or
+/// the MTP head's): the same tokens from bit-identical logits.
+fn sampled_on(r: &mut Runner, what: &str) {
+    let prompt: Vec<u32> = PROMPT.iter().map(|&b| b as u32).collect();
+    let sampler = || Sampler::new(SamplingParams { temperature: 1.5, repetition_penalty: 1.1, seed: 7, ..Default::default() }, &prompt);
+    let bits = |l: &[f32]| l.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    r.reset().unwrap();
+    r.feed(&prompt).unwrap();
+    let (mut s, mut want, mut rows, mut other) = (sampler(), Vec::new(), Vec::new(), 0);
+    for _ in 0..40 {
+        let mut l = r.logits().unwrap();
+        rows.push(bits(&l));
+        let t = s.sample(&mut l);
+        s.accept(t);
+        want.push(t);
+        other += usize::from(r.feed(&[t]).unwrap() != t);
+    }
+    assert!(other > 0);
+
+    r.reset().unwrap();
+    r.feed(&prompt).unwrap();
+    let (mut s, t, mtp) = (sampler(), r.spec_tokens(), r.has_mtp());
+    let mut l = r.logits().unwrap();
+    assert!(bits(&l) == rows[0], "{what}: logits after the prompt");
+    let first = s.sample(&mut l);
+    s.accept(first);
+    let (mut got, mut round) = (vec![first], 0);
+    while got.len() < 36 {
+        let n = got.len();
+        let drafts: Vec<u32> = if mtp && round % 2 == 0 {
+            r.mtp_drafts_after(Some(got[n - 1]), t - 1).unwrap()
+        } else {
+            (0..t - 1).map(|i| if i < round % t { want[n + i] } else { (want[n + i] + 1) % 500 }).collect()
+        };
+        let mut at = n;
+        let mut choose = |l: &mut [f32]| {
+            let max = l.iter().zip(&rows[at]).map(|(a, b)| (a - f32::from_bits(*b)).abs()).fold(0.0, f32::max);
+            assert!(bits(l) == rows[at], "{what}: round {round}, logits after token {at} off by up to {max}");
+            at += 1;
+            let t = s.sample(l);
+            s.accept(t);
+            Some(t)
+        };
+        got.extend(r.verify_with(got[n - 1], &drafts, Some(&mut choose)).unwrap());
+        assert_eq!(at, got.len());
+        round += 1;
+    }
+    assert_eq!(got, want[..got.len()], "{what}: sampled");
+    // Plain steps go on after a verify.
+    r.feed(&[got[got.len() - 1]]).unwrap();
+    assert!(bits(&r.logits().unwrap()) == rows[got.len()], "{what}: step after a sampled verify");
 }
 
 #[test]
@@ -707,6 +762,16 @@ fn verify_qwen3() {
 #[test]
 fn verify_nanbeige() {
     verify_same(nanbeige().path());
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn verify_cuda() {
+    // SAFETY: only the CUDA engine reads it; every test that sets it sets the same.
+    unsafe { std::env::set_var("AMAF_HZ_SPLIT", "0") };
+    for d in [qwen3(), nanbeige(), muse_like(), common::qwen4_like(false)] {
+        verify_on(Backend::Cuda, d.path());
+    }
 }
 
 /// DeltaNet layers: verified on CUDA only.
@@ -730,6 +795,16 @@ fn verify_sensenova_loop_cuda() {
         got.extend(r.verify(*got.last().unwrap(), &drafts).unwrap());
     }
     assert_eq!(got[..36], want[..36]);
+    // Drafting anew from the hidden state gives the drafts of the run itself, for its own token.
+    let Runner::Fast(m) = &mut r else { unreachable!() };
+    for _ in 0..4 {
+        let prev = *got.last().unwrap();
+        let drafts = m.mtp_drafts(t - 1).unwrap();
+        assert_eq!(m.mtp_redo(prev, t - 1).unwrap(), drafts);
+        got.push(m.step(Some(prev)).unwrap());
+        got.extend(m.verify(*got.last().unwrap(), &drafts[1..]).unwrap());
+    }
+    sampled_on(&mut r, "mtp");
 }
 
 #[test]

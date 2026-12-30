@@ -100,7 +100,7 @@ struct Args {
     /// convolution) take about 2/3 of the RAM, and coming back to one is bit-identical.
     #[arg(long)]
     cachez: bool,
-    /// Speculative decoding of greedy requests: drafts looked up in the context (or from the
+    /// Speculative decoding, sampled requests included: drafts looked up in the context (or from the
     /// MTP head with --mtp, the draft model with --dflash), checked several tokens per step
     /// (CUDA megakernel; output identical).
     #[arg(long)]

@@ -9,6 +9,8 @@
 use anyhow::{Result, ensure};
 use tokenizers::Tokenizer;
 
+use crate::sampling::Choose;
+
 pub const DEFAULT_REPLY: &str = "Hello from the mock model.";
 const OPEN: &str = "<<reply>>";
 const CLOSE: &str = "<</reply>>";
@@ -95,16 +97,26 @@ impl MockModel {
     }
 
     /// Check guessed tokens with exactly the same state transitions as greedy decoding.
-    pub fn verify(&mut self, previous: u32, drafts: &[u32]) -> Result<Vec<u32>> {
+    pub fn verify_with(&mut self, previous: u32, drafts: &[u32], mut choose: Option<Choose>) -> Result<Vec<u32>> {
         self.verification_count += 1;
-        let mut next = self.feed(&[previous])?;
-        let mut out = vec![next];
-        for &draft in drafts {
-            if draft != next {
+        let mut out = Vec::new();
+        let mut feed = previous;
+        for i in 0..=drafts.len() {
+            // The model sees every draft; a refused one is taken back.
+            let greedy = self.feed(&[feed])?;
+            let next = match choose.as_mut() {
+                Some(c) => c(&mut self.logits()),
+                None => Some(greedy),
+            };
+            let Some(next) = next.or((i == 0).then_some(greedy)) else {
+                self.rewind(self.fed.len() - 1)?;
+                break;
+            };
+            out.push(next);
+            if drafts.get(i) != Some(&next) {
                 break;
             }
-            next = self.feed(&[next])?;
-            out.push(next);
+            feed = next;
         }
         Ok(out)
     }

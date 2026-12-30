@@ -13,7 +13,7 @@ use amafloat_engine::grammar::{Constraint, Grammars};
 use amafloat_engine::runtime::Runner;
 use amafloat_engine::sampling::{Sampler, SamplingParams};
 use amafloat_engine::tools::ToolFormat;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::Value;
 use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
@@ -203,6 +203,10 @@ struct Decode {
     /// verify; all but the last of them are already fed.
     session: GenerationSession,
     ahead: VecDeque<u32>,
+    /// `next` and `ahead` were chosen by `pick` already (with their log probabilities, if
+    /// asked for): nothing to take from the logits.
+    chosen: bool,
+    ahead_lps: VecDeque<TokLp>,
     /// The model's greedy next token, and the last one sent (to be fed).
     next: u32,
     cur: u32,
@@ -350,7 +354,10 @@ impl Worker {
                         let a = act.iter_mut().find(|a| a.lane == lane).unwrap();
                         let Stage::Decode(d) = &mut a.stage else { unreachable!() };
                         d.next = n;
-                        d.session.observe(n);
+                        d.chosen = false;
+                        if !d.need_logits {
+                            d.session.observe(n);
+                        }
                         let f = self.emit(a, true);
                         self.settle(act, lane, f);
                     }
@@ -368,19 +375,43 @@ impl Worker {
     fn step_one(&mut self, a: &mut Active, t: u32) -> Result<()> {
         self.use_lane(a.lane)?;
         let Stage::Decode(d) = &mut a.stage else { unreachable!() };
-        // Guess ahead with a copy of the state that will choose for real: same random numbers.
+        // Choose with a copy of the state: --bit-split only guesses with it (same random
+        // numbers as the real choice), after a speculative step it becomes the real one.
+        let spec = d.session.speculates();
         let (pick, eos, bias) = (&d.pick, &self.eos, &a.job.logit_bias);
-        let mut ahead: Option<Pick> = None;
+        let (mut ahead, mut lps, mut end, mut failed) = (None::<Pick>, VecDeque::new(), false, None);
+        let logprobs = a.job.logprobs.filter(|_| spec);
+        let tok = &self.tok;
         let mut choose = |l: &mut [f32]| {
             let p = ahead.get_or_insert_with(|| pick.clone());
-            let t = if p.done() { None } else { p.choose(l, bias, eos).ok() }?;
-            (!eos.contains(&t) && p.accept(t).is_ok()).then_some(t)
+            if end || p.done() {
+                return None;
+            }
+            let raw = logprobs.map(|k| (log_softmax_norm(l), k, l.to_vec()));
+            let t = p.choose(l, bias, eos).map_err(|e| failed = Some(e)).ok()?;
+            end = eos.contains(&t);
+            if end {
+                return spec.then_some(t);
+            }
+            if let Some((lse, k, raw)) = raw {
+                lps.push_back(token_lp(tok, &raw, lse, t, k));
+            }
+            p.accept(t).map_err(|e| failed = Some(e)).ok()?;
+            Some(t)
         };
         let most = a.job.max_tokens.saturating_sub(d.ids.len());
         let got = d.session.advance(&mut self.r, t, self.fed.len(), most, if d.need_logits { Some(&mut choose) } else { None })?;
-        d.next = got[0];
-        d.ahead.extend(&got[1..]);
+        d.next = got.tokens[0];
+        d.ahead.extend(&got.tokens[1..]);
+        d.chosen = got.chosen;
         self.fed.push(t);
+        if got.chosen {
+            if let Some(e) = failed {
+                return Err(e);
+            }
+            d.pick = ahead.context("a speculative step chose no token")?;
+            d.ahead_lps = lps;
+        }
         Ok(())
     }
 
@@ -563,7 +594,7 @@ impl Worker {
                 lps.push(TokLp { text: self.tok.decode(&[t], false).unwrap_or_default(), logprob: f32::NAN, top: Vec::new() });
             } else {
                 let l = self.r.logits()?;
-                lps.push(self.token_lp(&l, log_softmax_norm(&l), t, k));
+                lps.push(token_lp(&self.tok, &l, log_softmax_norm(&l), t, k));
             }
             next = self.r.feed(&[t])?;
             self.fed.push(t);
@@ -615,6 +646,8 @@ impl Worker {
             lps: Vec::new(),
             session,
             ahead: VecDeque::new(),
+            chosen: false,
+            ahead_lps: VecDeque::new(),
             next,
             cur: next,
         }));
@@ -630,14 +663,20 @@ impl Worker {
         let Stage::Decode(d) = &mut a.stage else { unreachable!() };
         let mut finish;
         loop {
-            let t = if d.need_logits {
+            let picked = d.chosen;
+            let t = if picked {
+                if !self.eos.contains(&d.next) {
+                    d.lps.extend(d.ahead_lps.pop_front());
+                }
+                d.next
+            } else if d.need_logits {
                 let mut l = if batched { self.r.batch_logits(lane)? } else { self.r.logits()? };
                 let lp = job.logprobs.map(|k| (log_softmax_norm(&l), k, l.clone()));
                 let t = d.pick.choose(&mut l, &job.logit_bias, &self.eos)?;
                 if let Some((lse, k, raw)) = lp
                     && !self.eos.contains(&t)
                 {
-                    d.lps.push(self.token_lp(&raw, lse, t, k));
+                    d.lps.push(token_lp(&self.tok, &raw, lse, t, k));
                 }
                 t
             } else {
@@ -648,7 +687,12 @@ impl Worker {
                 finish = "stop";
                 break;
             }
-            d.pick.accept(t)?;
+            if !picked {
+                d.pick.accept(t)?;
+                if d.need_logits {
+                    d.session.observe(t);
+                }
+            }
             d.ids.push(t);
             let mut piece = d.decoder.push(&self.tok, &d.ids)?;
             if let Some(c) = d.channels.as_mut() {
@@ -660,7 +704,7 @@ impl Worker {
             {
                 return Ok(Flow::Gone);
             }
-            if d.filter.stopped || d.pick.done() {
+            if d.filter.stopped || (d.ahead.is_empty() && d.pick.done()) {
                 finish = "stop";
                 break;
             }
@@ -722,20 +766,21 @@ impl Worker {
         a.dec += dec;
         Ok(Flow::Finished)
     }
+}
 
-    fn token_lp(&self, raw: &[f32], lse: f32, t: u32, k: usize) -> TokLp {
-        let text = |id: u32| self.tok.decode(&[id], false).unwrap_or_default();
-        let mut top = Vec::new();
-        if k > 0 {
-            let mut idx: Vec<u32> = (0..raw.len() as u32).collect();
-            let k = k.min(idx.len());
-            idx.select_nth_unstable_by(k - 1, |a, b| raw[*b as usize].total_cmp(&raw[*a as usize]));
-            idx.truncate(k);
-            idx.sort_unstable_by(|a, b| raw[*b as usize].total_cmp(&raw[*a as usize]));
-            top = idx.into_iter().map(|id| (text(id), raw[id as usize] - lse)).collect();
-        }
-        TokLp { text: text(t), logprob: raw[t as usize] - lse, top }
+/// Token `t`'s log probability, with the `k` most likely ones.
+fn token_lp(tok: &Tokenizer, raw: &[f32], lse: f32, t: u32, k: usize) -> TokLp {
+    let text = |id: u32| tok.decode(&[id], false).unwrap_or_default();
+    let mut top = Vec::new();
+    if k > 0 {
+        let mut idx: Vec<u32> = (0..raw.len() as u32).collect();
+        let k = k.min(idx.len());
+        idx.select_nth_unstable_by(k - 1, |a, b| raw[*b as usize].total_cmp(&raw[*a as usize]));
+        idx.truncate(k);
+        idx.sort_unstable_by(|a, b| raw[*b as usize].total_cmp(&raw[*a as usize]));
+        top = idx.into_iter().map(|id| (text(id), raw[id as usize] - lse)).collect();
     }
+    TokLp { text: text(t), logprob: raw[t as usize] - lse, top }
 }
 
 /// log-sum-exp of the logits.

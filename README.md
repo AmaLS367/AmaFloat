@@ -281,7 +281,7 @@ All RTX 3050, T4, and L40S numbers side by side: [docs/model-benchmarks.md](docs
 
 ## ⚡ Speculative Decoding (`--spec`) & MTP (`--mtp`)
 
-The CUDA megakernel includes a **T-token verify path (`SPEC_T = 4`)** across Llama-like models, Qwen3.5, SenseNova-Loop, LFM3, Gemma 4, Phi-3/4, Nanbeige, Muse Glimmer, and Qwen4 MoE (BF16, `--hz`, `--kvz`, and split-K). Every GEMV reads or decodes its weights once for all candidate tokens while keeping the exact decode summation order — so **greedy output stays byte-identical** to plain decoding.
+The CUDA megakernel includes a **T-token verify path (`SPEC_T = 4`)** across Llama-like models, Qwen3.5, SenseNova-Loop, LFM3, Gemma 4, Phi-3/4, Nanbeige, Muse Glimmer, and Qwen4 MoE (BF16, `--hz`, `--kvz`, and split-K). Every GEMV reads or decodes its weights once for all candidate tokens while keeping the exact decode summation order — so **greedy output stays byte-identical** to plain decoding. `amafloat-serve` speculates on **sampled requests** too: every token is drawn from the exact logits, and a draft counts only if it is the token drawn, so the same seed gives the same text.
 
 - **`--spec` (Prompt Lookup)**: zero-overhead n-gram drafting from the current context with automatic EMA backoff on low acceptance. Works on every supported model but Dory 2.0.
 - **`--mtp` (Multi-Token Prediction, Qwen3.5 and SenseNova-Loop)**: loads the model's built-in `mtp.*` head (implied `--spec`; BF16 and `--hz`, not `--kvz`) to draft multi-token continuations across free text, summaries, and code.
@@ -301,6 +301,20 @@ Measured on **RTX 3050 Laptop (4 GB)**, greedy decoding, **byte-identical output
 | **Qwen3.5-0.8B** (`--hz --mtp`, 400 tok) | Story / Summary / Code / Code edit | `121 tok/s` | `116 / 121 /` **`171 / 229 tok/s`** | **up to ×1.90** |
 | **Gemma-4-E2B-it** (`--hz --assistant`, 256 tok) | Story / Explanation / Code | `42 / 42 / 43 tok/s` | **`44 / 55 / 59 tok/s`** | **×1.05 – ×1.37** |
 
+**Sampled requests** through `amafloat-serve` on the same GPU (`top_p 0.95`, up to 300 tokens, one run each, **same text as without speculation**):
+
+| Model & Mode | Workload | `T = 0` | `T = 0.7` | `T = 1.0` |
+| :--- | :--- | ---: | ---: | ---: |
+| **Qwen3.5-0.8B** (`BF16 --mtp`) | Story | `101 → 139 tok/s` (×1.37) | `95 → 106` (×1.12) | `83 → 87` (×1.05) |
+| | Code | `101 → 202` (×2.00) | `96 → 161` (**×1.68**) | `93 → 136` (**×1.47**) |
+| | Code edit | `100 → 241` (×2.41) | `96 → 212` (**×2.21**) | `94 → 177` (**×1.88**) |
+| **Qwen3.5-0.8B** (`--hz --mtp`) | Story | `122 → 118` (×0.97) | `114 → 103` (×0.90) | `98 → 89` (×0.91) |
+| | Code | `121 → 180` (×1.48) | `115 → 149` (×1.30) | `111 → 129` (×1.16) |
+| | Code edit | `119 → 214` (×1.79) | `115 → 194` (**×1.69**) | `112 → 163` (**×1.45**) |
+| **Qwen3-0.6B** (`BF16 --spec`) | Story | `122 → 118` (×0.97) | `118 → 111` (×0.95) | `114 → 110` (×0.96) |
+| | Code | `122 → 144` (×1.18) | `118 → 133` (×1.13) | `117 → 143` (×1.23) |
+| | Code edit | `121 → 279` (×2.30) | `117 → 244` (**×2.09**) | `117 → 259` (**×2.21**) |
+
 **Nanbeige4.3-3B on a T4** (`.amaf`, 400 tokens), prompt lookup and DFlash 2 measured separately against plain decoding:
 
 | Target | Workload | Plain | `--spec` (prompt lookup) | `--dflash` (DFlash 2) |
@@ -312,7 +326,7 @@ Details, costs per cycle and the 8-token verify probe: [Nanbeige4.3-3B with DFla
 
 ```bash
 amafloat-run --model models/qwen3.5-0.8B --hz --mtp --chat --prompt "Refactor this function..."
-amafloat-serve --model models/qwen3.5-0.8B --hz --mtp   # accelerates greedy API requests
+amafloat-serve --model models/qwen3.5-0.8B --hz --mtp   # greedy and sampled API requests
 amafloat-run --model models/nanbeige4.3-3b --dflash models/nanbeige4.3-3b-dflash2 --chat --prompt "Write a parser..."
 ```
 

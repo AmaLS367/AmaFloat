@@ -1,5 +1,9 @@
 //! Draft tokens for speculative decoding (`FastModel::verify`).
 
+use anyhow::Result;
+
+use crate::sampling::Choose;
+
 /// Prompt lookup: the tokens that followed the most recent earlier occurrence of the
 /// longest suffix of `hist` (from `max_n` down to `min_n` tokens), at most `k` of them.
 pub fn prompt_lookup(hist: &[u32], k: usize, max_n: usize, min_n: usize) -> Vec<u32> {
@@ -20,11 +24,40 @@ pub fn prompt_lookup(hist: &[u32], k: usize, max_n: usize, min_n: usize) -> Vec<
     Vec::new()
 }
 
-/// Greedy decoding with speculation: prompt-lookup drafts from the context, the model's MTP
+/// The tokens a verify of `ids` (the token to feed, then its drafts and padding) produced: `y`
+/// are the greedy ones after each id, `choose` (None: greedy) picks from the logits `row(i)`
+/// after id i instead. Goes on past a draft only if it is the token chosen, and stops when
+/// `choose` has nothing to go on with.
+#[cfg(any(feature = "cuda", feature = "gpu", test))]
+pub(crate) fn accept(ids: &[u32], drafts: usize, y: &[u32], choose: Option<Choose>, row: impl Fn(usize) -> Result<Vec<f32>>) -> Result<Vec<u32>> {
+    let drafts = drafts.min(ids.len() - 1);
+    let mut out = Vec::with_capacity(drafts + 1);
+    let Some(choose) = choose else {
+        let n = ids[1..=drafts].iter().zip(y).take_while(|(d, t)| d == t).count();
+        out.extend_from_slice(&y[..=n]);
+        return Ok(out);
+    };
+    for i in 0..=drafts {
+        match choose(&mut row(i)?) {
+            Some(t) => out.push(t),
+            // (The position after `ids[0]` is fed either way.)
+            None if i == 0 => out.push(y[0]),
+            None => break,
+        }
+        if ids.get(i + 1) != Some(&out[i]) {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Decoding with speculation: prompt-lookup drafts from the context, the model's MTP
 /// head's (`mtp`) or a DFlash draft model's (`dflash`), checked by
 /// `Runner::verify`, used only while they pay. Per verify it tracks the tokens gained and the
 /// time against a plain step's (EMAs); when verifies produce fewer tokens per second than plain
 /// steps, it decodes plainly for a while (backoff doubles up to `MAX_BACKOFF` steps) and retries.
+/// Sampled output is the same as without speculation too: every token is drawn from the exact
+/// logits, and a draft counts only if it is the token drawn.
 pub struct SpecDecoder {
     /// Tokens per verify (`Runner::spec_tokens`).
     pub t: usize,
@@ -140,7 +173,7 @@ impl SpecDecoder {
     }
 
     /// The assistant's drafts worth checking, most likely tokens first drafted one at a time.
-    fn assist(&mut self, r: &mut crate::runtime::Runner, prev: u32) -> anyhow::Result<Vec<u32>> {
+    fn assist(&mut self, r: &mut crate::runtime::Runner, prev: u32) -> Result<Vec<u32>> {
         let pair = r.has_pair_verify() && self.t > 2;
         let mut d = r.assist_drafts(prev, 0, 1)?;
         let Some(p) = d.first().map(|x| x.1 as f64) else { return Ok(Vec::new()) };
@@ -170,7 +203,12 @@ impl SpecDecoder {
 
     /// The tokens after `prev` (already in the context via `push`): one, or more when drafts
     /// were confirmed.
-    pub fn next(&mut self, r: &mut crate::runtime::Runner, prev: u32) -> anyhow::Result<Vec<u32>> {
+    pub fn next(&mut self, r: &mut crate::runtime::Runner, prev: u32) -> Result<Vec<u32>> {
+        self.next_with(r, prev, None)
+    }
+
+    /// `next` with the tokens picked by `choose` from the logits, in order, once each.
+    pub fn next_with(&mut self, r: &mut crate::runtime::Runner, prev: u32, mut choose: Option<Choose>) -> Result<Vec<u32>> {
         let t0 = std::time::Instant::now();
         let drafts = if self.t <= 1 || self.skip > 0 {
             Vec::new()
@@ -183,13 +221,16 @@ impl SpecDecoder {
         } else if self.mtp {
             // (Prompt lookup first when it matches was worse even on code edits: the head
             // attends to the prompt too.)
-            r.mtp_drafts(self.t - 1)?
+            r.mtp_drafts_after(choose.is_some().then_some(prev), self.t - 1)?
         } else {
             prompt_lookup(&self.hist, self.t - 1, self.max_n, self.min_n)
         };
         let t_draft = t0.elapsed().as_secs_f64() * 1e3;
         let got = if drafts.is_empty() {
-            let n = r.feed(&[prev])?;
+            let mut n = r.feed(&[prev])?;
+            if let Some(choose) = choose.as_mut() {
+                n = choose(&mut r.logits()?).unwrap_or(n);
+            }
             let ms = t0.elapsed().as_secs_f64() * 1e3;
             if let Some(t) = self.time.as_mut() {
                 t[2] += ms;
@@ -202,7 +243,7 @@ impl SpecDecoder {
             }
             vec![n]
         } else {
-            let g = r.verify(prev, &drafts)?;
+            let g = r.verify_with(prev, &drafts, choose)?;
             let ms = t0.elapsed().as_secs_f64() * 1e3;
             if let Some(t) = self.time.as_mut() {
                 t[0] += t_draft;
@@ -264,7 +305,32 @@ impl Drop for SpecDecoder {
 
 #[cfg(test)]
 mod tests {
-    use super::{PASS_COST, Pick, prompt_lookup};
+    use super::{PASS_COST, Pick, accept, prompt_lookup};
+
+    #[test]
+    fn accepts_the_drafts_that_are_chosen() {
+        let ids = [1, 5, 6, 7];
+        let run = |drafts, y: &[u32]| accept(&ids, drafts, y, None, |_| unreachable!()).unwrap();
+        assert_eq!(run(3, &[5, 6, 7, 8]), [5, 6, 7, 8]);
+        assert_eq!(run(3, &[5, 9, 7, 8]), [5, 9]);
+        assert_eq!(run(1, &[5, 6, 7, 8]), [5, 6], "padding is not a draft");
+        assert_eq!(run(0, &[5, 6, 7, 8]), [5]);
+        // Chosen tokens decide, not the greedy ones; each row is asked for once.
+        let pick = |picks: &[Option<u32>], drafts| {
+            let mut n = 0;
+            let mut choose = |l: &mut [f32]| {
+                assert_eq!(l[0], n as f32);
+                n += 1;
+                picks[n - 1]
+            };
+            accept(&ids, drafts, &[2, 2, 2, 2], Some(&mut choose), |i| Ok(vec![i as f32])).unwrap()
+        };
+        assert_eq!(pick(&[Some(5), Some(6), Some(7), Some(3)], 3), [5, 6, 7, 3]);
+        assert_eq!(pick(&[Some(5), Some(2)], 3), [5, 2]);
+        assert_eq!(pick(&[Some(5), Some(6)], 1), [5, 6]);
+        assert_eq!(pick(&[Some(5), None], 3), [5]);
+        assert_eq!(pick(&[None], 3), [2]);
+    }
 
     #[test]
     fn assistant_checks_only_likely_drafts() {

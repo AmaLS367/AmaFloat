@@ -234,7 +234,7 @@ fn main() -> Result<()> {
     let t2 = Instant::now();
     'decode: while out.len() < max_tokens && (a.ignore_eos || !eos.contains(&next)) {
         let fed = ids.len() + out.len() - 1;
-        for t in session.advance(&mut r, next, fed, max_tokens - out.len(), None)? {
+        for t in session.advance(&mut r, next, fed, max_tokens - out.len(), None)?.tokens {
             record(&r, t)?;
             out.push(t);
             next = t;
@@ -639,7 +639,7 @@ impl<'a> Chat<'a> {
                 token = if let Some(t) = ahead.pop_front() {
                     t // The verify already fed `prev`.
                 } else {
-                    let got = session.advance(self.r, prev, self.fed.len(), limit - n, None)?;
+                    let got = session.advance(self.r, prev, self.fed.len(), limit - n, None)?.tokens;
                     ahead.extend(got.iter().skip(1).copied());
                     got[0]
                 };

@@ -7,6 +7,11 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+- **Speculative decoding for sampled requests:** `--spec`, `--mtp`, `--dflash` and `--assistant` in `amafloat-serve` used to
+  work for greedy requests only. Now they also speed up requests with a temperature, penalties, structured output, logit bias
+  or logprobs. Every token is drawn from the exact logits, so a seed gives the same answer as without speculation.
+  Qwen3.5-0.8B with `--mtp` on an RTX 3050 edits code at 212 tok/s instead of 96 at temperature 0.7, and writes code at 161
+  instead of 96 ([README](README.md#speculative-decoding)).
 - **`.amaf` models in vLLM:** `amafloat-torch` is now a vLLM plugin. `vllm serve AmaLS367/Qwen3-0.6B-AmaFloat` works without
   flags or conversion, with the speed and the exact output of BF16. For models that do not fit in BF16,
   `--quantization amafloat` keeps the linear layers compressed in VRAM: same output, lower speed ([docs](docs/vllm.md)).

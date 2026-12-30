@@ -25,7 +25,9 @@ use crate::Arch;
 use crate::kvz::{self, Layout};
 use crate::llama::{Family, LayerKind};
 use crate::loader::RawTensor;
+use crate::sampling::Choose;
 use crate::snapshot::{KvRows, Snapshot, StateBuf};
+use crate::spec::accept;
 use crate::vkdflash::{DflashConfig, VkDflash};
 use crate::vkprefill::row_stride;
 use crate::vkprefill::{Act, BodyOp, Prefill};
@@ -1511,21 +1513,25 @@ impl VkModel {
     /// Speculative step: feed `prev` and the guesses `drafts` (at most `spec_tokens() - 1`),
     /// return the greedy tokens that follow, identical to as many `step` calls.
     pub fn verify(&mut self, prev: u32, drafts: &[u32]) -> Result<Vec<u32>> {
+        self.verify_with(prev, drafts, None)
+    }
+
+    /// `verify` with the tokens picked by `choose` from the logits (None: greedy).
+    pub fn verify_with(&mut self, prev: u32, drafts: &[u32], choose: Option<Choose>) -> Result<Vec<u32>> {
         ensure!(self.spec_tokens() > 0, "speculative verify not available");
         let p0 = self.host_pos;
         ensure!(p0 + SPEC_T <= self.d.ctx, "context full ({} positions)", self.d.ctx);
         let mut ids = vec![prev];
         ids.extend(drafts.iter().take(SPEC_T - 1));
         ids.resize(SPEC_T, *ids.last().unwrap());
-        let y = self.spec.as_ref().unwrap().run(&self.vk, &ids, p0)?;
-        let mut a = 1;
-        while a < SPEC_T && a <= drafts.len() && ids[a] == y[a - 1] {
-            a += 1;
-        }
+        let sp = self.spec.as_ref().unwrap();
+        let y = sp.run(&self.vk, &ids, p0)?;
+        let out = accept(&ids, drafts.len(), &y, choose, |i| sp.read(&self.vk, self.logits.addr, i, self.d.vocab))?;
+        let a = out.len();
         self.host_pos = p0 + a;
         self.df_append(Rows::Verify, a, p0)?;
-        self.vk.write_at(&self.state, 0, &[y[a - 1], self.host_pos as u32])?;
-        Ok(y[..a].to_vec())
+        self.vk.write_at(&self.state, 0, &[out[a - 1], self.host_pos as u32])?;
+        Ok(out)
     }
 
     /// Capture the residual stream after the unrolled layers `ids` (loops count every

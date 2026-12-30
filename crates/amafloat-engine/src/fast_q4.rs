@@ -25,7 +25,9 @@ use crate::fast::{
 use crate::kvz::Layout;
 use crate::loader::{Bytes, RawTensor};
 use crate::qwen4::{self, Config};
+use crate::sampling::Choose;
 use crate::snapshot::{Q4Part, SnapReader, Snapshot, StateBuf};
+use crate::spec::accept;
 use crate::ssd_q4::SsdExperts;
 pub use crate::ssd_q4::SsdStats;
 use pass::{PfProf, cfg, dq_blocks, gemm};
@@ -2982,6 +2984,11 @@ impl Q4Fast {
     /// (at most `spec_tokens() - 1`), return the greedy tokens that follow, identical to as
     /// many `step` calls.
     pub fn verify(&mut self, prev: u32, drafts: &[u32]) -> Result<Vec<u32>> {
+        self.verify_with(prev, drafts, None)
+    }
+
+    /// `verify` with the tokens picked by `choose` from the logits after each one fed (None: greedy).
+    pub fn verify_with(&mut self, prev: u32, drafts: &[u32], choose: Option<Choose>) -> Result<Vec<u32>> {
         ensure!(self.spec_tokens() > 0, "speculative verify not available");
         let s = self.stream.clone();
         let sp = self.spec.as_mut().unwrap();
@@ -2997,11 +3004,7 @@ impl Q4Fast {
         self.launch_verify(&ids)?;
         let sp = self.spec.as_ref().unwrap();
         let y = s.clone_dtoh(&sp.tok)?;
-        let mut a = 1;
-        while a < t && a <= drafts.len() && ids[a] == y[a - 1] {
-            a += 1;
-        }
-        let out = y[..a].to_vec();
+        let out = accept(&ids, drafts.len(), &y, choose, |i| sp.logits_of(&s, i, self.logits.len()))?;
         self.commit_verify(&ids, &out)?;
         Ok(out)
     }
@@ -3407,10 +3410,14 @@ impl Q4Pipeline {
         }
         t
     }
-    pub(crate) fn verify(&mut self, prev: u32, drafts: &[u32]) -> Result<Vec<u32>> {
+    pub(crate) fn verify_with(&mut self, prev: u32, drafts: &[u32], choose: Option<Choose>) -> Result<Vec<u32>> {
         let t = self.spec_tokens();
         if t < 2 || self.stages[0].host_pos + t > self.context() {
-            return Ok(vec![self.feed(&[prev])?]);
+            let mut n = self.feed(&[prev])?;
+            if let Some(choose) = choose {
+                n = choose(&mut self.logits()?).unwrap_or(n);
+            }
+            return Ok(vec![n]);
         }
         let mut ids = vec![prev];
         ids.extend(drafts.iter().take(t - 1));
@@ -3422,8 +3429,9 @@ impl Q4Pipeline {
             self.stages[i].launch_verify(&ids)?;
         }
         let last = self.stages.last().unwrap();
-        let mut out = last.stream.clone_dtoh(&last.spec.as_ref().unwrap().tok)?;
-        out.truncate(1 + drafts.iter().take(t - 1).zip(&out).take_while(|(a, b)| a == b).count());
+        let sp = last.spec.as_ref().unwrap();
+        let y = last.stream.clone_dtoh(&sp.tok)?;
+        let out = accept(&ids, drafts.len(), &y, choose, |i| sp.logits_of(&last.stream, i, last.logits.len()))?;
         for m in &mut self.stages {
             m.commit_verify(&ids, &out)?;
         }
@@ -3507,7 +3515,7 @@ mod pipeline_tests {
             if accepted < 4 {
                 draft[accepted - 1] ^= 1;
             }
-            let out = p.verify(prev, &draft)?;
+            let out = p.verify_with(prev, &draft, None)?;
             assert_eq!(out, reference[1..=accepted].iter().map(|x| x.0).collect::<Vec<_>>());
             assert_eq!(p.feed(&[*out.last().unwrap()])?, reference[accepted + 1].0);
             assert!(p.logits()?.iter().zip(&reference[accepted + 1].1).all(|(a, b)| a.to_bits() == b.to_bits()));

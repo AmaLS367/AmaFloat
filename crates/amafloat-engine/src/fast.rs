@@ -35,6 +35,8 @@ use crate::Arch;
 use crate::llama::{Family, LayerKind};
 use crate::loader::RawTensor;
 use crate::offload::{Offload, OffloadMode};
+use crate::sampling::Choose;
+use crate::spec::accept;
 use cudarc::driver::sys as cu;
 
 /// Compute capability the embedded PTX targets (build.rs); the driver JITs it for newer GPUs.
@@ -641,8 +643,22 @@ struct MtpHead {
     ctok: CudaSlice<u32>,
     cpos: CudaSlice<i32>,
     chain: Option<(CudaSlice<u8>, i32, CudaSlice<u32>)>,
-    /// The last run's draft: (address of its MTP residual, index into mtok).
-    src: Option<(u64, usize)>,
+    /// `chain` with a first step from the final hidden state in `h`: the drafts after a token
+    /// in ctok[0] that is not the one the lm_head chose. ctok[k] is draft k.
+    redo: Option<(CudaSlice<u8>, i32, CudaSlice<u32>)>,
+    /// The last run's draft.
+    src: Option<MtpSrc>,
+}
+
+/// Where the last run left what the MTP head goes on from (device addresses).
+#[derive(Clone, Copy)]
+struct MtpSrc {
+    /// The head's residual, and the index of its draft in mtok.
+    tmp: u64,
+    i: usize,
+    /// The model's final hidden state, and the token the lm_head chose after it.
+    h: u64,
+    tok: u64,
 }
 
 /// Longest draft chain of `FastModel::mtp_drafts`.
@@ -1383,8 +1399,8 @@ struct Spec {
     /// DeltaNet layers: (layer, states after tokens 0 .. t - 2, rings after tokens 0 .. t - 1);
     /// the last token's state is written to the layer's own.
     snaps: Vec<(usize, CudaSlice<f32>, CudaSlice<f32>)>,
-    /// Per token: its MTP residual (the region's tmp).
-    mtp_tmp: Vec<u64>,
+    /// Per token: its MTP residual (the region's tmp) and final hidden state.
+    mtp_tmp: Vec<(u64, u64)>,
     /// AMAF_SPEC_PROF: per-op timestamps and labels, summed over verifies.
     prof: Option<(CudaSlice<u64>, Vec<&'static str>, Vec<f64>, usize)>,
 }
@@ -1853,6 +1869,7 @@ impl FastModel {
                         ctok: stream.alloc_zeros(MTP_CHAIN + 1)?,
                         cpos: stream.alloc_zeros(1)?,
                         chain: None,
+                        redo: None,
                         src: None,
                     });
                 }
@@ -3837,7 +3854,9 @@ impl FastModel {
         // --bit-split goes back to any checked token by replaying the recurrent layers.
         let replay = self.split_bits.is_some();
         let (keeps, keep_row) = if replay { self.keep_row() } else { (0, 0) };
-        let o_keep = o_done + 256;
+        // The MTP head's draft logits, apart from the model's (`verify_with` reads those).
+        let o_dlog = o_done + 256;
+        let o_keep = o_dlog + self.mtp.as_ref().map_or(0, |m| al(m.vocab * 4));
         let ts = o_keep + keeps * keep_row;
         let region = s.alloc_zeros::<u8>(ts * t)?;
         let tok = s.alloc_zeros::<u32>(t)?;
@@ -3862,11 +3881,11 @@ impl FastModel {
                 buf: if self.gemma.is_some() { base + offs[6] as u64 } else { 0 },
                 mtok: self.mtp.as_ref().map_or(0, |m| m.mtok.device_ptr(&s).0 + 4 * i as u64),
                 mpos: self.mtp.as_ref().map_or(0, |m| m.mpos.device_ptr(&s).0 + 4 * i as u64),
-                dlog: base + o_logits as u64,
+                dlog: base + o_dlog as u64,
                 cap: self.cap_step.as_ref().map_or(0, |c| c.device_ptr(&s).0 + (i * self.cap_ids.len() * self.d.hidden * 2) as u64),
                 keep: if keeps > 0 { base + o_keep as u64 } else { 0 },
             };
-            mtp_tmp.push(ab.tmp);
+            mtp_tmp.push((ab.tmp, ab.h));
             let (tb, lb, ends) = self.mega_ops(&ab, base + o_pv as u64, base + o_pi as u64, base + o_done as u64);
             tables.push(tb);
             labels0 = lb;
@@ -3991,16 +4010,22 @@ impl FastModel {
     /// Identical to as many `step` calls. The position advances by the returned count and
     /// `step(None)` continues from the last returned token.
     pub fn verify(&mut self, prev: u32, drafts: &[u32]) -> Result<Vec<u32>> {
+        self.verify_with(prev, drafts, None)
+    }
+
+    /// `verify` with the tokens picked by `choose` from the logits after each one fed (None:
+    /// greedy); the last of them has to be passed to the next `step` / `verify`.
+    pub fn verify_with(&mut self, prev: u32, drafts: &[u32], choose: Option<Choose>) -> Result<Vec<u32>> {
         if self.spec_pair.as_ref().is_some_and(|p| drafts.len() < p.t) && self.spec_tokens() > 0 {
             std::mem::swap(&mut self.spec, &mut self.spec_pair);
-            let out = self.verify_t(prev, drafts);
+            let out = self.verify_t(prev, drafts, choose);
             std::mem::swap(&mut self.spec, &mut self.spec_pair);
             return out;
         }
-        self.verify_t(prev, drafts)
+        self.verify_t(prev, drafts, choose)
     }
 
-    fn verify_t(&mut self, prev: u32, drafts: &[u32]) -> Result<Vec<u32>> {
+    fn verify_t(&mut self, prev: u32, drafts: &[u32], choose: Option<Choose>) -> Result<Vec<u32>> {
         ensure!(self.spec_tokens() > 0, "speculative verify not available for this model");
         let sp = self.spec.as_mut().unwrap();
         let t = sp.t;
@@ -4017,11 +4042,7 @@ impl FastModel {
         let sp = self.spec.as_ref().unwrap();
         let s = self.stream.clone();
         let y = s.clone_dtoh(&sp.tok)?;
-        let mut a = 1;
-        while a < t && a <= drafts.len() && ids[a] == y[a - 1] {
-            a += 1;
-        }
-        let out = y[..a].to_vec();
+        let out = accept(&ids, drafts.len(), &y, choose, |i| sp.logits_of(&s, i, self.d.vocab))?;
         self.commit_verify(&out)?;
         Ok(out)
     }
@@ -4100,9 +4121,9 @@ impl FastModel {
         self.host_pos = p0 + a;
         s.memcpy_htod(&[(p0 + a) as i32], &mut self.pos)?;
         s.memcpy_htod(&[out[a - 1]], &mut self.tok)?;
-        let src = sp.mtp_tmp[a - 1];
+        let ((tmp, h), tok) = (sp.mtp_tmp[a - 1], sp.tok.device_ptr(&s).0 + 4 * (a as u64 - 1));
         if let Some(m) = self.mtp.as_mut() {
-            m.src = Some((src, a - 1));
+            m.src = Some(MtpSrc { tmp, i: a - 1, h, tok });
         }
         self.df_append(CapBuf::Step, a, p0)?;
         let sp = self.spec.as_ref().unwrap();
@@ -4122,9 +4143,10 @@ impl FastModel {
         {
             self.assist_src = Some((o.s[1], self.host_pos));
         }
-        let tmp = self.tmp.device_ptr(&self.stream).0;
+        let at = |b: &CudaSlice<u16>| b.device_ptr(&self.stream).0;
+        let src = MtpSrc { tmp: at(&self.tmp), i: 0, h: at(&self.h), tok: self.tok.device_ptr(&self.stream).0 };
         if let Some(m) = self.mtp.as_mut() {
-            m.src = Some((tmp, 0));
+            m.src = Some(src);
         }
     }
 
@@ -4136,38 +4158,34 @@ impl FastModel {
     /// Up to `n` (at most `MTP_CHAIN`) draft tokens after the last returned token from the MTP
     /// head: the last step's / verify's own draft, then chained head steps (one launch).
     pub fn mtp_drafts(&mut self, n: usize) -> Result<Vec<u32>> {
+        self.mtp_drafts_after(None, n)
+    }
+
+    /// `mtp_drafts` after `prev`, chosen from the last logits in any way (None: the greedy
+    /// token). The run's own draft follows the greedy token: after another one the head starts
+    /// over from the hidden state (and rewrites its KV entry).
+    pub fn mtp_drafts_after(&mut self, prev: Option<u32>, n: usize) -> Result<Vec<u32>> {
         let n = n.min(MTP_CHAIN);
-        let Some((src, mi)) = self.mtp.as_ref().and_then(|t| t.src) else { return Ok(Vec::new()) };
+        let Some(MtpSrc { tmp: src, i: mi, tok, .. }) = self.mtp.as_ref().and_then(|t| t.src) else { return Ok(Vec::new()) };
         if n == 0 || self.mega.is_none() {
             return Ok(Vec::new());
         }
         let s = self.stream.clone();
         self._ctx.bind_to_thread()?;
+        if let Some(prev) = prev {
+            let mut greedy = [0u32];
+            // SAFETY: `tok` is a live device token id; the copy is synchronous.
+            unsafe { cudarc::driver::result::memcpy_dtoh_sync(&mut greedy, tok)? };
+            if greedy[0] != prev {
+                return self.mtp_redo(prev, n);
+            }
+        }
         if n == 1 || self.host_pos + n > self.d.ctx {
             let t = self.mtp.as_ref().unwrap();
             return Ok(vec![s.clone_dtoh(&t.mtok.slice(mi..mi + 1))?[0]]);
         }
         if self.mtp.as_ref().unwrap().chain.is_none() {
-            let mut ab = Acts::of(self);
-            let m = self.mega.as_ref().unwrap();
-            let (pv, pi, done) = (m._pv.device_ptr(&s).0, m._pi.device_ptr(&s).0, m._done.device_ptr(&s).0);
-            let t = self.mtp.as_ref().unwrap();
-            let (ct, cp, tn) = (t.ctok.device_ptr(&s).0, t.cpos.device_ptr(&s).0, t.norm.device_ptr(&s).0);
-            let mut ops = Vec::new();
-            for k in 0..MTP_CHAIN - 1 {
-                ab.mtok = ct + 4 * (k as u64 + 1);
-                ab.mpos = cp;
-                ops.extend(self.mtp_ops(&ab, ab.tmp, tn, ct + 4 * k as u64, cp, true, pv, pi, done).0);
-            }
-            for op in ops.iter_mut().filter(|o| o.ty == OP_GEMV) {
-                op.sp = split_slices(op.n as usize, op.k as usize, self.nw, self.split) as i32;
-                if op.sp > 0 {
-                    op.part = self.split_part.as_ref().expect("split partials").device_ptr(&s).0;
-                }
-            }
-            // SAFETY: Op is repr(C) plain data.
-            let bytes = unsafe { std::slice::from_raw_parts(ops.as_ptr() as *const u8, std::mem::size_of_val(ops.as_slice())) };
-            let chain = (s.clone_htod(bytes)?, (ops.len() / (MTP_CHAIN - 1)) as i32, s.alloc_zeros::<u32>(ops.len())?);
+            let chain = self.mtp_table(false)?;
             self.mtp.as_mut().unwrap().chain = Some(chain);
         }
         let tmp = self.tmp.device_ptr(&s).0;
@@ -4180,17 +4198,76 @@ impl FastModel {
             cudarc::driver::result::memcpy_dtod_async(t.ctok.device_ptr(&s).0, t.mtok.device_ptr(&s).0 + 4 * mi as u64, 4, s.cu_stream())?;
         }
         s.memcpy_htod(&[(self.host_pos + 1) as i32], &mut t.cpos)?;
+        self.launch_mtp(false)?;
+        Ok(s.clone_dtoh(&self.mtp.as_ref().unwrap().ctok.slice(0..n))?)
+    }
+
+    /// Draft `n` tokens after `prev` from the last final hidden state, with a chain of its own.
+    #[doc(hidden)]
+    pub fn mtp_redo(&mut self, prev: u32, n: usize) -> Result<Vec<u32>> {
+        ensure!((1..=MTP_CHAIN).contains(&n), "{n} drafts");
+        let h = self.mtp.as_ref().and_then(|t| t.src).context("no step to draft after")?.h;
+        if self.host_pos + MTP_CHAIN > self.d.ctx {
+            return Ok(Vec::new());
+        }
+        if self.mtp.as_ref().unwrap().redo.is_none() {
+            let redo = self.mtp_table(true)?;
+            self.mtp.as_mut().unwrap().redo = Some(redo);
+        }
+        let s = self.stream.clone();
+        let own = self.h.device_ptr(&s).0;
+        if h != own {
+            // SAFETY: a device-to-device copy within live allocations, on this stream.
+            unsafe { cudarc::driver::result::memcpy_dtod_async(own, h, self.d.hidden * 2, s.cu_stream())? };
+        }
+        let t = self.mtp.as_mut().unwrap();
+        s.memcpy_htod(&[prev], &mut t.ctok.slice_mut(0..1))?;
+        s.memcpy_htod(&[self.host_pos as i32], &mut t.cpos)?;
+        self.launch_mtp(true)?;
+        Ok(s.clone_dtoh(&self.mtp.as_ref().unwrap().ctok.slice(1..=n))?)
+    }
+
+    /// The op table of `MtpHead::chain`, or of `MtpHead::redo`: (ops, their count, counters).
+    fn mtp_table(&self, redo: bool) -> Result<(CudaSlice<u8>, i32, CudaSlice<u32>)> {
+        let s = &self.stream;
+        let mut ab = Acts::of(self);
+        let m = self.mega.as_ref().unwrap();
+        let (pv, pi, done) = (m._pv.device_ptr(s).0, m._pi.device_ptr(s).0, m._done.device_ptr(s).0);
+        let t = self.mtp.as_ref().unwrap();
+        let (ct, cp, tn) = (t.ctok.device_ptr(s).0, t.cpos.device_ptr(s).0, t.norm.device_ptr(s).0);
+        let mut ops = Vec::new();
+        for k in 0..MTP_CHAIN - usize::from(!redo) {
+            let (h, norm) = if redo && k == 0 { (ab.h, self.final_norm.device_ptr(s).0) } else { (ab.tmp, tn) };
+            ab.mtok = ct + 4 * (k as u64 + 1);
+            ab.mpos = cp;
+            ops.extend(self.mtp_ops(&ab, h, norm, ct + 4 * k as u64, cp, true, pv, pi, done).0);
+        }
+        for op in ops.iter_mut().filter(|o| o.ty == OP_GEMV) {
+            op.sp = split_slices(op.n as usize, op.k as usize, self.nw, self.split) as i32;
+            if op.sp > 0 {
+                op.part = self.split_part.as_ref().expect("split partials").device_ptr(s).0;
+            }
+        }
+        // SAFETY: Op is repr(C) plain data.
+        let bytes = unsafe { std::slice::from_raw_parts(ops.as_ptr() as *const u8, std::mem::size_of_val(ops.as_slice())) };
+        Ok((s.clone_htod(bytes)?, ops.len() as i32, s.alloc_zeros::<u32>(ops.len())?))
+    }
+
+    /// Run `MtpHead::chain` / `redo`: always the whole table (the kernel resets op counters by
+    /// its length).
+    fn launch_mtp(&mut self, redo: bool) -> Result<()> {
+        let s = self.stream.clone();
+        let t = self.mtp.as_mut().unwrap();
+        let (ops, nops, cnts) = if redo { t.redo.as_mut() } else { t.chain.as_mut() }.unwrap();
         let m = self.mega.as_mut().unwrap();
-        // The whole chain always (the kernel resets op counters by the table's length).
-        let (ops, per, cnts) = t.chain.as_mut().unwrap();
-        let nops = *per * (MTP_CHAIN as i32 - 1);
         let cfg = LaunchConfig { grid_dim: (m.grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: m.smem };
+        // SAFETY: the arguments of mega_step; the op table points at live buffers.
         unsafe {
             let null = 0u64;
-            s.launch_builder(&m.func).arg(&*ops).arg(&nops).arg(&mut m.bar).arg(&m.bar_base).arg(&null).arg(&mut *cnts).launch_cooperative(cfg)?;
+            s.launch_builder(&m.func).arg(&*ops).arg(&*nops).arg(&mut m.bar).arg(&m.bar_base).arg(&null).arg(&mut *cnts).launch_cooperative(cfg)?;
         }
-        m.bar_base += (nops as u64 - 1) * m.grid as u64;
-        Ok(s.clone_dtoh(&t.ctok.slice(0..n))?)
+        m.bar_base += (*nops as u64 - 1) * m.grid as u64;
+        Ok(())
     }
 
     /// Whether `save` / `restore` work: they need the megakernel.

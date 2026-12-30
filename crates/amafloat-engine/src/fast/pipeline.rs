@@ -521,10 +521,14 @@ impl Pipeline {
         Ok(())
     }
 
-    pub(crate) fn verify(&mut self, prev: u32, drafts: &[u32]) -> Result<Vec<u32>> {
+    pub(crate) fn verify_with(&mut self, prev: u32, drafts: &[u32], choose: Option<Choose>) -> Result<Vec<u32>> {
         let t = self.spec_tokens();
         if t < 2 || self.stages[0].host_pos + t > self.context() {
-            return Ok(vec![self.feed(&[prev])?]);
+            let mut n = self.feed(&[prev])?;
+            if let Some(choose) = choose {
+                n = choose(&mut self.logits()?).unwrap_or(n);
+            }
+            return Ok(vec![n]);
         }
         let mut ids = vec![prev];
         ids.extend(drafts.iter().take(t - 1));
@@ -546,10 +550,10 @@ impl Pipeline {
         let phase = self.head_phase();
         let head = &mut self.stages[self.head];
         head.launch_verify(Some(phase))?;
-        let mut out = head.stream.clone_dtoh(&head.spec.as_ref().unwrap().tok)?;
-        let accepted = 1 + drafts.iter().take(t - 1).zip(&out).take_while(|(a, b)| a == b).count();
-        out.truncate(accepted);
-        self.collect_features(CapBuf::Step, accepted)?;
+        let sp = head.spec.as_ref().unwrap();
+        let y = head.stream.clone_dtoh(&sp.tok)?;
+        let out = accept(&ids, drafts.len(), &y, choose, |i| sp.logits_of(&head.stream, i, head.d.vocab))?;
+        self.collect_features(CapBuf::Step, out.len())?;
         for m in &mut self.stages {
             m.commit_verify(&out)?;
         }
@@ -832,7 +836,7 @@ mod tests {
             if accepted < 4 {
                 draft[accepted - 1] ^= 1;
             }
-            let out = p.verify(prev, &draft)?;
+            let out = p.verify_with(prev, &draft, None)?;
             assert_eq!(out, reference[1..=accepted].iter().map(|x| x.0).collect::<Vec<_>>());
             if !capture.is_empty() {
                 assert!(!p.root().dflash_drafts(*out.last().unwrap())?.is_empty());

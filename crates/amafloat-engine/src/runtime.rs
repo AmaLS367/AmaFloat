@@ -15,6 +15,7 @@ use crate::fast::FastModel;
 #[cfg(feature = "cuda")]
 use crate::fast_q4::{ExpertMem, Q4Fast};
 use crate::mock::MockModel;
+use crate::sampling::Choose;
 use crate::snapshot::Snapshot;
 #[cfg(feature = "gpu")]
 use crate::vkfast::VkModel;
@@ -148,12 +149,12 @@ pub struct EngineArgs {
     #[arg(long)]
     pub mtp: bool,
     /// Fast engine (CUDA megakernel): a DFlash 2 draft model directory (config.json and
-    /// *.amaf or *.safetensors) for speculative decoding (implies --spec; greedy; Llama-like
+    /// *.amaf or *.safetensors) for speculative decoding (implies --spec; Llama-like
     /// targets such as Nanbeige 4.3; not with --kvz / --mtp).
     #[arg(long)]
     pub dflash: Option<PathBuf>,
     /// Gemma 4 on CUDA: the directory of its assistant (google/gemma-4-*-it-assistant), a small
-    /// draft model for speculative decoding (implies --spec; greedy; not with --kvz, --gpus,
+    /// draft model for speculative decoding (implies --spec; not with --kvz, --gpus,
     /// --bit-split or --parallel).
     #[arg(long, value_name = "DIR")]
     pub assistant: Option<PathBuf>,
@@ -780,7 +781,7 @@ impl Runner {
     /// drafts up to `most - 1` tokens ahead from it, picked by `choose` (None: greedy). What it
     /// picks changes the speed only.
     #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
-    pub fn advance(&mut self, t: u32, most: usize, choose: Option<crate::sampling::Choose>) -> Result<u32> {
+    pub fn advance(&mut self, t: u32, most: usize, choose: Option<Choose>) -> Result<u32> {
         match self {
             #[cfg(feature = "cuda")]
             Runner::Fast(m) if m.is_split() => m.split_advance(t, most, choose),
@@ -1067,13 +1068,18 @@ impl Runner {
 
     /// Draft tokens from the model's MTP head (empty without one).
     pub fn mtp_drafts(&mut self, n: usize) -> Result<Vec<u32>> {
+        self.mtp_drafts_after(None, n)
+    }
+
+    /// `mtp_drafts` after `prev`, which need not be the greedy token (None: it is).
+    pub fn mtp_drafts_after(&mut self, prev: Option<u32>, n: usize) -> Result<Vec<u32>> {
         match self {
             #[cfg(feature = "cuda")]
-            Runner::Fast(m) if m.has_mtp() => m.mtp_drafts(n),
+            Runner::Fast(m) if m.has_mtp() => m.mtp_drafts_after(prev, n),
             #[cfg(feature = "cuda")]
-            Runner::Pipeline(m) if m.has_mtp() => m.root().mtp_drafts(n),
+            Runner::Pipeline(m) if m.has_mtp() => m.root().mtp_drafts_after(prev, n),
             _ => {
-                let _ = n;
+                let _ = (prev, n);
                 Ok(Vec::new())
             }
         }
@@ -1082,23 +1088,34 @@ impl Runner {
     /// Speculative step after `prev` with guessed continuations `drafts`: the greedy tokens
     /// (at least one), exactly as repeated `next` calls would produce them.
     pub fn verify(&mut self, prev: u32, drafts: &[u32]) -> Result<Vec<u32>> {
+        self.verify_with(prev, drafts, None)
+    }
+
+    /// `verify` with the tokens picked by `choose` from the logits after each one fed (None:
+    /// greedy): what repeated `feed` and `choose` calls would give. `choose` is called in order,
+    /// once per token returned. `logits` is not updated.
+    pub fn verify_with(&mut self, prev: u32, drafts: &[u32], choose: Option<Choose>) -> Result<Vec<u32>> {
         match self {
-            Runner::Mock(m) => m.verify(prev, drafts),
+            Runner::Mock(m) => m.verify_with(prev, drafts, choose),
             #[cfg(feature = "cuda")]
-            Runner::Fast(m) => m.verify(prev, drafts),
+            Runner::Fast(m) => m.verify_with(prev, drafts, choose),
             #[cfg(feature = "cuda")]
-            Runner::Pipeline(m) => m.verify(prev, drafts),
+            Runner::Pipeline(m) => m.verify_with(prev, drafts, choose),
             #[cfg(feature = "cuda")]
-            Runner::Q4(m) => m.verify(prev, drafts),
+            Runner::Q4(m) => m.verify_with(prev, drafts, choose),
             #[cfg(feature = "cuda")]
-            Runner::Q4Pipeline(m) => m.verify(prev, drafts),
+            Runner::Q4Pipeline(m) => m.verify_with(prev, drafts, choose),
             #[cfg(feature = "gpu")]
-            Runner::Vk(m) => m.verify(prev, drafts),
+            Runner::Vk(m) => m.verify_with(prev, drafts, choose),
             #[cfg(feature = "gpu")]
-            Runner::VkQ4(m) => m.verify(prev, drafts),
+            Runner::VkQ4(m) => m.verify_with(prev, drafts, choose),
             _ => {
                 let _ = drafts;
-                Ok(vec![self.next(prev)?])
+                let mut n = self.next(prev)?;
+                if let Some(choose) = choose {
+                    n = choose(&mut self.logits()?).unwrap_or(n);
+                }
+                Ok(vec![n])
             }
         }
     }
