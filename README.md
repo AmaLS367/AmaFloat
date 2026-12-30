@@ -701,6 +701,19 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 
 ## 🗺️ Roadmap
 
+### ⚡ Speed
+
+Where BF16 decode already runs into the memory bandwidth, `--hz` should be clearly faster than BF16. Outside CUDA it is not yet, because the Huffman decoder is the limit. The output stays bit-identical in all of this.
+
+- [ ] Decoder benchmark: several GEMV kernel variants timed by one short command, for testers with AMD and Apple GPUs
+- [ ] Metal `--hz` decode: 35–42% of the BF16 speed on an M3 Max ([#49](https://github.com/AmaLS367/AmaFloat/issues/49), [#50](https://github.com/AmaLS367/AmaFloat/issues/50)). First 64-bit streams (`AMAF_MTL_U64=1`), then a per-kernel profile
+- [ ] Vulkan `--hz` decode on AMD: only +3.5% / +4.1% over BF16 for Qwen3-4B / 8B on an RX 9070 ([#48](https://github.com/AmaLS367/AmaFloat/issues/48)), 13.9 tok/s for Qwen4-35B-A3B on Strix Halo ([#25](https://github.com/AmaLS367/AmaFloat/issues/25)). Check whether the SGPR spills in `op_gemv_hz` matter
+- [ ] Tiny models with `--hz`: −20.9% for Qwen3.5-0.8B on an RX 9070, −57.9% for Qwen3-0.6B on an M3 Max
+- [ ] Prefill on Metal: SIMD-group matrix instructions for the GEMM (Qwen3-8B BF16 reads 241 tok/s on an M3 Max, llama.cpp 827 on a longer prompt)
+- [ ] Prefill on Vulkan: cooperative-matrix GEMM and a prefill attention kernel
+- [ ] Prefill with `--hz`: every chunk decodes each matrix to BF16 first (−8% to −30% for Qwen3-4B on an RX 9070)
+- [ ] Load time with `--hz`: store the GPU layout in `.amaf` instead of compressing the weights again at every start (Qwen3-8B on an RX 9070: 12.4 s, BF16 5.1 s)
+
 ### Next Up
 
 - [ ] Support for the basalt / strata engines
@@ -710,7 +723,6 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 ### Later
 
 - [ ] Diffusion: FLUX.1 / Wan 14B / SD3.5 benchmarks, with LoRA speed on wide models
-- [ ] Vulkan: cooperative-matrix GEMM & prefill attention kernel
 - [ ] Compressed N-gram tables beyond Qwen4's block-wise `.amaf` reads: fast O(1) entry lookup for general workloads
 
 ### `--bit-split` on more fronts
@@ -724,8 +736,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 
 ### Waiting for hardware
 
-- [ ] Metal: tune on Apple Silicon, multi-token GEMVs for `--parallel`
-- [ ] Vulkan: tune on AMD (Strix Halo, [#25](https://github.com/AmaLS367/AmaFloat/issues/25); RX 9070, [#48](https://github.com/AmaLS367/AmaFloat/issues/48))
+- [ ] Metal: multi-token GEMVs for `--parallel`
 
 ### Research
 
