@@ -104,7 +104,7 @@ Point any OpenAI client to `http://127.0.0.1:8080/v1` (the same server also hand
 >
 > 🕰️ **GTX 1060 or another older card?** See what fits and how to run it: [Old GPU, full-precision weights](docs/older-gpus.md).
 >
-> **[CLI package guide](docs/cli.md)** · [Standalone ZIP downloads](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Server & clients guide](docs/serving.md) · [Diffusion & ComfyUI](docs/diffusion.md) · [Hidden quantization](docs/hidden-quantization.md)
+> **[CLI package guide](docs/cli.md)** · [Standalone ZIP downloads](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Server & clients guide](docs/serving.md) · [vLLM plugin](docs/vllm.md) · [Diffusion & ComfyUI](docs/diffusion.md) · [Hidden quantization](docs/hidden-quantization.md)
 
 ---
 

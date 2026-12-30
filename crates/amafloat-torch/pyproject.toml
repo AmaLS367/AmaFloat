@@ -15,6 +15,9 @@ Repository = "https://github.com/AmaLS367/AmaFloat"
 Documentation = "https://github.com/AmaLS367/AmaFloat/blob/master/docs/diffusion.md"
 Changelog = "https://github.com/AmaLS367/AmaFloat/blob/master/CHANGELOG.md"
 
+[project.entry-points."vllm.general_plugins"]
+amafloat = "amafloat._vllm:register"
+
 [tool.maturin]
 python-source = "python"
 module-name = "amafloat._amafloat"

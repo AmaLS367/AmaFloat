@@ -7,6 +7,9 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+- **`.amaf` models in vLLM:** `amafloat-torch` is now a vLLM plugin. `vllm serve AmaLS367/Qwen3-0.6B-AmaFloat` works without
+  flags or conversion, with the speed and the exact output of BF16. For models that do not fit in BF16,
+  `--quantization amafloat` keeps the linear layers compressed in VRAM: same output, lower speed ([docs](docs/vllm.md)).
 - **LoRA, rsLoRA, DoRA, IA³, Heretic, delta and replacement weights for `.amaf` models:** `amafloat mod merge` writes a
   modified model without unpacking the original, `amafloat mod overlay` keeps the modifications beside it for
   `run`, `serve` and `benchmark --overlay`. Several can be combined, each with its scale. Edits run in float32 on CUDA or the
