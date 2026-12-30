@@ -560,9 +560,9 @@ target/release/vk-check --model models/qwen3-0.6b --chat --both   # compare agai
 <summary><strong>Vulkan engine technical details &amp; device requirements</strong></summary>
 
 - **Execution model**: every op of a token is one compute dispatch (`shaders/ops.comp`, reading an op table via buffer device addresses), recorded once into a command buffer with barriers between dispatches. On the RTX 3050 the CUDA megakernel remains faster (`127/147` vs `112/116` on Qwen3-0.6B, BF16/`--hz`) because dispatch barriers idle the GPU between ops.
-- **Batched prefill**: prompts run in chunks up to 256 tokens (`AMAF_VK_PF_SECS`, `AMAF_VK_PF_MB`, lazy buffer growth starting at 16 tokens with automatic fallback, 16-entry LRU graph cache, `AMAF_VK_PREFILL=0` disables). On Intel UHD (TGL) prefill speeds up `10 → 28 tok/s` (534 tokens).
+- **Batched prefill**: prompts run in chunks up to 256 tokens (`AMAF_VK_PF_SECS`, `AMAF_VK_PF_MB`, lazy buffer growth starting at 16 tokens with automatic fallback, 16-entry LRU graph cache, `AMAF_VK_PREFILL=0` disables). On Intel UHD (TGL) prefill speeds up `10 → 28 tok/s` (534 tokens). A batched prompt rounds differently from a token-by-token one: when BF16 has no VRAM left for batching and `--hz` does, their logits can differ; with `AMAF_VK_PREFILL=0` on both they are bit-identical.
 - **`--kvz` & snapshots**: bit-identical KVZ (`Gemma 4 E2B` at `--ctx 2048`: KV `36 → 27.6 MiB`; `Qwen3-0.6B` at 300 tokens: 109 KB overflow). Snapshots work on all models, with `--kvz` too.
-- **Requirements**: Vulkan 1.2 with buffer device address, scalar block layout, 16-bit storage, `shaderInt64`, and subgroup size 32 (wave64 runs as two 32-lane clusters). `glslc` needed to build (`GLSLC=path`). `lavapipe` is unsupported. On AMD it runs but is not tuned yet: first report from a Strix Halo in [#25](https://github.com/AmaLS367/AmaFloat/issues/25). Intel UHD (TGL) runs correctly (`0.2 tok/s` on Gemma 4 E2B).
+- **Requirements**: Vulkan 1.2 with buffer device address, scalar block layout, 16-bit storage, `shaderInt64`, and subgroup size 32 (wave64 runs as two 32-lane clusters). `glslc` needed to build (`GLSLC=path`). `lavapipe` is unsupported. On AMD it runs but is not tuned yet: reports from a Strix Halo in [#25](https://github.com/AmaLS367/AmaFloat/issues/25) and a Radeon RX 9070 in [#48](https://github.com/AmaLS367/AmaFloat/issues/48). Intel UHD (TGL) runs correctly (`0.2 tok/s` on Gemma 4 E2B).
 - **Validation**: `AMAF_REQUIRE_VULKAN=1` / `scripts/check.sh --vulkan` (mirrored in `.github/workflows/vulkan-hw.yml`).
 
 </details>
@@ -711,7 +711,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 ### Waiting for hardware
 
 - [ ] Metal: run and tune on Apple Silicon, multi-token GEMVs for `--parallel`
-- [ ] Vulkan: tune on AMD (Strix Halo, [#25](https://github.com/AmaLS367/AmaFloat/issues/25))
+- [ ] Vulkan: tune on AMD (Strix Halo, [#25](https://github.com/AmaLS367/AmaFloat/issues/25); RX 9070, [#48](https://github.com/AmaLS367/AmaFloat/issues/48))
 
 ### Research
 

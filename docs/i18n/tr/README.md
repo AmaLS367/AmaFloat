@@ -539,9 +539,9 @@ target/release/vk-check --model models/qwen3-0.6b --chat --both   # compare agai
 <summary><strong>Vulkan motorunun teknik ayrıntıları ve aygıt gereksinimleri</strong></summary>
 
 - **Çalışma modeli**: bir token'ın her işlemi tek bir hesaplama dispatch'idir (`shaders/ops.comp`, işlem tablosunu buffer device address ile okur); aralarına bariyer konarak bir komut arabelleğine bir kez kaydedilir. RTX 3050'de CUDA megakernel'i daha hızlı kalır (Qwen3-0.6B'de `127/147`, Vulkan `112/116`, BF16/`--hz`), çünkü dispatch bariyerleri işlemler arasında GPU'yu boşta bırakır.
-- **Toplu prefill**: istemler en çok 256 token'lık parçalarla çalışır (`AMAF_VK_PF_SECS`, `AMAF_VK_PF_MB`, 16 token'dan başlayan tembel arabellek büyümesi ve otomatik geri düşme, 16 girdilik LRU grafik önbelleği, `AMAF_VK_PREFILL=0` kapatır). Intel UHD'de (TGL) prefill `10 → 28 tok/s` hızlanır (534 token).
+- **Toplu prefill**: istemler en çok 256 token'lık parçalarla çalışır (`AMAF_VK_PF_SECS`, `AMAF_VK_PF_MB`, 16 token'dan başlayan tembel arabellek büyümesi ve otomatik geri düşme, 16 girdilik LRU grafik önbelleği, `AMAF_VK_PREFILL=0` kapatır). Intel UHD'de (TGL) prefill `10 → 28 tok/s` hızlanır (534 token). Toplu çalışan bir istem, token token çalışandan farklı yuvarlanır: BF16'ya toplu prefill için VRAM kalmaz ama `--hz`'ye kalırsa logitleri farklı olabilir; ikisinde de `AMAF_VK_PREFILL=0` ile bit düzeyinde aynıdır.
 - **`--kvz` ve anlık görüntüler**: bit düzeyinde aynı KVZ (`--ctx 2048` ile `Gemma 4 E2B`: KV `36 → 27.6 MiB`; 300 token'da `Qwen3-0.6B`: 109 KB taşma). Anlık görüntüler tüm modellerde, `--kvz` ile de çalışır.
-- **Gereksinimler**: buffer device address, scalar block layout, 16 bit depolama, `shaderInt64` ve 32'lik alt grup boyutu olan Vulkan 1.2 (wave64, 32 şeritlik iki küme olarak çalışır). Derlemek için `glslc` gerekir (`GLSLC=path`). `lavapipe` desteklenmez. AMD'de çalışır ama henüz ayarlanmadı: bir Strix Halo'dan ilk rapor [#25](https://github.com/AmaLS367/AmaFloat/issues/25) içinde. Intel UHD (TGL) doğru çalışır (Gemma 4 E2B'de `0.2 tok/s`).
+- **Gereksinimler**: buffer device address, scalar block layout, 16 bit depolama, `shaderInt64` ve 32'lik alt grup boyutu olan Vulkan 1.2 (wave64, 32 şeritlik iki küme olarak çalışır). Derlemek için `glslc` gerekir (`GLSLC=path`). `lavapipe` desteklenmez. AMD'de çalışır ama henüz ayarlanmadı: raporlar: Strix Halo [#25](https://github.com/AmaLS367/AmaFloat/issues/25), Radeon RX 9070 [#48](https://github.com/AmaLS367/AmaFloat/issues/48). Intel UHD (TGL) doğru çalışır (Gemma 4 E2B'de `0.2 tok/s`).
 - **Doğrulama**: `AMAF_REQUIRE_VULKAN=1` / `scripts/check.sh --vulkan` (`.github/workflows/vulkan-hw.yml` içinde de yinelenir).
 
 </details>
@@ -689,7 +689,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 ### Donanım bekleyenler
 
 - [ ] Metal: Apple Silicon'da çalıştırma ve ayarlama, `--parallel` için çok token'lı GEMV'ler
-- [ ] Vulkan: AMD'de ayarlama (Strix Halo, [#25](https://github.com/AmaLS367/AmaFloat/issues/25))
+- [ ] Vulkan: AMD'de ayarlama (Strix Halo, [#25](https://github.com/AmaLS367/AmaFloat/issues/25); RX 9070, [#48](https://github.com/AmaLS367/AmaFloat/issues/48))
 
 ### Araştırma
 

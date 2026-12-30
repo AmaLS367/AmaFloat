@@ -1910,6 +1910,10 @@ impl VkModel {
     pub fn device_usage(&self) -> Option<u64> {
         self.vk.device_budget().map(|b| b.0)
     }
+    /// Device-local heap usage of this process and what it may use.
+    pub fn device_budget(&self) -> Option<(u64, u64)> {
+        self.vk.device_budget()
+    }
     /// Override the prefill device-memory budget in bytes (used by tests).
     pub fn set_prefill_budget(&mut self, bytes: usize) {
         if let Some(pf) = self.pf.as_mut() {

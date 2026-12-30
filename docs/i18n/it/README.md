@@ -539,9 +539,9 @@ target/release/vk-check --model models/qwen3-0.6b --chat --both   # compare agai
 <summary><strong>Dettagli tecnici del motore Vulkan e requisiti del dispositivo</strong></summary>
 
 - **Modello di esecuzione**: ogni operazione di un token è un dispatch di calcolo (`shaders/ops.comp`, che legge una tabella di operazioni tramite buffer device address), registrato una volta in un command buffer con barriere tra i dispatch. Sulla RTX 3050 il megakernel CUDA resta più veloce (`127/147` contro `112/116` su Qwen3-0.6B, BF16/`--hz`), perché le barriere lasciano la GPU inattiva tra le operazioni.
-- **Prefill a blocchi**: i prompt vengono eseguiti in blocchi fino a 256 token (`AMAF_VK_PF_SECS`, `AMAF_VK_PF_MB`, crescita pigra dei buffer a partire da 16 token con ripiego automatico, cache LRU dei grafi a 16 voci, `AMAF_VK_PREFILL=0` lo disattiva). Su Intel UHD (TGL) il prefill accelera da `10 → 28 tok/s` (534 token).
+- **Prefill a blocchi**: i prompt vengono eseguiti in blocchi fino a 256 token (`AMAF_VK_PF_SECS`, `AMAF_VK_PF_MB`, crescita pigra dei buffer a partire da 16 token con ripiego automatico, cache LRU dei grafi a 16 voci, `AMAF_VK_PREFILL=0` lo disattiva). Su Intel UHD (TGL) il prefill accelera da `10 → 28 tok/s` (534 token). Un prompt a blocchi arrotonda in modo diverso da uno token per token: se a BF16 non resta VRAM per i blocchi e a `--hz` sì, i logit possono differire; con `AMAF_VK_PREFILL=0` su entrambi sono identici al bit.
 - **`--kvz` e snapshot**: KVZ identico al bit (`Gemma 4 E2B` con `--ctx 2048`: KV `36 → 27.6 MiB`; `Qwen3-0.6B` a 300 token: 109 KB di overflow). Gli snapshot funzionano con tutti i modelli, anche con `--kvz`.
-- **Requisiti**: Vulkan 1.2 con buffer device address, scalar block layout, memoria a 16 bit, `shaderInt64` e dimensione dei subgroup 32 (wave64 gira come due cluster da 32 corsie). Per compilare serve `glslc` (`GLSLC=path`). `lavapipe` non è supportato. Su AMD funziona ma non è ancora ottimizzato: primo riscontro da uno Strix Halo in [#25](https://github.com/AmaLS367/AmaFloat/issues/25). Intel UHD (TGL) funziona correttamente (`0.2 tok/s` su Gemma 4 E2B).
+- **Requisiti**: Vulkan 1.2 con buffer device address, scalar block layout, memoria a 16 bit, `shaderInt64` e dimensione dei subgroup 32 (wave64 gira come due cluster da 32 corsie). Per compilare serve `glslc` (`GLSLC=path`). `lavapipe` non è supportato. Su AMD funziona ma non è ancora ottimizzato: riscontri da uno Strix Halo in [#25](https://github.com/AmaLS367/AmaFloat/issues/25) e da una Radeon RX 9070 in [#48](https://github.com/AmaLS367/AmaFloat/issues/48). Intel UHD (TGL) funziona correttamente (`0.2 tok/s` su Gemma 4 E2B).
 - **Validazione**: `AMAF_REQUIRE_VULKAN=1` / `scripts/check.sh --vulkan` (replicato in `.github/workflows/vulkan-hw.yml`).
 
 </details>
@@ -689,7 +689,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 ### In attesa di hardware
 
 - [ ] Metal: esecuzione e ottimizzazione su Apple Silicon, GEMV a più token per `--parallel`
-- [ ] Vulkan: ottimizzazione su AMD (Strix Halo, [#25](https://github.com/AmaLS367/AmaFloat/issues/25))
+- [ ] Vulkan: ottimizzazione su AMD (Strix Halo, [#25](https://github.com/AmaLS367/AmaFloat/issues/25); RX 9070, [#48](https://github.com/AmaLS367/AmaFloat/issues/48))
 
 ### Ricerca
 

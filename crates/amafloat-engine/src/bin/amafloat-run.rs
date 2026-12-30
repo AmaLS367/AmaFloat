@@ -82,7 +82,7 @@ fn generation_options(a: &Args) -> GenerationOptions {
     }
 }
 
-fn vram_mib(multi: bool) -> String {
+fn vram_mib(r: &Runner, multi: bool) -> String {
     #[cfg(feature = "cuda")]
     if multi
         && let Ok(out) = std::process::Command::new("nvidia-smi").args(["--query-gpu=index,memory.used,memory.total", "--format=csv,noheader,nounits"]).output()
@@ -100,14 +100,20 @@ fn vram_mib(multi: bool) -> String {
     #[cfg(not(feature = "cuda"))]
     let _ = multi;
     let me = std::process::id().to_string();
-    let used = std::process::Command::new("nvidia-smi")
-        .args(["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"])
-        .output()
-        .ok()
-        .and_then(|o| {
+    let used =
+        std::process::Command::new("nvidia-smi").args(["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"]).output().ok().and_then(|o| {
             String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.split_once(',')).find(|(p, _)| p.trim() == me).map(|(_, m)| format!("{} MiB", m.trim()))
-        })
-        .unwrap_or_else(|| "?".into());
+        });
+    // Not an NVIDIA process: what the Vulkan driver reports for this one.
+    #[cfg(feature = "vulkan")]
+    if used.is_none()
+        && let Runner::Vk(m) = r
+        && let Some((used, budget)) = m.device_budget()
+    {
+        return format!("{} MiB (free {} / {} MiB)", used >> 20, budget.saturating_sub(used) >> 20, budget >> 20);
+    }
+    let _ = r;
+    let used = used.unwrap_or_else(|| "?".into());
     let free = std::process::Command::new("nvidia-smi")
         .args(["--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits"])
         .output()
@@ -149,7 +155,7 @@ fn main() -> Result<()> {
         return if tui { chat.terminal() } else { chat.plain() };
     }
     println!("weights: {}", weights.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
-    println!("load: {:.2}s, VRAM: {}", t0.elapsed().as_secs_f64(), vram_mib(!a.engine.gpus.is_empty()));
+    println!("load: {:.2}s, VRAM: {}", t0.elapsed().as_secs_f64(), vram_mib(&r, !a.engine.gpus.is_empty()));
 
     if let Some(path) = &a.ppl {
         return perplexity(&mut r, &tok, &std::fs::read_to_string(path)?, a.ppl_tokens, a.ppl_prefill, &model_type);
@@ -264,7 +270,7 @@ fn main() -> Result<()> {
         };
         println!("spec   : {} verify steps of {st} tokens, {:.2} tokens each{src}", sd.verifies, sd.verified as f64 / sd.verifies as f64);
     }
-    println!("VRAM   : {}", vram_mib(!a.engine.gpus.is_empty()));
+    println!("VRAM   : {}", vram_mib(&r, !a.engine.gpus.is_empty()));
     stats(&r)?;
     Ok(())
 }
