@@ -1,0 +1,35 @@
+[package]
+name = "amafloat-mods"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+description = "LoRA, DoRA, IA3, Heretic and delta edits applied to compressed .amaf models: merged into a new file or laid over at load time"
+
+[features]
+# CUDA executor (needs nvcc at build time). Opens the driver at run time unless the program
+# links it (amafloat-engine).
+cuda = ["dep:cudarc"]
+
+[dependencies]
+amafloat-core.workspace = true
+anyhow.workspace = true
+bytemuck.workspace = true
+crc32fast.workspace = true
+cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "cuda-version-from-build-system", "fallback-dynamic-loading"] }
+fs2 = "0.4"
+half = "2"
+rayon.workspace = true
+regex = "1"
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

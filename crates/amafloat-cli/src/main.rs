@@ -15,6 +15,7 @@ mod catalog;
 mod hub;
 mod info;
 mod launch;
+mod mods;
 mod progress;
 mod scan;
 
@@ -23,7 +24,7 @@ mod scan;
     name = "amafloat",
     version,
     about = "Run and compress LLMs losslessly",
-    after_help = "Examples:\n  amafloat run owner/model\n  amafloat models\n  amafloat compress models/qwen3-0.6b out/qwen3-0.6b   # every .safetensors in a directory\n  amafloat info out/qwen3-0.6b/model.amaf\n  amafloat check out/qwen3-0.6b                        # integrity, no original needed\n  amafloat decompress out/qwen3-0.6b restored/         # byte-identical .safetensors"
+    after_help = "Examples:\n  amafloat run owner/model\n  amafloat models\n  amafloat compress models/qwen3-0.6b out/qwen3-0.6b   # every .safetensors in a directory\n  amafloat info out/qwen3-0.6b/model.amaf\n  amafloat check out/qwen3-0.6b                        # integrity, no original needed\n  amafloat decompress out/qwen3-0.6b restored/         # byte-identical .safetensors\n  amafloat mod merge out/qwen3-0.6b out/styled -m my-lora@0.8"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -117,6 +118,9 @@ enum Cmd {
         #[arg(long)]
         tensors: bool,
     },
+    /// Apply LoRA, DoRA, IA3, Heretic, delta and replacement weights to a compressed model: merge or overlay.
+    #[command(subcommand)]
+    Mod(mods::Cmd),
     /// CPU GEMV over every linear weight: plain BF16 vs AmaFloat (lossless check included).
     Bench {
         /// A .safetensors file or a model directory.
@@ -166,6 +170,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Mod(c) => mods::run(c),
         Cmd::Check { path } => check(&path),
         Cmd::Info { path, tensors } => info::run(&path, tensors),
         Cmd::Bench { model, iters, threads } => bench::run(&model, iters, threads),

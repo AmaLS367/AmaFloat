@@ -6,6 +6,7 @@
 //! fit in VRAM and those in host memory cost less PCIe traffic. The n-gram (PLE) tables
 //! stay in the mapped checkpoint: the host gathers the token's rows every step.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
@@ -16,13 +17,13 @@ use cudarc::driver::sys as cu;
 use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
 use rayon::prelude::*;
 
-use crate::expert_file::{ExpertFile, Writer};
+use crate::expert_file::{ALIGN, ExpertFile, Writer};
 use crate::fast::pipeline::{plan, transfer};
 use crate::fast::{
     self, HZ_EVERY, HZ_LB, HZ_ROWS, IN_GATED, IN_PLAIN, KvzPool, OP_DELTA, OP_FEED, OP_GEMV, OUT_BF16, OUT_LOGITS, Op, Pinned, restore_rows, save_rows,
 };
 use crate::kvz::Layout;
-use crate::loader::RawTensor;
+use crate::loader::{Bytes, RawTensor};
 use crate::qwen4::{self, Config};
 use crate::snapshot::{Q4Part, SnapReader, Snapshot, StateBuf};
 use crate::ssd_q4::SsdExperts;
@@ -846,78 +847,156 @@ fn open_expert_file(path: &Path, w: &HashMap<String, RawTensor>, enc: &Enc, c: &
     ensure!(!other.is_empty(), "checkpoint has no model weights");
     let mut sum = 0u64;
     for n in other {
-        let id = ((crc32fast::hash(n.as_bytes()) as u64) << 32) | w[n].fingerprint()? as u64;
+        let id = ((crc32fast::hash(n.as_bytes()) as u64) << 32) | w[n].unedited().fingerprint()? as u64;
         sum = sum.rotate_left(7).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ id;
     }
     let layout = if enc.hz { format!("hz {HZ_ROWS} {HZ_LB} {} {}", u.0, u.1) } else { "bf16".into() };
     let key = format!("qwen4 {}x{ne} {h}x{im} {sum:016x} {layout}", names.len());
     let verify = env_or("AMAF_Q4_SSD_VERIFY", 1u32) != 0;
-    if path.exists() {
-        let file = ExpertFile::open_with_verify(path, &key, verify)?;
-        ensure!(file.layers() == names.len() && file.entries().len() == names.len() * ne, "{}: expert count mismatch", path.display());
-        // The key covers the other tensors: a checkpoint may come without its experts, but those
-        // it has must be the ones in the file.
-        for (j, n) in names.iter().flatten().enumerate() {
-            if let Some(t) = w.get(n) {
-                ensure!(file.sources().get(j) == Some(&t.fingerprint()?), "{}: made from another checkpoint ({n} differs)", path.display());
-            }
+    if !path.exists() {
+        for n in names.iter().flatten() {
+            get(n)?;
         }
+        crate::runtime::note!("writing the experts to {} (once)", path.display());
+        let mut out = Writer::create(path, &key, ne)?;
+        for n in names.iter().flatten() {
+            out.source(get(n)?.unedited().fingerprint()?);
+        }
+        for [gu, dn] in &names {
+            let small = pack_layer(enc, c, u, Gates::Values(&get(gu)?.unedited().bf16()?), &get(dn)?.unedited().bf16()?, |b, parts| out.expert(b, parts))?;
+            out.end_layer(&small)?;
+        }
+        out.finish()?;
+    }
+    let file = ExpertFile::open_with_verify(path, &key, verify)?;
+    ensure!(file.layers() == names.len() && file.entries().len() == names.len() * ne, "{}: expert count mismatch", path.display());
+    // The key covers the other tensors: a checkpoint may come without its experts, but those
+    // it has must be the ones in the file.
+    for (j, n) in names.iter().flatten().enumerate() {
+        if let Some(t) = w.get(n) {
+            ensure!(file.sources().get(j) == Some(&t.unedited().fingerprint()?), "{}: made from another checkpoint ({n} differs)", path.display());
+        }
+    }
+    let edited = |n: &String| w.get(n).is_some_and(|t| matches!(t.bytes, Bytes::Edited(..)));
+    let layers: Vec<usize> = (0..names.len()).filter(|&l| names[l].iter().any(edited)).collect();
+    if layers.is_empty() {
         return Ok(file);
     }
-    for n in names.iter().flatten() {
-        get(n)?;
+
+    // An overlay changes these layers' experts: their new ends go to a second file.
+    let mut patch = path.as_os_str().to_owned();
+    patch.push(".overlay");
+    let patch = std::path::PathBuf::from(patch);
+    let mut sources = Vec::new();
+    for n in layers.iter().flat_map(|&l| &names[l]) {
+        sources.push(get(n)?.fingerprint()?);
     }
-    crate::runtime::note!("writing the experts to {} (once)", path.display());
-    let mut out = Writer::create(path, &key, ne)?;
-    for n in names.iter().flatten() {
-        out.source(get(n)?.fingerprint()?);
+    let key = format!("{key} overlay {:08x}", crc32fast::hash(bytemuck::cast_slice(&sources)));
+    // An expert is its gate_ups, then its downs.
+    let downs = if enc.hz { 2 } else { 1 };
+    let head = |l: usize, parts: &[u64; 4]| if edited(&names[l][0]) { 0 } else { parts[downs] as usize / ALIGN * ALIGN };
+    if let Ok(p) = ExpertFile::open_with_verify(&patch, &key, verify) {
+        return file.with_patch(p);
     }
-    for [gu, dn] in &names {
-        let (gu, dn) = (get(gu)?.bf16()?, get(dn)?.bf16()?);
-        let (sg, sd) = (2 * im * h, h * im);
-        ensure!(gu.len() == ne * sg && dn.len() == ne * sd, "expert sizes");
-        let (mut recs, mut small) = (vec![[0u64; 3]; 2 * ne], Vec::new());
-        // A few experts at a time: the coded ones wait in host memory.
-        for e0 in (0..ne).step_by(16) {
-            let es: Vec<usize> = (e0..ne.min(e0 + 16)).collect();
-            let part = |e: usize| (&gu[e * sg..(e + 1) * sg], &dn[e * sd..(e + 1) * sd]);
-            if !enc.hz {
-                for (g, d) in es.into_iter().map(part) {
-                    let p = ExpertPack::new(std::iter::once(vec![bytemuck::cast_slice(g), bytemuck::cast_slice(d)]));
-                    out.expert(&p.buf, p.parts[0])?;
-                }
-                continue;
-            }
-            let coded: Vec<_> = es
-                .par_iter()
-                .map(|&e| {
-                    let (g, d) = part(e);
-                    Ok((Enc::encode(g, 2 * im, h, u.0, 0)?.0, Enc::encode(d, h, im, u.1, 0)?.0))
-                })
-                .collect::<Result<_>>()?;
-            for (e, (g, d)) in es.into_iter().zip(&coded) {
-                let p = ExpertPack::new(std::iter::once(vec![bytemuck::cast_slice(&g.stream), &g.lo, bytemuck::cast_slice(&d.stream), &d.lo]));
-                out.expert(&p.buf, p.parts[0])?;
-                for (j, l, n) in [(e, g, 2 * im), (ne + e, d, h)] {
-                    let mut put = |b: &[u8]| {
-                        small.resize(small.len().next_multiple_of(256), 0u8);
-                        small.extend_from_slice(b);
-                        (small.len() - b.len()) as u64
-                    };
-                    recs[j] = [put(bytemuck::cast_slice(&l.slice_off)), put(bytemuck::cast_slice(&l.lut)), l.slices as u64 | (n as u64) << 32];
-                }
-            }
-        }
-        let mut blob = Vec::new();
-        if enc.hz {
-            blob.extend_from_slice(bytemuck::cast_slice(&recs));
-            blob.resize(blob.len().next_multiple_of(256), 0);
-            blob.extend_from_slice(&small);
-        }
-        out.end_layer(&blob)?;
+    let old = |l: usize| &file.entries()[l * ne..(l + 1) * ne];
+    let need: u64 = layers.iter().flat_map(|&l| old(l).iter().map(move |e| (e.read_len() - head(l, &e.parts)) as u64)).sum();
+    let _ = std::fs::remove_file(&patch);
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let free = fs2::available_space(dir)?;
+    ensure!(need + need / 50 + (64 << 20) <= free, "the overlay's experts need {} MiB in {}, {} MiB are free", need >> 20, dir.display(), free >> 20);
+    crate::runtime::note!("writing the overlay's experts to {} (once, {} MiB)", patch.display(), need >> 20);
+    let mut out = Writer::create(&patch, &key, ne)?;
+    sources.iter().for_each(|&s| out.source(s));
+    for l in layers {
+        let new;
+        let gates = if edited(&names[l][0]) {
+            new = get(&names[l][0])?.bf16()?;
+            Gates::Values(&new)
+        } else {
+            Gates::Kept(&file, l)
+        };
+        let small = pack_layer(enc, c, u, gates, &get(&names[l][1])?.bf16()?, |b, parts| out.patched(b, parts, head(l, &parts)))?;
+        out.end_patched_layer(l, &small)?;
     }
     out.finish()?;
-    ExpertFile::open(path, &key)
+    file.with_patch(ExpertFile::open_with_verify(&patch, &key, true)?)
+}
+
+/// Where `pack_layer` gets the gate_ups from.
+enum Gates<'a> {
+    Values(&'a [u16]),
+    /// As they are packed in this layer of the file.
+    Kept(&'a ExpertFile, usize),
+}
+
+/// The experts of a layer as they go to the file, one by one to `put`; its `small` blob.
+fn pack_layer(enc: &Enc, c: &Config, u: (usize, usize), gates: Gates, dn: &[u16], mut put: impl FnMut(&[u8], [u64; 4]) -> Result<()>) -> Result<Vec<u8>> {
+    let (ne, h, im) = (c.num_experts, c.hidden_size, c.moe_intermediate_size);
+    let (sg, sd) = (2 * im * h, h * im);
+    ensure!(dn.len() == ne * sd && !matches!(gates, Gates::Values(g) if g.len() != ne * sg), "expert sizes");
+    let kept_small = match gates {
+        Gates::Kept(f, l) if enc.hz => f.small(l)?,
+        _ => Vec::new(),
+    };
+    let (mut recs, mut small) = (vec![[0u64; 3]; 2 * ne], Vec::new());
+    // A matrix: the arrays packed with the expert, those of the `small` blob, slices and rows.
+    type Coded<'a> = (Vec<Cow<'a, [u8]>>, [Cow<'a, [u8]>; 2], u64);
+    let code = |v: &[u16], n: usize, k: usize, slices: usize| -> Result<Coded<'static>> {
+        let l = Enc::encode(v, n, k, slices, 0)?.0;
+        let bytes = |b: &[u8]| Cow::Owned(b.to_vec());
+        let small = [bytes(bytemuck::cast_slice(&l.slice_off)), bytes(bytemuck::cast_slice(&l.lut))];
+        Ok((vec![bytes(bytemuck::cast_slice(&l.stream)), Cow::Owned(l.lo)], small, l.slices as u64 | (n as u64) << 32))
+    };
+    let plain = |v| -> Coded { (vec![Cow::Borrowed(bytemuck::cast_slice(v))], Default::default(), 0) };
+    let hz = enc.hz;
+    let matrices = |e: usize| -> Result<[Coded; 2]> {
+        let d = &dn[e * sd..(e + 1) * sd];
+        let gate = match gates {
+            Gates::Values(g) if hz => code(&g[e * sg..(e + 1) * sg], 2 * im, h, u.0)?,
+            Gates::Values(g) => plain(&g[e * sg..(e + 1) * sg]),
+            Gates::Kept(f, l) => {
+                // Its arrays with the padding after them: packed again, they stay where they were.
+                let (b, p) = (f.expert(l * ne + e)?, f.entries()[l * ne + e].parts);
+                let cut = |a: u64, z: u64| b.get(a as usize..z as usize).map(|x| Cow::Owned(x.to_vec())).context("expert file: bad offsets");
+                if hz {
+                    let r = |j: usize| -> [u64; 3] { bytemuck::pod_read_unaligned(&kept_small[j * 24..][..24]) };
+                    let (g, d) = (r(e), r(ne + e));
+                    let small = |a: u64, z: u64| kept_small.get(a as usize..z as usize).map(|x| Cow::Owned(x.to_vec())).context("expert file: bad offsets");
+                    let base = (2 * ne * 24).next_multiple_of(256) as u64;
+                    (vec![cut(p[0], p[1])?, cut(p[1], p[2])?], [small(base + g[0], base + g[1])?, small(base + g[1], base + d[0])?], g[2])
+                } else {
+                    (vec![cut(p[0], p[1])?], Default::default(), 0)
+                }
+            }
+        };
+        Ok([gate, if hz { code(d, h, im, u.1)? } else { plain(d) }])
+    };
+    // A few experts at a time: the coded ones wait in host memory.
+    for e0 in (0..ne).step_by(16) {
+        let coded: Vec<_> = (e0..ne.min(e0 + 16)).into_par_iter().map(matrices).collect::<Result<_>>()?;
+        for (e, m) in (e0..).zip(&coded) {
+            let p = ExpertPack::new(std::iter::once(m.iter().flat_map(|m| &m.0).map(|a| &a[..]).collect()));
+            put(&p.buf, p.parts[0])?;
+            if !enc.hz {
+                continue;
+            }
+            for (j, (_, [off, lut], dims)) in [e, ne + e].into_iter().zip(m) {
+                let mut push = |b: &[u8]| {
+                    small.resize(small.len().next_multiple_of(256), 0u8);
+                    small.extend_from_slice(b);
+                    (small.len() - b.len()) as u64
+                };
+                recs[j] = [push(off), push(lut), *dims];
+            }
+        }
+    }
+    let mut blob = Vec::new();
+    if enc.hz {
+        blob.extend_from_slice(bytemuck::cast_slice(&recs));
+        blob.resize(blob.len().next_multiple_of(256), 0);
+        blob.extend_from_slice(&small);
+    }
+    Ok(blob)
 }
 
 /// Room for one expert: device address, host address (0 = in VRAM) and bytes.

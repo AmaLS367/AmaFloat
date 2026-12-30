@@ -37,6 +37,7 @@ version = "0.3.0"
 dependencies = [
  "amafloat-core",
  "amafloat-cuda",
+ "amafloat-mods",
  "amafloat-scan",
  "anyhow",
  "clap",
@@ -80,6 +81,7 @@ version = "0.3.0"
 dependencies = [
  "amafloat-core",
  "amafloat-gpu",
+ "amafloat-mods",
  "anyhow",
  "axum",
  "bytemuck",
@@ -89,6 +91,7 @@ dependencies = [
  "crc32fast",
  "crossterm",
  "cudarc",
+ "fs2",
  "futures-util",
  "libc",
  "llguidance",
@@ -123,6 +126,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "amafloat-mods"
+version = "0.3.0"
+dependencies = [
+ "amafloat-core",
+ "anyhow",
+ "bytemuck",
+ "crc32fast",
+ "cudarc",
+ "fs2",
+ "half",
+ "rayon",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "amafloat-scan"
 version = "0.3.0"
 dependencies = [
@@ -141,6 +162,7 @@ version = "0.3.0"
 dependencies = [
  "amafloat-core",
  "amafloat-cuda",
+ "amafloat-mods",
  "anyhow",
  "bytemuck",
  "cudarc",

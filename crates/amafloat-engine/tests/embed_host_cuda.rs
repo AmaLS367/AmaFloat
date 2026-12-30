@@ -35,6 +35,7 @@ fn load(dir: &Path, hz: bool, cache: Option<usize>, embed_host: bool) -> Runner 
         mtp: false,
         dflash: None,
         assistant: None,
+        overlay: None,
         offload: Default::default(),
     };
     runtime::load(&args).unwrap().runner

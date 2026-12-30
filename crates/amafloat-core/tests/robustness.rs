@@ -628,3 +628,48 @@ fn corrupted_and_hostile_v6_files_fail_cleanly() {
         assert!(matches!(try_decode(&with_manifest(&amaf, e.to_string().as_bytes())), Ok(None)), "{key} = {val} accepted");
     }
 }
+
+/// Rewriting some tensors: the others keep their coded bytes, and every result is what a
+/// fresh compression decodes to.
+#[test]
+fn rewrite_changes_only_what_it_is_told() {
+    let dir = tmp_dir("rewrite");
+    let (src, a, b, back) = (dir.join("s.safetensors"), dir.join("a.amaf"), dir.join("b.amaf"), dir.join("back.safetensors"));
+    let mut tensors = sample_tensors(11, 20_000);
+    tensors.extend(sample_v4_tensors());
+    // Tied: stored once, and one of the two changes below.
+    let tied = tensors[0].3.clone();
+    tensors.push(("y.tied".into(), "BF16", vec![tied.len() as u64 / 2], tied));
+    write_safetensors(&src, &tensors);
+    container::compress(&SafeTensorsFile::open(&src).unwrap(), &a, 4096).unwrap();
+    let old = AmafFile::open(&a).unwrap();
+    let before = std::fs::read(&a).unwrap();
+
+    // Nothing changes: the same tensors, and the safetensors file comes back.
+    let r = container::rewrite(&old, &b, 4096, |_| Ok(None)).unwrap();
+    assert_eq!(r.changed, 0);
+    assert_eq!(std::fs::metadata(&a).unwrap().len(), std::fs::metadata(&b).unwrap().len());
+    AmafFile::open(&b).unwrap().decompress_to(&back).unwrap();
+    assert!(std::fs::read(&back).unwrap() == std::fs::read(&src).unwrap());
+
+    // Each tensor in turn.
+    for k in 0..tensors.len() {
+        let mut want = tensors.clone();
+        want[k].3.iter_mut().step_by(7).for_each(|x| *x ^= 1);
+        let (name, new) = (want[k].0.clone(), want[k].3.clone());
+        let r = container::rewrite(&old, &b, 4096, |t| Ok((t.name == name).then(|| new.clone()))).unwrap();
+        assert_eq!(r.changed, 1, "{name}");
+        let got = AmafFile::open(&b).unwrap();
+        got.check().unwrap();
+        for ((t, u), (n, _, _, data)) in old.manifest.tensors.iter().zip(&got.manifest.tensors).zip(&want) {
+            let mut out = vec![0u8; u.src_len() as usize];
+            got.decode_tensor(u, &mut out).unwrap();
+            assert!(&out == data, "{n} after a change of {name}");
+            assert_eq!(old.same_stored(t, &got, u).unwrap(), t.name != name || data.is_empty(), "{n} after a change of {name}");
+        }
+    }
+    // A wrong size is refused, and the source was only read.
+    assert!(container::rewrite(&old, &b, 4096, |_| Ok(Some(vec![0; 5]))).is_err());
+    assert!(std::fs::read(&a).unwrap() == before);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

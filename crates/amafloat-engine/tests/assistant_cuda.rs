@@ -33,6 +33,7 @@ fn args(model: &Path, hz: bool, assistant: Option<&Path>) -> EngineArgs {
         mtp: false,
         dflash: None,
         assistant: assistant.map(Path::to_path_buf),
+        overlay: None,
         offload: Default::default(),
     }
 }

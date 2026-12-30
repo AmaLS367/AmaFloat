@@ -153,6 +153,7 @@ For a local directory containing only original safetensors, omit `--weights`. Se
 | `amafloat models` | List shortcuts and their Hub repositories |
 | `amafloat doctor` | Check the executable paths, curl and GPU; show the cache location and, when the driver reports it, the available GPU memory |
 | `amafloat compress`, `decompress`, `verify`, `check`, `info`, `analyze`, `bench` | Work with weight files ([codec commands](#codec-commands)) |
+| `amafloat mod info`, `merge`, `overlay`, `set`, `list` | Apply LoRA, DoRA, IA³, Heretic and other modifications to `.amaf` models ([guide](modifications.md)) |
 | `amafloat scan` | Find compressible patterns in a model ([pattern scan](#pattern-scan)) |
 
 `run`, `serve` and `benchmark` use `qwen3:0.6b` when you omit the model, and share these options:
@@ -164,6 +165,7 @@ For a local directory containing only original safetensors, omit `--weights`. Se
 | `--offload [N]`, `--offload-mode MODE` | Last layers in host RAM ([details](#models-larger-than-vram)), CUDA builds |
 | `--bit-split [MODE]` | Part of every weight in host RAM ([details](#half-the-vram-for-the-weights---bit-split)), CUDA builds |
 | `--gpus 0,1`, `--gpu-layers 10,18` | Layers split across GPUs ([details](#several-gpus)), CUDA builds |
+| `--overlay DIR` | LoRA and other modifications, applied as the model loads ([guide](modifications.md)) |
 
 Run `amafloat help` or `amafloat run --help` for usage.
 

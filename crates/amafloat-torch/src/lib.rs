@@ -290,6 +290,7 @@ mod py {
     use std::path::PathBuf;
 
     use amafloat_core::container;
+    use amafloat_mods::{Device, Executor, Limits, MergeOptions, ModSpec, Model, Overlay, Plan, Registry};
     use pyo3::exceptions::PyRuntimeError;
     use pyo3::prelude::*;
     use pyo3::types::PyBytes;
@@ -423,15 +424,51 @@ mod py {
         super::grid_launch(sym, scale, offset, table, out, n, geom, code_min, neg_zero, bits, fmt, stream).map_err(err)
     }
 
-    /// An `.amaf` container (`amafloat compress`), decoded tensor by tensor on the CPU.
+    /// Modifications given as `overlay` (a directory) and `[kind:]path[@scale]` strings, in this order.
+    fn plan(model: &Model, overlay: Option<PathBuf>, mods: &[String]) -> anyhow::Result<Plan> {
+        let r = Registry::default();
+        let mut specs = Vec::new();
+        if let Some(d) = overlay {
+            let o = Overlay::open(&d)?;
+            o.check_base(&model.space, |n| model.read(n), &r)?;
+            specs = o.specs();
+        }
+        for m in mods {
+            specs.push(ModSpec::parse(m, &r)?);
+        }
+        Plan::new(&model.space, &specs, &r)
+    }
+
+    fn executor(device: &str) -> anyhow::Result<Executor> {
+        let device = match device {
+            "auto" => Device::Auto,
+            "cuda" => Device::Cuda,
+            "cpu" => Device::Cpu,
+            _ => anyhow::bail!("device {device}: expected auto, cuda or cpu"),
+        };
+        Executor::new(device, Limits::default())
+    }
+
+    /// An `.amaf` container (`amafloat compress`), decoded tensor by tensor on the CPU, with
+    /// modifications applied to what is decoded.
     #[pyclass(frozen)]
-    struct AmafFile(container::AmafFile);
+    struct AmafFile(container::AmafFile, Option<(Plan, Executor)>);
 
     #[pymethods]
     impl AmafFile {
+        /// `model`: the whole model if `path` is one shard of it (modifications are checked against all of it).
         #[new]
-        fn new(path: PathBuf) -> PyResult<Self> {
-            container::AmafFile::open(&path).map(Self).map_err(err)
+        #[pyo3(signature = (path, overlay=None, mods=vec![], model=None, device="auto"))]
+        fn new(py: Python<'_>, path: PathBuf, overlay: Option<PathBuf>, mods: Vec<String>, model: Option<PathBuf>, device: &str) -> PyResult<Self> {
+            py.detach(|| {
+                let f = container::AmafFile::open(&path)?;
+                if overlay.is_none() && mods.is_empty() {
+                    return Ok(Self(f, None));
+                }
+                let model = Model::open(model.as_ref().unwrap_or(&path))?;
+                Ok(Self(f, Some((plan(&model, overlay, &mods)?, executor(device)?))))
+            })
+            .map_err(err)
         }
 
         /// The source safetensors header (JSON).
@@ -445,17 +482,59 @@ mod py {
         }
 
         /// decode(index, ptr, len): write one tensor's original bytes to host memory at
-        /// `ptr` (checks its CRC-32).
+        /// `ptr` (checks its CRC-32), then its modifications.
         fn decode(&self, py: Python<'_>, index: usize, ptr: usize, len: usize) -> PyResult<()> {
             let t = self.0.manifest.tensors.get(index).ok_or_else(|| err(anyhow::anyhow!("no tensor {index}")))?;
             let out: &mut [u8] = if len == 0 { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, len) } };
-            py.detach(|| self.0.decode_tensor(t, out)).map_err(err)
+            py.detach(|| {
+                self.0.decode_tensor(t, out)?;
+                match self.1.as_ref().and_then(|(p, x)| Some((p.edits.get(&t.name)?, x))) {
+                    Some((e, x)) => x.apply(e, &t.dtype, out),
+                    None => Ok(()),
+                }
+            })
+            .map_err(err)
         }
+    }
+
+    /// merge(model, out, mods, overlay, device, copy, verify) -> (changed, kept, bytes written, seconds)
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    fn merge(
+        py: Python<'_>,
+        model: PathBuf,
+        out: PathBuf,
+        mods: Vec<String>,
+        overlay: Option<PathBuf>,
+        device: &str,
+        copy: bool,
+        verify: bool,
+    ) -> PyResult<(usize, usize, u64, f64)> {
+        py.detach(|| {
+            let model = Model::open(&model)?;
+            let plan = plan(&model, overlay, &mods)?;
+            let r = amafloat_mods::merge(&model, &plan, &out, &executor(device)?, &MergeOptions { copy, verify }, |_| {})?;
+            Ok((r.changed, r.kept, r.disk_bytes, r.seconds))
+        })
+        .map_err(err)
+    }
+
+    /// create_overlay(model, dir, mods, link)
+    #[pyfunction]
+    fn create_overlay(py: Python<'_>, model: PathBuf, dir: PathBuf, mods: Vec<String>, link: bool) -> PyResult<()> {
+        py.detach(|| {
+            let (model, r) = (Model::open(&model)?, Registry::default());
+            let specs = mods.iter().map(|m| ModSpec::parse(m, &r)).collect::<anyhow::Result<Vec<_>>>()?;
+            Overlay::create(&dir, &model.space, |n| model.read(n), &specs, &r, link).map(drop)
+        })
+        .map_err(err)
     }
 
     #[pymodule]
     fn _amafloat(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<AmafFile>()?;
+        m.add_function(wrap_pyfunction!(merge, m)?)?;
+        m.add_function(wrap_pyfunction!(create_overlay, m)?)?;
         m.add_function(wrap_pyfunction!(grid_encode, m)?)?;
         m.add_function(wrap_pyfunction!(grid_launch, m)?)?;
         m.add_function(wrap_pyfunction!(hip_init, m)?)?;

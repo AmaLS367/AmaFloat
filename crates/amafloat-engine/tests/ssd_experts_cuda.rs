@@ -58,6 +58,7 @@ fn load(dir: &Path, hz: bool, kvz: bool, prompt: Prompt, ssd: Option<(&Path, &st
         mtp: false,
         dflash: None,
         assistant: None,
+        overlay: None,
         offload: Default::default(),
     };
     Ok(runtime::load(&args)?.runner)

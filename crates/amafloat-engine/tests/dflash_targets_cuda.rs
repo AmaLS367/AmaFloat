@@ -34,6 +34,7 @@ fn args(model: &Path, hz: bool) -> EngineArgs {
         mtp: false,
         dflash: None,
         assistant: None,
+        overlay: None,
         offload: Default::default(),
     }
 }

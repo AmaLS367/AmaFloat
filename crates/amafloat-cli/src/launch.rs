@@ -31,6 +31,9 @@ pub struct Options {
     /// greedy output (CUDA builds, attention-only models). Put the model before this option.
     #[arg(long, value_name = "MODE", num_args = 0..=1, default_missing_value = "3", value_parser = ["grid", "grid-small", "3", "4"], conflicts_with_all = ["offload", "gpus"])]
     bit_split: Option<String>,
+    /// Apply an overlay (`amafloat mod overlay`): LoRA and other modifications, without changing the model.
+    #[arg(long, value_name = "DIR")]
+    overlay: Option<PathBuf>,
 }
 
 fn layers(v: &str) -> Result<String, String> {
@@ -125,6 +128,9 @@ pub fn start(options: Options, mode: Mode) -> Result<()> {
     }
     if let Some(m) = options.offload_mode {
         cmd.args(["--offload-mode", &m]);
+    }
+    if let Some(d) = options.overlay {
+        cmd.arg("--overlay").arg(d);
     }
     let bit_split = options.bit_split;
     let estimate = model.as_ref().map_or(0, |m| m.weights_mib);

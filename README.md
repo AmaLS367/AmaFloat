@@ -480,6 +480,21 @@ amafloat-serve --model base --hz --variant heretic=derived.amaf
 
 <a id="diffusion"></a>
 
+## 🧩 LoRA, DoRA & Heretic on Compressed Models (`amafloat mod`)
+
+Apply LoRA, rsLoRA, DoRA, IA³, Heretic, delta or replacement weights to an `.amaf` model without unpacking it: merged into a new
+model, or as an overlay beside it.
+
+```bash
+amafloat mod merge ./model ./model-styled -m ./my-lora@0.8
+amafloat mod overlay ./model ./styled -m ./my-lora@0.8 && amafloat run ./model --overlay ./styled
+```
+
+Weights the modification does not touch keep their exact bits, and an overlay gives the same bits as a merge.
+Guide and measurements: [docs/modifications.md](docs/modifications.md).
+
+---
+
 ## 🎨 Diffusion Models: `diffusers` & ComfyUI
 
 **`amafloat-torch`** keeps BF16 weights of any PyTorch `Linear`, `Conv`, or `Embedding` layer Huffman-coded in VRAM (~69% of BF16) and prefetches/decodes each group on a side CUDA stream right before execution — producing **bit-identical latents and byte-identical PNGs**. Use **`set_budget()`** to keep the hottest layers decoded in BF16 whenever free VRAM allows.
@@ -657,7 +672,8 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 | Component | Role |
 | :--- | :--- |
 | [`crates/amafloat-core`](crates/amafloat-core) | Pure-Rust (zero ML/GPU deps) Huffman, varbit (`1..=64` bits) & hidden-quantization grid codec (`rowint.rs`), `.amaf` container (v3–v6, reads v1 and v2; per-tensor CRC-32), safetensors reader, entropy stats, GPU layouts (`hgemv.rs`, `hgemv2.rs`), and rayon CPU GEMV / dequant / row gather (`cpu.rs`) |
-| [`crates/amafloat-cli`](crates/amafloat-cli) | `amafloat` CLI: `run`, `serve`, `benchmark`, `pull`, `models`, `list`, `doctor`, `analyze`, `compress`, `decompress`, `verify`, `check`, `info`, `bench`, `scan` ([guide](docs/cli.md)) |
+| [`crates/amafloat-cli`](crates/amafloat-cli) | `amafloat` CLI: `run`, `serve`, `benchmark`, `pull`, `models`, `list`, `doctor`, `analyze`, `compress`, `decompress`, `verify`, `check`, `info`, `bench`, `scan`, `mod` ([guide](docs/cli.md)) |
+| [`crates/amafloat-mods`](crates/amafloat-mods) | Weight modifications (LoRA, DoRA, IA³, Heretic, delta, replacement) for `.amaf` models: merge and overlay, on the CPU and CUDA ([docs](docs/modifications.md)) |
 | [`crates/amafloat-scan`](crates/amafloat-scan) | Pattern scanner behind `amafloat scan`: finds compressible structure in `.gguf`, `.safetensors` and `.amaf` models and prices it in bytes ([docs](docs/cli.md#pattern-scan)) |
 | [`crates/amafloat-engine`](crates/amafloat-engine) | CUDA persistent megakernel (`fast.rs`, `fast_q4.rs`, `mega.cu`, `--spec`/`--mtp`, `--kvz`, batched prefill), Vulkan & Metal engines (`vkfast.rs`, `vkq4.rs`, `vkprefill.rs`), candle references (`qwen35.rs`, `llama.rs`, `qwen4.rs`), `amafloat-run`, OpenAI/Ollama/Anthropic `amafloat-serve`, `gemv-bench`, `vk-check` |
 | [`crates/amafloat-gpu`](crates/amafloat-gpu) | Vulkan (`amafloat.comp`, `vulkan.rs`) & Metal (`amafloat.metal`, `metal.rs`) kernels (BF16 / 8-bit GEMV, dequant, gather); unified engine kernels (`ops.comp` → SPIR-V / MSL) behind `device.rs`; CPU replica (`reference.rs`), `gpu-bench`, MSL CPU emulators (`tools/metal-emu`, `emu.rs`) |

@@ -175,6 +175,8 @@ SANA 600M, 1024 px, RTX 3050, a rank 32 LoRA on all 224 attention projections (3
 - Changing the active set takes about 20 ms, changing only strengths does not rebuild anything.
 - One set of LoRAs applies to the whole batch.
 
+To write a LoRA, a DoRA or other changes into an `.amaf` file for good, see [modifications](modifications.md).
+
 ---
 
 # 📊 Part 2 · Results

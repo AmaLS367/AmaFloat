@@ -4,6 +4,9 @@
 //! File: experts at 4096-byte offsets, each layer followed by its `small` blob (what stays in
 //! VRAM: slice offsets, code tables); then the index (JSON) and a 32-byte trailer:
 //! index offset u64 | index length u64 | index CRC-32 u32 | 0 u32 | "AMAFEXP1".
+//!
+//! A patch is such a file for the layers an overlay changes: of each expert only the bytes from
+//! its first changed page on; the pages before are read from the file it patches.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -84,6 +87,18 @@ struct Index {
     small: Vec<Blob>,
     /// Fingerprints of the tensors the experts were taken from.
     sources: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    patch: Option<Patched>,
+}
+
+/// What a patch replaces. Its entries' `len` is that of the replaced end, `crc` that of the
+/// whole expert.
+#[derive(Default, Serialize, Deserialize)]
+struct Patched {
+    /// Layers, in the order of the entries.
+    layers: Vec<usize>,
+    /// Per entry: bytes taken from the other file.
+    heads: Vec<usize>,
 }
 
 static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
@@ -113,7 +128,7 @@ impl Writer {
             }
         };
         let out = BufWriter::with_capacity(8 << 20, file);
-        let index = Index { key: key.into(), experts, entries: Vec::new(), small: Vec::new(), sources: Vec::new() };
+        let index = Index { key: key.into(), experts, entries: Vec::new(), small: Vec::new(), sources: Vec::new(), patch: None };
         Ok(Self { out, at: 0, path: path.into(), tmp, index, done: false })
     }
 
@@ -132,6 +147,21 @@ impl Writer {
         let offset = self.put(b)?;
         self.index.entries.push(Entry { offset, len: b.len(), crc: crc32fast::hash(b), parts });
         Ok(())
+    }
+
+    /// The next expert of a patch: `b` whole, of which the first `head` bytes did not change.
+    pub fn patched(&mut self, b: &[u8], parts: [u64; 4], head: usize) -> Result<()> {
+        ensure!(head.is_multiple_of(ALIGN) && head < b.len(), "a patch starts on a page of the expert");
+        let offset = self.put(&b[head..])?;
+        self.index.entries.push(Entry { offset, len: b.len() - head, crc: crc32fast::hash(b), parts });
+        self.index.patch.get_or_insert_default().heads.push(head);
+        Ok(())
+    }
+
+    /// `end_layer` of a patch, for layer `l` of the file it patches.
+    pub fn end_patched_layer(&mut self, l: usize, small: &[u8]) -> Result<()> {
+        self.index.patch.get_or_insert_default().layers.push(l);
+        self.end_layer(small)
     }
 
     /// Record the fingerprint of the next tensor the experts are taken from.
@@ -221,6 +251,14 @@ pub struct ExpertFile {
     index: Index,
     /// Experts whose CRC has been checked (once per run).
     checked: Vec<AtomicBool>,
+    patch: Option<Box<Patch>>,
+}
+
+/// An open patch: per expert the bytes that stay and where the rest is; per layer its `small`.
+struct Patch {
+    file: ExpertFile,
+    ends: Vec<Option<(usize, usize)>>,
+    small: Vec<Option<usize>>,
 }
 
 impl ExpertFile {
@@ -262,7 +300,27 @@ impl ExpertFile {
             _ => (plain, false),
         };
         let checked = index.entries.iter().map(|_| AtomicBool::new(false)).collect();
-        Ok(Self { file, direct, verify, index, checked })
+        Ok(Self { file, direct, verify, index, checked, patch: None })
+    }
+
+    /// Read the experts of the patch's layers with their new ends from now on.
+    pub fn with_patch(mut self, file: ExpertFile) -> Result<Self> {
+        let p = file.index.patch.as_ref().context("not a patch of an expert file")?;
+        let ne = self.index.experts;
+        ensure!(file.index.experts == ne && p.heads.len() == file.index.entries.len() && p.layers.len() == file.layers(), "expert patch: bad index");
+        let (mut ends, mut small) = (vec![None; self.index.entries.len()], vec![None; self.layers()]);
+        for (k, &l) in p.layers.iter().enumerate() {
+            ensure!(l < self.layers() && small[l].is_none(), "expert patch: bad layer {l}");
+            small[l] = Some(k);
+            for x in 0..ne {
+                let (new, head, old) = (&file.index.entries[k * ne + x], p.heads[k * ne + x], &mut self.index.entries[l * ne + x]);
+                ensure!(head.is_multiple_of(ALIGN) && head <= old.read_len(), "expert patch: bad entry");
+                ends[l * ne + x] = Some((head, k * ne + x));
+                *old = Entry { offset: old.offset, len: head + new.len, crc: new.crc, parts: new.parts };
+            }
+        }
+        self.patch = Some(Box::new(Patch { file, ends, small }));
+        Ok(self)
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -280,6 +338,11 @@ impl ExpertFile {
 
     /// Layer `l`'s `small` blob.
     pub fn small(&self, l: usize) -> Result<Vec<u8>> {
+        if let Some(p) = &self.patch
+            && let Some(k) = p.small[l]
+        {
+            return p.file.small(k);
+        }
         let b = &self.index.small[l];
         let len = b.len.next_multiple_of(ALIGN);
         let mut v = vec![0u8; len + ALIGN];
@@ -290,10 +353,30 @@ impl ExpertFile {
         Ok(out)
     }
 
+    /// Expert `i`, checked.
+    pub fn expert(&self, i: usize) -> Result<Vec<u8>> {
+        let e = &self.index.entries[i];
+        let mut v = vec![0u8; e.read_len() + ALIGN];
+        let o = v.as_ptr().align_offset(ALIGN);
+        self.read(i, &mut v[o..o + e.read_len()])?;
+        ensure!(crc32fast::hash(&v[o..o + e.len]) == e.crc, "expert file: expert {i} is damaged");
+        v.copy_within(o..o + e.len, 0);
+        v.truncate(e.len);
+        Ok(v)
+    }
+
     /// Expert `i` into `dst`: aligned to `ALIGN`, `read_len` bytes.
     fn read(&self, i: usize, dst: &mut [u8]) -> Result<()> {
         let e = &self.index.entries[i];
-        read_at(&self.file, dst, e.offset).with_context(|| format!("read expert {i}"))?;
+        match self.patch.as_ref().and_then(|p| Some((&p.file, p.ends[i]?))) {
+            Some((patch, (head, k))) => {
+                let (a, b) = dst.split_at_mut(head);
+                let r = if head > 0 { read_at(&self.file, a, e.offset) } else { Ok(()) };
+                r.and_then(|()| read_at(&patch.file, b, patch.index.entries[k].offset))
+            }
+            None => read_at(&self.file, dst, e.offset),
+        }
+        .with_context(|| format!("read expert {i}"))?;
         if self.verify && !self.checked[i].load(Ordering::Relaxed) {
             ensure!(crc32fast::hash(&dst[..e.len]) == e.crc, "expert file: expert {i} is damaged");
             self.checked[i].store(true, Ordering::Relaxed);
@@ -518,6 +601,42 @@ mod tests {
                 let want = bytes(i);
                 assert!(b.0[b.1..b.1 + want.len()] == want, "expert {i}");
             }
+        }
+    }
+
+    #[test]
+    fn a_patch_replaces_the_ends_of_its_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, q) = (dir.path().join("x.experts"), dir.path().join("x.patch"));
+        let long = |i: usize, new: bool| -> Vec<u8> {
+            let n = 9000 + i * 977 + if new { i * 1500 } else { 0 };
+            (0..n).map(|j| (j * 31 + i * 7 + if new && j >= 8200 { 5 } else { 0 }) as u8).collect()
+        };
+        let mut w = Writer::create(&p, "key", 4).unwrap();
+        for l in 0..3 {
+            (0..4).for_each(|e| w.expert(&long(l * 4 + e, false), [0; 4]).unwrap());
+            w.end_layer(&[l as u8; 5000]).unwrap();
+        }
+        w.finish().unwrap();
+        // Layers 2 (from the third page on) and 0 (whole).
+        let mut w = Writer::create(&q, "patch", 4).unwrap();
+        for (l, head) in [(2, 2 * ALIGN), (0, 0)] {
+            (0..4).for_each(|e| w.patched(&long(l * 4 + e, true), [1; 4], head).unwrap());
+            w.end_patched_layer(l, &[9 + l as u8; 100]).unwrap();
+        }
+        w.finish().unwrap();
+        assert!(ExpertFile::open(&p, "key").unwrap().with_patch(ExpertFile::open(&p, "key").unwrap()).is_err());
+        let f = Arc::new(ExpertFile::open(&p, "key").unwrap().with_patch(ExpertFile::open(&q, "patch").unwrap()).unwrap());
+        assert_eq!([0, 1, 2].map(|l| f.small(l).unwrap()[0]), [9, 1, 11]);
+        let r = Reader::new(f.clone(), 3).unwrap();
+        for i in 0..12 {
+            let want = long(i, !(4..8).contains(&i));
+            assert_eq!(f.entries()[i].len, want.len());
+            assert!(f.expert(i).unwrap() == want);
+            let mut b = Buf::new(f.entries()[i].read_len());
+            // SAFETY: aligned, large enough, outlives the wait.
+            unsafe { r.submit(i, b.ptr(), false) }.wait().unwrap();
+            assert!(b.0[b.1..b.1 + want.len()] == want, "expert {i}");
         }
     }
 

@@ -105,6 +105,7 @@ fn args(model: &Path, engine: Engine, hz: bool) -> EngineArgs {
         mtp: false,
         dflash: None,
         assistant: None,
+        overlay: None,
         offload: Default::default(),
     }
 }

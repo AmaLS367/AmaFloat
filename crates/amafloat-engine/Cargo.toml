@@ -11,7 +11,7 @@ description = "Lossless BF16 LLM inference (CUDA megakernel, Vulkan, Metal): ama
 
 [features]
 default = ["cuda"]
-cuda = ["candle-core/cuda", "candle-nn/cuda", "dep:cudarc"]
+cuda = ["candle-core/cuda", "candle-nn/cuda", "dep:cudarc", "amafloat-mods/cuda"]
 # Per-op GPU decode engine (vkfast.rs / vkq4.rs) over amafloat-gpu's device API.
 gpu = ["dep:amafloat-gpu"]
 # Vulkan backend (`--backend vulkan`): AMD / Intel / NVIDIA. Builds without CUDA; needs
@@ -26,6 +26,8 @@ metal-emu = ["gpu", "amafloat-gpu/metal-emu"]
 
 [dependencies]
 amafloat-core.workspace = true
+amafloat-mods.workspace = true
+fs2 = "0.4"
 anyhow.workspace = true
 clap = { workspace = true, features = ["env"] }
 serde.workspace = true

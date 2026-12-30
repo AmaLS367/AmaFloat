@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/amafloat-core", "crates/amafloat-cli", "crates/amafloat-engine", "crates/amafloat-gpu", "crates/amafloat-torch", "crates/amafloat-scan", "crates/amafloat-cuda"]
+members = ["crates/amafloat-core", "crates/amafloat-cli", "crates/amafloat-engine", "crates/amafloat-gpu", "crates/amafloat-torch", "crates/amafloat-scan", "crates/amafloat-cuda", "crates/amafloat-mods"]
 
 [workspace.package]
 version = "0.3.0"
@@ -16,6 +16,7 @@ categories = ["compression", "science", "algorithms"]
 amafloat-cuda = { path = "crates/amafloat-cuda" }
 amafloat-core = { path = "crates/amafloat-core" }
 amafloat-scan = { path = "crates/amafloat-scan" }
+amafloat-mods = { path = "crates/amafloat-mods" }
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive", "extern_crate_alloc"] }
 clap = { version = "4", features = ["derive"] }

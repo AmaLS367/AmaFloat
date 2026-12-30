@@ -49,6 +49,7 @@ fn load(model: &Path, mode: Mode, ring: bool) -> Runner {
         mtp: false,
         dflash: None,
         assistant: None,
+        overlay: None,
     };
     runtime::load(&a).unwrap().runner
 }

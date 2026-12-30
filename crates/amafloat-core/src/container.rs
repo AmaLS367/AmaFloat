@@ -301,6 +301,55 @@ fn payload_sections(p: &Payload) -> Vec<Section> {
     }
 }
 
+/// Every section a payload names, to point it at another file.
+fn payload_sections_mut(p: &mut Payload) -> Vec<&mut Section> {
+    fn planes_mut(planes: &mut [PlanePayload]) -> impl Iterator<Item = &mut Section> {
+        planes.iter_mut().flat_map(|p| match p {
+            PlanePayload::Constant { .. } => vec![],
+            PlanePayload::Raw { data, .. } => vec![data],
+            PlanePayload::Huffman { offsets, stream, .. } => vec![offsets, stream],
+        })
+    }
+    match p {
+        Payload::Same { .. } => Vec::new(),
+        Payload::Delta { u, v, gaps, vals, exc_idx, exc_val, .. } => {
+            let mut s = vec![u, v, exc_idx, exc_val];
+            s.extend(payload_sections_mut(gaps));
+            s.extend(payload_sections_mut(vals));
+            s
+        }
+        Payload::Raw { data } => vec![data],
+        Payload::Bf16HiHuff { offsets, stream, lo, .. } => vec![offsets, stream, lo],
+        Payload::VarBit { planes, .. } => planes_mut(planes).collect(),
+        Payload::TileBook { lengths, ids, offsets, stream, .. } => {
+            let mut v = payload_sections_mut(ids);
+            v.extend([lengths, offsets, stream]);
+            v
+        }
+        Payload::RowInt { codes, scales, exc_idx, exc_val, offsets, .. } => {
+            let mut v: Vec<_> = planes_mut(codes).collect();
+            v.extend([scales, exc_idx, exc_val]);
+            v.extend(offsets);
+            v
+        }
+        Payload::F32Wide { inner, exc_idx, exc_lo, .. } => {
+            let mut v = payload_sections_mut(inner);
+            v.extend([exc_idx, exc_lo]);
+            v
+        }
+    }
+}
+
+/// The oldest format version whose readers know this payload.
+fn payload_version(p: &Payload) -> u32 {
+    match p {
+        Payload::Raw { .. } | Payload::Bf16HiHuff { .. } | Payload::VarBit { .. } => BASE_VERSION,
+        Payload::RowInt { .. } | Payload::F32Wide { .. } => ROWINT_VERSION,
+        Payload::Same { .. } | Payload::Delta { .. } => DELTA_VERSION,
+        Payload::TileBook { .. } => TILEBOOK_VERSION,
+    }
+}
+
 fn plane_sections(planes: &[PlanePayload]) -> Vec<Section> {
     planes
         .iter()
@@ -326,6 +375,38 @@ struct Out {
 }
 
 impl Out {
+    /// A new container; its version is patched in by `finish`.
+    fn create(dst: &Path) -> Result<Self> {
+        let file = File::create(dst).with_context(|| format!("create {}", dst.display()))?;
+        let mut out = Out { w: BufWriter::with_capacity(8 << 20, file), pos: 0 };
+        out.write(MAGIC)?;
+        out.write(&BASE_VERSION.to_le_bytes())?;
+        out.align()?;
+        Ok(out)
+    }
+
+    /// Write the manifest and the footer.
+    fn finish(&mut self, manifest: &Manifest) -> Result<()> {
+        let json = serde_json::to_vec(manifest)?;
+        self.align()?;
+        let moff = self.pos;
+        self.write(&json)?;
+        self.write(&moff.to_le_bytes())?;
+        self.write(&(json.len() as u64).to_le_bytes())?;
+        self.write(&crc32fast::hash(&json).to_le_bytes())?;
+        self.write(&0u32.to_le_bytes())?;
+        self.write(TAIL)?;
+        self.w.flush()?;
+        if manifest.format_version != BASE_VERSION {
+            use std::io::{Seek, SeekFrom};
+            let f = self.w.get_mut();
+            f.seek(SeekFrom::Start(4))?;
+            f.write_all(&manifest.format_version.to_le_bytes())?;
+            f.flush()?;
+        }
+        Ok(())
+    }
+
     fn write(&mut self, b: &[u8]) -> Result<()> {
         self.w.write_all(b)?;
         self.pos += b.len() as u64;
@@ -609,12 +690,110 @@ fn words16(b: &[u8]) -> Vec<u16> {
     b.as_chunks::<2>().0.iter().map(|x| u16::from_le_bytes(*x)).collect()
 }
 
+/// Code one tensor with the best codec for its dtype; returns the payload and whether it is
+/// compressed. Raises `version` to what readers of the payload need.
+fn write_tensor(out: &mut Out, dtype: &str, shape: &[u64], data: &[u8], block_size: u32, version: &mut u32) -> Result<(Payload, bool)> {
+    if data.is_empty() {
+        return Ok((Payload::Raw { data: out.section(data)? }, false));
+    }
+    if dtype == "BF16" {
+        let enc = encode_bf16(data, shape, block_size)?;
+        return write_bf16_payload(out, enc, data, block_size, version);
+    }
+    let Some(bw) = varbit::dtype_bit_width(dtype) else {
+        return Ok((Payload::Raw { data: out.section(data)? }, false));
+    };
+    let enc = varbit::encode_bytes(data, bw, block_size)?;
+    let limit = enc.encoded_bytes().min(data.len() as u64);
+    let better = if dtype == "F32" {
+        try_f32_wide(out, data, shape, block_size, limit, version)?
+    } else {
+        let p = try_tile_book(out, dtype, data, shape, block_size, limit)?;
+        if p.is_some() {
+            *version = (*version).max(TILEBOOK_VERSION);
+        }
+        p
+    };
+    if let Some(p) = better {
+        return Ok((p, true));
+    }
+    if enc.encoded_bytes() < data.len() as u64 {
+        let planes = out.planes(&enc)?;
+        return Ok((Payload::VarBit { n: enc.n, bit_width: enc.bit_width, block_size, planes }, true));
+    }
+    Ok((Payload::Raw { data: out.section(data)? }, false))
+}
+
+/// What [`rewrite`] did.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RewriteReport {
+    pub changed: usize,
+    /// Original and stored bytes of the changed tensors.
+    pub changed_src_bytes: u64,
+    pub changed_out_bytes: u64,
+    /// Coded bytes copied as they were.
+    pub copied_bytes: u64,
+    pub out_bytes: u64,
+}
+
+/// Write a copy of `src` to `dst` with some tensors replaced: `change` returns a tensor's new
+/// bytes (same dtype and shape), or `None` to keep it. Kept tensors are copied in coded form,
+/// without decoding; a replaced one is coded and gets its own CRC-32. One tensor is in memory
+/// at a time. Tensors stored once under several names stay so unless one of them changes.
+pub fn rewrite(src: &AmafFile, dst: &Path, block_size: u32, mut change: impl FnMut(&TensorEntry) -> Result<Option<Vec<u8>>>) -> Result<RewriteReport> {
+    let mut out = Out::create(dst)?;
+    let mut version = BASE_VERSION;
+    let mut r = RewriteReport::default();
+    // Sections already copied, by their place in `src`.
+    let mut moved: BTreeMap<(u64, u64), Section> = BTreeMap::new();
+    let mut tensors = Vec::with_capacity(src.manifest.tensors.len());
+    for t in &src.manifest.tensors {
+        let (payload, crc32) = match change(t).with_context(|| format!("tensor {}", t.name))? {
+            Some(data) => {
+                ensure!(data.len() as u64 == t.src_len(), "tensor {}: {} new bytes for {}", t.name, data.len(), t.src_len());
+                let start = out.pos;
+                let (p, _) = write_tensor(&mut out, &t.dtype, &t.shape, &data, block_size, &mut version)?;
+                r.changed += 1;
+                r.changed_src_bytes += t.src_len();
+                r.changed_out_bytes += out.pos - start;
+                (p, Some(crc32fast::hash(&data)))
+            }
+            None => {
+                let mut p = t.payload.clone();
+                version = version.max(payload_version(&p));
+                for s in payload_sections_mut(&mut p) {
+                    let at = (s.offset, s.len);
+                    *s = match moved.get(&at) {
+                        Some(m) => *m,
+                        None => {
+                            let m = out.section(src.bytes(*s)?)?;
+                            r.copied_bytes += m.len;
+                            moved.insert(at, m);
+                            m
+                        }
+                    };
+                }
+                (p, t.crc32)
+            }
+        };
+        tensors.push(TensorEntry {
+            name: t.name.clone(),
+            dtype: t.dtype.clone(),
+            shape: t.shape.clone(),
+            src_start: t.src_start,
+            src_end: t.src_end,
+            crc32,
+            payload,
+        });
+    }
+    let m = &src.manifest;
+    out.finish(&Manifest { format_version: version, source_header: m.source_header.clone(), source_data_len: m.source_data_len, tensors })?;
+    r.out_bytes = out.pos;
+    Ok(r)
+}
+
 fn write_container(src: &SafeTensorsFile, base: Option<&dyn BaseTensors>, dst: &Path, block_size: u32) -> Result<CompressReport> {
-    let file = File::create(dst).with_context(|| format!("create {}", dst.display()))?;
-    let mut out = Out { w: BufWriter::with_capacity(8 << 20, file), pos: 0 };
-    out.write(MAGIC)?;
-    out.write(&BASE_VERSION.to_le_bytes())?;
-    out.align()?;
+    let mut out = Out::create(dst)?;
     // Raised by the first tensor that needs a newer one; patched into the header at the end.
     let mut version = BASE_VERSION;
 
@@ -627,7 +806,7 @@ fn write_container(src: &SafeTensorsFile, base: Option<&dyn BaseTensors>, dst: &
     for t in &src.tensors {
         let data = src.data(t);
         let start = out.pos;
-        let mut was_compressed = false;
+        let was_compressed;
         let crc = crc32fast::hash(data);
         // Sections may be named by several entries, so readers need nothing new for this.
         let same = seen.get(&crc).copied().filter(|&i| {
@@ -645,40 +824,10 @@ fn write_container(src: &SafeTensorsFile, base: Option<&dyn BaseTensors>, dst: &
             version = version.max(DELTA_VERSION);
             was_compressed = true;
             p
-        } else if t.dtype == "BF16" && !data.is_empty() {
-            let enc = encode_bf16(data, &t.shape, block_size)?;
-            let (p, c) = write_bf16_payload(&mut out, enc, data, block_size, &mut version)?;
+        } else {
+            let (p, c) = write_tensor(&mut out, &t.dtype, &t.shape, data, block_size, &mut version)?;
             was_compressed = c;
             p
-        } else if t.dtype == "F32" && !data.is_empty() {
-            let vb = varbit::encode_bytes(data, 32, block_size)?;
-            let vb_limit = vb.encoded_bytes().min(data.len() as u64);
-            if let Some(p) = try_f32_wide(&mut out, data, &t.shape, block_size, vb_limit, &mut version)? {
-                was_compressed = true;
-                p
-            } else if vb.encoded_bytes() < data.len() as u64 {
-                let planes = out.planes(&vb)?;
-                was_compressed = true;
-                Payload::VarBit { n: vb.n, bit_width: vb.bit_width, block_size, planes }
-            } else {
-                Payload::Raw { data: out.section(data)? }
-            }
-        } else if let Some(bw) = varbit::dtype_bit_width(&t.dtype).filter(|_| !data.is_empty()) {
-            let enc = varbit::encode_bytes(data, bw, block_size)?;
-            let limit = enc.encoded_bytes().min(data.len() as u64);
-            if let Some(p) = try_tile_book(&mut out, &t.dtype, data, &t.shape, block_size, limit)? {
-                version = version.max(TILEBOOK_VERSION);
-                was_compressed = true;
-                p
-            } else if enc.encoded_bytes() < data.len() as u64 {
-                let planes = out.planes(&enc)?;
-                was_compressed = true;
-                Payload::VarBit { n: enc.n, bit_width: enc.bit_width, block_size, planes }
-            } else {
-                Payload::Raw { data: out.section(data)? }
-            }
-        } else {
-            Payload::Raw { data: out.section(data)? }
         };
         // Base-dependent payloads refer to a tensor by its own name, not a stored section.
         // Sharing one under another name may decode against a missing or different base tensor.
@@ -709,23 +858,7 @@ fn write_container(src: &SafeTensorsFile, base: Option<&dyn BaseTensors>, dst: &
     }
 
     let manifest = Manifest { format_version: version, source_header: src.header.clone(), source_data_len: src.data_len(), tensors };
-    let json = serde_json::to_vec(&manifest)?;
-    out.align()?;
-    let moff = out.pos;
-    out.write(&json)?;
-    out.write(&moff.to_le_bytes())?;
-    out.write(&(json.len() as u64).to_le_bytes())?;
-    out.write(&crc32fast::hash(&json).to_le_bytes())?;
-    out.write(&0u32.to_le_bytes())?;
-    out.write(TAIL)?;
-    out.w.flush()?;
-    if version != BASE_VERSION {
-        use std::io::{Seek, SeekFrom};
-        let f = out.w.get_mut();
-        f.seek(SeekFrom::Start(4))?;
-        f.write_all(&version.to_le_bytes())?;
-        f.flush()?;
-    }
+    out.finish(&manifest)?;
     Ok(CompressReport {
         src_bytes: src.file_len(),
         out_bytes: out.pos,
@@ -943,6 +1076,23 @@ impl AmafFile {
             });
         }
         Ok(views)
+    }
+
+    /// Whether `t` here and `u` in `other` are stored as the same coded bytes.
+    pub fn same_stored(&self, t: &TensorEntry, other: &AmafFile, u: &TensorEntry) -> Result<bool> {
+        let (a, b) = (t.sections(), u.sections());
+        if t.name != u.name || t.dtype != u.dtype || t.shape != u.shape || t.crc32 != u.crc32 || t.encoding() != u.encoding() || a.len() != b.len() {
+            return Ok(false);
+        }
+        for (x, y) in a.into_iter().zip(b) {
+            if self.bytes(x)? != other.bytes(y)? {
+                return Ok(false);
+            }
+        }
+        // The rest of the payload (code lengths, sizes): equal once the offsets are.
+        let (mut p, mut q) = (t.payload.clone(), u.payload.clone());
+        payload_sections_mut(&mut p).into_iter().chain(payload_sections_mut(&mut q)).for_each(|s| s.offset = 0);
+        Ok(serde_json::to_value(&p)? == serde_json::to_value(&q)?)
     }
 
     /// Whether decoding needs the base model (a delta).

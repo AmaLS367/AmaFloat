@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 amafloat-core.workspace = true
+amafloat-mods.workspace = true
 amafloat-scan.workspace = true
 amafloat-cuda = { workspace = true, optional = true }
 anyhow.workspace = true
@@ -26,8 +27,8 @@ sha2 = "0.11"
 fs2 = "0.4"
 
 [features]
-# `scan --gpu`: CUDA decoders (needs nvcc at build time and an NVIDIA GPU).
-cuda = ["dep:amafloat-cuda"]
+# `scan --gpu` and `mod` on the GPU (needs nvcc at build time and an NVIDIA GPU).
+cuda = ["dep:amafloat-cuda", "amafloat-mods/cuda"]
 
 [dev-dependencies]
 tempfile = "3"

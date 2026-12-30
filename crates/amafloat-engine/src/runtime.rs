@@ -90,6 +90,10 @@ pub struct EngineArgs {
     /// files, or a directory of .amaf shards.
     #[arg(long, num_args = 1..)]
     pub weights: Vec<PathBuf>,
+    /// LoRA and other modifications to apply to the weights as they load: a directory made by
+    /// `amafloat mod overlay`. The model's files are not changed.
+    #[arg(long, value_name = "DIR")]
+    pub overlay: Option<PathBuf>,
     #[arg(long, value_enum, default_value_t = Engine::Fast)]
     pub engine: Engine,
     /// Fast engine GPU API (default: cuda when built with CUDA, else metal on Apple, else vulkan).
@@ -361,6 +365,16 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         expand_weights(&a.weights)?
     };
     let prefix = arch.prefix();
+    let edits = match &a.overlay {
+        Some(dir) if a.engine != Engine::Mock => {
+            anyhow::ensure!(a.variants.is_empty(), "--overlay: not with --variant");
+            let e = loader::Edits::open(dir, &weights).context("--overlay")?;
+            status!("{}", e.describe(prefix));
+            Some(e)
+        }
+        _ => None,
+    };
+    let edits = edits.as_ref();
     let model_type = match &arch {
         Arch::Qwen35 { .. } => "qwen3_5".to_string(),
         Arch::Llama(c) => c.model_type.clone(),
@@ -371,7 +385,7 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         #[cfg(feature = "gpu")]
         Engine::Fast if backend != Backend::Cuda && matches!(arch, Arch::Qwen4(_)) => {
             let Arch::Qwen4(cfg) = &arch else { unreachable!() };
-            let mut w = loader::load_raw(&weights, prefix)?;
+            let mut w = loader::load_edited(&weights, prefix, edits)?;
             let draft = match &a.dflash {
                 Some(dir) => {
                     anyhow::ensure!(!a.kvz && !a.mtp, "--dflash: without --kvz / --mtp");
@@ -419,7 +433,7 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         }
         #[cfg(feature = "gpu")]
         Engine::Fast if backend != Backend::Cuda => {
-            let w = loader::load_raw(&weights, prefix)?;
+            let w = loader::load_edited(&weights, prefix, edits)?;
             let draft = match &a.dflash {
                 Some(dir) => {
                     anyhow::ensure!(!a.kvz && !a.mtp, "--dflash: without --kvz / --mtp");
@@ -454,7 +468,7 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         Engine::Fast if matches!(arch, Arch::Qwen4(_)) => {
             let Arch::Qwen4(cfg) = &arch else { unreachable!() };
             let em = a.expert_vram.map_or(ExpertMem::Auto { reserve: a.reserve << 20 }, |m| ExpertMem::Vram(m << 20));
-            let w = loader::load_raw(&weights, prefix)?;
+            let w = loader::load_edited(&weights, prefix, edits)?;
             anyhow::ensure!(!a.mtp, "--mtp: Qwen3.5 only");
             if !a.gpus.is_empty() {
                 anyhow::ensure!(a.dflash.is_none(), "--dflash: Qwen4 on one GPU only");
@@ -510,7 +524,13 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                 !a.no_mega && !a.kvz && !a.mtp && a.dflash.is_none() && a.gpus.is_empty() && variants.is_empty() && offload.is_none(),
                 "dory2: not with --no-mega, --kvz, --mtp, --dflash, --gpus, --offload or --variant yet"
             );
-            let m = crate::fast::dory::DoryFast::new(cfg, a.hz, a.ctx.unwrap_or(crate::DEFAULT_CONTEXT), &loader::load_raw(&weights, prefix)?, bit_split)?;
+            let m = crate::fast::dory::DoryFast::new(
+                cfg,
+                a.hz,
+                a.ctx.unwrap_or(crate::DEFAULT_CONTEXT),
+                &loader::load_edited(&weights, prefix, edits)?,
+                bit_split,
+            )?;
             let (grid, nops) = m.mega_info();
             let mib = |b: usize| b as f64 / (1 << 20) as f64;
             status!("GEMV weights in VRAM: {:.1} MiB", mib(m.weight_bytes()));
@@ -534,10 +554,10 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         }
         #[cfg(feature = "cuda")]
         Engine::Fast => {
-            let mut w = loader::load_raw(&weights, prefix)?;
+            let mut w = loader::load_edited(&weights, prefix, edits)?;
             if a.mtp {
                 anyhow::ensure!(matches!(arch, Arch::Qwen35 { .. }) && !a.kvz, "--mtp: Qwen3.5 without --kvz only");
-                let m = loader::load_raw(&weights, "mtp.")?;
+                let m = loader::load_edited(&weights, "mtp.", edits)?;
                 anyhow::ensure!(m.contains_key("mtp.fc.weight"), "--mtp: the weights have no mtp.* tensors");
                 w.extend(m);
             }
@@ -644,22 +664,22 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
             let dev = if a.cpu || matches!(arch, Arch::Qwen4(_)) { Device::Cpu } else { Device::new_cuda(0)? };
             let model = match &arch {
                 Arch::Qwen4(cfg) => {
-                    let m = qwen4::Model::new(cfg.clone(), loader::load_raw(&weights, prefix)?)?;
+                    let m = qwen4::Model::new(cfg.clone(), loader::load_edited(&weights, prefix, edits)?)?;
                     let c = m.new_cache();
                     CandleModel::Qwen4(Box::new(m), c)
                 }
                 Arch::Qwen35 { cfg, tied } => {
-                    let m = qwen35::Model::new(cfg.clone(), *tied, loader::load(&weights, prefix, &dev)?)?;
+                    let m = qwen35::Model::new(cfg.clone(), *tied, loader::load_with(&weights, prefix, edits, &dev)?)?;
                     let c = m.new_cache();
                     CandleModel::Qwen35(m, c)
                 }
                 Arch::Llama(cfg) => {
-                    let m = llama::Model::new(cfg.clone(), loader::load(&weights, prefix, &dev)?, &dev)?;
+                    let m = llama::Model::new(cfg.clone(), loader::load_with(&weights, prefix, edits, &dev)?, &dev)?;
                     let c = m.new_cache();
                     CandleModel::Llama(m, c)
                 }
                 Arch::Dory(cfg) => {
-                    let m = dory::load(cfg.clone(), &weights, &dev)?;
+                    let m = dory::load(cfg.clone(), &weights, edits, &dev)?;
                     let c = m.new_cache();
                     CandleModel::Dory(Box::new(m), c)
                 }
@@ -1379,6 +1399,7 @@ mod tests {
             mtp: false,
             dflash: None,
             assistant: None,
+            overlay: None,
             offload: Default::default(),
         }
     }

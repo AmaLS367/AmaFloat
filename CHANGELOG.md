@@ -7,6 +7,12 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+- **LoRA, rsLoRA, DoRA, IA³, Heretic, delta and replacement weights for `.amaf` models:** `amafloat mod merge` writes a
+  modified model without unpacking the original, `amafloat mod overlay` keeps the modifications beside it for
+  `run`, `serve` and `benchmark --overlay`. Several can be combined, each with its scale. Edits run in float32 on CUDA or the
+  CPU with the same bits, and unchanged weights keep theirs. Anything that does not fit the model is an error. The Heretic edit of
+  Qwen4-35B-A3B merges in 69 s on a laptop with an RTX 3050; as an overlay it runs at the speed of the base model. New crate
+  `amafloat-mods`, and `amafloat.merge` / `create_overlay` / `AmafFile(overlay=...)` in `amafloat-torch` ([docs](docs/modifications.md)).
 - The Qwen4 auto-launcher now consumes `--no-chat` instead of passing it to `amafloat-run`, allowing raw prompts.
 
 - **`amafloat-serve --parallel` with Qwen4 MoE, Dory 2.0, `--kvz` and `--bit-split`:** every request has its own KV caches,

@@ -441,7 +441,7 @@ impl Model {
 }
 
 /// The device a reference model runs on is its tensors'.
-pub fn load(cfg: Config, paths: &[std::path::PathBuf], dev: &Device) -> Result<Model> {
-    let w = crate::loader::load_raw(paths, "")?;
-    Model::new(cfg, crate::loader::load(paths, "", dev)?, &w)
+pub fn load(cfg: Config, paths: &[std::path::PathBuf], edits: Option<&std::sync::Arc<crate::loader::Edits>>, dev: &Device) -> Result<Model> {
+    let w = crate::loader::load_edited(paths, "", edits)?;
+    Model::new(cfg, crate::loader::load_with(paths, "", edits, dev)?, &w)
 }

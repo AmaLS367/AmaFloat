@@ -53,6 +53,7 @@ fn load(model: &Path, hz: bool, kvz: bool, offload: Option<(&str, OffloadMode)>)
         mtp: false,
         dflash: None,
         assistant: None,
+        overlay: None,
     };
     runtime::load(&a).unwrap().runner
 }

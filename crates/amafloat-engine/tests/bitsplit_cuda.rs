@@ -63,6 +63,7 @@ fn args(model: &Path, split: Option<(SplitMode, usize)>) -> EngineArgs {
         mtp: false,
         dflash: None,
         assistant: None,
+        overlay: None,
     }
 }
 

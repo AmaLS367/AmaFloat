@@ -31,6 +31,7 @@ fn load(be: Backend, model: &Path, opts: Opts, ctx: usize) -> Runner {
         mtp: false,
         dflash: None,
         assistant: None,
+        overlay: None,
         offload: Default::default(),
     };
     opts(&mut a);

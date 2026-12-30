@@ -1,7 +1,7 @@
 //! Weight loading from `.safetensors` or `.amaf` into a candle `VarBuilder`.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use amafloat_core::safetensors::SafeTensorsFile;
@@ -31,6 +31,9 @@ pub enum Bytes {
     Owned(Vec<u8>),
     Mapped(Arc<SafeTensorsFile>, usize),
     Amaf(Arc<AmafFile>, usize),
+    /// Changed by an overlay (`--overlay`): the tensor as it is in the model, and its edit, applied
+    /// each time the bytes are read.
+    Edited(Box<RawTensor>, Arc<Edits>, String),
 }
 
 /// A tensor's original bytes (see `RawTensor::data`).
@@ -49,6 +52,82 @@ pub enum Lazy {
     St(std::path::PathBuf, u64),
     /// .amaf: file and tensor name.
     Amaf(std::path::PathBuf, String),
+}
+
+/// An overlay fitted to the model it is applied to.
+pub struct Edits {
+    plan: amafloat_mods::Plan,
+    exec: amafloat_mods::Executor,
+    key: u32,
+    dir: PathBuf,
+}
+
+impl Edits {
+    /// Open the overlay `dir` for the model in `paths` and check that it was made for it.
+    pub fn open(dir: &Path, paths: &[impl AsRef<Path>]) -> Result<Arc<Self>> {
+        use amafloat_mods::{Device, Executor, Info, Limits, Overlay, Plan, Registry, Space};
+        // Every tensor of the files: an overlay may also change some that this engine does not use.
+        let (mut infos, mut home) = (Vec::new(), HashMap::new());
+        for p in paths {
+            let p = p.as_ref();
+            let mut add = |name: &str, dtype: &str, shape: &[u64]| {
+                infos.push((name.to_owned(), Info { dtype: dtype.into(), shape: shape.to_vec() }));
+                home.insert(name.to_owned(), p.to_path_buf());
+            };
+            if p.extension().is_some_and(|e| e == "amaf") {
+                AmafFile::open(p)?.manifest.tensors.iter().for_each(|t| add(&t.name, &t.dtype, &t.shape));
+            } else {
+                SafeTensorsFile::open(p)?.tensors.iter().for_each(|t| add(&t.name, &t.dtype, &t.shape));
+            }
+        }
+        let space = Space::new(infos);
+        let read = |name: &str| -> Result<Vec<u8>> {
+            let p = home.get(name).with_context(|| format!("no tensor {name}"))?;
+            if p.extension().is_some_and(|e| e == "amaf") {
+                let f = AmafFile::open(p)?;
+                let t = f.manifest.tensors.iter().find(|t| t.name == name).with_context(|| format!("no tensor {name}"))?;
+                let mut v = vec![0u8; t.src_len() as usize];
+                f.decode_tensor(t, &mut v)?;
+                return Ok(v);
+            }
+            let f = SafeTensorsFile::open(p)?;
+            let t = f.tensors.iter().find(|t| t.name == name).with_context(|| format!("no tensor {name}"))?;
+            Ok(f.data(t).to_vec())
+        };
+        let (o, registry) = (Overlay::open(dir)?, Registry::default());
+        o.check_base(&space, read, &registry)?;
+        let plan = Plan::new(&space, &o.specs(), &registry)?;
+        Ok(Arc::new(Self { plan, exec: Executor::new(Device::Auto, Limits::default())?, key: o.key(), dir: dir.into() }))
+    }
+
+    /// Put the edits on the tensors of `map` they are for.
+    pub fn attach(self: &Arc<Self>, map: &mut HashMap<String, RawTensor>) -> Result<()> {
+        for name in self.plan.edits.keys() {
+            let Some(t) = map.remove(name) else { continue };
+            anyhow::ensure!(t.file.is_none(), "{name} is read from its file row by row: merge the overlay instead (amafloat mod merge)");
+            let (dtype, shape) = (t.dtype.clone(), t.shape.clone());
+            map.insert(name.clone(), RawTensor { dtype, shape, bytes: Bytes::Edited(Box::new(t), self.clone(), name.clone()), file: None });
+        }
+        Ok(())
+    }
+
+    /// The modifications, and how many tensors of `prefix` they change.
+    pub fn describe(&self, prefix: &str) -> String {
+        let mods: Vec<String> = self.plan.mods.iter().map(|m| format!("{} @ {}", m.kind, m.scale)).collect();
+        let (n, used) = (self.plan.edits.len(), self.plan.edits.keys().filter(|n| wanted(n, prefix)).count());
+        let rest = if used < n { format!(" ({} more are not used by this engine)", n - used) } else { String::new() };
+        let mods = if mods.is_empty() { "nothing enabled".into() } else { mods.join(" + ") };
+        format!("overlay {}: {mods}, {used} tensors{rest}", self.dir.display())
+    }
+}
+
+/// `load_raw` with an overlay's edits.
+pub fn load_edited(paths: &[impl AsRef<Path>], prefix: &str, edits: Option<&Arc<Edits>>) -> Result<HashMap<String, RawTensor>> {
+    let mut map = load_raw(paths, prefix)?;
+    if let Some(e) = edits {
+        e.attach(&mut map)?;
+    }
+    Ok(map)
 }
 
 /// Tensors too large to copy to host memory here, read later by their user
@@ -107,7 +186,17 @@ impl RawTensor {
                 f.decode_tensor(t, &mut v)?;
                 Cow::Owned(v)
             }
+            Bytes::Edited(t, e, name) => {
+                let mut v = t.data()?.into_owned();
+                e.exec.apply(&e.plan.edits[name], &t.dtype, &mut v).with_context(|| format!("overlay: {name}"))?;
+                Cow::Owned(v)
+            }
         })
+    }
+
+    /// The tensor as it is in the model, without an overlay.
+    pub fn unedited(&self) -> &RawTensor {
+        if let Bytes::Edited(t, ..) = &self.bytes { t } else { self }
     }
 
     /// Tells this tensor's contents from others' (the CRC an `.amaf` records, else one of
@@ -117,6 +206,9 @@ impl RawTensor {
             && let Some(crc) = f.manifest.tensors[*i].crc32
         {
             return Ok(crc);
+        }
+        if let Bytes::Edited(t, e, _) = &self.bytes {
+            return Ok(crc32fast::hash(&[t.fingerprint()?.to_le_bytes(), e.key.to_le_bytes()].concat()));
         }
         let d = self.data()?;
         let (n, piece) = (16, 64 << 10);
@@ -262,6 +354,25 @@ pub fn changed_tensors(paths: &[impl AsRef<Path>], prefix: &str, base: &HashMap<
 /// Load tensors whose names start with `prefix`. `.amaf` files are decoded on the
 /// CPU and uploaded as plain tensors (phase a: compressed on disk only).
 pub fn load<'a>(paths: &[impl AsRef<Path>], prefix: &str, dev: &Device) -> Result<VarBuilder<'a>> {
+    load_with(paths, prefix, None, dev)
+}
+
+/// `load` with an overlay's edits.
+pub fn load_with<'a>(paths: &[impl AsRef<Path>], prefix: &str, edits: Option<&Arc<Edits>>, dev: &Device) -> Result<VarBuilder<'a>> {
+    if edits.is_some() {
+        let mut map = HashMap::new();
+        for (name, t) in load_edited(paths, prefix, edits)?.into_iter().filter(|(n, _)| n.starts_with(prefix)) {
+            let data = if t.file.is_some() {
+                let mut v = vec![0u8; t.shape.iter().product::<usize>() * dtype(&t.dtype)?.size_in_bytes()];
+                t.read_into(&mut v)?;
+                v
+            } else {
+                t.data()?.into_owned()
+            };
+            map.insert(name, Tensor::from_raw_buffer(&data, dtype(&t.dtype)?, &t.shape, dev)?);
+        }
+        return Ok(VarBuilder::from_tensors(map, DType::BF16, dev));
+    }
     let p0 = paths.first().context("no weight files")?.as_ref();
     if p0.extension().is_some_and(|e| e == "amaf") {
         let mut map = HashMap::new();
