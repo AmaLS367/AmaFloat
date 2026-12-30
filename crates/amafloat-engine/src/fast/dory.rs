@@ -149,9 +149,9 @@ impl DoryFast {
             layers.push(Layer { block, norm: f32s(&format!("{p}.norm.weight"), h)?, adapter });
         }
         let embed = rows(&[("model.embed_tokens.weight".into(), c.vocab_size)], h)?;
-        let head = if c.tie_word_embeddings { embed.clone() } else { rows(&[("lm_head.weight".into(), c.vocab_size)], h)? };
-        let embed = store.mat(embed, h, true)?.ptr;
-        let head = store.mat(head, h, false)?;
+        let embed = store.mat(embed, h, true)?;
+        let head = if c.tie_word_embeddings { embed } else { store.mat(rows(&[("lm_head.weight".into(), c.vocab_size)], h)?, h, false)? };
+        let embed = embed.ptr;
 
         // ---- modulation and caches ----
         let cond = Cond::new(&c, w)?;

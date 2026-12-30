@@ -78,3 +78,24 @@ fn matches_the_reference() {
     let hz = run(&mut load(dir.path(), &["--hz"]), &ids[..1], &ids[1..]);
     assert!(hz == single, "--hz differs from BF16");
 }
+
+/// With tied embeddings the lm_head is the embedding's own matrix.
+#[test]
+fn tied_embeddings_match_the_reference() {
+    if cudarc::driver::CudaContext::new(0).is_err() {
+        eprintln!("no CUDA device: skipped");
+        return;
+    }
+    let dir = dory_like();
+    let path = dir.path().join("config.json");
+    let mut cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    cfg["tie_word_embeddings"] = true.into();
+    std::fs::write(&path, cfg.to_string()).unwrap();
+    let ids: Vec<u32> = (0..12).map(|i| (i * 37 + 5) % VOCAB as u32).collect();
+    let want = run(&mut load(dir.path(), &["--engine", "candle", "--cpu"]), &ids[..1], &ids[1..]);
+    let bf = run(&mut load(dir.path(), &[]), &ids[..1], &ids[1..]);
+    let err = worst(&bf, &want);
+    assert!(err < 0.05, "relative error {err}");
+    let hz = run(&mut load(dir.path(), &["--hz"]), &ids[..1], &ids[1..]);
+    assert!(hz == bf, "--hz differs from BF16");
+}
