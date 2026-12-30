@@ -326,15 +326,36 @@ impl FastModel {
             self.assist_src = Some((o.s[1], self.host_pos));
         }
         let at = |b: &CudaSlice<u16>| b.device_ptr(&self.stream).0;
-        let src = MtpSrc { tmp: at(&self.tmp), i: 0, h: at(&self.h), tok: self.tok.device_ptr(&self.stream).0 };
+        let (tmp, h, tok) = (at(&self.tmp), at(&self.h), self.tok.device_ptr(&self.stream).0);
         if let Some(m) = self.mtp.as_mut() {
-            m.src = Some(src);
+            let dlog = m.dlogits.device_ptr(&self.stream).0;
+            m.src = Some(MtpSrc { tmp, i: 0, h, tok, dlog });
         }
     }
 
     /// Whether this model drafts with an MTP head (`mtp_drafts`).
     pub fn has_mtp(&self) -> bool {
         self.mtp.is_some() && self.mega.is_some()
+    }
+
+    /// The draft the last step / verify left after `prev` (None: the greedy token) and its
+    /// probability among the draft head's tokens. Before `mtp_drafts`, whose chain reuses the
+    /// logits; none when `prev` is not the token the draft follows.
+    pub fn mtp_first(&mut self, prev: Option<u32>) -> Result<Option<(u32, f32)>> {
+        let Some(t) = self.mtp.as_ref().filter(|_| self.mega.is_some()) else { return Ok(None) };
+        let Some(MtpSrc { i, tok, dlog, .. }) = t.src else { return Ok(None) };
+        self._ctx.bind_to_thread()?;
+        let (mut greedy, mut l) = ([0u32], vec![0f32; t.vocab]);
+        // SAFETY: live device buffers of these lengths; the copies are synchronous.
+        unsafe {
+            cudarc::driver::result::memcpy_dtoh_sync(&mut greedy, tok)?;
+            if prev.is_some_and(|p| p != greedy[0]) {
+                return Ok(None);
+            }
+            cudarc::driver::result::memcpy_dtoh_sync(&mut l, dlog)?;
+        }
+        let d = self.stream.clone_dtoh(&t.mtok.slice(i..i + 1))?[0];
+        Ok(l.get(d as usize).map(|&top| (d, top_probability(&l, top))))
     }
 
     /// Up to `n` (at most `MTP_CHAIN`) draft tokens after the last returned token from the MTP
@@ -451,4 +472,9 @@ impl FastModel {
         m.bar_base += (*nops as u64 - 1) * m.grid as u64;
         Ok(())
     }
+}
+
+/// Softmax probability of the largest logit, `top` (those 16 below it do not count).
+fn top_probability(l: &[f32], top: f32) -> f32 {
+    1.0 / l.iter().filter(|&&x| x > top - 16.0).map(|&x| (x - top).exp()).sum::<f32>()
 }

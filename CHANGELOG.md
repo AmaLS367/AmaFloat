@@ -12,6 +12,11 @@ Benchmark numbers come from the commits that introduced them; current results li
   large matrices compressed in VRAM. Nanbeige4.3-3B with `--dflash` on a T4 takes 10.6 GB instead of 12.1 as BF16 and 7.9 GB
   with `--hz`; a faster attention kernel brings BF16 chat / code / math from 24.4 / 33.5 / 35.7 to 25.7 / 35.1 / 36.9 tok/s.
   The output is unchanged.
+- **`--mtp` picks the draft length by confidence:** each step checks no draft, one (in a cheaper 2-token pass) or three,
+  whichever the draft head's probability and the measured pass times favour. With `--hz` on an RTX 3050 Qwen3.5-0.8B goes from
+  138 to 154 tok/s on an English explanation, from 147 to 156 on Python and from 94 to 113 on Russian text, where `--mtp` used
+  to be slower than plain decoding. BF16 stays about the same. The output is unchanged. `AMAF_MTP_FIXED=1` brings back the
+  fixed length.
 - `--mtp` with BF16 weights and Dory 2.0 with tied embeddings no longer hold a second copy of the `lm_head`
   (64 MiB less for Qwen3.5-0.8B with `--mtp`).
 - **Speculative decoding for sampled requests:** `--spec`, `--mtp`, `--dflash` and `--assistant` in `amafloat-serve` used to

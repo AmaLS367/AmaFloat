@@ -804,6 +804,26 @@ fn verify_sensenova_loop_cuda() {
         got.push(m.step(Some(prev)).unwrap());
         got.extend(m.verify(*got.last().unwrap(), &drafts[1..]).unwrap());
     }
+    // The draft a run leaves, checked by the 2-token pass (as are right and wrong ones).
+    assert!(r.has_pair_verify());
+    r.reset().unwrap();
+    let mut got = vec![r.feed(&PROMPT.iter().map(|&b| b as u32).collect::<Vec<_>>()).unwrap()];
+    for round in 0.. {
+        let n = got.len();
+        if n >= 36 {
+            break;
+        }
+        let (d, p) = r.mtp_first(None).unwrap().unwrap();
+        assert!(p > 0.0 && p <= 1.0, "{p}");
+        assert_eq!(r.mtp_first(Some(got[n - 1])).unwrap(), Some((d, p)));
+        assert_eq!(r.mtp_first(Some(got[n - 1] + 1)).unwrap(), None, "a draft after another token");
+        assert_eq!(r.mtp_drafts(t - 1).unwrap()[0], d);
+        let draft = [d, want[n], (want[n] + 1) % 500][round % 3];
+        let out = r.verify(got[n - 1], &[draft]).unwrap();
+        assert_eq!(out.len(), 1 + usize::from(draft == want[n]));
+        got.extend(out);
+    }
+    assert_eq!(got[..36], want[..36]);
     sampled_on(&mut r, "mtp");
 }
 

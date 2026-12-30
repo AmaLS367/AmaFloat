@@ -376,6 +376,21 @@ impl Runner {
         }
     }
 
+    /// The MTP draft after `prev` (None: the greedy token) that the last step left, and its
+    /// probability; none when it follows another token.
+    pub fn mtp_first(&mut self, prev: Option<u32>) -> Result<Option<(u32, f32)>> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Runner::Fast(m) => m.mtp_first(prev),
+            #[cfg(feature = "cuda")]
+            Runner::Pipeline(m) if m.has_mtp() => m.root().mtp_first(prev),
+            _ => {
+                let _ = prev;
+                Ok(None)
+            }
+        }
+    }
+
     /// Draft tokens from the model's MTP head (empty without one).
     pub fn mtp_drafts(&mut self, n: usize) -> Result<Vec<u32>> {
         self.mtp_drafts_after(None, n)

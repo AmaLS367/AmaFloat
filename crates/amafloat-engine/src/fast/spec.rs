@@ -34,7 +34,7 @@ pub(super) struct Spec {
     /// the last token's state is written to the layer's own.
     pub(super) snaps: Vec<(usize, CudaSlice<f32>, CudaSlice<f32>)>,
     /// Per token: its MTP residual (the region's tmp) and final hidden state.
-    pub(super) mtp_tmp: Vec<(u64, u64)>,
+    pub(super) mtp_tmp: Vec<(u64, u64, u64)>,
     /// AMAF_SPEC_PROF: per-op timestamps and labels, summed over verifies.
     pub(super) prof: Option<(CudaSlice<u64>, Vec<&'static str>, Vec<f64>, usize)>,
 }
@@ -67,7 +67,7 @@ impl FastModel {
     pub(super) fn spec_setup(&mut self) -> Result<()> {
         self.spec = Some(self.spec_build(SPEC_T)?);
         // Only a speed-up: without it a single draft takes the full verify.
-        self.spec_pair = if self.assist.is_some() { self.spec_build(2).ok() } else { None };
+        self.spec_pair = if self.assist.is_some() || self.mtp.is_some() { self.spec_build(2).ok() } else { None };
         Ok(())
     }
 
@@ -216,7 +216,7 @@ impl FastModel {
                 cap: self.cap_step.as_ref().map_or(0, |c| c.device_ptr(&s).0 + (i * self.cap_ids.len() * self.d.hidden * 2) as u64),
                 keep: if keeps > 0 { base + o_keep as u64 } else { 0 },
             };
-            mtp_tmp.push((ab.tmp, ab.h));
+            mtp_tmp.push((ab.tmp, ab.h, ab.dlog));
             let (tb, lb, ends) = self.mega_ops(&ab, base + o_pv as u64, base + o_pi as u64, base + o_done as u64);
             tables.push(tb);
             labels0 = lb;
@@ -452,9 +452,9 @@ impl FastModel {
         self.host_pos = p0 + a;
         s.memcpy_htod(&[(p0 + a) as i32], &mut self.pos)?;
         s.memcpy_htod(&[out[a - 1]], &mut self.tok)?;
-        let ((tmp, h), tok) = (sp.mtp_tmp[a - 1], sp.tok.device_ptr(&s).0 + 4 * (a as u64 - 1));
+        let ((tmp, h, dlog), tok) = (sp.mtp_tmp[a - 1], sp.tok.device_ptr(&s).0 + 4 * (a as u64 - 1));
         if let Some(m) = self.mtp.as_mut() {
-            m.src = Some(MtpSrc { tmp, i: a - 1, h, tok });
+            m.src = Some(MtpSrc { tmp, i: a - 1, h, tok, dlog });
         }
         self.df_append(CapBuf::Step, a, p0)?;
         let sp = self.spec.as_ref().unwrap();

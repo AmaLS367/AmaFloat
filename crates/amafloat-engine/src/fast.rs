@@ -362,6 +362,8 @@ struct MtpSrc {
     /// The model's final hidden state, and the token the lm_head chose after it.
     h: u64,
     tok: u64,
+    /// The draft's logits.
+    dlog: u64,
 }
 
 /// Longest draft chain of `FastModel::mtp_drafts`.

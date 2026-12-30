@@ -82,6 +82,18 @@ pub struct SpecDecoder {
     pick: Pick,
     /// Accepted drafts the assistant promised for this verify.
     hoped: f64,
+    /// The MTP draft after the last token and its probability (`Runner::mtp_first`).
+    first: Option<(u32, f32)>,
+    /// How often the first MTP draft was right of late (every step tells).
+    right: f64,
+    /// MTP drafts after an accepted one: accepted, and expected at the rate `right` (decaying).
+    later: [f64; 2],
+    /// Passes seen, by kind: the first of each is slower (buffers, tables) and not timed.
+    warm: [bool; 3],
+    /// AMAF_MTP_FIXED=1: always the longest MTP chain, with pauses (A/B tests).
+    fixed: bool,
+    /// AMAF_MTP_DUMP: a JSON line per MTP draft (p, whether right, the pass, tokens, ms).
+    mtp_dump: Option<std::fs::File>,
     /// AMAF_DFLASH_DUMP: a JSON line per DFlash verify (pos, anchor, drafts, accepted), and
     /// one with the whole sequence when dropped (`tokens`).
     dump: Option<std::fs::File>,
@@ -162,6 +174,12 @@ impl SpecDecoder {
             assist: false,
             pick: Pick::default(),
             hoped: 0.0,
+            first: None,
+            right: 0.7,
+            later: [0.0; 2],
+            warm: [false; 3],
+            fixed: std::env::var("AMAF_MTP_FIXED").is_ok_and(|v| v == "1"),
+            mtp_dump: std::env::var_os("AMAF_MTP_DUMP").and_then(|p| std::fs::File::create(p).ok()),
             dump: std::env::var_os("AMAF_DFLASH_DUMP").and_then(|p| std::fs::File::create(p).ok()),
             time: std::env::var_os("AMAF_SPEC_TIME").map(|_| [0.0; 4]),
         }
@@ -201,6 +219,44 @@ impl SpecDecoder {
         Ok(d.into_iter().map(|x| x.0).collect())
     }
 
+    /// The MTP head's drafts worth checking: its first one is ready with its probability, the
+    /// later ones cost a chain and are as good as they were of late.
+    fn mtp(&mut self, r: &mut crate::runtime::Runner, prev: Option<u32>) -> Result<Vec<u32>> {
+        self.first = r.mtp_first(prev)?;
+        let Some((d, p)) = self.first else { return r.mtp_drafts_after(prev, self.t - 1) };
+        let p = p as f64 * self.pick.trust();
+        let q = (self.right * (self.later[0] + 5.0) / (self.later[1] + 5.0)).min(1.0);
+        let more: f64 = (0..self.t as i32 - 1).map(|k| q.powi(k)).sum();
+        let two = if r.has_pair_verify() && self.t > 2 { 1.0 + p } else { 0.0 };
+        match self.pick.best([1.0, two, 1.0 + p * more]) {
+            0 => Ok(Vec::new()),
+            1 => Ok(vec![d]),
+            _ => r.mtp_drafts_after(prev, self.t - 1),
+        }
+    }
+
+    /// What pass `i` over `got` tokens says about the MTP drafts.
+    fn mtp_ran(&mut self, i: usize, drafts: usize, got: &[u32], ms: f64) -> Result<()> {
+        if let Some((d, p)) = self.first.take() {
+            let hit = got[0] == d;
+            self.pick.checked(usize::from(hit), p as f64);
+            if hit && drafts > 1 {
+                let ok = got.len() - 2;
+                self.later[0] = self.later[0] * 0.95 + ok as f64;
+                self.later[1] = self.later[1] * 0.95 + (ok + 1).min(drafts - 1) as f64 * self.right;
+            }
+            self.right += 0.05 * (f64::from(u8::from(hit)) - self.right);
+            if let Some(f) = self.mtp_dump.as_mut() {
+                use std::io::Write;
+                writeln!(f, "{}", serde_json::json!({"p": p, "hit": hit, "pass": i, "got": got.len(), "ms": ms}))?;
+            }
+        }
+        if std::mem::replace(&mut self.warm[i], true) {
+            self.pick.ran(i, got.len(), ms);
+        }
+        Ok(())
+    }
+
     /// The tokens after `prev` (already in the context via `push`): one, or more when drafts
     /// were confirmed.
     pub fn next(&mut self, r: &mut crate::runtime::Runner, prev: u32) -> Result<Vec<u32>> {
@@ -221,7 +277,15 @@ impl SpecDecoder {
         } else if self.mtp {
             // (Prompt lookup first when it matches was worse even on code edits: the head
             // attends to the prompt too.)
-            r.mtp_drafts_after(choose.is_some().then_some(prev), self.t - 1)?
+            let prev = choose.is_some().then_some(prev);
+            if self.fixed {
+                if self.mtp_dump.is_some() {
+                    self.first = r.mtp_first(prev)?;
+                }
+                r.mtp_drafts_after(prev, self.t - 1)?
+            } else {
+                self.mtp(r, prev)?
+            }
         } else {
             prompt_lookup(&self.hist, self.t - 1, self.max_n, self.min_n)
         };
@@ -240,6 +304,8 @@ impl SpecDecoder {
             self.skip = self.skip.saturating_sub(1);
             if self.assist {
                 self.pick.ran(0, 1, ms);
+            } else if self.mtp && !self.fixed {
+                self.mtp_ran(0, 0, &[n], ms)?;
             }
             vec![n]
         } else {
@@ -264,6 +330,16 @@ impl SpecDecoder {
                 self.pick.checked(g.len() - 1, self.hoped);
                 self.pick.ran(if drafts.len() == 1 && r.has_pair_verify() { 1 } else { 2 }, g.len(), ms);
                 return Ok(g);
+            }
+            if self.mtp && !self.fixed {
+                self.hist.extend_from_slice(&g);
+                self.mtp_ran(if drafts.len() == 1 && r.has_pair_verify() { 1 } else { 2 }, drafts.len(), &g, ms)?;
+                return Ok(g);
+            }
+            if self.fixed && self.mtp_dump.is_some() {
+                let pick = std::mem::take(&mut self.pick);
+                self.mtp_ran(2, drafts.len(), &g, ms)?;
+                self.pick = pick;
             }
             // Plain steps (assumed 1.4x cheaper until measured) would be faster: back off.
             let step = self.step_ms.unwrap_or(self.verify_ms.unwrap() / 1.4);
