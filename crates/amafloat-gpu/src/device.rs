@@ -309,10 +309,40 @@ impl Gpu {
         }
     }
 
+    /// Device buffer whose contents are undefined until [`Self::write_new`].
+    fn alloc_uninit(&self, bytes: usize) -> Result<Buffer> {
+        match &self.imp {
+            #[cfg(feature = "vulkan")]
+            Imp::Vk(d) => Ok(Self::wrap(d.alloc_uninit(bytes)?)),
+            #[allow(unreachable_patterns)]
+            _ => self.alloc(bytes),
+        }
+    }
+
+    /// Set new buffers: each to its data, then zeros. Vulkan: in one transfer.
+    fn write_new(&self, writes: &[(&Buffer, &[u8])]) -> Result<()> {
+        match &self.imp {
+            #[cfg(feature = "vulkan")]
+            Imp::Vk(d) => d.write_new(&writes.iter().map(|&(b, x)| (vkb(b), x)).collect::<Vec<_>>()),
+            // Shared memory, zeroed by `alloc`.
+            #[allow(unreachable_patterns)]
+            _ => self.write_many(&writes.iter().map(|&(b, x)| (b, 0, x)).collect::<Vec<_>>()),
+        }
+    }
+
+    /// Free what uploads keep between calls (after loading a model).
+    pub fn free_stage(&self) {
+        #[cfg(feature = "vulkan")]
+        #[allow(irrefutable_let_patterns)]
+        if let Imp::Vk(d) = &self.imp {
+            d.free_stage();
+        }
+    }
+
     /// Device copy of `data`.
     pub fn upload<T: Pod>(&self, data: &[T]) -> Result<Buffer> {
-        let b = self.alloc(std::mem::size_of_val(data))?;
-        self.write(&b, data)?;
+        let b = self.alloc_uninit(std::mem::size_of_val(data))?;
+        self.write_new(&[(&b, bytemuck::cast_slice(data))])?;
         Ok(b)
     }
 
@@ -381,18 +411,18 @@ impl Gpu {
         on!(self, d => d.device_budget())
     }
 
-    pub fn upload_hgemv(&self, h: &HgemvLayout) -> Result<HgemvGpu> {
+    /// A matrix in device memory and its `HMat` descriptor (ops.comp).
+    pub fn upload_hgemv(&self, h: &HgemvLayout) -> Result<(HgemvGpu, Buffer)> {
         crate::check_shape(h.n, h.k)?;
         anyhow::ensure!(h.rows == crate::ROWS && h.lb == 8, "kernels need rows = {}, lb = 8 (got {}, {})", crate::ROWS, h.rows, h.lb);
-        Ok(HgemvGpu {
-            n: h.n,
-            k: h.k,
-            slices: h.slices,
-            stream: self.upload(&h.stream)?,
-            off: self.upload(&h.slice_off)?,
-            lo: self.upload(&h.lo)?,
-            lut: self.upload(&h.lut)?,
-        })
+        let parts: [&[u8]; 4] = [bytemuck::cast_slice(&h.stream), bytemuck::cast_slice(&h.slice_off), &h.lo, bytemuck::cast_slice(&h.lut)];
+        let [stream, off, lo, lut] = parts.map(|p| self.alloc_uninit(p.len()));
+        let g = HgemvGpu { n: h.n, k: h.k, slices: h.slices, stream: stream?, off: off?, lo: lo?, lut: lut? };
+        let d = [g.stream.addr, g.off.addr, g.lo.addr, g.lut.addr, h.slices as u64 | (h.n as u64) << 32, 0u64];
+        let desc = self.alloc_uninit(size_of_val(&d))?;
+        let [stream, off, lo, lut] = parts;
+        self.write_new(&[(&g.stream, stream), (&g.off, off), (&g.lo, lo), (&g.lut, lut), (&desc, bytemuck::cast_slice(&d))])?;
+        Ok((g, desc))
     }
 
     /// Rows `ids` (u32) of `w` to BF16 `out` (`num_ids * k`), times `scale` if given.

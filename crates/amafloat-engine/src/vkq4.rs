@@ -629,7 +629,7 @@ impl VkQ4 {
         let embed_t = bf(rm(&mut w, &format!("{p}.embed_tokens.weight"))?)?;
         let (embed, embed_hz) = if hz {
             let l = Enc::encode(&embed_t, c.vocab_size, h, enc.slices(c.vocab_size))?;
-            let g = vk.upload_hgemv(&l)?;
+            let (g, _) = vk.upload_hgemv(&l)?;
             (0, Some(g))
         } else {
             (mem.u16s(&vk, &embed_t)?, None)
@@ -727,6 +727,7 @@ impl VkQ4 {
         ops.push(VkOp { ty: OP_FEED, p: [tok, pos, self.ids.addr, end, 0, 0, 0, 0], ..Default::default() });
         labels.push("feed");
         let table = self.vk.upload(&ops)?;
+        self.vk.free_stage();
         let wgs = (self.vk.cores as usize * WG_PER_CORE).max(1);
         let hzm = |a: u64| self.hz && a != 0;
         let mut steps: Vec<(&'static str, [u32; 3], u32)> = Vec::new();

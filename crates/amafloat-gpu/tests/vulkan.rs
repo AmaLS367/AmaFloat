@@ -21,7 +21,27 @@ fn xvec(k: usize) -> Vec<u16> {
     (0..k).map(|i| rf::f2bf(((i * 7919) % 2001) as f32 / 1000.0 - 1.0)).collect()
 }
 
+/// Buffers set by one `write_new`: around and past the 64 MiB staging buffer, sizes that are no
+/// multiple of 16 (zeros to the end), after the memory held something else.
+fn check_uploads(v: &Vulkan) {
+    let bytes = |n: usize, s: usize| (0..n).map(|i| (i * 31 + i / 251 + s) as u8 | 1).collect::<Vec<u8>>();
+    let data = [bytes(5, 1), bytes(0, 2), bytes((64 << 20) - 40, 3), bytes((70 << 20) + 7, 4), bytes(48, 5)];
+    for round in 0..2 {
+        let bufs: Vec<_> = data.iter().map(|d| v.alloc_uninit(d.len()).unwrap()).collect();
+        v.write_new(&bufs.iter().zip(&data).map(|(b, d)| (b, d.as_slice())).collect::<Vec<_>>()).unwrap();
+        for (i, (b, d)) in bufs.iter().zip(&data).enumerate() {
+            let got = v.read::<u8>(b, b.size as usize).unwrap();
+            assert!(got[..d.len()] == d[..] && got[d.len()..].iter().all(|&x| x == 0), "round {round}, buffer {i} on {}", v.name);
+        }
+        v.free_stage();
+    }
+    assert_eq!(v.read::<u16>(&v.upload(&[7u16, 8, 9]).unwrap(), 8).unwrap(), [7, 8, 9, 0, 0, 0, 0, 0]);
+    let small = v.alloc_uninit(16).unwrap();
+    assert!(v.write_new(&[(&small, &[0; 17])]).is_err());
+}
+
 fn check_device(v: &Vulkan) {
+    check_uploads(v);
     let ftz = !v.denorm_preserve;
     let mut seed = 11u64;
     // f32 x staging and bf16 staging (k > 6144); slices not a multiple of the grid.

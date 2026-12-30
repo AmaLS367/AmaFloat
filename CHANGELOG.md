@@ -13,6 +13,9 @@ Benchmark numbers come from the commits that introduced them; current results li
   CPU with the same bits, and unchanged weights keep theirs. Anything that does not fit the model is an error. The Heretic edit of
   Qwen4-35B-A3B merges in 69 s on a laptop with an RTX 3050; as an overlay it runs at the speed of the base model. New crate
   `amafloat-mods`, and `amafloat.merge` / `create_overlay` / `AmafFile(overlay=...)` in `amafloat-torch` ([docs](docs/modifications.md)).
+- **Vulkan: models load faster**, most of all with `--hz`: the buffers of a matrix go to the GPU in one transfer through one
+  staging buffer of at most 64 MiB, instead of an allocation, a zero fill and two waits each.
+  Qwen3-0.6B on an RTX 3050 loads in 2.3 s instead of 3.8 from `.amaf` with `--hz`, and in 1.3 s instead of 2.0 as BF16.
 - The Qwen4 auto-launcher now consumes `--no-chat` instead of passing it to `amafloat-run`, allowing raw prompts.
 
 - **`amafloat-serve --parallel` with Qwen4 MoE, Dory 2.0, `--kvz` and `--bit-split`:** every request has its own KV caches,

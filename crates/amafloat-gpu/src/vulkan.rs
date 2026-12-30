@@ -130,6 +130,9 @@ impl Drop for Buffer {
     }
 }
 
+/// Largest staging buffer [`Vulkan::write_new`] keeps; larger uploads go in pieces.
+const STAGE: u64 = 64 << 20;
+
 /// Push constants (layout of `P` in the shader).
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, Pod, Zeroable)]
@@ -208,6 +211,8 @@ pub struct Vulkan {
     modules: HashMap<&'static str, vk::ShaderModule>,
     pipelines: RefCell<HashMap<(&'static str, [u32; 3]), vk::Pipeline>>,
     dummy: Buffer,
+    /// Staging buffer of [`Vulkan::write_new`], kept between uploads (at most `STAGE` bytes).
+    stage: RefCell<Option<Buffer>>,
     /// bufferDeviceAddress, scalar layout and 16-bit storage: the ops.comp kernels run.
     pub ops: bool,
     op_layout: vk::PipelineLayout,
@@ -476,6 +481,7 @@ impl Vulkan {
             pipe_layout,
             modules,
             pipelines: RefCell::new(HashMap::new()),
+            stage: RefCell::new(None),
         };
         me.dummy = me.alloc(16)?;
         Ok(me)
@@ -581,12 +587,88 @@ impl Vulkan {
         Ok(b)
     }
 
+    /// Device-local storage buffer, contents undefined: fill it with [`Self::write_new`].
+    pub fn alloc_uninit(&self, bytes: usize) -> Result<Buffer> {
+        self.buffer(
+            bytes as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )
+    }
+
     /// Device-local copy of `data`.
     pub fn upload<T: Pod>(&self, data: &[T]) -> Result<Buffer> {
         let bytes: &[u8] = bytemuck::cast_slice(data);
-        let b = self.alloc(bytes.len())?;
-        self.write(&b, data)?;
+        let b = self.alloc_uninit(bytes.len())?;
+        self.write_new(&[(&b, bytes)])?;
         Ok(b)
+    }
+
+    /// Set whole buffers: each to its data, then zeros to its end. All go through one staging
+    /// buffer, kept for the next call, and one submit per `STAGE` bytes: a submit per buffer costs
+    /// more than copying a small one.
+    pub fn write_new(&self, writes: &[(&Buffer, &[u8])]) -> Result<()> {
+        for &(b, data) in writes {
+            self.owns(b)?;
+            ensure!(data.len() as u64 <= b.size, "write past the buffer end");
+        }
+        for &(b, data) in writes.iter().filter(|w| w.0.map != 0) {
+            unsafe {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), b.map as *mut u8, data.len());
+                std::ptr::write_bytes((b.map as *mut u8).add(data.len()), 0, b.size as usize - data.len());
+            }
+        }
+        let staged: Vec<_> = writes.iter().filter(|w| w.0.map == 0).collect();
+        let total: u64 = staged.iter().map(|w| w.0.size).sum();
+        if total == 0 {
+            return Ok(());
+        }
+        let mut stage = self.stage.borrow_mut();
+        let want = total.next_power_of_two().clamp(64 << 10, STAGE);
+        if stage.as_ref().is_none_or(|s| s.size < want) {
+            *stage = None; // freed before the larger one is allocated
+            *stage = Some(self.staging(want)?);
+        }
+        let st = stage.as_ref().unwrap();
+        let cap = st.size as usize;
+        // Copies of the current submit: (buffer, region).
+        let mut copies: Vec<(vk::Buffer, vk::BufferCopy)> = Vec::new();
+        let mut used = 0;
+        let d = &self.inner.device;
+        let p = unsafe { d.map_memory(st.mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? } as *mut u8;
+        let flush = |copies: &mut Vec<(vk::Buffer, vk::BufferCopy)>| {
+            let r = self.one_shot(|d, cb| copies.iter().for_each(|(b, r)| unsafe { d.cmd_copy_buffer(cb, st.buf, *b, &[*r]) }));
+            copies.clear();
+            r
+        };
+        let r = (|| {
+            for &&(b, data) in &staged {
+                let (mut at, size) = (0, b.size as usize);
+                while at < size {
+                    if used == cap {
+                        flush(&mut copies)?;
+                        used = 0;
+                    }
+                    // Buffer sizes and `cap` are multiples of 16, so every offset is too.
+                    let n = (size - at).min(cap - used);
+                    let from = &data[at.min(data.len())..(at + n).min(data.len())];
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(from.as_ptr(), p.add(used), from.len());
+                        std::ptr::write_bytes(p.add(used + from.len()), 0, n - from.len());
+                    }
+                    copies.push((b.buf, vk::BufferCopy::default().src_offset(used as u64).dst_offset(at as u64).size(n as u64)));
+                    (at, used) = (at + n, used + n);
+                }
+            }
+            flush(&mut copies)
+        })();
+        unsafe { d.unmap_memory(st.mem) };
+        r
+    }
+
+    /// Free the staging buffer kept by [`Self::write_new`] (after loading a model).
+    pub fn free_stage(&self) {
+        *self.stage.borrow_mut() = None;
     }
 
     /// `b` was created on this device.

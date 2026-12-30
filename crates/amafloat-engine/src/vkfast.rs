@@ -894,6 +894,7 @@ impl VkModel {
         }
         let attn = if self.kvz.is_some() { "op_attn_std_kvz" } else { "op_attn_std" };
         let table = self.vk.upload(&ops)?;
+        self.vk.free_stage();
         let wgs = (self.vk.cores as usize * WG_PER_CORE).max(1);
         let mut steps: Vec<OpStep> = Vec::new();
         for (i, op) in ops.iter().enumerate() {
@@ -2125,7 +2126,6 @@ fn load_mat(vk: &Gpu, w: &HashMap<String, RawTensor>, hz: bool, warps: usize, na
     let slices = amafloat_gpu::suggest_slices(n, warps, 16);
     let l = amafloat_core::hgemv::encode(&v, n, kd, HZ_ROWS, slices, HZ_LB)?;
     let bytes = l.bytes();
-    let g = vk.upload_hgemv(&l)?;
-    let desc = vk.upload(&[g.stream.addr, g.off.addr, g.lo.addr, g.lut.addr, g.slices as u64 | (n as u64) << 32, 0u64])?;
+    let (g, desc) = vk.upload_hgemv(&l)?;
     Ok(VMat::Hz { g, desc, bytes })
 }
