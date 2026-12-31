@@ -1,6 +1,43 @@
 //! Checkpoint loading and stage construction for `Q4Fast`.
 use super::*;
 
+/// Upper bound on distinct matrices a single block can touch in `multi_gemv` for any `u >= 1`
+/// when `grid >= min_grid` (contiguous partitioning of `nm * u` items across `grid` blocks).
+pub(super) fn moe_max_block_mats(nm: usize, min_grid: usize) -> usize {
+    let g = min_grid.max(1);
+    (nm.div_ceil(g) + 1).min(nm)
+}
+
+/// Worst-case row groups processed by a single warp in `multi_gemv` under contiguous
+/// partitioning of `nm * slices` slices across `nw` warps (`hz_g0(s, g, slices) = s * g / slices`).
+pub(super) fn max_warp_groups(nm: usize, g: usize, slices: usize, nw: usize) -> usize {
+    let total = nm * slices;
+    let hz_g0 = |s: usize| s * g / slices;
+    let mut worst = 0;
+    for gw in 0..nw {
+        let start = gw * total / nw;
+        let end = (gw + 1) * total / nw;
+        let mut load = 0;
+        for item in start..end {
+            let s = item % slices;
+            load += hz_g0(s + 1) - hz_g0(s);
+        }
+        worst = worst.max(load);
+    }
+    worst
+}
+
+/// Choose Huffman slices per expert matrix (`1..=rows / HZ_ROWS`) for `nm` matrices on `nw`
+/// warps without creating a straggler wave. Compares 1-wave (`nw / nm`) and 2-wave
+/// (`2 * nw / nm`) floor counts by worst-case warp row-group load and prefers the smaller
+/// count on ties (fewer slice headers, less stream padding, zero boundary LUT reloads).
+pub(super) fn moe_slices(nm: usize, rows: usize, nw: usize) -> usize {
+    let g = (rows / HZ_ROWS).max(1);
+    let u1 = (nw / nm).clamp(1, g);
+    let u2 = (2 * nw / nm).clamp(1, g);
+    if u1 == u2 || max_warp_groups(nm, g, u1, nw) <= max_warp_groups(nm, g, u2, nw) { u1 } else { u2 }
+}
+
 impl Q4Fast {
     /// `w`: the checkpoint's tensors (`model.language_model.*`, `lm_head.weight`).
     /// `ctx`: KV cache length; `kv_host`: KV cache in mapped host memory; `kvz`: lossless
@@ -58,11 +95,49 @@ impl Q4Fast {
         let head_host = env_or("AMAF_Q4_HEAD_HOST", 0u32) != 0;
         let maxt = ctx.next_multiple_of(ratio);
         let (budget_g, eps) = (c.indexer_budget / ratio, c.rms_norm_eps as f32);
-        let nw = sms as usize * 16;
+        let p = "model.language_model";
+
+        // Load the megakernel and query its actual occupancy before choosing HZ slice counts.
+        let name = format!("mega{}_q4{}", if hz { "_hz" } else { "" }, if kvz { "_kvz" } else { "" });
+        let ptx = fast::mega_ptx(&name).with_context(|| format!("no megakernel build {name}"))?;
+        let alt = std::env::var("AMAF_MEGA_PTX").ok().map(std::fs::read_to_string).transpose()?;
+        let module = fast::load_ptx(&cctx, alt.as_deref().unwrap_or(ptx))?;
+        let func = module.load_function("mega_step")?;
+        let embed_row = module.load_function("hz_embed").ok();
+        let kc = |k: usize| k / 8;
+        let hz_row = 32 * 4 * ((HZ_EVERY * kc(h)).div_ceil(32) * 2 + 5) + 512;
+        let tmax = budget_g * ratio + ratio;
+        let ple_k_emb = range
+            .clone()
+            .filter(|&i| c.ple_layer_ids.contains(&(i + 1)))
+            .filter_map(|i| w.get(&format!("{p}.layers.{i}.ple.key_proj.weight")).and_then(|t| t.shape.get(1).copied()))
+            .max()
+            .unwrap_or(0);
+        // Contiguous block assignment in `moe_down_op` stages only the block's `[j0, j1]` experts.
+        // Bounding by `sms` (`grid >= sms`) stays valid for `Q4Spec` even if its occupancy is lower.
+        let moe_down_mats = moe_max_block_mats(topk + 1, sms as usize);
+        let smem = [
+            nsh * 4,                       // GEMV input (hc down)
+            h * 6 + hz_row,                // seed (row decode)
+            8 * h,                         // PLE
+            h * 4 + 4096,                  // MoE up
+            moe_down_mats * im * 4 + 4096, // MoE down
+            (256 + ni * di) * 4,           // QSA index
+            (512 + 2 * tmax) * 4,          // QSA attention
+            (512 + 64 + 2048) * 4,         // DeltaNet (as fast.rs)
+            ple_k_emb * 4,                 // PLE key_proj GEMV
+        ]
+        .into_iter()
+        .max()
+        .unwrap() as u32;
+        func.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem as i32)?;
+        let per_sm = func.occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?;
+        ensure!(per_sm > 0 && per_sm <= 8, "megakernel occupancy {per_sm} blocks per SM");
+        let grid = sms * per_sm;
+        let nw = grid as usize * 8;
         let enc = Enc { hz, nw, info: RefCell::new(HashMap::new()) };
         let mut mem = Mem { stream: stream.clone(), keep: Vec::new(), dev_bytes: 0, host_bytes: 0 };
         let mut state = Vec::new();
-        let p = "model.language_model";
         // One K or V cache: bf16 [nkv][maxt][hd], or KVZ (1.5 hd + 8 bytes per row).
         let kvb = kv_bytes_of(c, maxt, kvz);
         let n_attn_layers = range.clone().filter(|&l| c.is_attn(l)).count();
@@ -94,8 +169,16 @@ impl Q4Fast {
             }
         };
 
-        let u_up = (2 * nw).div_ceil(topk).clamp(1, 2 * im / HZ_ROWS);
-        let u_down = (2 * nw).div_ceil(topk + 1).clamp(1, h / HZ_ROWS);
+        let u_up = moe_slices(topk, 2 * im, nw);
+        let u_down = moe_slices(topk + 1, h, nw);
+        let profile = std::env::var_os("AMAF_Q4_PROFILE").is_some();
+        if profile || env_or("AMAF_Q4_DBG", 0u32) != 0 {
+            eprintln!(
+                "q4 grid: {sms} SMs x {per_sm} blocks/SM = {grid} blocks ({nw} warps), smem {smem} B, u_up {u_up} ({} items), u_down {u_down} ({} items)",
+                topk * u_up,
+                (topk + 1) * u_down,
+            );
+        }
         let guess_next = env_or("AMAF_Q4_SSD_GUESS", 1u32) != 0;
         // Experts on the SSD, the ones used most of late in AMAF_Q4_SSD_RAM MiB of host memory.
         let mut ssd = match std::env::var_os("AMAF_Q4_SSD").filter(|v| !v.is_empty()) {
@@ -419,11 +502,6 @@ impl Q4Fast {
         let (mut ops, mut labels, _) = net.ops(&bufs);
         let (xn, hcu) = (bufs.xn, bufs.hcu);
 
-        // Kernel and grid.
-        let name = format!("mega{}_q4{}", if hz { "_hz" } else { "" }, if kvz { "_kvz" } else { "" });
-        let ptx = fast::mega_ptx(&name).with_context(|| format!("no megakernel build {name}"))?;
-        let alt = std::env::var("AMAF_MEGA_PTX").ok().map(std::fs::read_to_string).transpose()?;
-        let module = fast::load_ptx(&cctx, alt.as_deref().unwrap_or(ptx))?;
         // KVZ: a step writes one k and one v row per kv head and attention layer (raw rows of
         // hd / 8 units when they overflow).
         let kvz = if kvz {
@@ -434,29 +512,6 @@ impl Q4Fast {
         } else {
             None
         };
-        let func = module.load_function("mega_step")?;
-        let embed_row = module.load_function("hz_embed").ok();
-        let kc = |k: usize| k / 8;
-        let hz_row = 32 * 4 * ((HZ_EVERY * kc(h)).div_ceil(32) * 2 + 5) + 512;
-        let tmax = budget_g * ratio + ratio;
-        let smem = [
-            nsh * 4,                    // GEMV input (hc down)
-            h * 6 + hz_row,             // seed (row decode)
-            8 * h,                      // PLE
-            h * 4 + 4096,               // MoE up
-            (topk + 1) * im * 4 + 4096, // MoE down
-            (256 + ni * di) * 4,        // QSA index
-            (512 + 2 * tmax) * 4,       // QSA attention
-            (512 + 64 + 2048) * 4,      // DeltaNet (as fast.rs)
-            net.layers.iter().filter_map(|l| l.ple.as_ref()).map(|p| p.k_emb as usize * 4).max().unwrap_or(0),
-        ]
-        .into_iter()
-        .max()
-        .unwrap() as u32;
-        func.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem as i32)?;
-        let per_sm = func.occupancy_max_active_blocks_per_multiprocessor(256, smem as usize, None)?;
-        ensure!(per_sm > 0 && per_sm <= 8, "megakernel occupancy {per_sm} blocks per SM");
-        let grid = sms * per_sm;
         let pv = mem.zeros(grid as usize * 4, false)?.0;
         let pi = mem.zeros(grid as usize * 4, false)?.0;
         let done = mem.zeros(4, false)?.0;
@@ -481,7 +536,6 @@ impl Q4Fast {
             *ops.last_mut().unwrap() = Op { ty: OP_FEED, p: [tok_p, pos_p, 0, 0, 0, 0, 0], ..Default::default() };
             *labels.last_mut().unwrap() = "advance";
         }
-        let profile = std::env::var_os("AMAF_Q4_PROFILE").is_some();
         // SAFETY: Op is repr(C) plain data.
         let bytes = unsafe { std::slice::from_raw_parts(ops.as_ptr() as *const u8, std::mem::size_of_val(ops.as_slice())) };
         let ops_d = stream.clone_htod(bytes)?;
@@ -551,5 +605,53 @@ impl Q4Fast {
             mem,
             _ctx: cctx,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moe_max_block_mats_bounds_every_block_span() {
+        for nm in 1..=17 {
+            for u in [1, 2, 7, 28, 56, 57, 64, 128, 512] {
+                for min_grid in [1, 2, 4, 8, 9, 16, 32, 48] {
+                    let bound = moe_max_block_mats(nm, min_grid);
+                    for grid in [min_grid, min_grid * 2, min_grid * 3] {
+                        let total = nm * u;
+                        for b in 0..grid {
+                            let start = b * total / grid;
+                            let end = (b + 1) * total / grid;
+                            if start < end {
+                                let span = (end - 1) / u - start / u + 1;
+                                assert!(span <= bound, "nm={nm} u={u} min_grid={min_grid} grid={grid} b={b}: span={span} > bound={bound}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn moe_slices_avoids_tail_wave_and_minimizes_critical_path() {
+        // 16 SMs x 16 warps/SM = 256 warps, top-8 -> nm=9 for down, H=2048/4096.
+        let nw = 256;
+        let u_down_2k = moe_slices(9, 2048, nw);
+        assert!(9 * u_down_2k <= 2 * nw, "no 3rd tail wave: u_down={u_down_2k}");
+        assert!(
+            max_warp_groups(9, 2048 / HZ_ROWS, u_down_2k, nw) < max_warp_groups(9, 2048 / HZ_ROWS, 57, nw),
+            "u_down={u_down_2k} should beat old div_ceil=57"
+        );
+        assert_eq!(u_down_2k, 28);
+        assert_eq!(moe_slices(8, 2048, nw), 32);
+
+        // 20 SMs x 16 warps/SM = 320 warps, H=4096 (G=1024): 2-wave u=71 beats 1-wave u=35.
+        assert_eq!(moe_slices(9, 4096, 320), 71);
+        assert!(max_warp_groups(9, 1024, 71, 320) < max_warp_groups(9, 1024, 35, 320));
+
+        // Tiny grid where nm > nw still clamps safely to >= 1.
+        assert_eq!(moe_slices(17, 256, 8), 1);
     }
 }

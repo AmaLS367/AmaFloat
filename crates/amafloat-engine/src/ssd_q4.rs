@@ -5,6 +5,7 @@
 //! bell; `serve` brings the experts into slots, answers with their addresses and lets it go on.
 //! Where an expert's bytes come from never changes the results.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 use std::time::{Duration, Instant};
@@ -65,20 +66,20 @@ struct Vram {
     /// Per slot the last request (`seq`) that used it, and whether a copy into it is in flight.
     used: Vec<u64>,
     busy: Vec<bool>,
-    /// Copies in flight: slot, the host slot read, the event after it.
-    copies: Vec<(usize, usize, CudaEvent)>,
+    /// Copies in flight (FIFO on `dma`): slot, the host slot read, the event after it.
+    copies: VecDeque<(usize, usize, CudaEvent)>,
 }
 
 impl Vram {
-    /// Forget the copies that have landed.
+    /// Forget the copies that have landed. Because every copy is queued on `dma`, completions
+    /// arrive in FIFO order and we can stop at the first event still in flight.
     fn poll(&mut self) -> Result<()> {
-        let mut k = 0;
-        while k < self.copies.len() {
-            if self.copies[k].2.try_is_complete()? {
-                self.busy[self.copies.swap_remove(k).0] = false;
-            } else {
-                k += 1;
+        while let Some(front) = self.copies.front() {
+            if !front.2.try_is_complete()? {
+                break;
             }
+            let (slot, _, _) = self.copies.pop_front().unwrap();
+            self.busy[slot] = false;
         }
         Ok(())
     }
@@ -250,7 +251,7 @@ impl SsdExperts {
             pool: Slots::new(n),
             used: vec![0; n],
             busy: vec![false; n],
-            copies: Vec::new(),
+            copies: VecDeque::new(),
         });
         Ok(n * self.stride)
     }
@@ -478,8 +479,8 @@ impl SsdExperts {
             let i = left.swap_remove(p);
             while !self.copy(i)? {
                 let v = self.vram.as_mut().unwrap();
-                ensure!(!v.copies.is_empty(), "no free slot in VRAM");
-                v.copies[0].2.synchronize()?;
+                let front = v.copies.front().context("no free slot in VRAM")?;
+                front.2.synchronize()?;
                 v.poll()?;
                 v.plan(left.len() + 1, &self.score, self.guard, &[]);
             }
@@ -490,13 +491,11 @@ impl SsdExperts {
         let t0 = Instant::now();
         let mut idle = Idle::new(self.nap);
         while sel.iter().any(|&i| v.busy[v.slot[i] as usize]) {
-            loop {
-                v.poll()?;
-                if !sel.iter().any(|&i| v.busy[v.slot[i] as usize]) {
-                    break;
-                }
-                idle.wait();
+            v.poll()?;
+            if !sel.iter().any(|&i| v.busy[v.slot[i] as usize]) {
+                break;
             }
+            idle.wait();
         }
         self.stats.copy_wait += t0.elapsed();
         for (j, &i) in sel.iter().enumerate() {
@@ -536,7 +535,7 @@ impl SsdExperts {
         }
         (v.who[s], v.slot[i], v.busy[s]) = (i as u32, s as u32, true);
         let ev = v.dma.record_event(None)?;
-        v.copies.push((s, from, ev));
+        v.copies.push_back((s, from, ev));
         self.stats.copies += 1;
         Ok(true)
     }
@@ -685,7 +684,7 @@ impl SsdExperts {
             if self.slot[i] == NONE {
                 self.stats.late += 1;
                 while self.load(i, false).is_none() {
-                    if let Some(c) = self.vram.as_mut().and_then(|v| v.copies.first()) {
+                    if let Some(c) = self.vram.as_mut().and_then(|v| v.copies.front()) {
                         c.2.synchronize()?;
                         self.plan_reads(missing, &[])?;
                         continue;

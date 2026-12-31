@@ -243,21 +243,40 @@ __device__ __forceinline__ void hz_slice(const HMat* mp, int K, int s, const flo
 }
 #endif
 
-// All rows of nm matrices: matrix j = mat(j) (bf16* or HMat*), its input xs + j * xstride,
-// its N rows into y + j * N (bf16). units = row groups (BF16) or slices (HZ, the same for
-// every matrix of the op: i4). lutw: per-warp LUT copies (HZ).
-template <class M>
-__device__ void multi_gemv(const Op& op, int nm, int N, int K, const float* xs, int xstride, M mat, unsigned short* lutw) {
-    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = gridDim.x * WPB;
-    bf16* y = (bf16*)op.y;
+__device__ __forceinline__ int multi_gemv_units(const Op& op, int N) {
 #ifdef HZ
-    const int U = op.i4;
+    return op.i4;
+#else
+    return N / HR;
+#endif
+}
+
+// Contiguous partition of `total` items across `count` workers: first item of worker `idx`.
+// Since floor((b * WPB * total) / (grid * WPB)) == floor((b * total) / grid), a block's WPB
+// warps always cover the exact contiguous range [item_at(b, total, grid), item_at(b + 1, ...)).
+__device__ __forceinline__ int item_at(int idx, int total, int count) {
+    return (int)(((long long)idx * total) / count);
+}
+
+// All rows of nm matrices: matrix j = mat(j) (bf16* or HMat*), its input xs + (j - j_base) *
+// xstride, its N rows into y + j * N (bf16). units = row groups (BF16) or slices (HZ, the same
+// for every matrix of the op: i4). Contiguous per-warp assignment keeps consecutive slices of
+// the same matrix on one warp (reusing its LUT) and limits each block to a small [j0, j1] span.
+// lutw: per-warp LUT copies (HZ).
+template <class M>
+__device__ void multi_gemv(const Op& op, int nm, int N, int K, const float* xs, int xstride, int j_base, M mat, unsigned short* lutw) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = gridDim.x * WPB;
+    const int gw = blockIdx.x * WPB + w;
+    bf16* y = (bf16*)op.y;
+    const int U = multi_gemv_units(op, N);
+    const int total = nm * U;
+    const int start = item_at(gw, total, nw);
+    const int end = item_at(gw + 1, total, nw);
+#ifdef HZ
     unsigned short* lut = lutw + w * 256;
     const void* cur = nullptr;
-#else
-    const int U = N / HR;
 #endif
-    for (int item = blockIdx.x * WPB + w; item < nm * U; item += nw) {
+    for (int item = start; item < end; item++) {
         const int j = item / U, unit = item % U;
         bf16* yj = y + (size_t)j * N;
         auto store = [&](int row, float a) { if (lane == 0) yj[row] = f2bf(a); };
@@ -271,9 +290,9 @@ __device__ void multi_gemv(const Op& op, int nm, int N, int K, const float* xs, 
             __syncwarp();
             cur = mp;
         }
-        hz_slice(mp, K, unit, xs + (size_t)j * xstride, lut, store);
+        hz_slice(mp, K, unit, xs + (size_t)(j - j_base) * xstride, lut, store);
 #else
-        bf_group((const bf16*)mat(j), K, unit, xs + (size_t)j * xstride, store);
+        bf_group((const bf16*)mat(j), K, unit, xs + (size_t)(j - j_base) * xstride, store);
 #endif
     }
 }
@@ -350,9 +369,9 @@ __device__ void moe_up_op(const Op& op, float* sm, float* red) {
     for (int i = t; i < K; i += NT) xs[i] = ldf((const bf16*)op.x + i);
     __syncthreads();
 #ifdef HZ
-    multi_gemv(op, k, N, K, xs, 0, [&](int j) { return (const void*)((const HMat*)op.W + sel[j]); }, (unsigned short*)(sm + K));
+    multi_gemv(op, k, N, K, xs, 0, 0, [&](int j) { return (const void*)((const HMat*)op.W + sel[j]); }, (unsigned short*)(sm + K));
 #else
-    multi_gemv(op, k, N, K, xs, 0, [&](int j) { return (const void*)__ldcg((const unsigned long long*)op.W + sel[j]); }, nullptr);
+    multi_gemv(op, k, N, K, xs, 0, 0, [&](int j) { return (const void*)__ldcg((const unsigned long long*)op.W + sel[j]); }, nullptr);
 #endif
 }
 
@@ -435,19 +454,24 @@ __device__ void ask_op(const Op& op, float* sm) {
 __device__ void moe_down_op(const Op& op, float* sm, float* red) {
     __shared__ int sel[16];
     const int k = op.i1, N = op.N, K = op.K, t = threadIdx.x;
+    const int nm = k + 1, U = multi_gemv_units(op, N), total = nm * U;
+    const int b_start = item_at(blockIdx.x, total, gridDim.x);
+    const int b_end = item_at(blockIdx.x + 1, total, gridDim.x);
+    if (b_start >= b_end) return;
     if (t < k) sel[t] = __ldcg((const int*)op.p[1] + t);
+    const int j0 = b_start / U, j1 = (b_end - 1) / U, mj = j1 - j0 + 1;
     float* xs = sm;
-    for (int i = t; i < (k + 1) * K; i += NT) {
-        const int j = i / K, c = i % K;
+    for (int i = t; i < mj * K; i += NT) {
+        const int j = j0 + i / K, c = i % K;
         const bf16* gu = j < k ? (const bf16*)op.x + (size_t)j * 2 * K : (const bf16*)op.p[0];
         xs[i] = bfr(bfr(silu(ldf(gu + c))) * ldf(gu + K + c));
     }
     __syncthreads();
 #ifdef HZ
-    multi_gemv(op, k + 1, N, K, xs, K, [&](int j) { return j < k ? (const void*)((const HMat*)op.W + sel[j]) : (const void*)op.s[0]; },
-               (unsigned short*)(sm + (k + 1) * K));
+    multi_gemv(op, nm, N, K, xs, K, j0, [&](int j) { return j < k ? (const void*)((const HMat*)op.W + sel[j]) : (const void*)op.s[0]; },
+               (unsigned short*)(sm + (size_t)mj * K));
 #else
-    multi_gemv(op, k + 1, N, K, xs, K, [&](int j) { return j < k ? (const void*)__ldcg((const unsigned long long*)op.W + sel[j]) : (const void*)op.s[0]; },
+    multi_gemv(op, nm, N, K, xs, K, j0, [&](int j) { return j < k ? (const void*)__ldcg((const unsigned long long*)op.W + sel[j]) : (const void*)op.s[0]; },
                nullptr);
 #endif
 }
