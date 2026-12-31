@@ -17,10 +17,10 @@
 
 **开始：** [找到你的显卡](#find-your-card) · [放得下什么](#what-fits) · [两分钟上手](#vulkan) · [Pascal 上的 CUDA](#cuda)
 
-**然后：** [成为第一个报告者](#report) · [故障排除](#troubleshooting) · [ComfyUI](#comfyui) · [技术细节](#under-the-hood)
+**然后：** [报告你的显卡](#report) · [故障排除](#troubleshooting) · [ComfyUI](#comfyui) · [技术细节](#under-the-hood)
 
 > [!IMPORTANT]
-> 🧪 **征集先行者。** Pascal 构建已通过我们在没有该显卡的情况下能做的一切检查：每个内核都能为 `sm_60` 汇编，在 RTX 3050 上与普通构建逐位一致。它**还没有**做过的，是在真正的 GTX 10xx 上运行。你有一块？[四条命令](#report)，你的显卡就是名单上的第一块。
+> ✅ **已在真正的 GTX 1080 上运行。** 一份来自社区的 Linux 报告（[#52](https://github.com/AmaLS367/AmaFloat/issues/52)）显示，BF16、`--hz` 和 `--spec` 的文本完全相同，快速提示词处理也能工作。Windows、P100 以及这些显卡上的 ComfyUI 尚未测试。你有这样的显卡吗？[四条命令](#report)就能帮到下一位用户。
 
 ---
 
@@ -32,7 +32,7 @@
 | :--- | :--- | :--- | :--- |
 | **GTX 16xx、RTX 20xx 及更新**，T4 | Turing+ · `sm_75+` | ✅ [普通构建](serving.md#2-build) | ✅ `pip install amafloat` |
 | **Titan V、V100** | Volta · `sm_70` | 🧪 使用 CUDA 12 的普通构建 | 🧪 试一试 |
-| **GTX 1050 – 1080 Ti**, Titan Xp, P4, P40, P100 | Pascal · `sm_60` / `sm_61` | 🧪 [**Pascal 构建**](#cuda) | 🧪 试一试 |
+| **GTX 1050 – 1080 Ti**, Titan Xp, P4, P40, P100 | Pascal · `sm_60` / `sm_61` | ✅ [**Pascal 构建**](#cuda) | 🧪 试一试 |
 | **GTX 750 Ti, 9xx** | Maxwell · `sm_5x` | — | 🧪 试一试 |
 | **GTX 6xx / 7xx**, GT 730 (GK208) | Kepler · `sm_3x` | — | 🎲 [看驱动是否支持](#vulkan) |
 | **GTX 4xx / 5xx**, GT 730 (GF108) | Fermi · `sm_2x` | — | — 没有 Vulkan 驱动，该休息了 🪦 |
@@ -63,7 +63,7 @@ nvidia-smi --query-gpu=name,compute_cap --format=csv     # 6.1 means sm_61, Pasc
 
 - 💾 **节省的量处处相同。** 权重在任何 GPU 上的大小都完全一样，因此这些在 RTX 3050 和 T4 上测得的总量对你的显卡也有参考价值。如果同一 GPU 还要运行桌面，请留出一些空间。
 - 🏎️ **在这里，旧卡不等于慢卡。** 解码主要取决于内存速度，GTX 1060 6 GB 的标称值为 **192 GB/s**，与我们用于基准测试的 RTX 3050 Laptop（实测 ~172 GB/s）相当。
-- ⚖️ ***实话实说：*** 解包权重也需要算力，而 Pascal 的算力较少。在某些 GPU 上，两者都放得下时 `--hz` 比 BF16 慢。在有人实测之前，我们不会给出 Pascal 的 tok/s。
+- ⚖️ ***实话实说：*** 解包权重也需要算力，而 Pascal 的算力较少。在某些 GPU 上，两者都放得下时 `--hz` 比 BF16 慢。限制在 130 W 的 GTX 1080 上，LFM3-1.7B 使用 `--hz` 为 **69.7 tok/s**（BF16 为 62.5），Qwen3-0.6B 为 139.9（BF16 为 143.2），使用 `--hz --spec` 为 **273**（[#52](https://github.com/AmaLS367/AmaFloat/issues/52)）。
 
 <a id="vulkan"></a>
 
@@ -158,7 +158,7 @@ scripts/build_colab.sh --pascal      # → target/colab-pascal/amafloat-<commit>
 
 <a id="report"></a>
 
-## 🏁 成为第一个：四条命令和一份报告
+## 🏁 报告你的显卡：四条命令
 
 ```bash
 pip install -U huggingface_hub
@@ -226,7 +226,7 @@ set "AMAF_PREFILL=0"
 
 ## 🎨 GTX 10xx 上的 ComfyUI
 
-图像也可以：`amafloat-torch` 的 wheel **从 0.2.1 起**为 `sm_60` 编译，因此一个 wheel 就涵盖 Pascal 及以后的所有显卡。PyTorch 本身也必须仍支持你的显卡，所以请选择其 CUDA 12.6 版本。状态同上：等待第一份报告。
+图像也可以：`amafloat-torch` 的 wheel **从 0.2.1 起**为 `sm_60` 编译，因此一个 wheel 就涵盖 Pascal 及以后的所有显卡。PyTorch 本身也必须仍支持你的显卡，所以请选择其 CUDA 12.6 版本。目前还没有人报告过 Pascal 上的 ComfyUI。
 
 👉 [安装节点](comfyui.md#-install)
 

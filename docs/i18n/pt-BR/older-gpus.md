@@ -17,10 +17,10 @@
 
 **Comece:** [Encontre sua placa](#find-your-card) · [O que cabe](#what-fits) · [Início em dois minutos](#vulkan) · [CUDA em Pascal](#cuda)
 
-**Depois:** [Relate antes de todo mundo](#report) · [Solução de problemas](#troubleshooting) · [ComfyUI](#comfyui) · [Por dentro](#under-the-hood)
+**Depois:** [Relate sua placa](#report) · [Solução de problemas](#troubleshooting) · [ComfyUI](#comfyui) · [Por dentro](#under-the-hood)
 
 > [!IMPORTANT]
-> 🧪 **Procuram-se pioneiros.** O build para Pascal já passa em tudo o que conseguimos conferir sem a placa: todos os kernels são montados para `sm_60`, e em uma RTX 3050 ele coincide bit a bit com o build normal. O que ele **ainda não** fez foi rodar em uma GTX 10xx de verdade. Tem uma? [Quatro comandos](#report), e sua placa é a primeira da lista.
+> ✅ **Roda em uma GTX 1080 de verdade.** Um relato da comunidade no Linux ([#52](https://github.com/AmaLS367/AmaFloat/issues/52)) obteve o mesmo texto com BF16, `--hz` e `--spec`, e o processamento rápido do prompt também funciona. Falta testar Windows, a P100 e o ComfyUI nessas placas. Tem uma? [Quatro comandos](#report) ajudam quem vier depois.
 
 ---
 
@@ -32,7 +32,7 @@
 | :--- | :--- | :--- | :--- |
 | **GTX 16xx, RTX 20xx e mais novas**, T4 | Turing+ · `sm_75+` | ✅ [build normal](serving.md#2-build) | ✅ `pip install amafloat` |
 | **Titan V, V100** | Volta · `sm_70` | 🧪 build normal com CUDA 12 | 🧪 experimente |
-| **GTX 1050 – 1080 Ti**, Titan Xp, P4, P40, P100 | Pascal · `sm_60` / `sm_61` | 🧪 [**build para Pascal**](#cuda) | 🧪 experimente |
+| **GTX 1050 – 1080 Ti**, Titan Xp, P4, P40, P100 | Pascal · `sm_60` / `sm_61` | ✅ [**build para Pascal**](#cuda) | 🧪 experimente |
 | **GTX 750 Ti, 9xx** | Maxwell · `sm_5x` | — | 🧪 experimente |
 | **GTX 6xx / 7xx**, GT 730 (GK208) | Kepler · `sm_3x` | — | 🎲 [se o driver permitir](#vulkan) |
 | **GTX 4xx / 5xx**, GT 730 (GF108) | Fermi · `sm_2x` | — | — sem driver Vulkan, hora de descansar 🪦 |
@@ -63,7 +63,7 @@ nvidia-smi --query-gpu=name,compute_cap --format=csv     # 6.1 means sm_61, Pasc
 
 - 💾 **A economia viaja com você.** Os pesos têm exatamente o mesmo tamanho em qualquer GPU, então estes totais, medidos em uma RTX 3050 e uma T4, são um bom guia para a sua placa. Deixe algum espaço para a área de trabalho na mesma GPU.
 - 🏎️ **Aqui uma placa antiga não é uma placa lenta.** Decodificar depende sobretudo da velocidade da memória, e uma GTX 1060 6 GB tem **192 GB/s** no papel, no nível da RTX 3050 Laptop (~172 GB/s medidos) em que fazemos os benchmarks.
-- ⚖️ ***Limite honesto:*** descompactar os pesos também exige computação, e Pascal tem menos. Em algumas GPUs o `--hz` é mais lento que o BF16 quando os dois cabem. Não publicamos tok/s para Pascal até que alguém meça.
+- ⚖️ ***Limite honesto:*** descompactar os pesos também exige computação, e Pascal tem menos. Em algumas GPUs o `--hz` é mais lento que o BF16 quando os dois cabem. Uma GTX 1080 limitada a 130 W roda o LFM3-1.7B a **69.7 tok/s** com `--hz` contra 62.5 em BF16, e o Qwen3-0.6B a 139.9 contra 143.2, ou **273 com `--hz --spec`** ([#52](https://github.com/AmaLS367/AmaFloat/issues/52)).
 
 <a id="vulkan"></a>
 
@@ -158,7 +158,7 @@ Copie o arquivo e descompacte-o. O PC antigo só precisa do driver e das bibliot
 
 <a id="report"></a>
 
-## 🏁 Estreie a lista: quatro comandos e um relato
+## 🏁 Relate sua placa: quatro comandos
 
 ```bash
 pip install -U huggingface_hub
@@ -226,7 +226,7 @@ set "AMAF_PREFILL=0"
 
 ## 🎨 ComfyUI em uma GTX 10xx
 
-Imagens também: os wheels do `amafloat-torch` **a partir da 0.2.1** são compilados para `sm_60`, então um único wheel cobre tudo de Pascal em diante. O próprio PyTorch ainda precisa ser compatível com a sua placa, então escolha o build dele para CUDA 12.6. Mesmo status de cima: à espera do primeiro relato.
+Imagens também: os wheels do `amafloat-torch` **a partir da 0.2.1** são compilados para `sm_60`, então um único wheel cobre tudo de Pascal em diante. O próprio PyTorch ainda precisa ser compatível com a sua placa, então escolha o build dele para CUDA 12.6. Ninguém relatou ainda o ComfyUI em Pascal.
 
 👉 [Instalar os nós](comfyui.md#-install)
 

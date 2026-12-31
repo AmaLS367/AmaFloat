@@ -17,10 +17,10 @@
 
 **Loslegen:** [Finde deine Karte](#find-your-card) · [Was passt](#what-fits) · [Start in zwei Minuten](#vulkan) · [CUDA auf Pascal](#cuda)
 
-**Danach:** [Sei der erste Bericht](#report) · [Fehlerbehebung](#troubleshooting) · [ComfyUI](#comfyui) · [Unter der Haube](#under-the-hood)
+**Danach:** [Berichte über deine Karte](#report) · [Fehlerbehebung](#troubleshooting) · [ComfyUI](#comfyui) · [Unter der Haube](#under-the-hood)
 
 > [!IMPORTANT]
-> 🧪 **Pioniere gesucht.** Der Pascal-Build besteht bereits alles, was wir ohne die Karte prüfen können: Jeder Kernel lässt sich für `sm_60` assemblieren, und auf einer RTX 3050 stimmt er Bit für Bit mit dem normalen Build überein. Was er noch **nicht** getan hat: auf einer echten GTX 10xx laufen. Du hast eine? [Vier Befehle](#report), und deine Karte steht als erste auf der Liste.
+> ✅ **Läuft auf einer echten GTX 1080.** Ein Bericht aus der Community unter Linux ([#52](https://github.com/AmaLS367/AmaFloat/issues/52)) zeigt denselben Text mit BF16, `--hz` und `--spec`, und auch die schnelle Prompt-Verarbeitung funktioniert. Noch offen: Windows, die P100 und ComfyUI auf diesen Karten. Du hast eine? [Vier Befehle](#report) helfen dem nächsten Besitzer.
 
 ---
 
@@ -32,7 +32,7 @@
 | :--- | :--- | :--- | :--- |
 | **GTX 16xx, RTX 20xx und neuer**, T4 | Turing+ · `sm_75+` | ✅ [normaler Build](serving.md#2-build) | ✅ `pip install amafloat` |
 | **Titan V, V100** | Volta · `sm_70` | 🧪 normaler Build mit CUDA 12 | 🧪 ausprobieren |
-| **GTX 1050 – 1080 Ti**, Titan Xp, P4, P40, P100 | Pascal · `sm_60` / `sm_61` | 🧪 [**Pascal-Build**](#cuda) | 🧪 ausprobieren |
+| **GTX 1050 – 1080 Ti**, Titan Xp, P4, P40, P100 | Pascal · `sm_60` / `sm_61` | ✅ [**Pascal-Build**](#cuda) | 🧪 ausprobieren |
 | **GTX 750 Ti, 9xx** | Maxwell · `sm_5x` | — | 🧪 ausprobieren |
 | **GTX 6xx / 7xx**, GT 730 (GK208) | Kepler · `sm_3x` | — | 🎲 [wenn der Treiber es zulässt](#vulkan) |
 | **GTX 4xx / 5xx**, GT 730 (GF108) | Fermi · `sm_2x` | — | — kein Vulkan-Treiber, Zeit für den Ruhestand 🪦 |
@@ -63,7 +63,7 @@ nvidia-smi --query-gpu=name,compute_cap --format=csv     # 6.1 means sm_61, Pasc
 
 - 💾 **Die Ersparnis reist mit.** Die Gewichte sind auf jeder GPU exakt gleich groß, daher sind diese auf einer RTX 3050 und einer T4 gemessenen Summen ein guter Anhaltspunkt für deine Karte. Lass etwas Platz, wenn dieselbe GPU den Desktop anzeigt.
 - 🏎️ **Eine alte Karte ist hier keine langsame.** Beim Decoding kommt es vor allem auf das Speichertempo an, und eine GTX 1060 6 GB hat auf dem Papier **192 GB/s**, auf Augenhöhe mit der RTX 3050 Laptop (~172 GB/s gemessen), auf der wir messen.
-- ⚖️ ***Ehrliche Grenze:*** Das Entpacken der Gewichte kostet auch Rechenleistung, und Pascal hat weniger davon. Auf manchen GPUs ist `--hz` langsamer als BF16, wenn beide passen. Wir nennen keine tok/s für Pascal, bis jemand sie misst.
+- ⚖️ ***Ehrliche Grenze:*** Das Entpacken der Gewichte kostet auch Rechenleistung, und Pascal hat weniger davon. Auf manchen GPUs ist `--hz` langsamer als BF16, wenn beide passen. Eine auf 130 W begrenzte GTX 1080 schafft bei LFM3-1.7B **69.7 tok/s** mit `--hz` gegenüber 62.5 mit BF16, bei Qwen3-0.6B 139.9 gegenüber 143.2 und **273 mit `--hz --spec`** ([#52](https://github.com/AmaLS367/AmaFloat/issues/52)).
 
 <a id="vulkan"></a>
 
@@ -158,7 +158,7 @@ Kopiere das Archiv hinüber und entpacke es. Der alte PC braucht nur seinen Trei
 
 <a id="report"></a>
 
-## 🏁 Sei zuerst da: vier Befehle und ein Bericht
+## 🏁 Berichte über deine Karte: vier Befehle
 
 ```bash
 pip install -U huggingface_hub
@@ -226,7 +226,7 @@ set "AMAF_PREFILL=0"
 
 ## 🎨 ComfyUI auf einer GTX 10xx
 
-Bilder auch: Die `amafloat-torch`-Wheels **ab 0.2.1** sind für `sm_60` kompiliert, ein einziges Wheel deckt also alles ab Pascal ab. PyTorch selbst muss deine Karte noch unterstützen, nimm also seinen CUDA-12.6-Build. Gleicher Stand wie oben: Wir warten auf den ersten Bericht.
+Bilder auch: Die `amafloat-torch`-Wheels **ab 0.2.1** sind für `sm_60` kompiliert, ein einziges Wheel deckt also alles ab Pascal ab. PyTorch selbst muss deine Karte noch unterstützen, nimm also seinen CUDA-12.6-Build. Zu ComfyUI auf Pascal gibt es noch keinen Bericht.
 
 👉 [Die Nodes installieren](comfyui.md#-install)
 

@@ -17,10 +17,10 @@
 
 **Commencer :** [Trouvez votre carte](#find-your-card) · [Ce qui tient](#what-fits) · [Démarrage en deux minutes](#vulkan) · [CUDA sur Pascal](#cuda)
 
-**Ensuite :** [Soyez le premier rapport](#report) · [Dépannage](#troubleshooting) · [ComfyUI](#comfyui) · [Sous le capot](#under-the-hood)
+**Ensuite :** [Signalez votre carte](#report) · [Dépannage](#troubleshooting) · [ComfyUI](#comfyui) · [Sous le capot](#under-the-hood)
 
 > [!IMPORTANT]
-> 🧪 **On cherche des pionniers.** La compilation Pascal passe déjà tout ce que nous pouvons contrôler sans la carte : chaque noyau s'assemble pour `sm_60`, et sur une RTX 3050 elle coïncide au bit près avec la compilation normale. Ce qu'elle n'a **pas** encore fait, c'est tourner sur une vraie GTX 10xx. Vous en avez une ? [Quatre commandes](#report), et votre carte est la première de la liste.
+> ✅ **Ça tourne sur une vraie GTX 1080.** Un rapport de la communauté sous Linux ([#52](https://github.com/AmaLS367/AmaFloat/issues/52)) a obtenu le même texte avec BF16, `--hz` et `--spec`, et le traitement rapide du prompt fonctionne aussi. Restent à tester Windows, la P100 et ComfyUI sur ces cartes. Vous en avez une ? [Quatre commandes](#report) aideront les suivants.
 
 ---
 
@@ -32,7 +32,7 @@
 | :--- | :--- | :--- | :--- |
 | **GTX 16xx, RTX 20xx et plus récents**, T4 | Turing+ · `sm_75+` | ✅ [compilation normale](serving.md#2-build) | ✅ `pip install amafloat` |
 | **Titan V, V100** | Volta · `sm_70` | 🧪 compilation normale avec CUDA 12 | 🧪 à essayer |
-| **GTX 1050 – 1080 Ti**, Titan Xp, P4, P40, P100 | Pascal · `sm_60` / `sm_61` | 🧪 [**compilation Pascal**](#cuda) | 🧪 à essayer |
+| **GTX 1050 – 1080 Ti**, Titan Xp, P4, P40, P100 | Pascal · `sm_60` / `sm_61` | ✅ [**compilation Pascal**](#cuda) | 🧪 à essayer |
 | **GTX 750 Ti, 9xx** | Maxwell · `sm_5x` | — | 🧪 à essayer |
 | **GTX 6xx / 7xx**, GT 730 (GK208) | Kepler · `sm_3x` | — | 🎲 [si le pilote le permet](#vulkan) |
 | **GTX 4xx / 5xx**, GT 730 (GF108) | Fermi · `sm_2x` | — | — pas de pilote Vulkan, l'heure du repos 🪦 |
@@ -63,7 +63,7 @@ nvidia-smi --query-gpu=name,compute_cap --format=csv     # 6.1 means sm_61, Pasc
 
 - 💾 **L'économie vous suit partout.** Les poids ont exactement la même taille sur tout GPU, donc ces totaux, mesurés sur une RTX 3050 et une T4, sont un bon repère pour votre carte. Laissez un peu de place si le même GPU affiche le bureau.
 - 🏎️ **Ici, une vieille carte n'est pas une carte lente.** Le décodage dépend surtout de la vitesse de la mémoire, et une GTX 1060 6 GB a **192 GB/s** sur le papier, au niveau de la RTX 3050 Laptop (~172 GB/s mesurés) qui nous sert de banc d'essai.
-- ⚖️ ***Limite honnête :*** déballer les poids demande aussi du calcul, et Pascal en a moins. Sur certains GPU, `--hz` est plus lent que BF16 quand les deux tiennent. Nous n'affichons aucun tok/s pour Pascal tant que personne ne l'a mesuré.
+- ⚖️ ***Limite honnête :*** déballer les poids demande aussi du calcul, et Pascal en a moins. Sur certains GPU, `--hz` est plus lent que BF16 quand les deux tiennent. Une GTX 1080 limitée à 130 W fait tourner LFM3-1.7B à **69.7 tok/s** avec `--hz` contre 62.5 en BF16, et Qwen3-0.6B à 139.9 contre 143.2, ou **273 avec `--hz --spec`** ([#52](https://github.com/AmaLS367/AmaFloat/issues/52)).
 
 <a id="vulkan"></a>
 
@@ -158,7 +158,7 @@ Copiez l'archive et décompressez-la. Le vieux PC n'a besoin que de son pilote e
 
 <a id="report"></a>
 
-## 🏁 Ouvrez la liste : quatre commandes et un rapport
+## 🏁 Signalez votre carte : quatre commandes
 
 ```bash
 pip install -U huggingface_hub
@@ -226,7 +226,7 @@ set "AMAF_PREFILL=0"
 
 ## 🎨 ComfyUI sur une GTX 10xx
 
-Des images aussi : les wheels `amafloat-torch` **à partir de 0.2.1** sont compilés pour `sm_60`, donc un seul wheel couvre tout à partir de Pascal. PyTorch lui-même doit encore prendre en charge votre carte ; choisissez donc sa compilation CUDA 12.6. Même état que plus haut : en attente du premier rapport.
+Des images aussi : les wheels `amafloat-torch` **à partir de 0.2.1** sont compilés pour `sm_60`, donc un seul wheel couvre tout à partir de Pascal. PyTorch lui-même doit encore prendre en charge votre carte ; choisissez donc sa compilation CUDA 12.6. Personne n'a encore signalé d'essai de ComfyUI sur Pascal.
 
 👉 [Installer les nœuds](comfyui.md#-install)
 

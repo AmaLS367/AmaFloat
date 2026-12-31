@@ -17,10 +17,10 @@
 
 **はじめに:** [カードを探す](#find-your-card) · [何が入るか](#what-fits) · [2 分で開始](#vulkan) · [Pascal での CUDA](#cuda)
 
-**次に:** [最初の報告者になる](#report) · [トラブルシューティング](#troubleshooting) · [ComfyUI](#comfyui) · [内部の仕組み](#under-the-hood)
+**次に:** [カードの結果を報告する](#report) · [トラブルシューティング](#troubleshooting) · [ComfyUI](#comfyui) · [内部の仕組み](#under-the-hood)
 
 > [!IMPORTANT]
-> 🧪 **開拓者募集。** Pascal ビルドは、カードなしで確認できることはすべて合格しています：全カーネルが `sm_60` 向けにアセンブルでき、RTX 3050 では通常のビルドとビット単位で一致します。**まだ**なのは、本物の GTX 10xx での実行です。お持ちですか？[4 つのコマンド](#report)で、あなたのカードがリストの最初になります。
+> ✅ **実際の GTX 1080 で動きました。** Linux でのコミュニティ報告（[#52](https://github.com/AmaLS367/AmaFloat/issues/52)）では、BF16、`--hz`、`--spec` のテキストが同一で、高速なプロンプト処理も動作しました。Windows、P100、これらのカードでの ComfyUI は未確認です。お持ちですか？ [4 つのコマンド](#report)が次の人の助けになります。
 
 ---
 
@@ -32,7 +32,7 @@
 | :--- | :--- | :--- | :--- |
 | **GTX 16xx、RTX 20xx 以降**、T4 | Turing+ · `sm_75+` | ✅ [通常のビルド](serving.md#2-build) | ✅ `pip install amafloat` |
 | **Titan V、V100** | Volta · `sm_70` | 🧪 CUDA 12 での通常のビルド | 🧪 お試しを |
-| **GTX 1050 – 1080 Ti**, Titan Xp, P4, P40, P100 | Pascal · `sm_60` / `sm_61` | 🧪 [**Pascal ビルド**](#cuda) | 🧪 お試しを |
+| **GTX 1050 – 1080 Ti**, Titan Xp, P4, P40, P100 | Pascal · `sm_60` / `sm_61` | ✅ [**Pascal ビルド**](#cuda) | 🧪 お試しを |
 | **GTX 750 Ti, 9xx** | Maxwell · `sm_5x` | — | 🧪 お試しを |
 | **GTX 6xx / 7xx**, GT 730 (GK208) | Kepler · `sm_3x` | — | 🎲 [ドライバー次第](#vulkan) |
 | **GTX 4xx / 5xx**, GT 730 (GF108) | Fermi · `sm_2x` | — | — Vulkan ドライバーなし、お休みの時間です 🪦 |
@@ -63,7 +63,7 @@ nvidia-smi --query-gpu=name,compute_cap --format=csv     # 6.1 means sm_61, Pasc
 
 - 💾 **節約量はどの GPU でも同じです。** 重みのサイズはどの GPU でもまったく同じなので、RTX 3050 と T4 で測ったこれらの合計は、お使いのカードでも良い目安になります。同じ GPU でデスクトップを表示している場合は、少し余裕を残してください。
 - 🏎️ **ここでは、古いカード = 遅いカードではありません。** デコードを主に左右するのはメモリ速度で、GTX 1060 6 GB の公称値は **192 GB/s**、ベンチマークに使っている RTX 3050 Laptop（実測 ~172 GB/s）と同等です。
-- ⚖️ ***正直な限界:*** 重みの展開には演算も必要で、Pascal はその能力が低めです。GPU によっては、両方が入る場合に `--hz` が BF16 より遅くなります。誰かが測定するまで、Pascal の tok/s は掲載しません。
+- ⚖️ ***正直な限界:*** 重みの展開には演算も必要で、Pascal はその能力が低めです。GPU によっては、両方が入る場合に `--hz` が BF16 より遅くなります。130 W に制限した GTX 1080 では、LFM3-1.7B が `--hz` で **69.7 tok/s**（BF16 は 62.5）、Qwen3-0.6B が 139.9（BF16 は 143.2）、`--hz --spec` で **273** です（[#52](https://github.com/AmaLS367/AmaFloat/issues/52)）。
 
 <a id="vulkan"></a>
 
@@ -158,7 +158,7 @@ scripts/build_colab.sh --pascal      # → target/colab-pascal/amafloat-<commit>
 
 <a id="report"></a>
 
-## 🏁 最初の 1 人になる：4 つのコマンドと報告
+## 🏁 カードの結果を報告する：4 つのコマンド
 
 ```bash
 pip install -U huggingface_hub
@@ -226,7 +226,7 @@ set "AMAF_PREFILL=0"
 
 ## 🎨 GTX 10xx での ComfyUI
 
-画像も生成できます：`amafloat-torch` の wheel は **0.2.1 以降** `sm_60` 向けにコンパイルされているため、1 つの wheel で Pascal 以降すべてに対応します。PyTorch 自体もお使いのカードに対応している必要があるので、その CUDA 12.6 ビルドを選んでください。状況は上と同じで、最初の報告を待っています。
+画像も生成できます：`amafloat-torch` の wheel は **0.2.1 以降** `sm_60` 向けにコンパイルされているため、1 つの wheel で Pascal 以降すべてに対応します。PyTorch 自体もお使いのカードに対応している必要があるので、その CUDA 12.6 ビルドを選んでください。Pascal での ComfyUI の報告はまだありません。
 
 👉 [ノードをインストール](comfyui.md#-install)
 

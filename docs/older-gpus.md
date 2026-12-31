@@ -13,12 +13,10 @@ stay losslessly compressed on the GPU, and the answers are the same as BF16, bit
 
 **Start:** [Find your card](#find-your-card) · [What fits](#what-fits) · [Two-minute start](#vulkan) · [CUDA on Pascal](#cuda)
 
-**Then:** [Be the first to report](#report) · [Troubleshooting](#troubleshooting) · [ComfyUI](#comfyui) · [Under the hood](#under-the-hood)
+**Then:** [Report your card](#report) · [Troubleshooting](#troubleshooting) · [ComfyUI](#comfyui) · [Under the hood](#under-the-hood)
 
 > [!IMPORTANT]
-> 🧪 **Pioneers wanted.** The Pascal build already passes everything we can check without the card: every kernel
-> assembles for `sm_60`, and on an RTX 3050 it matches the normal build bit for bit. What it has **not** done yet
-> is run on a real GTX 10xx. Got one? [Four commands](#report), and your card is the first on the list.
+> ✅ **It runs on a real GTX 1080.** A community report on Linux ([#52](https://github.com/AmaLS367/AmaFloat/issues/52)) found the same text with BF16, `--hz` and `--spec`, and fast prompt processing works too. Still open: Windows, the P100, and ComfyUI on these cards. Got one? [Four commands](#report) help the next owner.
 
 ---
 
@@ -30,7 +28,7 @@ stay losslessly compressed on the GPU, and the answers are the same as BF16, bit
 | :--- | :--- | :--- | :--- |
 | **GTX 16xx, RTX 20xx and newer**, T4 | Turing+ · `sm_75+` | ✅ [normal build](serving.md#2-build) | ✅ `pip install amafloat` |
 | **Titan V, V100** | Volta · `sm_70` | 🧪 normal build with CUDA 12 | 🧪 try it |
-| **GTX 1050 – 1080 Ti**, Titan Xp, P4, P40, P100 | Pascal · `sm_60` / `sm_61` | 🧪 [**Pascal build**](#cuda) | 🧪 try it |
+| **GTX 1050 – 1080 Ti**, Titan Xp, P4, P40, P100 | Pascal · `sm_60` / `sm_61` | ✅ [**Pascal build**](#cuda) | 🧪 try it |
 | **GTX 750 Ti, 9xx** | Maxwell · `sm_5x` | — | 🧪 try it |
 | **GTX 6xx / 7xx**, GT 730 (GK208) | Kepler · `sm_3x` | — | 🎲 [if the driver allows](#vulkan) |
 | **GTX 4xx / 5xx**, GT 730 (GF108) | Fermi · `sm_2x` | — | — no Vulkan driver, time to rest 🪦 |
@@ -64,7 +62,7 @@ nvidia-smi --query-gpu=name,compute_cap --format=csv     # 6.1 means sm_61, Pasc
 - 🏎️ **An old card is not a slow one here.** Decoding is mostly about memory speed, and a GTX 1060 6 GB has
   **192 GB/s** on paper, on par with the RTX 3050 Laptop (~172 GB/s measured) we benchmark on.
 - ⚖️ ***Honest boundary:*** unpacking the weights also takes compute, and Pascal has less of it. On some GPUs `--hz` is slower
-  than BF16 when both fit. We print no tok/s for Pascal until somebody measures it.
+  than BF16 when both fit. A GTX 1080 limited to 130 W runs LFM3-1.7B at **69.7 tok/s** with `--hz` against 62.5 as BF16, and Qwen3-0.6B at 139.9 against 143.2, or **273 with `--hz --spec`** ([#52](https://github.com/AmaLS367/AmaFloat/issues/52)).
 
 <a id="vulkan"></a>
 
@@ -163,7 +161,7 @@ Copy the archive over and unpack it. The old PC needs only its driver and the CU
 
 <a id="report"></a>
 
-## 🏁 Be the first: four commands and a report
+## 🏁 Report your card: four commands
 
 ```bash
 pip install -U huggingface_hub
@@ -233,7 +231,7 @@ Both move this page forward.
 ## 🎨 ComfyUI on a GTX 10xx
 
 Pictures too: `amafloat-torch` wheels **from 0.2.1** are compiled for `sm_60`, so one wheel covers everything from Pascal up.
-PyTorch itself must still support your card, so pick its CUDA 12.6 build. Same status as above: waiting for the first report.
+PyTorch itself must still support your card, so pick its CUDA 12.6 build. Nobody has reported ComfyUI on Pascal yet.
 
 👉 [Install the nodes](../comfyui/README.md#-install)
 

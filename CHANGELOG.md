@@ -7,7 +7,7 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
-## [0.4.0] - 2026-12-31
+## [0.4.0] - 2027-01-01
 
 - **Pascal (`sm_61`) `--hz` defaults to HZ v1:** below `sm_70` the paired-stream HZ2 layout is slower (GTX 1080 8 GB, LFM3-1.7B: 69.7 vs 61.0 tok/s), so `--hz` now selects HZ v1 there; `AMAF_HZ2=1`/`0` overrides. HZ v1 also shares one 512 B LUT per block instead of one per GEMV specialization (3,888 -> 816 B static shared memory). LFM3 configs with `rope_type: "proportional"` (current `LiquidAI/LFM3-1.7B`) now load directly.
 - **Text to speech:** the new `amafloat-tts` and `/v1/audio/speech` in `amafloat-serve` (wav or pcm, streamed or whole) speak with
@@ -15,8 +15,14 @@ Benchmark numbers come from the commits that introduced them; current results li
   VRAM instead of 1056 and the same audio; the first sound comes after 0.26 s. The 1.7B
   VoiceDesign model, which does not fit in 4 GB as BF16, runs there at 1.8 times real time. The Base models copy a voice from
   a short .wav recording (`--ref-audio` and `--ref-text`, in the server `ref_audio` and `ref_text`). On
-  CUDA and Vulkan, so the pip packages speak too; on Vulkan the 0.6B model runs at 1.7 times real time on the same card
+  CUDA and Vulkan, so the pip packages speak too; on Vulkan the 0.6B model runs at 2.2 times real time on the same card
   ([docs](docs/speech.md)).
+- **Qwen4-35B-A3B with experts on the SSD is about 4 % faster** on an RTX 3050 Laptop (6.9 -> 7.1 tok/s): the routing computed
+  for the SSD request is reused and copies to VRAM overlap better. Work on the experts is also split more evenly between the
+  GPU's threads; that part showed no gain on this laptop, where the SSD is the limit. Expert files written by earlier versions
+  still open.
+- Sampling with `top_k` is faster. Tokens with exactly equal logits may now be ordered differently, so a sampled
+  request can give another text than 0.3.0 with the same seed. The logits are unchanged.
 - **Vulkan `--hz`: less work per matrix slice.** The shaders computed slice borders with 64-bit divisions, which GPUs emulate.
   On AMD they made up more than half of the decode kernel's instructions (2953 -> 1310 when compiled for an RX 9070) and
   spilled 41 SGPRs; now none. Together with reading one stream word ahead instead of two, Qwen3.5-0.8B goes from 95.5 to

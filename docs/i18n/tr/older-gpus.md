@@ -17,10 +17,10 @@
 
 **Başla:** [Kartını bul](#find-your-card) · [Ne sığar](#what-fits) · [İki dakikada başlangıç](#vulkan) · [Pascal'da CUDA](#cuda)
 
-**Sonra:** [İlk bildiren sen ol](#report) · [Sorun giderme](#troubleshooting) · [ComfyUI](#comfyui) · [Kaputun altında](#under-the-hood)
+**Sonra:** [Kartını bildir](#report) · [Sorun giderme](#troubleshooting) · [ComfyUI](#comfyui) · [Kaputun altında](#under-the-hood)
 
 > [!IMPORTANT]
-> 🧪 **Öncüler aranıyor.** Pascal derlemesi, kart olmadan denetleyebildiğimiz her şeyi şimdiden geçiyor: her çekirdek `sm_60` için derleniyor ve RTX 3050'de normal derlemeyle bit bit eşleşiyor. **Henüz** yapmadığı şey gerçek bir GTX 10xx'te çalışmak. Sende var mı? [Dört komut](#report), ve kartın listenin ilki olur.
+> ✅ **Gerçek bir GTX 1080'de çalışıyor.** Linux'ta yapılan bir topluluk bildirimi ([#52](https://github.com/AmaLS367/AmaFloat/issues/52)) BF16, `--hz` ve `--spec` ile aynı metni verdi; hızlı prompt işleme de çalışıyor. Windows, P100 ve bu kartlarda ComfyUI henüz denenmedi. Sende var mı? [Dört komut](#report) sonraki kullanıcıya yardımcı olur.
 
 ---
 
@@ -32,7 +32,7 @@
 | :--- | :--- | :--- | :--- |
 | **GTX 16xx, RTX 20xx ve daha yenisi**, T4 | Turing+ · `sm_75+` | ✅ [normal derleme](serving.md#2-build) | ✅ `pip install amafloat` |
 | **Titan V, V100** | Volta · `sm_70` | 🧪 CUDA 12 ile normal derleme | 🧪 dene |
-| **GTX 1050 – 1080 Ti**, Titan Xp, P4, P40, P100 | Pascal · `sm_60` / `sm_61` | 🧪 [**Pascal derlemesi**](#cuda) | 🧪 dene |
+| **GTX 1050 – 1080 Ti**, Titan Xp, P4, P40, P100 | Pascal · `sm_60` / `sm_61` | ✅ [**Pascal derlemesi**](#cuda) | 🧪 dene |
 | **GTX 750 Ti, 9xx** | Maxwell · `sm_5x` | — | 🧪 dene |
 | **GTX 6xx / 7xx**, GT 730 (GK208) | Kepler · `sm_3x` | — | 🎲 [sürücü izin verirse](#vulkan) |
 | **GTX 4xx / 5xx**, GT 730 (GF108) | Fermi · `sm_2x` | — | — Vulkan sürücüsü yok, dinlenme vakti 🪦 |
@@ -63,7 +63,7 @@ nvidia-smi --query-gpu=name,compute_cap --format=csv     # 6.1 means sm_61, Pasc
 
 - 💾 **Kazanç seninle birlikte gelir.** Ağırlıklar her GPU'da tam olarak aynı boyuttadır, bu yüzden RTX 3050 ve T4'te ölçülen bu toplamlar kartın için iyi bir yol göstericidir. Aynı GPU'daki masaüstü için biraz yer bırak.
 - 🏎️ **Eski kart burada yavaş kart demek değil.** Kod çözme çoğunlukla bellek hızına bağlıdır ve GTX 1060 6 GB kâğıt üzerinde **192 GB/s** sunar; ölçümleri yaptığımız RTX 3050 Laptop (ölçülen ~172 GB/s) ile aynı düzeyde.
-- ⚖️ ***Dürüst sınır:*** ağırlıkları açmak hesaplama gücü de ister ve Pascal'da bu daha azdır. Bazı GPU'larda ikisi de sığdığında `--hz`, BF16'dan yavaştır. Biri ölçene kadar Pascal için tok/s yazmıyoruz.
+- ⚖️ ***Dürüst sınır:*** ağırlıkları açmak hesaplama gücü de ister ve Pascal'da bu daha azdır. Bazı GPU'larda ikisi de sığdığında `--hz`, BF16'dan yavaştır. 130 W ile sınırlanmış bir GTX 1080, LFM3-1.7B'yi `--hz` ile **69.7 tok/s** (BF16: 62.5), Qwen3-0.6B'yi 139.9 tok/s (BF16: 143.2) ve `--hz --spec` ile **273 tok/s** hızında çalıştırır ([#52](https://github.com/AmaLS367/AmaFloat/issues/52)).
 
 <a id="vulkan"></a>
 
@@ -158,7 +158,7 @@ Arşivi kopyala ve aç. Eski bilgisayara yalnızca sürücüsü ve CUDA 12 kitap
 
 <a id="report"></a>
 
-## 🏁 İlk sen ol: dört komut ve bir rapor
+## 🏁 Kartını bildir: dört komut
 
 ```bash
 pip install -U huggingface_hub
@@ -226,7 +226,7 @@ Uçsa da çökse de çıktının tamamıyla **[📬 bir issue aç](https://githu
 
 ## 🎨 GTX 10xx'te ComfyUI
 
-Görüntüler de var: `amafloat-torch` wheel'leri **0.2.1'den itibaren** `sm_60` için derlenir, yani tek wheel Pascal ve sonrasının hepsini kapsar. PyTorch'un kendisi de kartını hâlâ desteklemelidir, bu yüzden CUDA 12.6 derlemesini seç. Durum yukarıdakiyle aynı: ilk rapor bekleniyor.
+Görüntüler de var: `amafloat-torch` wheel'leri **0.2.1'den itibaren** `sm_60` için derlenir, yani tek wheel Pascal ve sonrasının hepsini kapsar. PyTorch'un kendisi de kartını hâlâ desteklemelidir, bu yüzden CUDA 12.6 derlemesini seç. Pascal'da ComfyUI için henüz bildirim yok.
 
 👉 [Düğümleri kur](comfyui.md#-install)
 
