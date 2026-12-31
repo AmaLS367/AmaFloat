@@ -404,6 +404,9 @@ impl SsdExperts {
                     bail!("the kernel ended without asking for its experts");
                 }
             }
+            if idle.naps && self.rung() {
+                break;
+            }
             idle.wait();
         }
         fence(Ordering::Acquire);
@@ -489,8 +492,13 @@ impl SsdExperts {
         let t0 = Instant::now();
         let mut idle = Idle::new(self.nap);
         while sel.iter().any(|&i| v.busy[v.slot[i] as usize]) {
-            v.poll()?;
-            idle.wait();
+            loop {
+                v.poll()?;
+                if !sel.iter().any(|&i| v.busy[v.slot[i] as usize]) {
+                    break;
+                }
+                idle.wait();
+            }
         }
         self.stats.copy_wait += t0.elapsed();
         for (j, &i) in sel.iter().enumerate() {
@@ -544,20 +552,28 @@ impl SsdExperts {
         if self.vram.as_mut().is_none_or(|v| v.poll().is_err()) {
             return self.ahead.clear();
         }
-        for i in std::mem::take(&mut self.ahead) {
+        let mut ahead = std::mem::take(&mut self.ahead);
+        ahead.retain(|&i| {
             let s = self.slot[i];
+
             if s == NONE {
-                continue;
+                return false;
             }
-            // Few at a time: a wrong guess already queued would delay the experts the layer needs.
-            if self.flying_slot[s as usize] || self.vram.as_ref().is_some_and(|v| v.copies.len() >= self.ahead_max) {
-                self.ahead.push(i);
-                continue;
+
+            if self.flying_slot[s as usize]
+                || self.vram.as_ref().is_some_and(|v| v.copies.len() >= self.ahead_max)
+            {
+                return true;
             }
+
             let keep = std::mem::take(&mut self.guess);
             let _ = self.copy(i, &keep);
             self.guess = keep;
-        }
+
+            false
+        });
+
+        self.ahead = ahead;
     }
 
     /// Forget expert `i`: its slot is empty.
@@ -570,10 +586,12 @@ impl SsdExperts {
 
     /// Drop the reads that have ended from `flying`.
     fn settle(&mut self) {
-        for f in std::mem::take(&mut self.flying) {
-            if !f.1.ended() {
-                self.flying.push(f);
+        let mut i = 0;
+        while i < self.flying.len() {
+            if !self.flying[i].1.ended() {
+                i += 1;
             } else {
+                let f = self.flying.swap_remove(i);
                 let s = self.slot[f.0];
                 if s != NONE {
                     self.flying_slot[s as usize] = false;
@@ -632,8 +650,11 @@ impl SsdExperts {
         let wanted = |i: usize| sel.iter().any(|x| x.0 == i);
         // Cancel unwanted guesses before settling so any that finished just before `cancel`
         // returned false are immediately retired and their slots can be reused.
-        for f in std::mem::take(&mut self.flying) {
+        let mut i = 0;
+        while i < self.flying.len() {
+            let f = &self.flying[i];
             if f.2 && !wanted(f.0) && self.reader.cancel(&f.1) {
+                let f = self.flying.swap_remove(i);
                 self.stats.bytes -= self.reader.file().entries()[f.0].read_len() as u64;
                 let s = self.slot[f.0];
                 if s != NONE {
@@ -641,7 +662,7 @@ impl SsdExperts {
                 }
                 self.clear(f.0);
             } else {
-                self.flying.push(f);
+                i += 1;
             }
         }
         self.settle();
