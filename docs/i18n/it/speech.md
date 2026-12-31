@@ -105,7 +105,7 @@ Qwen3-TTS 0.6B CustomVoice su una RTX 3050 Laptop da 4 GB, tramite il server:
 | Primo audio in streaming, ms | 279 | **261** |  |
 
 - **1.7B su 4 GB:** Qwen3-TTS 1.7B VoiceDesign in BF16 non entra in questa scheda. Con `--hz` i pesi occupano 1982 MiB e parla a 1.8× il tempo reale. Con 31 s di parlato il picco è stato di 3.6 GB, quindi resta poca VRAM per altri programmi.
-- **1.7B su una T4 (16 GB):** con `--hz` i pesi occupano 1996 MiB invece di 2910 e la velocità è di 1.6–2.1× il tempo reale, pari a BF16 o fino all'11% più bassa.
+- **1.7B su una T4 (16 GB):** con `--hz` i pesi occupano 1996 MiB invece di 2910 e la velocità è di 1.6–2.1× il tempo reale, pari a BF16 o fino all'16% più bassa.
 - **I pesi** sono quelli dei due decoder. Il decoder audio aggiunge i propri (float32) e gli embedding del testo restano nella RAM (659 MiB).
 - **I testi lunghi ci stanno:** 51 s di parlato hanno raggiunto un picco di 2.6 GB di VRAM con `--hz`.
 

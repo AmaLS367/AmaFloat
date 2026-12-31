@@ -105,7 +105,7 @@ Qwen3-TTS 0.6B CustomVoice, RTX 3050 Laptop 4 GB üzerinde, sunucu aracılığı
 | Akışta ilk ses, ms | 279 | **261** |  |
 
 - **4 GB'de 1.7B:** Qwen3-TTS 1.7B VoiceDesign, BF16 olarak bu karta sığmaz. `--hz` ile ağırlıkları 1982 MiB yer kaplar ve gerçek zamanın 1.8 katı hızda konuşur. 31 saniyelik konuşmada en yüksek kullanım 3.6 GB oldu; diğer programlara az VRAM kalır.
-- **T4'te (16 GB) 1.7B:** `--hz` ile ağırlıklar 2910 yerine 1996 MiB yer kaplar ve hız gerçek zamanın 1.6–2.1 katıdır: BF16 ile aynı ya da en fazla %11 daha yavaş.
+- **T4'te (16 GB) 1.7B:** `--hz` ile ağırlıklar 2910 yerine 1996 MiB yer kaplar ve hız gerçek zamanın 1.6–2.1 katıdır: BF16 ile aynı ya da en fazla %16 daha yavaş.
 - **Ağırlıklar** iki kod çözücüye aittir. Ses kod çözücüsü kendi ağırlıklarını ekler (float32), metin gömmeleri ise RAM'de kalır (659 MiB).
 - **Uzun metinler sığar:** 51 saniyelik konuşma `--hz` ile en fazla 2.6 GB VRAM kullandı.
 
