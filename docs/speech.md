@@ -15,6 +15,8 @@ real time. With `--hz` the weights stay losslessly compressed in VRAM, and the a
 
 ## 🚀 Start
 
+`pip install -U amafloat` (0.4.0 or newer) installs `amafloat-tts` for Vulkan on Windows and Linux. Faster on NVIDIA under Linux: the CUDA programs in [`amafloat-colab.tar.gz`](https://github.com/AmaLS367/AmaFloat/releases/latest/download/amafloat-colab.tar.gz), which need the CUDA 13 libraries.
+
 Runs on CUDA (NVIDIA, fastest) or Vulkan (`--no-default-features --features vulkan` instead of `--features cuda`):
 
 ```bash
@@ -103,7 +105,7 @@ Qwen3-TTS 0.6B CustomVoice on an RTX 3050 Laptop 4 GB, through the server:
 
 - **1.7B on 4 GB:** Qwen3-TTS 1.7B VoiceDesign does not fit on this card as BF16. With `--hz` its weights take 1982 MiB and it speaks at 1.8× real time. 31 s of speech peaked at 3.6 GB, so nothing else can use much VRAM.
 - **1.7B on a T4 (16 GB):** `--hz` takes 1996 MiB for the weights instead of 2910 and speaks at 1.6–2.1× real time, as fast as BF16 or up to 16% slower.
-- **Vulkan on the same RTX 3050:** the 0.6B model speaks at 1.7× real time with `--hz` and the 1.7B at 1.3×; the first sound of the 0.6B comes after 0.44 s. `--hz` and BF16 give identical audio there too. Tested on NVIDIA; an Intel UHD iGPU works but is about 14× slower than real time; not tested on AMD yet.
+- **Vulkan on the same RTX 3050:** the 0.6B model speaks at 2.2× real time with `--hz` and the 1.7B at 1.5×; the first sound of the 0.6B comes after 0.33 s. `--hz` and BF16 give identical audio there too. Tested on NVIDIA; an Intel UHD iGPU works but is about 14× slower than real time; not tested on AMD yet.
 - **Weights** are those of the two decoders. The audio decoder adds its own (float32), and the text embeddings stay in host
   RAM (659 MiB).
 - **Long texts fit:** 51 s of speech peaked at 2.6 GB of VRAM with `--hz`.

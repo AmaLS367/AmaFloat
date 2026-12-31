@@ -543,7 +543,7 @@ hf download AmaLS367/Qwen3-TTS-12Hz-1.7B-VoiceDesign-AmaFloat --local-dir models
 
 [🔊 Escuchar en las páginas de los modelos](https://huggingface.co/collections/AmaLS367/amafloat-voice-6b3627ab8edf9a7e5fc6233a) · Voces, opciones del servidor y comparación con el original: [docs/speech.md](speech.md)
 
-<sub>CUDA o Vulkan. Por ahora hay que compilar desde el código fuente: la versión 0.3.0 aún no incluye voz.</sub>
+<sub><code>pip install -U amafloat</code> (0.4.0 o posterior) instala <code>amafloat-tts</code> para Vulkan en Windows y Linux. Más rápido con NVIDIA en Linux: los programas CUDA de <a href="https://github.com/AmaLS367/AmaFloat/releases/latest/download/amafloat-colab.tar.gz"><code>amafloat-colab.tar.gz</code></a>, que necesitan las bibliotecas de CUDA 13.</sub>
 
 ---
 

@@ -20,6 +20,8 @@ AmaFloat는 [Qwen3-TTS](https://huggingface.co/collections/Qwen/qwen3-tts)로 �
 
 ## 🚀 시작하기
 
+`pip install -U amafloat`(0.4.0 이상)로 Windows와 Linux에 Vulkan용 `amafloat-tts`가 설치됩니다. Linux의 NVIDIA에서는 [`amafloat-colab.tar.gz`](https://github.com/AmaLS367/AmaFloat/releases/latest/download/amafloat-colab.tar.gz)의 CUDA 프로그램이 더 빠르며 CUDA 13 라이브러리가 필요합니다.
+
 CUDA(NVIDIA, 가장 빠름) 또는 Vulkan(`--features cuda` 대신 `--no-default-features --features vulkan`)에서 실행됩니다:
 
 ```bash
@@ -106,7 +108,7 @@ Qwen3-TTS 0.6B CustomVoice, RTX 3050 Laptop 4 GB, 서버를 통해 측정:
 
 - **4 GB에서 1.7B:** Qwen3-TTS 1.7B VoiceDesign은 BF16으로는 이 GPU에 들어가지 않습니다. `--hz`를 쓰면 가중치가 1982 MiB를 차지하고 실시간의 1.8배 속도로 말합니다. 31초 분량의 음성에서 최고치가 3.6 GB였으므로 다른 프로그램이 쓸 VRAM은 거의 없습니다.
 - **T4(16 GB)에서 1.7B:** `--hz`를 쓰면 가중치가 2910 MiB 대신 1996 MiB를 차지합니다. 속도는 실시간의 1.6–2.1배로, BF16과 같거나 최대 16% 느립니다.
-- **같은 RTX 3050에서 Vulkan:** `--hz`로 0.6B 모델은 실시간의 1.7배, 1.7B는 1.3배 속도로 말하고, 0.6B의 첫 소리는 0.44초 후에 나옵니다. 여기서도 `--hz`와 BF16의 오디오는 동일합니다. NVIDIA에서 테스트했습니다. Intel UHD 내장 GPU에서도 동작하지만 실시간보다 약 14배 느립니다. AMD에서는 아직 테스트하지 않았습니다.
+- **같은 RTX 3050에서 Vulkan:** `--hz`로 0.6B 모델은 실시간의 2.2배, 1.7B는 1.5배 속도로 말하고, 0.6B의 첫 소리는 0.33초 후에 나옵니다. 여기서도 `--hz`와 BF16의 오디오는 동일합니다. NVIDIA에서 테스트했습니다. Intel UHD 내장 GPU에서도 동작하지만 실시간보다 약 14배 느립니다. AMD에서는 아직 테스트하지 않았습니다.
 - **가중치**는 두 디코더의 것입니다. 오디오 디코더는 자체 가중치(float32)를 더 쓰고, 텍스트 임베딩은 호스트 RAM에 남습니다(659 MiB).
 - **긴 텍스트도 들어갑니다:** 51초 분량의 음성에서 `--hz` 사용 시 VRAM 최고치는 2.6 GB였습니다.
 

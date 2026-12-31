@@ -20,6 +20,8 @@ AmaFloat parle avec [Qwen3-TTS](https://huggingface.co/collections/Qwen/qwen3-tt
 
 ## 🚀 Démarrer
 
+`pip install -U amafloat` (0.4.0 ou plus récent) installe `amafloat-tts` pour Vulkan sous Windows et Linux. Plus rapide sur NVIDIA sous Linux : les programmes CUDA de [`amafloat-colab.tar.gz`](https://github.com/AmaLS367/AmaFloat/releases/latest/download/amafloat-colab.tar.gz), qui nécessitent les bibliothèques CUDA 13.
+
 Fonctionne avec CUDA (NVIDIA, le plus rapide) ou Vulkan (`--no-default-features --features vulkan` au lieu de `--features cuda`) :
 
 ```bash
@@ -106,7 +108,7 @@ Qwen3-TTS 0.6B CustomVoice sur une RTX 3050 Laptop de 4 GB, via le serveur :
 
 - **1.7B sur 4 GB :** Qwen3-TTS 1.7B VoiceDesign ne tient pas sur cette carte en BF16. Avec `--hz`, ses poids occupent 1982 MiB et il parle à 1.8× le temps réel. Pour 31 s de parole, le pic a atteint 3.6 GB : il reste donc peu de VRAM pour d'autres programmes.
 - **1.7B sur un T4 (16 GB) :** avec `--hz`, les poids occupent 1996 MiB au lieu de 2910 et la vitesse est de 1.6–2.1× le temps réel, égale à celle de BF16 ou jusqu'à 16% plus basse.
-- **Vulkan sur la même RTX 3050 :** avec `--hz`, le modèle 0.6B parle à 1.7× le temps réel et le 1.7B à 1.3× ; le premier son du 0.6B arrive après 0.44 s. Là aussi, `--hz` et BF16 donnent un audio identique. Testé sur NVIDIA ; un iGPU Intel UHD fonctionne, mais environ 14 fois plus lentement que le temps réel ; pas encore testé sur AMD.
+- **Vulkan sur la même RTX 3050 :** avec `--hz`, le modèle 0.6B parle à 2.2× le temps réel et le 1.7B à 1.5× ; le premier son du 0.6B arrive après 0.33 s. Là aussi, `--hz` et BF16 donnent un audio identique. Testé sur NVIDIA ; un iGPU Intel UHD fonctionne, mais environ 14 fois plus lentement que le temps réel ; pas encore testé sur AMD.
 - **Les poids** sont ceux des deux décodeurs. Le décodeur audio ajoute les siens (float32) et les embeddings de texte restent en RAM (659 MiB).
 - **Les longs textes tiennent :** 51 s de parole ont atteint un pic de 2.6 GB de VRAM avec `--hz`.
 

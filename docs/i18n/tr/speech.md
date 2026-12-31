@@ -20,6 +20,8 @@ AmaFloat, [Qwen3-TTS](https://huggingface.co/collections/Qwen/qwen3-tts) ile kon
 
 ## 🚀 Başlangıç
 
+`pip install -U amafloat` (0.4.0 veya üstü), Windows ve Linux'ta Vulkan için `amafloat-tts` programını kurar. Linux'ta NVIDIA ile daha hızlısı: [`amafloat-colab.tar.gz`](https://github.com/AmaLS367/AmaFloat/releases/latest/download/amafloat-colab.tar.gz) içindeki CUDA programları; CUDA 13 kitaplıkları gerekir.
+
 CUDA (NVIDIA, en hızlısı) veya Vulkan ile çalışır (`--features cuda` yerine `--no-default-features --features vulkan`):
 
 ```bash
@@ -106,7 +108,7 @@ Qwen3-TTS 0.6B CustomVoice, RTX 3050 Laptop 4 GB üzerinde, sunucu aracılığı
 
 - **4 GB'de 1.7B:** Qwen3-TTS 1.7B VoiceDesign, BF16 olarak bu karta sığmaz. `--hz` ile ağırlıkları 1982 MiB yer kaplar ve gerçek zamanın 1.8 katı hızda konuşur. 31 saniyelik konuşmada en yüksek kullanım 3.6 GB oldu; diğer programlara az VRAM kalır.
 - **T4'te (16 GB) 1.7B:** `--hz` ile ağırlıklar 2910 yerine 1996 MiB yer kaplar ve hız gerçek zamanın 1.6–2.1 katıdır: BF16 ile aynı ya da en fazla %16 daha yavaş.
-- **Aynı RTX 3050'de Vulkan:** `--hz` ile 0.6B modeli gerçek zamanın 1.7 katı, 1.7B ise 1.3 katı hızda konuşur; 0.6B'nin ilk sesi 0.44 sn sonra gelir. Burada da `--hz` ve BF16 aynı sesi verir. NVIDIA'da denendi; Intel UHD tümleşik GPU'da çalışır ama gerçek zamandan yaklaşık 14 kat yavaştır; AMD'de henüz denenmedi.
+- **Aynı RTX 3050'de Vulkan:** `--hz` ile 0.6B modeli gerçek zamanın 2.2 katı, 1.7B ise 1.5 katı hızda konuşur; 0.6B'nin ilk sesi 0.33 sn sonra gelir. Burada da `--hz` ve BF16 aynı sesi verir. NVIDIA'da denendi; Intel UHD tümleşik GPU'da çalışır ama gerçek zamandan yaklaşık 14 kat yavaştır; AMD'de henüz denenmedi.
 - **Ağırlıklar** iki kod çözücüye aittir. Ses kod çözücüsü kendi ağırlıklarını ekler (float32), metin gömmeleri ise RAM'de kalır (659 MiB).
 - **Uzun metinler sığar:** 51 saniyelik konuşma `--hz` ile en fazla 2.6 GB VRAM kullandı.
 
