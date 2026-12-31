@@ -215,6 +215,7 @@ impl FastModel {
                 dlog: base + o_dlog as u64,
                 cap: self.cap_step.as_ref().map_or(0, |c| c.device_ptr(&s).0 + (i * self.cap_ids.len() * self.d.hidden * 2) as u64),
                 keep: if keeps > 0 { base + o_keep as u64 } else { 0 },
+                inp: 0,
             };
             mtp_tmp.push((ab.tmp, ab.h, ab.dlog));
             let (tb, lb, ends) = self.mega_ops(&ab, base + o_pv as u64, base + o_pi as u64, base + o_done as u64);

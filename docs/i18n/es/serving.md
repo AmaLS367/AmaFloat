@@ -452,6 +452,7 @@ Por defecto el servidor solo acepta conexiones del mismo equipo. Tienes dos opci
 | `GET` | `/v1/models` | El modelo y sus copias `--variant`; `meta.n_ctx` es la longitud del contexto |
 | `POST` | `/v1/chat/completions` | Chat; `stream` para SSE |
 | `POST` | `/v1/completions` | Completado de texto sin plantilla; `stream` para SSE |
+| `POST` | `/v1/audio/speech` | [Texto a voz](speech.md) |
 | `POST` | `/apply-template` | Devuelve `{"prompt": ...}`: el prompt de chat que vería el modelo |
 | `POST` | `/tokenize` | `{"content": ..., "with_pieces": bool}` → `{"tokens": [...]}` |
 | `POST` | `/detokenize` | `{"tokens": [...]}` → `{"content": ...}` |

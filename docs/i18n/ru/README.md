@@ -100,7 +100,7 @@ amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
 >
 > 🕰️ **GTX 1060 или другая старая карта?** Что поместится и как запустить: [Старый GPU, веса полной точности](older-gpus.md).
 >
-> **[Руководство по CLI](cli.md)** · [Готовые ZIP-архивы](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Сервер и клиенты](serving.md) · [Диффузия и ComfyUI](diffusion.md) · [Скрытое квантование](hidden-quantization.md)
+> **[Руководство по CLI](cli.md)** · [Готовые ZIP-архивы](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Сервер и клиенты](serving.md) · [Синтез речи](speech.md) · [Диффузия и ComfyUI](diffusion.md) · [Скрытое квантование](hidden-quantization.md)
 
 ---
 

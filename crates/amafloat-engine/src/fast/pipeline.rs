@@ -268,8 +268,8 @@ impl Pipeline {
             let second = a.shard.layers.end % 2 == 0;
             let dst_second = second && to != 0;
             if rows.is_some() {
-                let src = &a.prefill.as_ref().unwrap()._acts;
-                let dst = &mut b.prefill.as_mut().unwrap()._acts;
+                let src = &a.prefill.as_ref().unwrap().acts;
+                let dst = &mut b.prefill.as_mut().unwrap().acts;
                 copy(&src[second as usize], &mut dst[dst_second as usize], a.d.hp, b.d.hp)?;
                 copy(&src[2], &mut dst[2], a.tmp.len(), b.tmp.len())?;
             } else {
@@ -277,8 +277,8 @@ impl Pipeline {
                 copy(&a.tmp, &mut b.tmp, a.d.hidden, b.d.hidden)?;
             }
         } else if rows.is_some() {
-            let src = &a.prefill.as_ref().unwrap()._acts;
-            let dst = &mut b.prefill.as_mut().unwrap()._acts;
+            let src = &a.prefill.as_ref().unwrap().acts;
+            let dst = &mut b.prefill.as_mut().unwrap().acts;
             if a.d.sandwich {
                 copy(&src[1], &mut dst[1], a.d.hp, b.d.hp)?;
                 copy(&src[2], &mut dst[2], a.tmp.len(), b.tmp.len())?;
@@ -336,7 +336,7 @@ impl Pipeline {
             Mode::Prompt(_) => {
                 for row in 0..n {
                     let at = row * stride + start;
-                    transfer(self.host, &root.prefill.as_ref().unwrap()._acts[6], at, &mut b.prefill.as_mut().unwrap()._acts[6], at, len)?;
+                    transfer(self.host, &root.prefill.as_ref().unwrap().acts[6], at, &mut b.prefill.as_mut().unwrap().acts[6], at, len)?;
                 }
             }
             Mode::Verify(_) => copy_spec(self.host, root, b, 6, 6, start, len)?,

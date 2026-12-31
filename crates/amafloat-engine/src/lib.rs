@@ -34,6 +34,7 @@ pub mod spec;
 #[cfg(feature = "cuda")]
 mod ssd_q4;
 pub mod tools;
+pub mod tts;
 pub mod tui;
 #[cfg(feature = "gpu")]
 pub mod vkdflash;

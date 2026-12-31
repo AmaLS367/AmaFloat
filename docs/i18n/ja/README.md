@@ -100,7 +100,7 @@ amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
 >
 > 🕰️ **GTX 1060 などの古いカードをお持ちですか？** 何が入り、どう動かすかはこちら：[古い GPU、フル精度の重み](older-gpus.md)。
 >
-> **[CLI パッケージガイド](cli.md)** · [スタンドアロン ZIP のダウンロード](https://github.com/AmaLS367/AmaFloat/releases/latest) · [サーバーとクライアントのガイド](serving.md) · [拡散モデルと ComfyUI](diffusion.md) · [隠れた量子化](hidden-quantization.md)
+> **[CLI パッケージガイド](cli.md)** · [スタンドアロン ZIP のダウンロード](https://github.com/AmaLS367/AmaFloat/releases/latest) · [サーバーとクライアントのガイド](serving.md) · [音声合成](speech.md) · [拡散モデルと ComfyUI](diffusion.md) · [隠れた量子化](hidden-quantization.md)
 
 ---
 

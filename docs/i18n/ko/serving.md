@@ -452,6 +452,7 @@ Continue CLI(`cn -p "..." --config config.yaml`)로 테스트했습니다. VS Co
 | `GET` | `/v1/models` | 모델과 `--variant` 사본. `meta.n_ctx`가 컨텍스트 길이 |
 | `POST` | `/v1/chat/completions` | 채팅. SSE는 `stream` |
 | `POST` | `/v1/completions` | 원시 텍스트 완성. SSE는 `stream` |
+| `POST` | `/v1/audio/speech` | [음성 합성](speech.md) |
 | `POST` | `/apply-template` | `{"prompt": ...}` 반환: 모델이 보게 될 채팅 프롬프트 |
 | `POST` | `/tokenize` | `{"content": ..., "with_pieces": bool}` → `{"tokens": [...]}` |
 | `POST` | `/detokenize` | `{"tokens": [...]}` → `{"content": ...}` |

@@ -452,6 +452,7 @@ models:
 | `GET` | `/v1/models` | Модель и её копии `--variant`; `meta.n_ctx` — длина контекста |
 | `POST` | `/v1/chat/completions` | Чат; `stream` для SSE |
 | `POST` | `/v1/completions` | Дополнение обычного текста; `stream` для SSE |
+| `POST` | `/v1/audio/speech` | [Синтез речи](speech.md) |
 | `POST` | `/apply-template` | Возвращает `{"prompt": ...}`: промпт чата, который увидела бы модель |
 | `POST` | `/tokenize` | `{"content": ..., "with_pieces": bool}` → `{"tokens": [...]}` |
 | `POST` | `/detokenize` | `{"tokens": [...]}` → `{"content": ...}` |

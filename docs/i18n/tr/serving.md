@@ -452,6 +452,7 @@ Sunucu varsayılan olarak yalnızca aynı makineden gelen bağlantıları kabul 
 | `GET` | `/v1/models` | Model ve `--variant` kopyaları; `meta.n_ctx` bağlam uzunluğudur |
 | `POST` | `/v1/chat/completions` | Sohbet; SSE için `stream` |
 | `POST` | `/v1/completions` | Ham metin tamamlama; SSE için `stream` |
+| `POST` | `/v1/audio/speech` | [Metinden sese](speech.md) |
 | `POST` | `/apply-template` | `{"prompt": ...}` döndürür: modelin göreceği sohbet istemi |
 | `POST` | `/tokenize` | `{"content": ..., "with_pieces": bool}` → `{"tokens": [...]}` |
 | `POST` | `/detokenize` | `{"tokens": [...]}` → `{"content": ...}` |

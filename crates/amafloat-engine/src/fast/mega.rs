@@ -287,8 +287,13 @@ impl FastModel {
                 } else {
                     ab.proj
                 };
+                if gi == 0 && self.inp.is_some() {
+                    // Embedding input: the row seeds h, and the first layer reads h like the others.
+                    ops.push(Op { ty: OP_NORM, k: hp, i2: 1, x: ab.inp, y: ab.h, ..Default::default() });
+                    labels.push("input");
+                }
                 // in_proj: the first layer reads the embedding row (and seeds h).
-                ops.push(if gi == 0 && self.shard.first() {
+                ops.push(if gi == 0 && self.shard.first() && self.inp.is_none() {
                     Op {
                         ty: OP_GEMV,
                         in_mode: IN_EMBED,

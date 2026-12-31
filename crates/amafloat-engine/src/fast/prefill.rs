@@ -28,12 +28,16 @@ pub(super) struct Prefill {
     /// Per token: input id and position.
     pub(super) tok: CudaSlice<u32>,
     pub(super) pos: CudaSlice<i32>,
-    pub(super) _acts: Vec<CudaSlice<u16>>,
+    /// Activation buffers of `t` tokens; `INP`: the input rows of a model fed with embeddings.
+    pub(super) acts: Vec<CudaSlice<u16>>,
     pub(super) x: CudaSlice<u16>,
     pub(super) y: CudaSlice<f32>,
     /// Decoded Huffman matrix (empty without --hz).
     pub(super) w: CudaSlice<u16>,
 }
+
+/// Index of the input rows in `Prefill::acts`.
+pub(super) const INP: usize = 7;
 
 /// Where a prefill GEMM's matrix comes from.
 #[derive(Clone)]
@@ -199,6 +203,7 @@ impl FastModel {
             self.act.len(),
             self.gemma.as_ref().map_or(0, |g| g.raw.len()),
             self.gemma.as_ref().map_or(0, |g| g.buf.len()),
+            self.inp.as_ref().map_or(0, |x| x.len()),
         ];
         // Buffer sizes from one token's table: GEMM in / out, decoded matrix, attention q.
         let one = self.mega_ops(&Acts::default(), 0, 0, 0).0;
@@ -249,6 +254,7 @@ impl FastModel {
                 logits: 0,
                 tok: tok.device_ptr(&s).0 + 4 * i as u64,
                 pos: pos.device_ptr(&s).0 + 4 * i as u64,
+                inp: at(INP),
                 cap: if cap0 == 0 { 0 } else { cap0 + (i * cap_row * 2) as u64 },
                 ..Default::default()
             };
@@ -400,7 +406,7 @@ impl FastModel {
             cnts: s.alloc_zeros(seqmax.max(1))?,
             tok,
             pos,
-            _acts: acts,
+            acts,
             x: s.alloc_zeros(t * kmax)?,
             y: s.alloc_zeros(t * nmax)?,
             // (Bit-split matrices are joined in the exact pass's buffer.)

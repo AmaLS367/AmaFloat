@@ -100,7 +100,7 @@ Punta un qualsiasi client OpenAI a `http://127.0.0.1:8080/v1` (lo stesso server 
 >
 > 🕰️ **Hai una GTX 1060 o un'altra scheda più vecchia?** Guarda che cosa ci sta e come eseguirlo: [GPU vecchia, pesi a piena precisione](older-gpus.md).
 >
-> **[Guida al pacchetto CLI](cli.md)** · [Download ZIP autonomi](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Guida a server e client](serving.md) · [Diffusione e ComfyUI](diffusion.md) · [Quantizzazione nascosta](hidden-quantization.md)
+> **[Guida al pacchetto CLI](cli.md)** · [Download ZIP autonomi](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Guida a server e client](serving.md) · [Sintesi vocale](speech.md) · [Diffusione e ComfyUI](diffusion.md) · [Quantizzazione nascosta](hidden-quantization.md)
 
 ---
 

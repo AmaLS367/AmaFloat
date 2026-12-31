@@ -126,6 +126,9 @@ pub struct Config {
     pub longrope: Option<LongRope>,
     /// Phi-3: fused `qkv_proj` and `gate_up_proj` (rows q | k | v and gate | up).
     pub fused: bool,
+    /// The input is embedding rows (`FastModel::feed_rows`), not token ids: the checkpoint has
+    /// no `embed_tokens`.
+    pub rows_input: bool,
 }
 
 /// Phi-3 longrope (`transformers` `_compute_longrope_parameters`): per-pair frequency divisors
@@ -150,6 +153,11 @@ impl LongRope {
 impl Config {
     pub fn from_file(path: &std::path::Path) -> Result<Self> {
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?).context("parse config.json")?;
+        Self::from_value(v)
+    }
+
+    /// `from_file` of a parsed config.json.
+    pub fn from_value(v: serde_json::Value) -> Result<Self> {
         let tied = amafloat_core::model_config::tied_embeddings(&v);
         if v["model_type"] == "lfm3" {
             return Self::lfm3(&v, tied);
@@ -181,7 +189,7 @@ impl Config {
             1
         };
         ensure!(loops >= 1, "num_loops = 0");
-        let mut r: RawConfig = serde_json::from_slice(&std::fs::read(path)?).context("parse config.json")?;
+        let mut r = RawConfig::deserialize(&v).context("parse config.json")?;
         r.tie_word_embeddings = tied;
         let phi = r.model_type == "phi3";
         if phi {
@@ -233,6 +241,7 @@ impl Config {
             rope_mscale: 1.0,
             longrope: None,
             fused: false,
+            rows_input: false,
         };
         if phi {
             cfg.phi3(&v, hd, theta)?;
@@ -365,6 +374,7 @@ impl Config {
             rope_mscale: 1.0,
             longrope: None,
             fused: false,
+            rows_input: false,
         })
     }
 
@@ -446,6 +456,7 @@ impl Config {
             rope_mscale: 1.0,
             longrope: None,
             fused: false,
+            rows_input: false,
             muse: None,
         })
     }
@@ -526,6 +537,7 @@ impl Config {
             rope_mscale: 1.0,
             longrope: None,
             fused: false,
+            rows_input: false,
         })
     }
 }

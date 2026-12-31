@@ -491,6 +491,7 @@ options:
 | `GET` | `/v1/models` | The model and its `--variant` copies; `meta.n_ctx` is the context length |
 | `POST` | `/v1/chat/completions` | Chat; `stream` for SSE |
 | `POST` | `/v1/completions` | Raw text completion; `stream` for SSE |
+| `POST` | `/v1/audio/speech` | Text to speech, when the model is a speech model ([docs](speech.md)) |
 | `POST` | `/apply-template` | Returns `{"prompt": ...}`: the chat prompt the model would see |
 | `POST` | `/tokenize` | `{"content": ..., "with_pieces": bool}` → `{"tokens": [...]}` |
 | `POST` | `/detokenize` | `{"tokens": [...]}` → `{"content": ...}` |

@@ -712,7 +712,12 @@ impl FastModel {
                     ropes.push(up32(&c.kernel_rope(i, hd))?);
                 }
                 act_len = d.qp.max(d.hidden);
-                embed = if shard.first() { Some(load_mat_k(&[format!("{pre}.embed_tokens.weight")], d.hidden, hp, true, None)?.0) } else { None };
+                ensure!(
+                    !c.rows_input || (!shard.split() && !d.sandwich && !c.tie_word_embeddings),
+                    "embedding input: one GPU, pre-norm Llama layers and an untied lm_head"
+                );
+                embed =
+                    if shard.first() && !c.rows_input { Some(load_mat_k(&[format!("{pre}.embed_tokens.weight")], d.hidden, hp, true, None)?.0) } else { None };
                 lm_head = if !shard.head || c.tie_word_embeddings { None } else { Some(load_mat_k(&["lm_head.weight".into()], d.hidden, hp, false, None)?.0) };
                 // (Muse Glimmer: the final norm is a plain w * x * inv.)
                 final_norm = norm_w(&if lfm { "model.embedding_norm.weight".to_string() } else { format!("{pre}.norm.weight") }, hp)?;
@@ -742,6 +747,7 @@ impl FastModel {
             tmp: stream.alloc_zeros(d.hidden.max(d.inter))?,
             qbuf: stream.alloc_zeros(nh * hd)?,
             logits: stream.alloc_zeros(d.vocab)?,
+            inp: if matches!(arch, Arch::Llama(c) if c.rows_input) { Some(stream.alloc_zeros(d.hp)?) } else { None },
             pv: stream.alloc_zeros(ARGMAX_PARTS as usize)?,
             pi: stream.alloc_zeros(ARGMAX_PARTS as usize)?,
             tok: stream.alloc_zeros(1)?,
@@ -769,6 +775,8 @@ impl FastModel {
             spec: None,
             spec_tried: false,
             lanes: None,
+            heads: Vec::new(),
+            head: 0,
             gemma,
             mtp,
             kvz_on: kvz,

@@ -100,7 +100,7 @@ Herhangi bir OpenAI istemcisini `http://127.0.0.1:8080/v1` adresine yönlendir (
 >
 > 🕰️ **GTX 1060 ya da başka bir eski kartın mı var?** Neyin sığdığını ve nasıl çalıştırılacağını gör: [Eski GPU, tam hassasiyetli ağırlıklar](older-gpus.md).
 >
-> **[CLI paketi kılavuzu](cli.md)** · [Bağımsız ZIP indirmeleri](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Sunucu ve istemci kılavuzu](serving.md) · [Difüzyon ve ComfyUI](diffusion.md) · [Gizli kuantizasyon](hidden-quantization.md)
+> **[CLI paketi kılavuzu](cli.md)** · [Bağımsız ZIP indirmeleri](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Sunucu ve istemci kılavuzu](serving.md) · [Metinden sese](speech.md) · [Difüzyon ve ComfyUI](diffusion.md) · [Gizli kuantizasyon](hidden-quantization.md)
 
 ---
 

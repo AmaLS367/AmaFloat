@@ -452,6 +452,7 @@ models:
 | `GET` | `/v1/models` | 模型及其 `--variant` 副本；`meta.n_ctx` 为上下文长度 |
 | `POST` | `/v1/chat/completions` | 聊天；`stream` 启用 SSE |
 | `POST` | `/v1/completions` | 原始文本补全；`stream` 启用 SSE |
+| `POST` | `/v1/audio/speech` | [文本转语音](speech.md) |
 | `POST` | `/apply-template` | 返回 `{"prompt": ...}`：模型将看到的聊天提示 |
 | `POST` | `/tokenize` | `{"content": ..., "with_pieces": bool}` → `{"tokens": [...]}` |
 | `POST` | `/detokenize` | `{"tokens": [...]}` → `{"content": ...}` |

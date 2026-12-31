@@ -10,6 +10,8 @@ mod anthropic;
 mod cache;
 mod ollama;
 mod openai;
+#[cfg(feature = "cuda")]
+mod speech;
 mod worker;
 
 use std::collections::HashMap;
@@ -192,6 +194,18 @@ fn main() -> Result<()> {
     let model_id = a.alias.clone().unwrap_or_else(|| {
         a.engine.model.canonicalize().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "amafloat".into())
     });
+    let cors = if a.cors_origin.is_empty() {
+        CorsLayer::permissive()
+    } else {
+        let origins = a.cors_origin.iter().map(|o| HeaderValue::from_str(o).with_context(|| format!("--cors-origin {o}"))).collect::<Result<Vec<_>>>()?;
+        CorsLayer::permissive().allow_origin(AllowOrigin::list(origins))
+    };
+    if amafloat_engine::tts::is_tts(&a.engine.model) {
+        #[cfg(feature = "cuda")]
+        return speech::serve(a, model_id, cors);
+        #[cfg(not(feature = "cuda"))]
+        anyhow::bail!("text to speech needs a CUDA build");
+    }
     let defaults = generation_defaults(&a.engine.model);
     let metrics = Arc::new(Metrics::default());
 
@@ -294,12 +308,6 @@ fn main() -> Result<()> {
         started: SystemTime::now(),
     });
 
-    let cors = if a.cors_origin.is_empty() {
-        CorsLayer::permissive()
-    } else {
-        let origins = a.cors_origin.iter().map(|o| HeaderValue::from_str(o).with_context(|| format!("--cors-origin {o}"))).collect::<Result<Vec<_>>>()?;
-        CorsLayer::permissive().allow_origin(AllowOrigin::list(origins))
-    };
     let limiter = Arc::new(RateLimiter::new(a.rate_limit));
     let access_log = !a.no_access_log;
 
@@ -347,6 +355,18 @@ fn main() -> Result<()> {
 
 /// Ctrl-C or SIGTERM: stop accepting connections; requests in flight finish first.
 async fn shutdown_signal(s: Arc<AppState>) {
+    stop_signal().await;
+    let m = &s.metrics;
+    let busy = m.processing.load(Ordering::Relaxed) + m.queued.load(Ordering::Relaxed).max(0);
+    if busy > 0 {
+        println!("shutting down: finishing {busy} request(s) first");
+    } else {
+        println!("shutting down");
+    }
+}
+
+/// Resolves on the first Ctrl-C or SIGTERM; a second Ctrl-C quits at once.
+async fn stop_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -362,19 +382,11 @@ async fn shutdown_signal(s: Arc<AppState>) {
         _ = ctrl_c => {}
         _ = term => {}
     }
-    // A second Ctrl-C quits at once.
     tokio::spawn(async {
         let _ = tokio::signal::ctrl_c().await;
         println!("forced exit");
         std::process::exit(130);
     });
-    let m = &s.metrics;
-    let busy = m.processing.load(Ordering::Relaxed) + m.queued.load(Ordering::Relaxed).max(0);
-    if busy > 0 {
-        println!("shutting down: finishing {busy} request(s) first");
-    } else {
-        println!("shutting down");
-    }
 }
 
 /// One line per request: client, method, path, status, time.
@@ -504,12 +516,16 @@ pub fn bad(msg: impl std::fmt::Display) -> ApiError {
 }
 
 pub fn check_key(s: &AppState, h: &HeaderMap) -> Result<(), ApiError> {
-    if s.api_keys.is_empty() {
+    key_ok(&s.api_keys, h)
+}
+
+pub fn key_ok(keys: &[String], h: &HeaderMap) -> Result<(), ApiError> {
+    if keys.is_empty() {
         return Ok(());
     }
     let bearer = h.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
     let x = h.get("x-api-key").and_then(|v| v.to_str().ok());
-    let ok = [bearer, x].into_iter().flatten().any(|given| s.api_keys.iter().any(|k| eq_ct(k.as_bytes(), given.as_bytes())));
+    let ok = [bearer, x].into_iter().flatten().any(|given| keys.iter().any(|k| eq_ct(k.as_bytes(), given.as_bytes())));
     if ok { Ok(()) } else { Err(ApiError(StatusCode::UNAUTHORIZED, "invalid API key".into())) }
 }
 

@@ -452,6 +452,7 @@ Di norma il server accetta connessioni solo dalla stessa macchina. Hai due possi
 | `GET` | `/v1/models` | Il modello e le sue copie `--variant`; `meta.n_ctx` è la lunghezza del contesto |
 | `POST` | `/v1/chat/completions` | Chat; `stream` per SSE |
 | `POST` | `/v1/completions` | Completamento di testo grezzo; `stream` per SSE |
+| `POST` | `/v1/audio/speech` | [Sintesi vocale](speech.md) |
 | `POST` | `/apply-template` | Restituisce `{"prompt": ...}`: il prompt di chat che il modello vedrebbe |
 | `POST` | `/tokenize` | `{"content": ..., "with_pieces": bool}` → `{"tokens": [...]}` |
 | `POST` | `/detokenize` | `{"tokens": [...]}` → `{"content": ...}` |

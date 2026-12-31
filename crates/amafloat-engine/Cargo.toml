@@ -66,6 +66,11 @@ name = "amafloat-run"
 path = "src/bin/amafloat-run.rs"
 
 [[bin]]
+name = "amafloat-tts"
+path = "src/bin/amafloat-tts.rs"
+required-features = ["cuda"]
+
+[[bin]]
 name = "gemv-bench"
 path = "src/bin/gemv-bench.rs"
 required-features = ["cuda"]

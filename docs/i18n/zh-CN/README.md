@@ -100,7 +100,7 @@ amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
 >
 > 🕰️ **手头是 GTX 1060 或其他旧卡？** 看看放得下什么、怎么运行：[旧 GPU，全精度权重](older-gpus.md)。
 >
-> **[CLI 使用指南](cli.md)** · [独立 ZIP 下载](https://github.com/AmaLS367/AmaFloat/releases/latest) · [服务器与客户端指南](serving.md) · [扩散模型与 ComfyUI](diffusion.md) · [隐藏的量化](hidden-quantization.md)
+> **[CLI 使用指南](cli.md)** · [独立 ZIP 下载](https://github.com/AmaLS367/AmaFloat/releases/latest) · [服务器与客户端指南](serving.md) · [文本转语音](speech.md) · [扩散模型与 ComfyUI](diffusion.md) · [隐藏的量化](hidden-quantization.md)
 
 ---
 

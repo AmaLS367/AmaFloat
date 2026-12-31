@@ -452,6 +452,7 @@ Continue CLI（`cn -p "..." --config config.yaml`）でテストしました。V
 | `GET` | `/v1/models` | モデルとその `--variant` コピー。`meta.n_ctx` がコンテキスト長 |
 | `POST` | `/v1/chat/completions` | チャット。SSE には `stream` |
 | `POST` | `/v1/completions` | 生テキストの補完。SSE には `stream` |
+| `POST` | `/v1/audio/speech` | [音声合成](speech.md) |
 | `POST` | `/apply-template` | `{"prompt": ...}` を返す：モデルが見るチャットプロンプト |
 | `POST` | `/tokenize` | `{"content": ..., "with_pieces": bool}` → `{"tokens": [...]}` |
 | `POST` | `/detokenize` | `{"tokens": [...]}` → `{"content": ...}` |

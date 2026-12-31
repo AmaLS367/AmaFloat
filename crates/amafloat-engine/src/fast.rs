@@ -12,6 +12,7 @@ pub use bitsplit::SplitStats;
 pub mod dory;
 mod draft;
 mod eager;
+mod embeds;
 mod kv;
 mod lanes;
 mod load;
@@ -511,6 +512,11 @@ pub struct FastModel {
     spec_tried: bool,
     /// Several sequences (`enable_lanes`).
     lanes: Option<lanes::Lanes>,
+    /// `rows_input`: the embedding row of the next step.
+    inp: Option<CudaSlice<u16>>,
+    /// More lm_heads of the same shape (`add_heads`), and the one in use (0: `lm_head`).
+    heads: Vec<Mat>,
+    head: usize,
     gemma: Option<GemmaState>,
     mtp: Option<MtpHead>,
     /// KVZ caches requested (`new`); the pool exists once the megakernel is loaded.
@@ -546,6 +552,8 @@ struct Acts {
     /// `--bit-split`: a projection row per recurrent layer (`keep_row`), for replaying their
     /// states (0: they use `proj`).
     keep: u64,
+    /// The input row of a model fed with embeddings (`llama::Config::rows_input`; 0: token ids).
+    inp: u64,
 }
 
 impl Acts {
@@ -568,6 +576,7 @@ impl Acts {
             dlog: m.mtp.as_ref().map_or(0, |t| t.dlogits.device_ptr(s).0),
             cap: m.cap_step.as_ref().map_or(0, |c| c.device_ptr(s).0),
             keep: 0,
+            inp: m.inp.as_ref().map_or(0, p),
         }
     }
 }
@@ -749,7 +758,7 @@ impl FastModel {
             .as_ref()
             .map_or(0, |t| [&t.fc_e, &t.fc_h, &t.attn.w_in, &t.attn.w_out, &t.w_gate_up, &t.w_down].into_iter().chain(&t.head).map(|m| m.bytes()).sum());
         let v: usize = self.variants.iter().flatten().map(|(_, _, m)| m.bytes()).sum();
-        l + t + v + self.embed.as_ref().map_or(0, Mat::bytes) + self.lm_head.as_ref().map_or(0, Mat::bytes)
+        l + t + v + self.embed.as_ref().map_or(0, Mat::bytes) + self.lm_head.iter().chain(&self.heads).map(Mat::bytes).sum::<usize>()
     }
 
     /// Megakernel grid size and op count, if enabled.

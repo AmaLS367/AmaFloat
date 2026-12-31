@@ -1,0 +1,114 @@
+🌐 [English](../../../docs/speech.md) · [Русский](../ru/speech.md) · [简体中文](../zh-CN/speech.md) · [日本語](../ja/speech.md) · [한국어](../ko/speech.md) · [Español](../es/speech.md) · **Português (Brasil)** · [Français](../fr/speech.md) · [Deutsch](../de/speech.md) · [Italiano](../it/speech.md) · [Türkçe](../tr/speech.md)
+
+[Visão geral](README.md) · [Linha de comando](cli.md) · [Servidor](serving.md) · [Difusão](diffusion.md) · [ComfyUI](comfyui.md) · [GPUs antigas](older-gpus.md) · [Quantização oculta](hidden-quantization.md) · [Qualquer largura de bits e 8 bits](varbit-and-8bit.md) · [Benchmarks de modelos](model-benchmarks.md) · [Benchmarks da comunidade](community-benchmarks.md)
+
+> Esta é uma tradução. Se divergir do [original em inglês](../../speech.md), vale o original.
+
+---
+
+# 🗣️ Texto para fala
+
+O AmaFloat fala com o [Qwen3-TTS](https://huggingface.co/collections/Qwen/qwen3-tts): 10 idiomas, na GPU de um notebook, mais rápido que em tempo real. Com `--hz`, os pesos continuam comprimidos sem perdas na VRAM e o áudio é o mesmo arquivo, byte a byte.
+
+- 🚀 [Começar](#start)
+- 🛰️ [Servidor](#server)
+- 📊 [Como ler os números](#numbers)
+- 🎯 [É igual ao original?](#exact)
+- ⚠️ [Limitações](#limitations)
+
+<a id="start"></a>
+
+## 🚀 Começar
+
+É preciso ter uma GPU NVIDIA e uma compilação com CUDA:
+
+```bash
+cargo build --release -p amafloat-engine --bin amafloat-tts --bin amafloat-serve --features cuda
+hf download Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice --local-dir models/qwen3-tts
+
+./target/release/amafloat-tts --model models/qwen3-tts --hz --voice ryan --language english \
+  -t "Hello! This is a test." -o hello.wav
+```
+
+`--voices` lista as vozes e os idiomas do modelo. Sem `-t`, o texto vem da entrada padrão. `--seed` dá outra leitura do mesmo texto; `--temperature 0` dá sempre a mesma.
+
+**Uma voz a partir de uma descrição.** O modelo 1.7B VoiceDesign não tem vozes prontas: `--instruct` descreve uma (`instructions` no servidor).
+
+```bash
+./target/release/amafloat-tts --model models/qwen3-tts-design --hz --language english \
+  --instruct "A calm, deep male voice, speaking slowly and warmly." -t "Hello! This is a test." -o hello.wav
+```
+
+**Arquivos menores (opcional).** O modelo ocupa 1.73 GB em vez de 2.49, e `amafloat decompress` devolve os arquivos originais:
+
+```bash
+mkdir -p models/qwen3-tts-amaf/speech_tokenizer
+cp models/qwen3-tts/*.json models/qwen3-tts/merges.txt models/qwen3-tts-amaf/
+cp models/qwen3-tts/speech_tokenizer/*.json models/qwen3-tts-amaf/speech_tokenizer/
+amafloat compress models/qwen3-tts/model.safetensors models/qwen3-tts-amaf/model.amaf
+amafloat compress models/qwen3-tts/speech_tokenizer/model.safetensors models/qwen3-tts-amaf/speech_tokenizer/model.amaf
+```
+
+<a id="server"></a>
+
+## 🛰️ Servidor
+
+O `amafloat-serve` reconhece um modelo de fala pelo `config.json` e oferece a API de fala da OpenAI:
+
+```bash
+./target/release/amafloat-serve --model models/qwen3-tts --hz
+
+curl http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' \
+  -d '{"input": "Hello! This is a test.", "voice": "ryan", "language": "english"}' -o hello.wav
+```
+
+| Campo | Significado |
+| :--- | :--- |
+| `input` | O texto |
+| `voice` | Uma voz do modelo (`GET /v1/audio/voices` lista todas) |
+| `language` | Padrão: auto. Não é um campo da OpenAI |
+| `instructions` | Como falar, se o modelo aceitar |
+| `response_format` | `wav` (padrão) ou `pcm` (16 bits, mono, 24 kHz) |
+| `stream` | Enviar o áudio enquanto ele é gerado; ativado por padrão com `pcm` |
+| `temperature`, `seed` | Amostragem; sem `seed`, cada requisição soa um pouco diferente |
+
+As requisições são processadas uma por vez; as outras esperam na fila. `--api-key`, `--rate-limit`, `--cors-origin` e `--max-queue` funcionam como nos [modelos de texto](serving.md).
+
+<a id="numbers"></a>
+
+## 📊 Como ler os números
+
+Qwen3-TTS 0.6B CustomVoice em uma RTX 3050 Laptop de 4 GB, pelo servidor:
+
+| | BF16 | `--hz` | |
+|---|---:|---:|---:|
+| Pesos na VRAM, MiB | 1056 | **725** | −31% |
+| Quadros por segundo (tempo real: 12.5) | 39.5 | **45.4** | ×1.15 |
+| Velocidade da requisição inteira, × tempo real | 2.5 | **2.8** |  |
+| Primeiro áudio em streaming, ms | 279 | **261** |  |
+
+- **1.7B em 4 GB:** o Qwen3-TTS 1.7B VoiceDesign não cabe nesta placa em BF16. Com `--hz`, os pesos ocupam 1982 MiB e ele fala a 1.8× tempo real. Com 31 s de fala o pico foi de 3.6 GB, então sobra pouca VRAM para outros programas.
+- **Os pesos** são os dos dois decodificadores. O decodificador de áudio soma os seus (float32), e os embeddings de texto ficam na RAM (659 MiB).
+- **Textos longos cabem:** 51 s de fala chegaram a um pico de 2.6 GB de VRAM com `--hz`.
+
+<a id="exact"></a>
+
+## 🎯 É igual ao original?
+
+`--hz` e BF16 geram o mesmo áudio. Para comparar com o código original em PyTorch, demos aos dois os mesmos códigos (uma frase em inglês e uma em russo, 60 quadros cada) e medimos a distância até o original em float32:
+
+| Distância até o original em float32 | Original em BF16 | AmaFloat |
+|---|---:|---:|
+| Decodificador principal, divergência KL (en / ru) | 0.00055 / 0.00109 | **0.00049 / 0.00096** |
+| Preditor de códigos, divergência KL (en / ru) | 0.0133 / 0.0107 | **0.0023 / 0.0015** |
+| Áudio dos mesmos códigos, SNR (en / ru) | 36 / 35 dB | **67 / 66 dB** |
+
+Ou seja, o AmaFloat fica mais perto do float32 que o original em BF16; no áudio, isso ocorre porque aqui o decodificador de áudio permanece em float32. Na geração livre, os dois ainda leem a frase de formas diferentes, como duas gravações da mesma voz: o arredondamento muda um código e o resto muda junto.
+
+<a id="limitations"></a>
+
+## ⚠️ Limitações
+
+- Somente CUDA e uma GPU; não funciona com `--kvz`, `--spec`, `--offload`, `--bit-split` ou `--parallel`.
+- Os modelos Base (clonagem de voz) ainda não são compatíveis.
+- Sem saída em mp3 ou opus e sem `speed`.

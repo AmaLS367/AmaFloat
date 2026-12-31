@@ -100,7 +100,7 @@ amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
 >
 > 🕰️ **GTX 1060 같은 오래된 카드인가요?** 무엇이 들어가고 어떻게 실행하는지 보세요: [오래된 GPU, 전체 정밀도 가중치](older-gpus.md).
 >
-> **[CLI 패키지 가이드](cli.md)** · [독립 실행형 ZIP 다운로드](https://github.com/AmaLS367/AmaFloat/releases/latest) · [서버와 클라이언트 가이드](serving.md) · [디퓨전과 ComfyUI](diffusion.md) · [숨은 양자화](hidden-quantization.md)
+> **[CLI 패키지 가이드](cli.md)** · [독립 실행형 ZIP 다운로드](https://github.com/AmaLS367/AmaFloat/releases/latest) · [서버와 클라이언트 가이드](serving.md) · [음성 합성](speech.md) · [디퓨전과 ComfyUI](diffusion.md) · [숨은 양자화](hidden-quantization.md)
 
 ---
 

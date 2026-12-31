@@ -452,6 +452,7 @@ Standardmäßig nimmt der Server nur Verbindungen vom selben Rechner an. Du hast
 | `GET` | `/v1/models` | Das Modell und seine `--variant`-Kopien; `meta.n_ctx` ist die Kontextlänge |
 | `POST` | `/v1/chat/completions` | Chat; `stream` für SSE |
 | `POST` | `/v1/completions` | Vervollständigung von Rohtext; `stream` für SSE |
+| `POST` | `/v1/audio/speech` | [Sprachausgabe](speech.md) |
 | `POST` | `/apply-template` | Gibt `{"prompt": ...}` zurück: den Chat-Prompt, den das Modell sähe |
 | `POST` | `/tokenize` | `{"content": ..., "with_pieces": bool}` → `{"tokens": [...]}` |
 | `POST` | `/detokenize` | `{"tokens": [...]}` → `{"content": ...}` |
