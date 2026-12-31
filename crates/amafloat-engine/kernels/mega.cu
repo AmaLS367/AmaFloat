@@ -1228,6 +1228,9 @@ __device__ void gemv_op(const Op& op, float* xs, float* red, unsigned* cnt) {
 // separates ops, and stage_x publishes the next LUT before use.
 __shared__ __align__(16) HLut hz2_lut[2 << HLB];
 #endif
+#if !defined(HZ2) && !defined(BG)
+__shared__ __align__(16) unsigned short hz1_lut[256];
+#endif
 
 // Huffman-coded weights: slices from the work queue (the first one per warp is static).
 template <int IN, int OUT>
@@ -1239,7 +1242,7 @@ __device__ void gemv_hz(const Op& op, float* xs, float* red, unsigned* cnt) {
     HLut* const lut = hz2_lut;
 #endif
 #else
-    __shared__ __align__(16) unsigned short lut[256];
+    unsigned short* const lut = hz1_lut;
 #endif
 #ifdef HZ_ANYK
     __shared__ __align__(16) float xzero[8];
@@ -1799,7 +1802,7 @@ __device__ void gemv_hz_t(const Op& op, float* xs, float* red, unsigned* cnt) {
 #ifdef HZ2
     unsigned short* const lut = hz2_lut;
 #else
-    __shared__ __align__(16) unsigned short lut[256];
+    unsigned short* const lut = hz1_lut;
 #endif
 #ifdef HZ_ANYK
     __shared__ __align__(16) float xzero[8];

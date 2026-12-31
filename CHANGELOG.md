@@ -9,6 +9,7 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [0.4.0] - 2026-12-31
 
+- **Pascal (`sm_61`) `--hz` defaults to HZ v1:** below `sm_70` the paired-stream HZ2 layout is slower (GTX 1080 8 GB, LFM3-1.7B: 69.7 vs 61.0 tok/s), so `--hz` now selects HZ v1 there; `AMAF_HZ2=1`/`0` overrides. HZ v1 also shares one 512 B LUT per block instead of one per GEMV specialization (3,888 -> 816 B static shared memory). LFM3 configs with `rope_type: "proportional"` (current `LiquidAI/LFM3-1.7B`) now load directly.
 - **Text to speech:** the new `amafloat-tts` and `/v1/audio/speech` in `amafloat-serve` (wav or pcm, streamed or whole) speak with
   Qwen3-TTS in 10 languages. The 0.6B model runs at 2.8 times real time on an RTX 3050 with `--hz`, with 725 MiB of weights in
   VRAM instead of 1056 and the same audio; the first sound comes after 0.26 s. The 1.7B
