@@ -707,7 +707,7 @@ Where BF16 decode already runs into the memory bandwidth, `--hz` should be clear
 
 - [ ] Decoder benchmark: several GEMV kernel variants timed by one short command, for testers with AMD and Apple GPUs
 - [ ] Metal `--hz` decode: 35–42% of the BF16 speed on an M3 Max ([#49](https://github.com/AmaLS367/AmaFloat/issues/49), [#50](https://github.com/AmaLS367/AmaFloat/issues/50)). First 64-bit streams (`AMAF_MTL_U64=1`), then a per-kernel profile
-- [ ] Vulkan `--hz` decode on AMD: only +3.5% / +4.1% over BF16 for Qwen3-4B / 8B on an RX 9070 ([#48](https://github.com/AmaLS367/AmaFloat/issues/48)), 13.9 tok/s for Qwen4-35B-A3B on Strix Halo ([#25](https://github.com/AmaLS367/AmaFloat/issues/25)). Check whether the SGPR spills in `op_gemv_hz` matter
+- [ ] Vulkan `--hz` decode on AMD: only +3.5% / +4.1% over BF16 for Qwen3-4B / 8B on an RX 9070 ([#48](https://github.com/AmaLS367/AmaFloat/issues/48)), 13.9 tok/s for Qwen4-35B-A3B on Strix Halo ([#25](https://github.com/AmaLS367/AmaFloat/issues/25)). The SGPR spills in `op_gemv_hz` are gone (64-bit divisions); measure again on a real card
 - [ ] Tiny models with `--hz`: −20.9% for Qwen3.5-0.8B on an RX 9070, −57.9% for Qwen3-0.6B on an M3 Max
 - [ ] Prefill on Metal: SIMD-group matrix instructions for the GEMM (Qwen3-8B BF16 reads 241 tok/s on an M3 Max, llama.cpp 827 on a longer prompt)
 - [ ] Prefill on Vulkan: cooperative-matrix GEMM and a prefill attention kernel

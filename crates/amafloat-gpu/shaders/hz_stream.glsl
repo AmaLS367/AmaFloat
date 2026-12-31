@@ -11,7 +11,10 @@ uint64_t buf[R];
 #else
 uint hi[R], lw_[R];
 #endif
-uint nw0[R], nw1[R];
+uint nw0[R];
+#if NEXT > 1
+uint nw1[R];
+#endif
 int cnt[R], wi[R];
 uint sbase;
 
@@ -26,7 +29,9 @@ void init_streams_at(uint base) {
         lw_[r] = STREAM_AT(p + 32u * R);
 #endif
         nw0[r] = STREAM_AT(p + 64u * R);
+#if NEXT > 1
         nw1[r] = STREAM_AT(p + 96u * R);
+#endif
         cnt[r] = 64;
         wi[r] = NEXT + 2;
     }
@@ -43,8 +48,12 @@ void refill() {
 #endif
             cnt[r] += 32;
             uint nx = STREAM_AT(sbase + uint(wi[r]) * (32u * R) + uint(r) * 32u);
+#if NEXT > 1
             nw0[r] = nw1[r];
             nw1[r] = nx;
+#else
+            nw0[r] = nx;
+#endif
             wi[r]++;
         }
     }

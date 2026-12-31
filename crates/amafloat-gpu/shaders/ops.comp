@@ -54,7 +54,7 @@ spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [44
 #define R 4
 #define LB 8
 #define GS 4
-#define NEXT 2
+#define NEXT 1
 #define NEG_INF uintBitsToFloat(0xff800000u)
 
 // Op types (fast.rs numbering where they exist).

@@ -7,6 +7,11 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+- **Vulkan `--hz`: less work per matrix slice.** The shaders computed slice borders with 64-bit divisions, which GPUs emulate.
+  On AMD they made up more than half of the decode kernel's instructions (2953 -> 1310 when compiled for an RX 9070) and
+  spilled 41 SGPRs; now none. Together with reading one stream word ahead instead of two, Qwen3.5-0.8B goes from 95.5 to
+  99.7 tok/s on an RTX 3050. Not timed on an AMD card yet
+  ([#48](https://github.com/AmaLS367/AmaFloat/issues/48)). The output is unchanged.
 - **Metal: models with wide MLPs start**, such as Muse Glimmer 1.5 30B (`K` = 19968). Their matrix inputs did not fit in the
   32 KB of threadgroup memory of Apple GPUs, so building the pipelines failed; such inputs are now staged in device memory.
   The same applies to Vulkan GPUs with little shared memory
