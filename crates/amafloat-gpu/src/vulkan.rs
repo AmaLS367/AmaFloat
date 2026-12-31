@@ -932,6 +932,7 @@ impl Vulkan {
     pub fn upload_hgemv(&self, h: &HgemvLayout) -> Result<HgemvGpu> {
         check_shape(h.n, h.k)?;
         ensure!(h.rows == ROWS && h.lb == 8, "kernels need rows = {ROWS}, lb = 8 (got {}, {})", h.rows, h.lb);
+        ensure!(h.slices as u64 * (h.n / ROWS) as u64 <= u32::MAX as u64, "{} slices of {} rows: too many for the shaders' 32-bit division", h.slices, h.n);
         Ok(HgemvGpu {
             n: h.n,
             k: h.k,

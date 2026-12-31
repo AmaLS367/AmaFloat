@@ -463,6 +463,10 @@ void store_row(int row, float a) {
 }
 
 #ifdef HZ
+// First row group of slice s. In 32 bits (upload_hgemv checks that S * G fits): GPUs emulate a
+// 64-bit division, on AMD the two were half of the kernel and spilled SGPRs.
+int slice_g0(int s, int G, int S) { return int(uint(s) * uint(G) / uint(S)); }
+
 // Rows of slice s of the Huffman matrix hm (K % 256 == 0, whole row groups): lane holds chunks
 // lane + 32 u of every row of the slice's groups.
 void hz_slice(int s, int N, int K) {
@@ -471,7 +475,7 @@ void hz_slice(int s, int N, int K) {
     RU2 lo2 = RU2(hm.lo);
     RU32 off = RU32(hm.off);
     {
-        const int g0 = int((int64_t(s) * G) / S), g1 = int((int64_t(s + 1) * G) / S);
+        const int g0 = slice_g0(s, G, S), g1 = slice_g0(s + 1, G, S);
         const int total = (g1 - g0) * nu;
         init_streams_at(off.v[s] + lane);
         // Low bytes one chunk ahead; cursor (prow, pu) = next chunk to load.
@@ -544,7 +548,7 @@ void hz_dequant(int s, int N, int K) {
     RU2 lo2 = RU2(hm.lo);
     RU32 off = RU32(hm.off);
     RU4c Y = RU4c(op.y);
-    const int g0 = int((int64_t(s) * G) / S), g1 = int((int64_t(s + 1) * G) / S);
+    const int g0 = slice_g0(s, G, S), g1 = slice_g0(s + 1, G, S);
     const int total = (g1 - g0) * nu;
     init_streams_at(off.v[s] + lane);
     uint prow = uint(g0) * R * uint(K), pu = 0u;
