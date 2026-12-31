@@ -169,8 +169,16 @@ impl Q4Fast {
             }
         };
 
-        let u_up = moe_slices(topk, 2 * im, nw);
-        let u_down = moe_slices(topk + 1, h, nw);
+        // Experts on the SSD, in this file.
+        let ssd_path = std::env::var_os("AMAF_Q4_SSD").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+        let made = match &ssd_path {
+            Some(path) if hz => expert_file_slices(path, (2 * im / HZ_ROWS, h / HZ_ROWS))?,
+            _ => None,
+        };
+        let (u_up, u_down) = made.unwrap_or_else(|| {
+            let (up, down) = (moe_slices(topk, 2 * im, nw), moe_slices(topk + 1, h, nw));
+            (env_or("AMAF_Q4_SLICES_UP", up).clamp(1, 2 * im / HZ_ROWS), env_or("AMAF_Q4_SLICES_DOWN", down).clamp(1, h / HZ_ROWS))
+        });
         let profile = std::env::var_os("AMAF_Q4_PROFILE").is_some();
         if profile || env_or("AMAF_Q4_DBG", 0u32) != 0 {
             eprintln!(
@@ -180,11 +188,11 @@ impl Q4Fast {
             );
         }
         let guess_next = env_or("AMAF_Q4_SSD_GUESS", 1u32) != 0;
-        // Experts on the SSD, the ones used most of late in AMAF_Q4_SSD_RAM MiB of host memory.
-        let mut ssd = match std::env::var_os("AMAF_Q4_SSD").filter(|v| !v.is_empty()) {
+        // The experts used most of late stay in AMAF_Q4_SSD_RAM MiB of host memory.
+        let mut ssd = match &ssd_path {
             Some(path) => {
                 ensure!(first && last && !cache, "experts from the SSD: one GPU, without --expert-cache");
-                let file = Arc::new(open_expert_file(Path::new(&path), w, &enc, c, (u_up, u_down))?);
+                let file = Arc::new(open_expert_file(path, w, &enc, c, (u_up, u_down))?);
                 Some(SsdExperts::new(file, env_or("AMAF_Q4_SSD_RAM", 6144usize) << 20, topk, ne, guess_next)?)
             }
             None => None,

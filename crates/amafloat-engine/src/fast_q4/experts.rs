@@ -55,6 +55,18 @@ pub(super) struct XLayer {
     pub(super) dn_rec: Vec<[u64; 6]>,
 }
 
+/// Slices per gate_up and down of the `--hz` expert file at `path`, at most `max`. The kernels
+/// take any counts, so a file made with others than this build would choose stays good.
+pub(super) fn expert_file_slices(path: &Path, max: (usize, usize)) -> Result<Option<(usize, usize)>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let key = ExpertFile::key(path)?;
+    let u = key.split_once(&format!(" hz {HZ_ROWS} {HZ_LB} ")).and_then(|(_, u)| u.split_once(' '));
+    let u = u.and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
+    Ok(u.filter(|u| (1..=max.0).contains(&u.0) && (1..=max.1).contains(&u.1)))
+}
+
 /// The expert file at `path` for this checkpoint, layout and GPU; written first if there is none.
 /// A layer's `small` blob (hz): per matrix, the gate_ups then the downs, the offsets of its
 /// slice offsets and code table and its slices and rows (u64 [3]); padded to 256; those arrays.

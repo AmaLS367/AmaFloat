@@ -254,6 +254,19 @@ fn experts_from_the_ssd() {
             assert!(err.contains("another checkpoint"), "{err}");
         }
     }
+    // A file made with other slice counts (another GPU or version) stays good.
+    let file = tmp.path().join("hz_slices");
+    let want = run(&mut load(dir, true, false, Tokens, None).unwrap()).unwrap();
+    for slices in [Some(("3", "5")), None] {
+        // SAFETY: as in `load`.
+        unsafe {
+            for (name, v) in ["AMAF_Q4_SLICES_UP", "AMAF_Q4_SLICES_DOWN"].into_iter().zip(slices.map_or([None; 2], |s| [Some(s.0), Some(s.1)])) {
+                v.map_or_else(|| std::env::remove_var(name), |v| std::env::set_var(name, v));
+            }
+        }
+        let got = run(&mut load(dir, true, false, Tokens, Some((&file, &ram))).unwrap()).unwrap();
+        assert!(got == want, "slices {slices:?}: other logits");
+    }
     // Another layout's file is refused; damaged experts are an error, not a hang.
     let file = tmp.path().join("hz");
     assert!(load(dir, false, false, Pass(32), Some((&file, "2048"))).is_err());

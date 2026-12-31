@@ -267,9 +267,13 @@ impl ExpertFile {
         Self::open_with_verify(path, key, true)
     }
 
-    /// Open `path`, made with the same `key`. The index and `small` blobs are always verified;
-    /// `verify` controls per-expert runtime CRC-32 checks on first read.
-    pub fn open_with_verify(path: &Path, key: &str, verify: bool) -> Result<Self> {
+    /// The key `path` was made with (which checkpoint and layout).
+    pub fn key(path: &Path) -> Result<String> {
+        Ok(Self::read_index(path)?.2.key)
+    }
+
+    /// The file, its size and its verified index.
+    fn read_index(path: &Path) -> Result<(File, u64, Index)> {
         let name = path.display();
         let plain = File::open(path).with_context(|| format!("open {name}"))?;
         let size = plain.metadata()?.len();
@@ -283,6 +287,14 @@ impl ExpertFile {
         read_at(&plain, &mut json, at)?;
         ensure!(crc32fast::hash(&json) == u32::from_le_bytes(t[16..20].try_into()?), "{name}: damaged index");
         let index: Index = serde_json::from_slice(&json)?;
+        Ok((plain, size, index))
+    }
+
+    /// Open `path`, made with the same `key`. The index and `small` blobs are always verified;
+    /// `verify` controls per-expert runtime CRC-32 checks on first read.
+    pub fn open_with_verify(path: &Path, key: &str, verify: bool) -> Result<Self> {
+        let name = path.display();
+        let (plain, size, index) = Self::read_index(path)?;
         ensure!(index.key == key, "{name}: made from another checkpoint or for another GPU layout");
         ensure!(index.experts > 0 && index.entries.len() == index.experts * index.small.len(), "{name}: bad index");
         for e in &index.entries {
