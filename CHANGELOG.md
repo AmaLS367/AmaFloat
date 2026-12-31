@@ -7,17 +7,19 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
-- **Vulkan `--hz`: less work per matrix slice.** The shaders computed slice borders with 64-bit divisions, which GPUs emulate.
-  On AMD they made up more than half of the decode kernel's instructions (2953 -> 1310 when compiled for an RX 9070) and
-  spilled 41 SGPRs; now none. Together with reading one stream word ahead instead of two, Qwen3.5-0.8B goes from 95.5 to
-  99.7 tok/s on an RTX 3050. Not timed on an AMD card yet
-  ([#48](https://github.com/AmaLS367/AmaFloat/issues/48)). The output is unchanged.
+## [0.4.0] - 2026-12-31
+
 - **Text to speech:** the new `amafloat-tts` and `/v1/audio/speech` in `amafloat-serve` (wav or pcm, streamed or whole) speak with
   Qwen3-TTS in 10 languages. The 0.6B model runs at 2.8 times real time on an RTX 3050 with `--hz`, with 725 MiB of weights in
   VRAM instead of 1056 and the same audio; the first sound comes after 0.26 s. The 1.7B
   VoiceDesign model, which does not fit in 4 GB as BF16, runs there at 1.8 times real time. The Base models copy a voice from
   a short .wav recording (`--ref-audio` and `--ref-text`, in the server `ref_audio` and `ref_text`). CUDA only
   ([docs](docs/speech.md)).
+- **Vulkan `--hz`: less work per matrix slice.** The shaders computed slice borders with 64-bit divisions, which GPUs emulate.
+  On AMD they made up more than half of the decode kernel's instructions (2953 -> 1310 when compiled for an RX 9070) and
+  spilled 41 SGPRs; now none. Together with reading one stream word ahead instead of two, Qwen3.5-0.8B goes from 95.5 to
+  99.7 tok/s on an RTX 3050. Not timed on an AMD card yet
+  ([#48](https://github.com/AmaLS367/AmaFloat/issues/48)). The output is unchanged.
 - **Metal: models with wide MLPs start**, such as Muse Glimmer 1.5 30B (`K` = 19968). Their matrix inputs did not fit in the
   32 KB of threadgroup memory of Apple GPUs, so building the pipelines failed; such inputs are now staged in device memory.
   The same applies to Vulkan GPUs with little shared memory
@@ -39,9 +41,6 @@ Benchmark numbers come from the commits that introduced them; current results li
   or logprobs. Every token is drawn from the exact logits, so a seed gives the same answer as without speculation.
   Qwen3.5-0.8B with `--mtp` on an RTX 3050 edits code at 212 tok/s instead of 96 at temperature 0.7, and writes code at 161
   instead of 96 ([README](README.md#speculative-decoding)).
-- **`.amaf` models in vLLM:** `amafloat-torch` is now a vLLM plugin. `vllm serve AmaLS367/Qwen3-0.6B-AmaFloat` works without
-  flags or conversion, with the speed and the exact output of BF16. For models that do not fit in BF16,
-  `--quantization amafloat` keeps the linear layers compressed in VRAM: same output, lower speed ([docs](docs/vllm.md)).
 - **LoRA, rsLoRA, DoRA, IA³, Heretic, delta and replacement weights for `.amaf` models:** `amafloat mod merge` writes a
   modified model without unpacking the original, `amafloat mod overlay` keeps the modifications beside it for
   `run`, `serve` and `benchmark --overlay`. Several can be combined, each with its scale. Edits run in float32 on CUDA or the
@@ -54,7 +53,6 @@ Benchmark numbers come from the commits that introduced them; current results li
 - `amafloat-run --backend vulkan` reports VRAM on GPUs without `nvidia-smi` too, instead of `?`
   ([#48](https://github.com/AmaLS367/AmaFloat/issues/48)).
 - The Qwen4 auto-launcher now consumes `--no-chat` instead of passing it to `amafloat-run`, allowing raw prompts.
-
 - **`amafloat-serve --parallel` with Qwen4 MoE, Dory 2.0, `--kvz` and `--bit-split`:** every request has its own KV caches,
   recurrent states and position, and a batched step gives the same logits, bit for bit, as the requests one by one. Qwen4
   works with `--expert-cache` and `--kv-host`, on CUDA and Vulkan, and so does `--kvz`; Dory 2.0 and
@@ -71,6 +69,43 @@ Benchmark numbers come from the commits that introduced them; current results li
   `--parallel` ([README](README.md#speculative-decoding)).
 - `--bit-split grid` puts the exact weights together 20 % faster. Where PCIe copies are the limit (Gemma 4 E4B on 4 GB)
   this gives only about 2 %.
+- **KV rings for sliding-window attention (CUDA):** layers with an attention window keep the window and a prompt chunk
+  instead of the whole context, with bit-identical logits. Gemma 4 E4B needs 170.5 MiB of KV cache instead of 448 at
+  `--ctx 8192`, and `--bit-split grid` now loads with `--ctx 20480` on 4 GB. Also Muse Glimmer, LFM3 and windowed Mistral
+  models; not with `--kvz` or `--gpus` ([docs](docs/cli.md#kv-rings)).
+- **`--expert-cache` on CUDA takes half the host RAM:** every routed expert of Qwen4 MoE is now kept once, in VRAM or in
+  host RAM. Qwen4-35B-A3B with 24000 MiB of expert VRAM needs 22217 MiB of host RAM instead of 44920 MiB and decodes at
+  57.6 tok/s against 58.9 ([docs](docs/model-benchmarks.md#-expert-cache---expert-cache)). `AMAF_EC_COPIES=1` brings the
+  copies back.
+- Accept valid safetensors files with empty tensors placed after nonempty tensors sharing the same data offset in the header.
+- Preserve byte-exact delta roundtrips when identical target tensors have different or missing base tensors.
+- **`--bit-split` (CUDA):** about 44 % of the BF16 weight size in VRAM, with the same greedy output. The low 4 bits of every
+  weight move to host RAM; the truncated model drafts and the exact one checks every token. Qwen3-0.6B decodes at 80.7 tok/s
+  in 1206 MiB, against 36.3 tok/s for `--offload` over PCIe in the same VRAM. It moves bits to host RAM, it does not compress
+  better than `--hz`. `amafloat-serve` supports it too, sampling and structured output included, with the answers of the
+  BF16 server ([docs](docs/cli.md#half-the-vram-for-the-weights---bit-split)).
+- **`--bit-split` runs every dense model:** LFM3, Qwen3.5, Nanbeige, SenseNova-Loop and Dory 2.0 joined the attention-only ones, with
+  logits bit-identical to BF16. LFM3-1.7B on an RTX 3050 peaks at 1769 MiB instead of 3527 and decodes at 31.9 tok/s against
+  46.9; Dory 2.0 4B on a T4 keeps 3351 MiB of weights in VRAM instead of 7666, at 6.9 tok/s against 14.1. Qwen4 MoE is
+  refused with a pointer to `--expert-cache` ([docs](docs/cli.md#bit-split-recurrent)).
+- The initial large-weight placement search now reuses running size totals instead of rescanning every candidate split.
+- **`--bit-split grid` and `grid-small` (CUDA):** about 34 % and 30–31 % of the BF16 weight size in VRAM, same exact output.
+  VRAM holds a coarse grid of the weights, host RAM the rest: more RAM than `--bit-split 3`, and 15–18 % slower with `grid`
+  ([docs](docs/cli.md#smaller-still---bit-split-grid)).
+- Stop sequences in split-reasoning responses now preserve the same leading-newline handling regardless of how decoded text is chunked.
+- ComfyUI nodes 0.3.1: the original model works again after *AmaFloat Compress Model* in the same session, on its own, with
+  LoRAs or in the same workflow. It failed with *Cannot copy out of meta tensor*. It now runs from the compressed
+  weights, with the same images.
+- ComfyUI nodes 0.3.1, with `--disable-dynamic-vram`: compressing a model that had just run with a LoRA no longer keeps the
+  LoRA in the compressed weights.
+- The one-command ComfyUI installer also installs the **AmaFloat LoRA** node, which was missing.
+- The ComfyUI installer now skips CPU-only PyTorch environments when auto-detecting a CUDA-enabled Python.
+- The prebuilt Linux CUDA archive (`amafloat-colab.tar.gz`) now includes `amafloat-tts`. The pip packages use Vulkan and cannot speak yet.
+
+### 🎨 `amafloat-torch` 0.4.0 — vLLM, AMD GPUs and faster LoRAs in ComfyUI
+- **`.amaf` models in vLLM:** `amafloat-torch` is now a vLLM plugin. `vllm serve AmaLS367/Qwen3-0.6B-AmaFloat` works without
+  flags or conversion, with the speed and the exact output of BF16. For models that do not fit in BF16,
+  `--quantization amafloat` keeps the linear layers compressed in VRAM: same output, lower speed ([docs](https://github.com/AmaLS367/AmaFloat/blob/master/docs/vllm.md)).
 - **AMD GPUs in `amafloat-torch` and the ComfyUI nodes (experimental):** with PyTorch for ROCm the decoder is compiled by
   HIPRTC for the card at hand, so the same wheel serves NVIDIA and AMD. Covers BF16, FP16, F32, grid and int8 weights,
   LoRA, prefetching and host streaming. The kernels compile for Vega, Instinct and RDNA 1-4, and their logic is checked on
@@ -89,39 +124,7 @@ Benchmark numbers come from the commits that introduced them; current results li
   and suggests `host_streaming`.
 - ComfyUI: weights compressed with a LoRA merged in are kept in RAM between runs while the LoRA stays the same, so only the
   first run has slower steps. They are dropped when RAM is short.
-- **KV rings for sliding-window attention (CUDA):** layers with an attention window keep the window and a prompt chunk
-  instead of the whole context, with bit-identical logits. Gemma 4 E4B needs 170.5 MiB of KV cache instead of 448 at
-  `--ctx 8192`, and `--bit-split grid` now loads with `--ctx 20480` on 4 GB. Also Muse Glimmer, LFM3 and windowed Mistral
-  models; not with `--kvz` or `--gpus` ([docs](docs/cli.md#kv-rings)).
-- **`--expert-cache` on CUDA takes half the host RAM:** every routed expert of Qwen4 MoE is now kept once, in VRAM or in
-  host RAM. Qwen4-35B-A3B with 24000 MiB of expert VRAM needs 22217 MiB of host RAM instead of 44920 MiB and decodes at
-  57.6 tok/s against 58.9 ([docs](docs/model-benchmarks.md#-expert-cache---expert-cache)). `AMAF_EC_COPIES=1` brings the
-  copies back.
-- Accept valid safetensors files with empty tensors placed after nonempty tensors sharing the same data offset in the header.
-- Preserve byte-exact delta roundtrips when identical target tensors have different or missing base tensors.
-
-- **`--bit-split` (CUDA):** about 44 % of the BF16 weight size in VRAM, with the same greedy output. The low 4 bits of every
-  weight move to host RAM; the truncated model drafts and the exact one checks every token. Qwen3-0.6B decodes at 80.7 tok/s
-  in 1206 MiB, against 36.3 tok/s for `--offload` over PCIe in the same VRAM. It moves bits to host RAM, it does not compress
-  better than `--hz`. `amafloat-serve` supports it too, sampling and structured output included, with the answers of the
-  BF16 server ([docs](docs/cli.md#half-the-vram-for-the-weights---bit-split)).
-- **`--bit-split` runs every dense model:** LFM3, Qwen3.5, Nanbeige, SenseNova-Loop and Dory 2.0 joined the attention-only ones, with
-  logits bit-identical to BF16. LFM3-1.7B on an RTX 3050 peaks at 1769 MiB instead of 3527 and decodes at 31.9 tok/s against
-  46.9; Dory 2.0 4B on a T4 keeps 3351 MiB of weights in VRAM instead of 7666, at 6.9 tok/s against 14.1. Qwen4 MoE is
-  refused with a pointer to `--expert-cache` ([docs](docs/cli.md#bit-split-recurrent)).
-- The initial large-weight placement search now reuses running size totals instead of rescanning every candidate split.
-- **`--bit-split grid` and `grid-small` (CUDA):** about 34 % and 30–31 % of the BF16 weight size in VRAM, same exact output.
-  VRAM holds a coarse grid of the weights, host RAM the rest: more RAM than `--bit-split 3`, and 15–18 % slower with `grid`
-  ([docs](docs/cli.md#smaller-still---bit-split-grid)).
 - Loading raw `.amaf` models in ComfyUI now honors host streaming and the pinned-memory setting.
-- Stop sequences in split-reasoning responses now preserve the same leading-newline handling regardless of how decoded text is chunked.
-- ComfyUI nodes 0.3.1: the original model works again after *AmaFloat Compress Model* in the same session, on its own, with
-  LoRAs or in the same workflow. It failed with *Cannot copy out of meta tensor*. It now runs from the compressed
-  weights, with the same images.
-- ComfyUI nodes 0.3.1, with `--disable-dynamic-vram`: compressing a model that had just run with a LoRA no longer keeps the
-  LoRA in the compressed weights.
-- The one-command ComfyUI installer also installs the **AmaFloat LoRA** node, which was missing.
-- The ComfyUI installer now skips CPU-only PyTorch environments when auto-detecting a CUDA-enabled Python.
 
 ## [0.3.0] - 2026-12-26
 
