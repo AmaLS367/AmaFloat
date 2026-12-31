@@ -39,6 +39,16 @@ hf download Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice --local-dir models/qwen3-tts
   --instruct "A calm, deep male voice, speaking slowly and warmly." -t "Hello! This is a test." -o hello.wav
 ```
 
+**克隆声音。** Base 模型（0.6B 和 1.7B）用录音中的声音说话：录音为 .wav 文件，最好长 3 到 15 秒。
+
+```bash
+hf download Qwen/Qwen3-TTS-12Hz-0.6B-Base --local-dir models/qwen3-tts-base
+./target/release/amafloat-tts --model models/qwen3-tts-base --hz --language english \
+  --ref-audio voice.wav --ref-text "What is said in the recording." -t "Hello! This is a test." -o hello.wav
+```
+
+`--ref-text` 必须与录音中所说的内容完全一致：文本有误时，模型可能一直说个不停（原版也是如此）。不加 `--ref-text` 时只取声音的特征，相似度较低。**请只克隆你已获授权使用的声音。**
+
 **更小的文件（可选）。** 模型占用 1.73 GB 而不是 2.49 GB，`amafloat decompress` 可还原原始文件：
 
 ```bash
@@ -68,6 +78,8 @@ curl http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' \
 | `voice` | 模型的声音（`GET /v1/audio/voices` 可列出） |
 | `language` | 默认 auto。OpenAI 没有此字段 |
 | `instructions` | 说话方式，仅在模型支持时有效 |
+| `ref_audio` | 用于 Base 模型：录音，base64 编码的 .wav 文件或 `data:` URL。最近一次的录音会被保留，下次使用同一录音时开始得更快 |
+| `ref_text` | 录音中所说的内容，一字不差 |
 | `response_format` | `wav`（默认）或 `pcm`（16 位单声道，24 kHz） |
 | `stream` | 边生成边发送音频；`pcm` 默认开启 |
 | `temperature`, `seed` | 采样；不设 `seed` 时每次请求听起来略有不同 |
@@ -93,6 +105,7 @@ Qwen3-TTS 0.6B CustomVoice，RTX 3050 Laptop 4 GB，通过服务器测得：
 | 流式传输时的首段音频，ms | 279 | **261** |  |
 
 - **4 GB 上的 1.7B：** Qwen3-TTS 1.7B VoiceDesign 以 BF16 运行时放不进这张显卡。使用 `--hz` 时权重占 1982 MiB，速度为实时的 1.8 倍。生成 31 秒语音时显存峰值为 3.6 GB，因此其他程序不能占用太多显存。
+- **T4（16 GB）上的 1.7B：** 使用 `--hz` 时权重占 1996 MiB 而不是 2910 MiB，速度为实时的 1.6–2.1 倍，与 BF16 相同或最多慢 11%。
 - **权重**只计两个解码器。音频解码器另有自己的权重（float32），文本嵌入留在内存中（659 MiB）。
 - **长文本放得下：** 使用 `--hz` 生成 51 秒语音，显存峰值为 2.6 GB。
 
@@ -100,7 +113,7 @@ Qwen3-TTS 0.6B CustomVoice，RTX 3050 Laptop 4 GB，通过服务器测得：
 
 ## 🎯 与原版一致吗？
 
-`--hz` 与 BF16 的音频完全相同。为了与原始 PyTorch 代码比较，我们向两者输入相同的编码（英语和俄语各一句，每句 60 帧），并测量与 float32 原版的距离：
+对本页的所有模型，`--hz` 与 BF16 生成的音频完全相同（1.7B 模型在 T4 上比较）。为了与原始 PyTorch 代码比较，我们向两者输入相同的编码（英语和俄语各一句，每句 60 帧），并测量与 float32 原版的距离：
 
 | 与 float32 原版的距离 | BF16 原版 | AmaFloat |
 |---|---:|---:|
@@ -110,10 +123,12 @@ Qwen3-TTS 0.6B CustomVoice，RTX 3050 Laptop 4 GB，通过服务器测得：
 
 因此 AmaFloat 比 BF16 原版更接近 float32；音频方面是因为这里的音频解码器保持 float32。自由生成时，两者读同一句话仍会不同，就像同一个声音录了两遍：舍入改变了一个编码，后面的也随之改变。
 
+**声音克隆。** 对同一段录音，AmaFloat 得到的编码与 float32 的原版相同（100% / 99.95%）。BF16 的原版只能得到其中一半，因为舍入会改变较细的编码。同一句话读 10 遍，语音长度与原版相当：79 到 88 帧，原版为 75 到 94 帧。
+
 <a id="limitations"></a>
 
 ## ⚠️ 限制
 
 - 仅支持 CUDA 和单个 GPU；不能与 `--kvz`、`--spec`、`--offload`、`--bit-split` 或 `--parallel` 同用。
-- 暂不支持 Base 模型（声音克隆）。
+- 声音克隆只接受不超过 60 秒的 .wav 文件；其他格式可用 `ffmpeg -i IN OUT.wav` 转换。
 - 不支持 mp3 或 opus 输出，也不支持 `speed`。

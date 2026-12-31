@@ -22,7 +22,7 @@ const REACH: usize = 12;
 
 type Weights = HashMap<String, RawTensor>;
 
-fn get(w: &Weights, name: &str, dev: &Device) -> Result<Tensor> {
+pub(super) fn get(w: &Weights, name: &str, dev: &Device) -> Result<Tensor> {
     let t = w.get(name).with_context(|| format!("speech tokenizer: missing tensor {name}"))?;
     Ok(Tensor::from_vec(t.f32()?, t.shape.as_slice(), dev)?)
 }
@@ -159,9 +159,33 @@ pub struct Decoder {
 }
 
 /// `x W^T (+ b)` on [1, t, k].
-fn linear(x: &Tensor, w: &Tensor, b: Option<&Tensor>) -> Result<Tensor> {
+pub(super) fn linear(x: &Tensor, w: &Tensor, b: Option<&Tensor>) -> Result<Tensor> {
     let y = x.squeeze(0)?.matmul(&w.t()?)?.unsqueeze(0)?;
     Ok(if let Some(b) = b { y.broadcast_add(b)? } else { y })
+}
+
+/// Causal self-attention on [1, t, k] with rotary positions, over the last `window` positions.
+/// `[q, k, v, o]`: the projections.
+pub(super) fn attention(x: &Tensor, [q, k, v, o]: [&Tensor; 4], nh: usize, hd: usize, theta: f64, window: usize) -> Result<Tensor> {
+    let (t, dev) = (x.dim(1)?, x.device());
+    let freqs: Vec<f32> =
+        (0..t).flat_map(|p| (0..hd / 2).map(move |i| (p, i))).map(|(p, i)| p as f32 / (theta as f32).powf((2 * i) as f32 / hd as f32)).collect();
+    let f = Tensor::from_vec(freqs, (t, hd / 2), dev)?;
+    let f = Tensor::cat(&[&f, &f], 1)?;
+    let (cos, sin) = (f.cos()?, f.sin()?);
+    let rot = |x: &Tensor| -> Result<Tensor> {
+        let (a, b) = (x.narrow(2, 0, hd / 2)?, x.narrow(2, hd / 2, hd / 2)?);
+        Ok((x.broadcast_mul(&cos)? + Tensor::cat(&[&b.neg()?, &a], 2)?.broadcast_mul(&sin)?)?)
+    };
+    let mask: Vec<f32> =
+        (0..t).flat_map(|i| (0..t).map(move |j| (i, j))).map(|(i, j)| if j <= i && i - j < window { 0.0 } else { f32::NEG_INFINITY }).collect();
+    let mask = Tensor::from_vec(mask, (t, t), dev)?;
+    // [heads, t, head_dim]
+    let split = |w: &Tensor| -> Result<Tensor> { Ok(linear(x, w, None)?.reshape((t, nh, hd))?.transpose(0, 1)?.contiguous()?) };
+    let (q, k, v) = (rot(&split(q)?)?, rot(&split(k)?)?, split(v)?);
+    let s = (q.matmul(&k.transpose(1, 2)?.contiguous()?)? / (hd as f64).sqrt())?.broadcast_add(&mask)?;
+    let a = candle_nn::ops::softmax_last_dim(&s)?.matmul(&v)?.transpose(0, 1)?.contiguous()?.reshape((1, t, nh * hd))?;
+    linear(&a, o, None)
 }
 
 fn rms(x: &Tensor, w: &Tensor, eps: f64) -> Result<Tensor> {
@@ -343,28 +367,11 @@ impl Decoder {
     }
 
     fn transformer(&self, x: &Tensor) -> Result<Tensor> {
-        let (nh, hd, t) = (self.heads, self.head_dim, x.dim(1)?);
-        let freqs: Vec<f32> =
-            (0..t).flat_map(|p| (0..hd / 2).map(move |i| (p, i))).map(|(p, i)| p as f32 / (self.theta as f32).powf((2 * i) as f32 / hd as f32)).collect();
-        let f = Tensor::from_vec(freqs, (t, hd / 2), &self.dev)?;
-        let f = Tensor::cat(&[&f, &f], 1)?;
-        let (cos, sin) = (f.cos()?, f.sin()?);
-        let rot = |x: &Tensor| -> Result<Tensor> {
-            let (a, b) = (x.narrow(2, 0, hd / 2)?, x.narrow(2, hd / 2, hd / 2)?);
-            Ok((x.broadcast_mul(&cos)? + Tensor::cat(&[&b.neg()?, &a], 2)?.broadcast_mul(&sin)?)?)
-        };
-        let mask: Vec<f32> =
-            (0..t).flat_map(|i| (0..t).map(move |j| (i, j))).map(|(i, j)| if j <= i && i - j < self.window { 0.0 } else { f32::NEG_INFINITY }).collect();
-        let mask = Tensor::from_vec(mask, (t, t), &self.dev)?;
         let mut x = linear(x, &self.in_proj.0, Some(&self.in_proj.1))?;
         for l in &self.layers {
             let h = rms(&x, &l.ln1, self.eps)?;
-            // [heads, t, head_dim]
-            let split = |w: &Tensor| -> Result<Tensor> { Ok(linear(&h, w, None)?.reshape((t, nh, hd))?.transpose(0, 1)?.contiguous()?) };
-            let (q, k, v) = (rot(&split(&l.q)?)?, rot(&split(&l.k)?)?, split(&l.v)?);
-            let s = (q.matmul(&k.transpose(1, 2)?.contiguous()?)? / (hd as f64).sqrt())?.broadcast_add(&mask)?;
-            let a = candle_nn::ops::softmax_last_dim(&s)?.matmul(&v)?.transpose(0, 1)?.contiguous()?.reshape((1, t, nh * hd))?;
-            x = (x + linear(&a, &l.o, None)?.broadcast_mul(&l.scale1)?)?;
+            let a = attention(&h, [&l.q, &l.k, &l.v, &l.o], self.heads, self.head_dim, self.theta, self.window)?;
+            x = (x + a.broadcast_mul(&l.scale1)?)?;
             let h = rms(&x, &l.ln2, self.eps)?;
             let m = (linear(&h, &l.gate, None)?.silu()? * linear(&h, &l.up, None)?)?;
             x = (x + linear(&m, &l.down, None)?.broadcast_mul(&l.scale2)?)?;

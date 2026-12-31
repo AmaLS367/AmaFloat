@@ -530,7 +530,9 @@ curl -fsSL https://raw.githubusercontent.com/AmaLS367/AmaFloat/master/comfyui/in
 | Модель (RTX 3050 4 GB) | Веса в VRAM | Скорость, × реального времени | Первый звук | Вывод против BF16 |
 | :--- | ---: | ---: | ---: | :--- |
 | **[0.6B CustomVoice](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-0.6B-CustomVoice-AmaFloat)**, 9 готовых голосов | `1056 → 725 MiB` (**−31%**) | `2.5 → 2.8` | `279 → 261 ms` | **Звук байт в байт** |
-| **[1.7B VoiceDesign](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-VoiceDesign-AmaFloat)**, голос по вашему описанию | BF16 не помещается → `1982 MiB` | `1.8` | `414 ms` | Не сравнивали: BF16 не помещается |
+| **[1.7B VoiceDesign](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-VoiceDesign-AmaFloat)**, голос по вашему описанию | BF16 не помещается → `1982 MiB` | `1.8` | `414 ms` | **Звук байт в байт** (T4) |
+
+Ещё готовы: [1.7B CustomVoice](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-CustomVoice-AmaFloat) с теми же 9 голосами и указаниями по стилю, а также [0.6B Base](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-0.6B-Base-AmaFloat) и [1.7B Base](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-Base-AmaFloat), которые **копируют голос с короткой записи** (`--ref-audio`).
 
 ```bash
 cargo build --release -p amafloat-engine --bin amafloat-tts --features cuda

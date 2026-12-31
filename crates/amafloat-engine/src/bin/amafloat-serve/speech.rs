@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
 
 use amafloat_engine::sampling::SamplingParams;
-use amafloat_engine::tts::{self, Options, Request as Speech, Tts};
+use amafloat_engine::tts::{self, Options, Request as Speech, Sample, Tts};
 use anyhow::{Context, Result, ensure};
 use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -24,6 +24,32 @@ use crate::{ApiError, Args, RateLimiter, bad, key_ok, log_request, now, rate_lim
 
 /// Frames per piece of a streamed answer (2 s; the first piece is shorter).
 const PIECE: usize = 24;
+/// Largest request: a minute of 48 kHz stereo in base64 fits.
+const BODY: usize = 32 << 20;
+
+/// Base64, with or without a `data:...;base64,` prefix, padding and line breaks.
+fn base64(s: &str) -> Option<Vec<u8>> {
+    let s = if s.starts_with("data:") { s.split_once(";base64,")?.1 } else { s };
+    let (mut out, mut acc, mut bits) = (Vec::with_capacity(s.len() / 4 * 3), 0u32, 0);
+    for c in s.trim_end().trim_end_matches('=').bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'\r' | b'\n' => continue,
+            _ => return None,
+        };
+        acc = acc << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
 
 struct Job {
     speech: Speech,
@@ -87,7 +113,17 @@ async fn speech(State(s): State<Arc<App>>, h: HeaderMap, Json(b): Json<Value>) -
     if b["speed"].as_f64().is_some_and(|x| x != 1.0) {
         return Err(bad("`speed` is not supported"));
     }
-    let speech = Speech { text: text("input")?, voice: text("voice")?, language: text("language")?, instruct: text("instructions")? };
+    let (audio, ref_text) = (text("ref_audio")?, text("ref_text")?);
+    let sample = if audio.is_empty() {
+        if !ref_text.is_empty() {
+            return Err(bad("`ref_text` needs `ref_audio`"));
+        }
+        None
+    } else {
+        let wav = base64(&audio).ok_or_else(|| bad("`ref_audio` must be a .wav file in base64 (or a data: URL)"))?;
+        Some(Sample { audio: tts::voice::read_wav(&wav).map_err(|e| bad(format!("`ref_audio`: {e:#}")))?.into(), text: ref_text })
+    };
+    let speech = Speech { sample, text: text("input")?, voice: text("voice")?, language: text("language")?, instruct: text("instructions")? };
     // Wrong voices and languages are the client's error: found before the queue.
     s.cfg.prompt(&speech, |_| Ok(Vec::new())).map_err(bad)?;
     let streamed = b["stream"].as_bool().unwrap_or(format == "pcm");
@@ -130,7 +166,7 @@ async fn speech(State(s): State<Arc<App>>, h: HeaderMap, Json(b): Json<Value>) -
 
 async fn voices(State(s): State<Arc<App>>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
     key_ok(&s.api_keys, &h)?;
-    Ok(Json(json!({"voices": s.cfg.voices(), "languages": s.cfg.languages(), "instructions": s.cfg.instruct})))
+    Ok(Json(json!({"voices": s.cfg.voices(), "languages": s.cfg.languages(), "instructions": s.cfg.instruct, "ref_audio": s.cfg.kind == "base"})))
 }
 
 async fn models(State(s): State<Arc<App>>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
@@ -174,7 +210,11 @@ pub fn serve(a: Args, model_id: String, cors: CorsLayer) -> Result<()> {
         }
     });
     let rate = ready_rx.recv().context("worker died")??;
-    println!("voices: {}", cfg.voices().join(", "));
+    match cfg.kind.as_str() {
+        "base" => println!("voices: cloned from the `ref_audio` of a request"),
+        "voice_design" => println!("voices: described in the `instructions` of a request"),
+        _ => println!("voices: {}", cfg.voices().join(", ")),
+    }
     let app = App {
         jobs: std::sync::Mutex::new(jobs),
         cfg,
@@ -187,7 +227,7 @@ pub fn serve(a: Args, model_id: String, cors: CorsLayer) -> Result<()> {
     let limiter = Arc::new(RateLimiter::new(a.rate_limit));
     let access_log = !a.no_access_log;
     let api = Router::new()
-        .route("/v1/audio/speech", post(speech))
+        .route("/v1/audio/speech", post(speech).layer(DefaultBodyLimit::max(BODY)))
         .route("/v1/audio/voices", get(voices))
         .route("/v1/models", get(models))
         .layer(middleware::from_fn_with_state(limiter, rate_limit));
@@ -211,4 +251,20 @@ pub fn serve(a: Args, model_id: String, cors: CorsLayer) -> Result<()> {
     result?;
     println!("stopped");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_forms() {
+        for (s, want) in
+            [("", &b""[..]), ("aGk=", b"hi"), ("aGk", b"hi"), ("data:audio/wav;base64,aGkh", b"hi!"), ("aG\r\nkh\n", b"hi!"), ("+/-_", &[0xfb, 0xff, 0xbf])]
+        {
+            assert_eq!(base64(s).as_deref(), Some(want), "{s}");
+        }
+        assert_eq!(base64("no spaces"), None);
+        assert_eq!(base64("data:audio/wav,aGk"), None);
+    }
 }

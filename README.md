@@ -565,7 +565,9 @@ In GavChap’s tests, SFT produced pixel-identical images to the BF16 reference 
 | Model (RTX 3050 4 GB) | Weights in VRAM | Speed, × real time | First audio | Output vs BF16 |
 | :--- | ---: | ---: | ---: | :--- |
 | **[0.6B CustomVoice](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-0.6B-CustomVoice-AmaFloat)**, 9 ready voices | `1056 → 725 MiB` (**−31%**) | `2.5 → 2.8` | `279 → 261 ms` | **Byte-identical audio** |
-| **[1.7B VoiceDesign](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-VoiceDesign-AmaFloat)**, a voice from your description | BF16 does not fit → `1982 MiB` | `1.8` | `414 ms` | Not compared: BF16 does not fit |
+| **[1.7B VoiceDesign](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-VoiceDesign-AmaFloat)**, a voice from your description | BF16 does not fit → `1982 MiB` | `1.8` | `414 ms` | **Byte-identical audio** (T4) |
+
+Also ready: [1.7B CustomVoice](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-CustomVoice-AmaFloat) with the 9 voices and style instructions, and [0.6B Base](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-0.6B-Base-AmaFloat) / [1.7B Base](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-Base-AmaFloat), which **copy a voice from a short recording** (`--ref-audio`).
 
 ```bash
 cargo build --release -p amafloat-engine --bin amafloat-tts --features cuda

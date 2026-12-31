@@ -5,7 +5,8 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result, ensure};
 
-use super::{CODES, Frame};
+use super::voice::Voice;
+use super::{CODES, Code, Frame};
 use crate::loader::RawTensor;
 
 /// f32 -> BF16 bits, to nearest even.
@@ -80,7 +81,8 @@ impl Embeds {
         Ok(me)
     }
 
-    fn text(&self, t: u32) -> Result<Vec<f32>> {
+    /// The projected embedding of a text token.
+    pub fn text(&self, t: u32) -> Result<Vec<f32>> {
         let at = t as usize * self.text_k;
         let row = self.text.get(at..at + self.text_k).with_context(|| format!("text token {t}"))?;
         let x: Vec<f32> = row.iter().map(|&b| wide(b)).collect();
@@ -93,8 +95,8 @@ impl Embeds {
         self.codec[i].get(at..at + self.k).with_context(|| format!("code {c} of codebook {i}"))
     }
 
-    /// The talker's input rows for a prompt (`Config::prompt`).
-    pub fn prompt(&self, p: &[(Option<u32>, Option<u32>)]) -> Result<Vec<u16>> {
+    /// The talker's input rows for a prompt (`Config::prompt`); `voice`: of its recording.
+    pub fn prompt(&self, p: &[(Option<u32>, Code)], voice: Option<&Voice>) -> Result<Vec<u16>> {
         let mut out = Vec::with_capacity(p.len() * self.k);
         let mut last: Option<(u32, Vec<f32>)> = None;
         for &(t, c) in p {
@@ -108,29 +110,41 @@ impl Embeds {
                 }
                 (None, _) => vec![0.0; self.k],
             };
-            match c {
-                Some(c) => out.extend(row.iter().zip(self.code(0, c)?).map(|(x, &c)| bf16(x + wide(c)))),
-                None => out.extend(row.iter().map(|&x| bf16(x))),
-            }
+            let voice = || voice.context("the prompt needs a recorded voice");
+            let sum;
+            let code = match c {
+                Code::None => {
+                    out.extend(row.iter().map(|&x| bf16(x)));
+                    continue;
+                }
+                Code::Id(c) => self.code(0, c)?,
+                Code::Speaker => &voice()?.speaker,
+                Code::Sample(i) => {
+                    sum = self.sum(voice()?.frames.get(i).with_context(|| format!("frame {i} of the recording"))?)?;
+                    &sum
+                }
+            };
+            ensure!(code.len() == self.k, "speaker embedding: {} values, the talker takes {}", code.len(), self.k);
+            out.extend(row.iter().zip(code).map(|(x, &c)| bf16(x + wide(c))));
         }
         Ok(out)
     }
 
-    /// The talker's input row after a frame: the sum of its codes' embeddings, plus `pad`
-    /// (`pad_row`) in place of further text.
-    pub fn frame(&self, f: &Frame, pad: &[f32]) -> Result<Vec<u16>> {
+    /// The sum of the embeddings of a frame's codes.
+    fn sum(&self, f: &Frame) -> Result<Vec<u16>> {
         let mut sum = vec![0.0f32; self.k];
         for (i, &c) in f.iter().enumerate() {
             for (s, &x) in sum.iter_mut().zip(self.code(i, c)?) {
                 *s += wide(x);
             }
         }
-        Ok(sum.iter().zip(pad).map(|(s, p)| bf16(wide(bf16(*s)) + p)).collect())
+        Ok(sum.into_iter().map(bf16).collect())
     }
 
-    /// The projected embedding of the text padding token.
-    pub fn pad_row(&self, pad: u32) -> Result<Vec<f32>> {
-        self.text(pad)
+    /// The talker's input row after a frame: the sum of its codes' embeddings, plus the row of
+    /// the next text token (`text`; the padding token after the last).
+    pub fn frame(&self, f: &Frame, text: &[f32]) -> Result<Vec<u16>> {
+        Ok(self.sum(f)?.iter().zip(text).map(|(&s, t)| bf16(wide(s) + t)).collect())
     }
 
     fn shrink(&self, row: &[u16]) -> Vec<u16> {

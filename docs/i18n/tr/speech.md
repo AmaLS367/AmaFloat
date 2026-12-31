@@ -39,6 +39,16 @@ hf download Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice --local-dir models/qwen3-tts
   --instruct "A calm, deep male voice, speaking slowly and warmly." -t "Hello! This is a test." -o hello.wav
 ```
 
+**Bir sesin kopyası.** Base modelleri (0.6B ve 1.7B) bir kayıttaki sesle konuşur: kayıt bir .wav dosyasıdır, en iyisi 3-15 s uzunluğundadır.
+
+```bash
+hf download Qwen/Qwen3-TTS-12Hz-0.6B-Base --local-dir models/qwen3-tts-base
+./target/release/amafloat-tts --model models/qwen3-tts-base --hz --language english \
+  --ref-audio voice.wav --ref-text "What is said in the recording." -t "Hello! This is a test." -o hello.wav
+```
+
+`--ref-text`, kayıtta söylenenle tam olarak aynı olmalıdır: metin yanlışsa model durmadan konuşabilir (özgün model de öyle). `--ref-text` olmadan yalnızca sesin karakteri alınır ve benzerlik azalır. **Yalnızca kullanma izniniz olan sesleri kopyalayın.**
+
 **Daha küçük dosyalar (isteğe bağlı).** Model 2.49 GB yerine 1.73 GB yer kaplar ve `amafloat decompress` özgün dosyaları geri verir:
 
 ```bash
@@ -68,6 +78,8 @@ curl http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' \
 | `voice` | Modelin bir sesi (`GET /v1/audio/voices` listeler) |
 | `language` | Varsayılan: auto. OpenAI'de bulunmayan bir alan |
 | `instructions` | Nasıl söyleneceği (model destekliyorsa) |
+| `ref_audio` | Base modelleri için: kayıt, base64 olarak bir .wav dosyası veya `data:` URL'si. Son kayıt saklanır, bu yüzden aynı kayıtla gelen sonraki istek daha çabuk başlar |
+| `ref_text` | Kayıtta söylenenler, kelimesi kelimesine |
 | `response_format` | `wav` (varsayılan) veya `pcm` (16 bit, mono, 24 kHz) |
 | `stream` | Sesi üretilirken gönderir; `pcm` için varsayılan olarak açık |
 | `temperature`, `seed` | Örnekleme; `seed` verilmezse her istek biraz farklı duyulur |
@@ -93,6 +105,7 @@ Qwen3-TTS 0.6B CustomVoice, RTX 3050 Laptop 4 GB üzerinde, sunucu aracılığı
 | Akışta ilk ses, ms | 279 | **261** |  |
 
 - **4 GB'de 1.7B:** Qwen3-TTS 1.7B VoiceDesign, BF16 olarak bu karta sığmaz. `--hz` ile ağırlıkları 1982 MiB yer kaplar ve gerçek zamanın 1.8 katı hızda konuşur. 31 saniyelik konuşmada en yüksek kullanım 3.6 GB oldu; diğer programlara az VRAM kalır.
+- **T4'te (16 GB) 1.7B:** `--hz` ile ağırlıklar 2910 yerine 1996 MiB yer kaplar ve hız gerçek zamanın 1.6–2.1 katıdır: BF16 ile aynı ya da en fazla %11 daha yavaş.
 - **Ağırlıklar** iki kod çözücüye aittir. Ses kod çözücüsü kendi ağırlıklarını ekler (float32), metin gömmeleri ise RAM'de kalır (659 MiB).
 - **Uzun metinler sığar:** 51 saniyelik konuşma `--hz` ile en fazla 2.6 GB VRAM kullandı.
 
@@ -100,7 +113,7 @@ Qwen3-TTS 0.6B CustomVoice, RTX 3050 Laptop 4 GB üzerinde, sunucu aracılığı
 
 ## 🎯 Orijinaliyle aynı mı?
 
-`--hz` ve BF16 aynı sesi verir. Özgün PyTorch koduyla karşılaştırmak için ikisine de aynı kodları verdik (biri İngilizce, biri Rusça iki cümle, her biri 60 kare) ve float32 orijinale uzaklığı ölçtük:
+Bu sayfadaki tüm modellerde `--hz` ve BF16 aynı sesi verir (1.7B modelleri T4'te karşılaştırıldı). Özgün PyTorch koduyla karşılaştırmak için ikisine de aynı kodları verdik (biri İngilizce, biri Rusça iki cümle, her biri 60 kare) ve float32 orijinale uzaklığı ölçtük:
 
 | float32 orijinale uzaklık | BF16 orijinal | AmaFloat |
 |---|---:|---:|
@@ -110,10 +123,12 @@ Qwen3-TTS 0.6B CustomVoice, RTX 3050 Laptop 4 GB üzerinde, sunucu aracılığı
 
 Yani AmaFloat, float32'ye BF16 orijinalden daha yakındır; seste bunun nedeni ses kod çözücüsünün burada float32 kalmasıdır. Serbest üretimde ikisi cümleyi yine de farklı okur, aynı sesin iki ayrı kaydı gibi: yuvarlama bir kodu değiştirir, gerisi de onunla değişir.
 
+**Ses klonlama.** AmaFloat aynı kayıttan, float32'deki özgün modelle aynı kodları (%100 / %99.95) elde eder. BF16'daki özgün model bunların yalnızca yarısını bulur, çünkü yuvarlama ince kodları değiştirir. Bir cümlenin 10 okunuşunda konuşma özgün modelinki kadar uzundur: 75-94 kareye karşı 79-88 kare.
+
 <a id="limitations"></a>
 
 ## ⚠️ Sınırlamalar
 
 - Yalnızca CUDA ve tek GPU; `--kvz`, `--spec`, `--offload`, `--bit-split` veya `--parallel` ile kullanılamaz.
-- Base modelleri (ses klonlama) henüz desteklenmiyor.
+- Ses klonlama en çok 60 s'lik .wav dosyalarını kabul eder; diğerlerini `ffmpeg -i IN OUT.wav` ile dönüştürün.
 - mp3 veya opus çıktısı ve `speed` yok.

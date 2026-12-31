@@ -530,7 +530,9 @@ curl -fsSL https://raw.githubusercontent.com/AmaLS367/AmaFloat/master/comfyui/in
 | 模型（RTX 3050 4 GB） | 显存中的权重 | 速度，× 实时 | 首段音频 | 与 BF16 的输出对比 |
 | :--- | ---: | ---: | ---: | :--- |
 | **[0.6B CustomVoice](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-0.6B-CustomVoice-AmaFloat)**, 9 种现成声音 | `1056 → 725 MiB` (**−31%**) | `2.5 → 2.8` | `279 → 261 ms` | **音频逐字节相同** |
-| **[1.7B VoiceDesign](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-VoiceDesign-AmaFloat)**, 按描述生成声音 | BF16 放不下 → `1982 MiB` | `1.8` | `414 ms` | 未比较：BF16 放不下 |
+| **[1.7B VoiceDesign](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-VoiceDesign-AmaFloat)**, 按描述生成声音 | BF16 放不下 → `1982 MiB` | `1.8` | `414 ms` | **音频逐字节相同** (T4) |
+
+另有：[1.7B CustomVoice](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-CustomVoice-AmaFloat)，含同样 9 种声音并支持风格指令；以及 [0.6B Base](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-0.6B-Base-AmaFloat) 和 [1.7B Base](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-Base-AmaFloat)，可**用一小段录音克隆声音**（`--ref-audio`）。
 
 ```bash
 cargo build --release -p amafloat-engine --bin amafloat-tts --features cuda

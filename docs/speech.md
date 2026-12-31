@@ -35,6 +35,16 @@ reading of the same text; `--temperature 0` always gives the same one.
   --instruct "A calm, deep male voice, speaking slowly and warmly." -t "Hello! This is a test." -o hello.wav
 ```
 
+**A copy of a voice.** The Base models (0.6B and 1.7B) speak with the voice of a recording: a .wav file, best 3 to 15 s long.
+
+```bash
+hf download Qwen/Qwen3-TTS-12Hz-0.6B-Base --local-dir models/qwen3-tts-base
+./target/release/amafloat-tts --model models/qwen3-tts-base --hz --language english \
+  --ref-audio voice.wav --ref-text "What is said in the recording." -t "Hello! This is a test." -o hello.wav
+```
+
+`--ref-text` must be exactly what is said in the recording: with a wrong text the model may keep talking without an end (the original does too). Without `--ref-text` only the character of the voice is taken, which is less alike. **Clone only voices you have permission to use.**
+
 **Smaller files (optional).** The model takes 1.73 GB instead of 2.49, and `amafloat decompress` gives the original files back:
 
 ```bash
@@ -64,6 +74,8 @@ curl http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' \
 | `voice` | A voice of the model (`GET /v1/audio/voices` lists them) |
 | `language` | Default: auto. Not an OpenAI field |
 | `instructions` | How to say it, if the model supports it |
+| `ref_audio` | For Base models: the recording, a .wav file in base64 or as a `data:` URL. The last one is kept, so the next request with it starts sooner |
+| `ref_text` | What is said in the recording, word for word |
 | `response_format` | `wav` (default) or `pcm` (16-bit mono, 24 kHz) |
 | `stream` | Send the audio while it is being made; on by default for `pcm` |
 | `temperature`, `seed` | Sampling; without `seed` every request sounds a little different |
@@ -90,6 +102,7 @@ Qwen3-TTS 0.6B CustomVoice on an RTX 3050 Laptop 4 GB, through the server:
 | First audio when streaming, ms | 279 | **261** | |
 
 - **1.7B on 4 GB:** Qwen3-TTS 1.7B VoiceDesign does not fit on this card as BF16. With `--hz` its weights take 1982 MiB and it speaks at 1.8× real time. 31 s of speech peaked at 3.6 GB, so nothing else can use much VRAM.
+- **1.7B on a T4 (16 GB):** `--hz` takes 1996 MiB for the weights instead of 2910 and speaks at 1.6–2.1× real time, as fast as BF16 or up to 11% slower.
 - **Weights** are those of the two decoders. The audio decoder adds its own (float32), and the text embeddings stay in host
   RAM (659 MiB).
 - **Long texts fit:** 51 s of speech peaked at 2.6 GB of VRAM with `--hz`.
@@ -98,7 +111,7 @@ Qwen3-TTS 0.6B CustomVoice on an RTX 3050 Laptop 4 GB, through the server:
 
 ## 🎯 Is it the same as the original?
 
-`--hz` and BF16 give identical audio. Against the original PyTorch code we fed the same codes to both (an English and a Russian
+`--hz` and BF16 give identical audio, for every model here (the 1.7B ones were compared on a T4). Against the original PyTorch code we fed the same codes to both (an English and a Russian
 sentence, 60 frames each) and measured the distance to the original in float32:
 
 | Distance to the original in float32 | Original in BF16 | AmaFloat |
@@ -111,10 +124,12 @@ So AmaFloat is closer to float32 than the original in BF16; for the audio that i
 Generated freely, the two still read a sentence differently, as two takes of the same voice do: rounding changes one code, and
 the rest follows from it.
 
+**Voice cloning.** From the same recording AmaFloat gets the same codes as the original in float32 (100% / 99.95%). The original in BF16 gets only half of them, because rounding changes the finer ones. Over 10 readings of one sentence the speech is as long as the original's: 79 to 88 frames against 75 to 94.
+
 <a id="limitations"></a>
 
 ## ⚠️ Limitations
 
 - CUDA only, one GPU; not with `--kvz`, `--spec`, `--offload`, `--bit-split` or `--parallel`.
-- The Base models (voice cloning) are not supported yet.
+- Voice cloning takes .wav files up to 60 s; convert others with `ffmpeg -i IN OUT.wav`.
 - No mp3 or opus output, and no `speed`.

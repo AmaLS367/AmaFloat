@@ -530,7 +530,9 @@ GavChap のテストでは、SFT は LoRA の有無にかかわらず BF16 の�
 | モデル（RTX 3050 4 GB） | VRAM 内の重み | 速度、実時間比 | 最初の音声 | BF16 との出力比較 |
 | :--- | ---: | ---: | ---: | :--- |
 | **[0.6B CustomVoice](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-0.6B-CustomVoice-AmaFloat)**, 用意された 9 つの声 | `1056 → 725 MiB` (**−31%**) | `2.5 → 2.8` | `279 → 261 ms` | **音声はバイト単位で同一** |
-| **[1.7B VoiceDesign](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-VoiceDesign-AmaFloat)**, 説明文から作る声 | BF16 は収まらない → `1982 MiB` | `1.8` | `414 ms` | 未比較：BF16 が収まらない |
+| **[1.7B VoiceDesign](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-VoiceDesign-AmaFloat)**, 説明文から作る声 | BF16 は収まらない → `1982 MiB` | `1.8` | `414 ms` | **音声はバイト単位で同一** (T4) |
+
+ほかに、同じ 9 種類の声と話し方の指示に対応した [1.7B CustomVoice](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-CustomVoice-AmaFloat)、**短い録音から声をコピーする** [0.6B Base](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-0.6B-Base-AmaFloat) と [1.7B Base](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-Base-AmaFloat)（`--ref-audio`）もあります。
 
 ```bash
 cargo build --release -p amafloat-engine --bin amafloat-tts --features cuda

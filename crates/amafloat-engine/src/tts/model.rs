@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
@@ -9,7 +10,8 @@ use tokenizers::Tokenizer;
 
 use super::codec::Decoder;
 use super::host::Embeds;
-use super::{CODES, Config, Frame, Request};
+use super::voice::{Cloner, Voice};
+use super::{CODES, Config, Frame, Prompt, Request};
 use crate::Arch;
 use crate::fast::FastModel;
 use crate::loader::{self, RawTensor};
@@ -32,6 +34,8 @@ pub struct Options {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
     pub prompt: usize,
+    /// Frames of the recording before the speech.
+    pub sample: usize,
     pub frames: usize,
     /// Seconds: prompt, frames (talker and predictor), codec, and up to the first audio.
     pub prompt_secs: f64,
@@ -48,6 +52,9 @@ pub struct Tts {
     embeds: Embeds,
     codec: Decoder,
     pad: Vec<f32>,
+    /// The encoders of a Base model, and the last recording with its voice.
+    cloner: Option<Cloner>,
+    last: Option<(Arc<Vec<f32>>, Arc<Voice>)>,
     /// The model's own sampling settings (generation_config.json): first codes, the others.
     pub sampling: [SamplingParams; 2],
 }
@@ -87,8 +94,9 @@ impl Tts {
         let talker = build(&cfg.talker, o.ctx.unwrap_or(crate::DEFAULT_CONTEXT), &tw).context("talker")?;
         let mut predictor = build(&cfg.predictor, 32, &pw).context("code predictor")?;
         predictor.add_heads(heads)?;
+        let cloner = if cfg.kind == "base" { Some(Cloner::load(&files, &dir.join("speech_tokenizer"))?) } else { None };
         let codec = Decoder::load(&dir.join("speech_tokenizer"), super::codec::device(o.codec_cpu)?)?;
-        let pad = embeds.pad_row(cfg.text_pad)?;
+        let pad = embeds.text(cfg.text_pad)?;
         let g: serde_json::Value = std::fs::read(dir.join("generation_config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let params = |pre: &str| {
             let f = |k: &str, d: f64| g[format!("{pre}{k}")].as_f64().unwrap_or(d);
@@ -96,12 +104,46 @@ impl Tts {
         };
         let first = SamplingParams { repetition_penalty: g["repetition_penalty"].as_f64().unwrap_or(1.05) as f32, ..params("") };
         let sampling = [first, params("subtalker_")];
-        Ok(Self { cfg, tok, talker, predictor, embeds, codec, pad, sampling })
+        Ok(Self { cfg, tok, talker, predictor, embeds, codec, pad, cloner, last: None, sampling })
     }
 
-    /// The audio of `frames`.
-    pub fn decode(&self, frames: &[Frame]) -> Result<Vec<f32>> {
-        self.codec.decode(frames)
+    /// The audio of `frames` without that of the first `skip` (the recording).
+    pub fn decode(&self, frames: &[Frame], skip: usize) -> Result<Vec<f32>> {
+        Ok(self.codec.decode(frames)?.split_off(skip * self.codec.hop))
+    }
+
+    /// The voice of the recording in `r`; the last one is kept.
+    pub fn voice(&mut self, r: &Request) -> Result<Option<Arc<Voice>>> {
+        let (Some(s), Some(c)) = (&r.sample, &self.cloner) else { return Ok(None) };
+        let known = !s.text.trim().is_empty();
+        if let Some((a, v)) = &self.last
+            && *a == s.audio
+            && (!known || !v.frames.is_empty())
+        {
+            return Ok(Some(v.clone()));
+        }
+        let v = Arc::new(c.voice(&s.audio, known).context("reference recording")?);
+        self.last = Some((s.audio.clone(), v.clone()));
+        Ok(Some(v))
+    }
+
+    /// The prompt of `r`, its input rows and the recording's frames (if its text is known).
+    fn start(&mut self, r: &Request) -> Result<(Prompt, Vec<u16>, Vec<Frame>)> {
+        let encode = |s: &str| Ok(self.tok.encode(s, false).map_err(anyhow::Error::msg)?.get_ids().to_vec());
+        let p = self.cfg.prompt(r, encode)?;
+        ensure!(p.rows.len() < self.talker.context(), "the text takes {} positions of the context of {}", p.rows.len(), self.talker.context());
+        let v = self.voice(r)?;
+        let rows = self.embeds.prompt(&p.rows, v.as_deref())?;
+        let known = r.sample.as_ref().is_some_and(|s| !s.text.trim().is_empty());
+        Ok((p, rows, v.filter(|_| known).map_or(Vec::new(), |v| v.frames.clone())))
+    }
+
+    /// The talker's input row after frame `i` of the speech.
+    fn next_row(&self, p: &Prompt, i: usize, f: &Frame) -> Result<Vec<u16>> {
+        match p.rest.get(i) {
+            Some(&t) => self.embeds.frame(f, &self.embeds.text(t)?),
+            None => self.embeds.frame(f, &self.pad),
+        }
     }
 
     /// Samples per second.
@@ -115,7 +157,8 @@ impl Tts {
     }
 
     /// The codes for `r`. `sampling`: as `self.sampling`; `frame` gets each new frame and all of
-    /// them so far, and stops the speech by returning false.
+    /// them so far, and stops the speech by returning false. Before the speech come the frames of
+    /// the recording to clone, `st.sample` of them.
     pub fn codes(
         &mut self,
         r: &Request,
@@ -125,26 +168,24 @@ impl Tts {
         mut frame: impl FnMut(&Decoder, &[Frame]) -> Result<bool>,
     ) -> Result<Vec<Frame>> {
         let t0 = Instant::now();
-        let encode = |s: &str| Ok(self.tok.encode(s, false).map_err(anyhow::Error::msg)?.get_ids().to_vec());
-        let prompt = self.cfg.prompt(r, encode)?;
-        ensure!(prompt.len() < self.talker.context(), "the text takes {} positions of the context of {}", prompt.len(), self.talker.context());
-        let max = max_frames.min(self.talker.context() - prompt.len());
-        let rows = self.embeds.prompt(&prompt)?;
+        let (prompt, rows, mut frames) = self.start(r)?;
+        let skip = frames.len();
+        st.sample = skip;
+        let max = skip + max_frames.min(self.talker.context() - prompt.rows.len());
         self.talker.reset()?;
         self.talker.feed_rows(&rows)?;
-        st.prompt = prompt.len();
+        st.prompt = prompt.rows.len();
         st.prompt_secs = t0.elapsed().as_secs_f64();
         let mut first = Sampler::new(sampling[0].clone(), &[]);
         // (A generator of its own: with the same seed both would draw the same numbers.)
         let mut rest = Sampler::new(SamplingParams { seed: sampling[1].seed ^ 0x5bd1_e995_9d1b_58d3, ..sampling[1].clone() }, &[]);
-        let mut frames: Vec<Frame> = Vec::new();
         let (eos, codes) = (self.cfg.eos as usize, self.cfg.predictor.vocab_size);
         while frames.len() < max {
             let t = Instant::now();
             // Only codes and, after two frames, the end: no other control tokens.
             let mut l = self.talker.logits()?;
             for (i, x) in l.iter_mut().enumerate().skip(codes) {
-                if i != eos || frames.len() < 2 {
+                if i != eos || frames.len() < skip + 2 {
                     *x = f32::NEG_INFINITY;
                 }
             }
@@ -167,14 +208,14 @@ impl Tts {
             }
             frames.push(f);
             if frames.len() < max {
-                self.talker.feed_rows(&self.embeds.frame(&f, &self.pad)?)?;
+                self.talker.feed_rows(&self.next_row(&prompt, frames.len() - skip - 1, &f)?)?;
             }
             st.frame_secs += t.elapsed().as_secs_f64();
             if !frame(&self.codec, &frames)? {
                 break;
             }
         }
-        st.frames = frames.len();
+        st.frames = frames.len() - skip;
         Ok(frames)
     }
 
@@ -182,12 +223,11 @@ impl Tts {
     /// 16 vectors per frame, unchanged by sampling settings. For comparisons with other
     /// implementations.
     pub fn replay(&mut self, r: &Request, frames: &[Frame]) -> Result<(Vec<u16>, Vec<Vec<f32>>)> {
-        let encode = |s: &str| Ok(self.tok.encode(s, false).map_err(anyhow::Error::msg)?.get_ids().to_vec());
-        let rows = self.embeds.prompt(&self.cfg.prompt(r, encode)?)?;
+        let (prompt, rows, _) = self.start(r)?;
         self.talker.reset()?;
         self.talker.feed_rows(&rows)?;
         let mut out = Vec::with_capacity(frames.len() * CODES);
-        for f in frames {
+        for (n, f) in frames.iter().enumerate() {
             out.push(self.talker.logits()?);
             self.predictor.reset()?;
             let mut row = self.embeds.predictor_start(&self.talker.hidden()?, f[0])?;
@@ -197,7 +237,7 @@ impl Tts {
                 out.push(self.predictor.logits()?);
                 row = self.embeds.predictor_row(i, f[i])?;
             }
-            self.talker.feed_rows(&self.embeds.frame(f, &self.pad)?)?;
+            self.talker.feed_rows(&self.next_row(&prompt, n, f)?)?;
         }
         Ok((rows, out))
     }
@@ -214,26 +254,33 @@ impl Tts {
     ) -> Result<Stats> {
         let t0 = Instant::now();
         let mut st = Stats::default();
-        let (mut done, mut codec_secs, mut first_audio, mut go) = (0, 0.0, 0.0, true);
-        let mut send = |d: &Decoder, f: &[Frame], done: &mut usize| -> Result<bool> {
+        let (mut done, mut codec_secs, mut first_audio, mut go) = (None, 0.0, 0.0, true);
+        // `at`: the frames whose audio is out (or is the recording's).
+        let mut send = |d: &Decoder, f: &[Frame], at: usize| -> Result<bool> {
             let t = Instant::now();
-            let wav = if *done == 0 { d.decode(f)? } else { d.decode_from(f, *done)? };
-            *done = f.len();
+            // All at once: with everything before it, like the reference.
+            let wav = if piece == 0 { d.decode(f)?.split_off(at * d.hop) } else { d.decode_from(f, at)? };
             codec_secs += t.elapsed().as_secs_f64();
             if first_audio == 0.0 {
                 first_audio = t0.elapsed().as_secs_f64();
             }
             audio(wav)
         };
+        let mut sample = None;
         let frames = self.codes(r, sampling, max_frames, &mut st, |d, f| {
-            let due = if done == 0 { (piece / 3).max(1) } else { piece };
-            if piece > 0 && f.len() - done >= due {
-                go = send(d, f, &mut done)?;
+            // (The first call comes with the first frame of the speech.)
+            let skip = *sample.get_or_insert(f.len() - 1);
+            let due = if done.is_none() { (piece / 3).max(1) } else { piece };
+            let at = done.unwrap_or(skip);
+            if piece > 0 && f.len() - at >= due {
+                go = send(d, f, at)?;
+                done = Some(f.len());
             }
             Ok(go)
         })?;
-        if go && done < frames.len() {
-            send(&self.codec, &frames, &mut done)?;
+        let at = done.unwrap_or(st.sample);
+        if go && at < frames.len() {
+            send(&self.codec, &frames, at)?;
         }
         st.codec_secs = codec_secs;
         st.first_audio = first_audio;

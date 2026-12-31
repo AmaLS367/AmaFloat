@@ -39,6 +39,16 @@ hf download Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice --local-dir models/qwen3-tts
   --instruct "A calm, deep male voice, speaking slowly and warmly." -t "Hello! This is a test." -o hello.wav
 ```
 
+**La copie d'une voix.** Les modèles Base (0.6B et 1.7B) parlent avec la voix d'un enregistrement : un fichier .wav, de préférence de 3 à 15 s.
+
+```bash
+hf download Qwen/Qwen3-TTS-12Hz-0.6B-Base --local-dir models/qwen3-tts-base
+./target/release/amafloat-tts --model models/qwen3-tts-base --hz --language english \
+  --ref-audio voice.wav --ref-text "What is said in the recording." -t "Hello! This is a test." -o hello.wav
+```
+
+`--ref-text` doit être exactement ce qui est dit dans l'enregistrement : avec un texte erroné, le modèle peut parler sans s'arrêter (l'original aussi). Sans `--ref-text`, seul le caractère de la voix est repris et la ressemblance est moindre. **Ne clonez que des voix que vous avez le droit d'utiliser.**
+
 **Des fichiers plus petits (facultatif).** Le modèle occupe 1.73 GB au lieu de 2.49, et `amafloat decompress` restitue les fichiers d'origine :
 
 ```bash
@@ -68,6 +78,8 @@ curl http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' \
 | `voice` | Une voix du modèle (`GET /v1/audio/voices` les affiche) |
 | `language` | Par défaut : auto. Ce champ n'existe pas chez OpenAI |
 | `instructions` | La façon de parler, si le modèle le permet |
+| `ref_audio` | Pour les modèles Base : l'enregistrement, un fichier .wav en base64 ou en URL `data:`. Le dernier est conservé, la requête suivante avec lui démarre donc plus vite |
+| `ref_text` | Ce qui est dit dans l'enregistrement, mot pour mot |
 | `response_format` | `wav` (par défaut) ou `pcm` (16 bits, mono, 24 kHz) |
 | `stream` | Envoyer l'audio pendant sa génération ; activé par défaut pour `pcm` |
 | `temperature`, `seed` | Échantillonnage ; sans `seed`, chaque requête sonne un peu différemment |
@@ -93,6 +105,7 @@ Qwen3-TTS 0.6B CustomVoice sur une RTX 3050 Laptop de 4 GB, via le serveur :
 | Premier son en streaming, ms | 279 | **261** |  |
 
 - **1.7B sur 4 GB :** Qwen3-TTS 1.7B VoiceDesign ne tient pas sur cette carte en BF16. Avec `--hz`, ses poids occupent 1982 MiB et il parle à 1.8× le temps réel. Pour 31 s de parole, le pic a atteint 3.6 GB : il reste donc peu de VRAM pour d'autres programmes.
+- **1.7B sur un T4 (16 GB) :** avec `--hz`, les poids occupent 1996 MiB au lieu de 2910 et la vitesse est de 1.6–2.1× le temps réel, égale à celle de BF16 ou jusqu'à 11% plus basse.
 - **Les poids** sont ceux des deux décodeurs. Le décodeur audio ajoute les siens (float32) et les embeddings de texte restent en RAM (659 MiB).
 - **Les longs textes tiennent :** 51 s de parole ont atteint un pic de 2.6 GB de VRAM avec `--hz`.
 
@@ -100,7 +113,7 @@ Qwen3-TTS 0.6B CustomVoice sur une RTX 3050 Laptop de 4 GB, via le serveur :
 
 ## 🎯 Est-ce identique à l'original ?
 
-`--hz` et BF16 donnent le même audio. Pour comparer avec le code PyTorch d'origine, nous avons fourni les mêmes codes aux deux (une phrase en anglais et une en russe, 60 trames chacune) et mesuré la distance à l'original en float32 :
+`--hz` et BF16 donnent un son identique pour tous les modèles de cette page (ceux de 1.7B ont été comparés sur un T4). Pour comparer avec le code PyTorch d'origine, nous avons fourni les mêmes codes aux deux (une phrase en anglais et une en russe, 60 trames chacune) et mesuré la distance à l'original en float32 :
 
 | Distance à l'original en float32 | Original en BF16 | AmaFloat |
 |---|---:|---:|
@@ -110,10 +123,12 @@ Qwen3-TTS 0.6B CustomVoice sur une RTX 3050 Laptop de 4 GB, via le serveur :
 
 AmaFloat est donc plus proche du float32 que l'original en BF16 ; pour l'audio, c'est parce que le décodeur audio reste ici en float32. En génération libre, les deux lisent tout de même la phrase différemment, comme deux prises de la même voix : l'arrondi change un code, et la suite change avec lui.
 
+**Clonage de voix.** Du même enregistrement, AmaFloat tire les mêmes codes que l'original en float32 (100% / 99.95%). L'original en BF16 n'en retrouve que la moitié, car l'arrondi change les plus fins. Sur 10 lectures d'une phrase, la parole dure autant que celle de l'original : 79 à 88 trames contre 75 à 94.
+
 <a id="limitations"></a>
 
 ## ⚠️ Limites
 
 - CUDA uniquement, un seul GPU ; incompatible avec `--kvz`, `--spec`, `--offload`, `--bit-split` et `--parallel`.
-- Les modèles Base (clonage de voix) ne sont pas encore pris en charge.
+- Le clonage de voix accepte des fichiers .wav de 60 s au plus ; convertissez les autres avec `ffmpeg -i IN OUT.wav`.
 - Pas de sortie mp3 ni opus, et pas de `speed`.

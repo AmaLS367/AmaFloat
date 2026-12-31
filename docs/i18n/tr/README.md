@@ -530,7 +530,9 @@ GavChap'in denemelerinde SFT, LoRA'lı ve LoRA'sız olarak BF16 referansıyla pi
 | Model (RTX 3050 4 GB) | VRAM'deki ağırlıklar | Hız, × gerçek zaman | İlk ses | BF16'ya göre çıktı |
 | :--- | ---: | ---: | ---: | :--- |
 | **[0.6B CustomVoice](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-0.6B-CustomVoice-AmaFloat)**, 9 hazır ses | `1056 → 725 MiB` (**−31%**) | `2.5 → 2.8` | `279 → 261 ms` | **Bayt bayt aynı ses** |
-| **[1.7B VoiceDesign](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-VoiceDesign-AmaFloat)**, tarifinize göre bir ses | BF16 sığmıyor → `1982 MiB` | `1.8` | `414 ms` | Karşılaştırılmadı: BF16 sığmıyor |
+| **[1.7B VoiceDesign](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-VoiceDesign-AmaFloat)**, tarifinize göre bir ses | BF16 sığmıyor → `1982 MiB` | `1.8` | `414 ms` | **Bayt bayt aynı ses** (T4) |
+
+Ayrıca hazır: aynı 9 ses ve üslup talimatlarıyla [1.7B CustomVoice](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-CustomVoice-AmaFloat), ve **kısa bir kayıttan ses kopyalayan** [0.6B Base](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-0.6B-Base-AmaFloat) ile [1.7B Base](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-Base-AmaFloat) (`--ref-audio`).
 
 ```bash
 cargo build --release -p amafloat-engine --bin amafloat-tts --features cuda

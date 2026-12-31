@@ -3,14 +3,14 @@
 use std::io::Read;
 use std::path::PathBuf;
 
-use amafloat_engine::tts::{self, Options, Request, Stats, Tts};
+use amafloat_engine::tts::{self, Options, Request, Sample, Stats, Tts};
 use anyhow::{Context, Result};
 use clap::Parser;
 
 #[derive(Parser)]
 #[command(name = "amafloat-tts", version, about)]
 struct Args {
-    /// Model directory (Qwen3-TTS CustomVoice or VoiceDesign, with speech_tokenizer/).
+    /// Model directory (Qwen3-TTS CustomVoice, VoiceDesign or Base, with speech_tokenizer/).
     #[arg(long)]
     model: PathBuf,
     /// Weight files in place of the directory's: .amaf or .safetensors.
@@ -30,6 +30,12 @@ struct Args {
     /// How to say it, in plain words; for VoiceDesign, the voice itself.
     #[arg(long, default_value = "")]
     instruct: String,
+    /// For a Base model: a .wav recording of the voice to speak with, 3 to 15 s.
+    #[arg(long, value_name = "WAV")]
+    ref_audio: Option<PathBuf>,
+    /// What is said in the recording. Without it the voice is less alike.
+    #[arg(long, default_value = "", requires = "ref_audio")]
+    ref_text: String,
     /// List the voices and languages and exit.
     #[arg(long)]
     voices: bool,
@@ -54,9 +60,15 @@ struct Args {
     #[arg(long)]
     codes: Option<PathBuf>,
     /// For comparisons: read codes from here instead of generating them, decode them, and write
-    /// the prompt rows and every logit (f32) next to it as .rows and .logits.
+    /// the prompt rows and every logit (f32) next to it as .rows and .logits (and the codes of
+    /// --ref-audio as .sample).
     #[arg(long, value_name = "CODES")]
     replay: Option<PathBuf>,
+}
+
+/// Codes as text, one frame a line.
+fn lines(f: &[tts::Frame]) -> String {
+    f.iter().map(|f| f.map(|c| c.to_string()).join(" ") + "\n").collect()
 }
 
 fn main() -> Result<()> {
@@ -85,7 +97,14 @@ fn main() -> Result<()> {
             p.temperature = t;
         }
     }
-    let r = Request { text, voice: a.voice, language: a.language, instruct: a.instruct };
+    let sample = match &a.ref_audio {
+        Some(p) => {
+            let audio = tts::voice::read_wav(&std::fs::read(p).with_context(|| format!("read {}", p.display()))?)?;
+            Some(Sample { audio: audio.into(), text: a.ref_text })
+        }
+        None => None,
+    };
+    let r = Request { text, voice: a.voice, language: a.language, instruct: a.instruct, sample };
     let rate = m.rate();
     if let Some(path) = &a.replay {
         let frames = std::fs::read_to_string(path)?
@@ -95,7 +114,14 @@ fn main() -> Result<()> {
         let (rows, logits) = m.replay(&r, &frames)?;
         std::fs::write(path.with_extension("rows"), rows.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
         std::fs::write(path.with_extension("logits"), logits.iter().flatten().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
-        let wav = m.decode(&frames)?;
+        let mut all = Vec::new();
+        if let Some(v) = m.voice(&r)? {
+            std::fs::write(path.with_extension("sample"), lines(&v.frames))?;
+            all.extend(&v.frames);
+        }
+        let skip = all.len();
+        all.extend(&frames);
+        let wav = m.decode(&all, skip)?;
         std::fs::write(path.with_extension("f32"), wav.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
         return Ok(());
     }
@@ -103,10 +129,9 @@ fn main() -> Result<()> {
     let st: Stats = if let Some(path) = &a.codes {
         let mut st = Stats::default();
         let f = m.codes(&r, &sampling, a.max_frames, &mut st, |_, _| Ok(true))?;
-        let lines: Vec<String> = f.iter().map(|f| f.map(|c| c.to_string()).join(" ")).collect();
-        std::fs::write(path, lines.join("\n") + "\n")?;
+        std::fs::write(path, lines(&f[st.sample..]))?;
         let t = std::time::Instant::now();
-        wav = m.decode(&f)?;
+        wav = m.decode(&f, st.sample)?;
         st.codec_secs = t.elapsed().as_secs_f64();
         st
     } else {

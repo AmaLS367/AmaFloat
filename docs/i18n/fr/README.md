@@ -530,7 +530,9 @@ Dans les tests de GavChap, SFT a produit des images identiques au pixel près à
 | Modèle (RTX 3050 4 GB) | Poids en VRAM | Vitesse, × temps réel | Premier son | Sortie par rapport à BF16 |
 | :--- | ---: | ---: | ---: | :--- |
 | **[0.6B CustomVoice](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-0.6B-CustomVoice-AmaFloat)**, 9 voix prêtes | `1056 → 725 MiB` (**−31%**) | `2.5 → 2.8` | `279 → 261 ms` | **Audio identique à l'octet près** |
-| **[1.7B VoiceDesign](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-VoiceDesign-AmaFloat)**, une voix selon votre description | BF16 ne tient pas → `1982 MiB` | `1.8` | `414 ms` | Non comparé : BF16 ne tient pas |
+| **[1.7B VoiceDesign](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-VoiceDesign-AmaFloat)**, une voix selon votre description | BF16 ne tient pas → `1982 MiB` | `1.8` | `414 ms` | **Audio identique à l'octet près** (T4) |
+
+Également prêts : [1.7B CustomVoice](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-CustomVoice-AmaFloat), avec les 9 voix et des consignes de style, ainsi que [0.6B Base](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-0.6B-Base-AmaFloat) et [1.7B Base](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-Base-AmaFloat), qui **copient une voix à partir d'un court enregistrement** (`--ref-audio`).
 
 ```bash
 cargo build --release -p amafloat-engine --bin amafloat-tts --features cuda

@@ -39,6 +39,16 @@ hf download Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice --local-dir models/qwen3-tts
   --instruct "A calm, deep male voice, speaking slowly and warmly." -t "Hello! This is a test." -o hello.wav
 ```
 
+**목소리 복제.** Base 모델(0.6B와 1.7B)은 녹음 속 목소리로 말합니다. 녹음은 .wav 파일이며 3~15초가 가장 좋습니다.
+
+```bash
+hf download Qwen/Qwen3-TTS-12Hz-0.6B-Base --local-dir models/qwen3-tts-base
+./target/release/amafloat-tts --model models/qwen3-tts-base --hz --language english \
+  --ref-audio voice.wav --ref-text "What is said in the recording." -t "Hello! This is a test." -o hello.wav
+```
+
+`--ref-text`는 녹음에서 말한 내용과 정확히 같아야 합니다. 텍스트가 틀리면 모델이 멈추지 않고 계속 말할 수 있습니다(원본도 마찬가지입니다). `--ref-text`가 없으면 목소리의 특징만 사용하므로 덜 비슷합니다. **사용 허락을 받은 목소리만 복제하세요.**
+
 **더 작은 파일(선택).** 모델이 2.49 GB 대신 1.73 GB를 차지하며, `amafloat decompress`로 원본 파일을 되돌릴 수 있습니다:
 
 ```bash
@@ -68,6 +78,8 @@ curl http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' \
 | `voice` | 모델의 목소리(`GET /v1/audio/voices`로 목록 확인) |
 | `language` | 기본값은 auto. OpenAI에는 없는 필드 |
 | `instructions` | 말하는 방식(모델이 지원하는 경우) |
+| `ref_audio` | Base 모델용: 녹음. base64로 된 .wav 파일 또는 `data:` URL. 마지막 녹음은 보관되므로 같은 녹음을 쓰는 다음 요청은 더 빨리 시작됨 |
+| `ref_text` | 녹음에서 말한 내용을 그대로 |
 | `response_format` | `wav`(기본값) 또는 `pcm`(16비트 모노, 24 kHz) |
 | `stream` | 만들어지는 대로 오디오를 전송. `pcm`에서는 기본으로 켜짐 |
 | `temperature`, `seed` | 샘플링. `seed`가 없으면 요청마다 조금씩 다르게 들림 |
@@ -93,6 +105,7 @@ Qwen3-TTS 0.6B CustomVoice, RTX 3050 Laptop 4 GB, 서버를 통해 측정:
 | 스트리밍 시 첫 오디오, ms | 279 | **261** |  |
 
 - **4 GB에서 1.7B:** Qwen3-TTS 1.7B VoiceDesign은 BF16으로는 이 GPU에 들어가지 않습니다. `--hz`를 쓰면 가중치가 1982 MiB를 차지하고 실시간의 1.8배 속도로 말합니다. 31초 분량의 음성에서 최고치가 3.6 GB였으므로 다른 프로그램이 쓸 VRAM은 거의 없습니다.
+- **T4(16 GB)에서 1.7B:** `--hz`를 쓰면 가중치가 2910 MiB 대신 1996 MiB를 차지합니다. 속도는 실시간의 1.6–2.1배로, BF16과 같거나 최대 11% 느립니다.
 - **가중치**는 두 디코더의 것입니다. 오디오 디코더는 자체 가중치(float32)를 더 쓰고, 텍스트 임베딩은 호스트 RAM에 남습니다(659 MiB).
 - **긴 텍스트도 들어갑니다:** 51초 분량의 음성에서 `--hz` 사용 시 VRAM 최고치는 2.6 GB였습니다.
 
@@ -100,7 +113,7 @@ Qwen3-TTS 0.6B CustomVoice, RTX 3050 Laptop 4 GB, 서버를 통해 측정:
 
 ## 🎯 원본과 같은가?
 
-`--hz`와 BF16의 오디오는 동일합니다. 원본 PyTorch 코드와 비교하기 위해 양쪽에 같은 코드를 넣고(영어와 러시아어 문장, 각 60프레임) float32 원본과의 거리를 측정했습니다:
+이 페이지의 모든 모델에서 `--hz`와 BF16의 오디오는 동일합니다(1.7B 모델은 T4에서 비교). 원본 PyTorch 코드와 비교하기 위해 양쪽에 같은 코드를 넣고(영어와 러시아어 문장, 각 60프레임) float32 원본과의 거리를 측정했습니다:
 
 | float32 원본과의 거리 | BF16 원본 | AmaFloat |
 |---|---:|---:|
@@ -110,10 +123,12 @@ Qwen3-TTS 0.6B CustomVoice, RTX 3050 Laptop 4 GB, 서버를 통해 측정:
 
 즉 AmaFloat는 BF16 원본보다 float32에 더 가깝습니다. 오디오의 경우 여기서는 오디오 디코더가 float32로 유지되기 때문입니다. 자유롭게 생성하면 같은 목소리로 두 번 녹음한 것처럼 문장을 다르게 읽습니다. 반올림으로 코드 하나가 바뀌면 뒤도 따라 바뀌기 때문입니다.
 
+**목소리 복제.** 같은 녹음에서 AmaFloat는 float32 원본과 같은 코드(100% / 99.95%)를 얻습니다. BF16 원본은 반올림 때문에 세밀한 코드가 바뀌어 절반만 일치합니다. 한 문장을 10번 읽었을 때 길이는 원본과 비슷합니다: 79~88프레임, 원본은 75~94프레임.
+
 <a id="limitations"></a>
 
 ## ⚠️ 제한 사항
 
 - CUDA와 GPU 하나만 지원하며 `--kvz`, `--spec`, `--offload`, `--bit-split`, `--parallel`과 함께 쓸 수 없습니다.
-- Base 모델(목소리 복제)은 아직 지원하지 않습니다.
+- 목소리 복제에는 60초 이하의 .wav 파일만 쓸 수 있습니다. 다른 형식은 `ffmpeg -i IN OUT.wav`로 변환하세요.
 - mp3와 opus 출력, `speed`는 지원하지 않습니다.

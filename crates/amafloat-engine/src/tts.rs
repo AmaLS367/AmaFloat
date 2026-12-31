@@ -1,19 +1,23 @@
-//! Text to speech: Qwen3-TTS (12 Hz tokenizer; the CustomVoice and VoiceDesign models).
+//! Text to speech: Qwen3-TTS (12 Hz tokenizer; CustomVoice, VoiceDesign and Base models).
 //!
 //! Two decoders run in the megakernel: the talker (Qwen3 layers) writes the first code of each
 //! 80 ms frame, the code predictor (5 more layers, a head per code) the other 15. Their inputs
 //! are sums of embeddings, made on the host (`host`), so the text embedding, a third of the
-//! small model, takes no VRAM. `codec` turns the codes into 24 kHz audio.
+//! small model, takes no VRAM. `codec` turns the codes into 24 kHz audio. For a Base model, `voice` and
+//! `encoder` turn a recording into the voice to speak with.
 
 pub mod codec;
+mod encoder;
 pub mod host;
 #[cfg(feature = "cuda")]
 mod model;
+pub mod voice;
 #[cfg(feature = "cuda")]
 pub use model::{Options, Stats, Tts};
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -23,16 +27,48 @@ pub const CODES: usize = 16;
 /// One frame of audio.
 pub type Frame = [u32; CODES];
 
+/// A recording of the voice to clone.
+#[derive(Clone, Debug)]
+pub struct Sample {
+    /// `voice::read_wav`.
+    pub audio: Arc<Vec<f32>>,
+    /// What is said in it. Empty: only the speaker embedding is used, which is less faithful.
+    pub text: String,
+}
+
+/// The codec side of a prompt row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Code {
+    None,
+    /// A first code or a control token.
+    Id(u32),
+    /// The speaker embedding of the recording.
+    Speaker,
+    /// A frame of the recording.
+    Sample(usize),
+}
+
+/// What the talker reads before the first frame, and the text it gets later.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Prompt {
+    /// Text token and codec side: a row is the sum of their embeddings.
+    pub rows: Vec<(Option<u32>, Code)>,
+    /// Text tokens given with the generated frames, one each.
+    pub rest: Vec<u32>,
+}
+
 /// What to say and how.
 #[derive(Clone, Debug, Default)]
 pub struct Request {
     pub text: String,
-    /// A speaker of a CustomVoice model (empty: its first by name); not for VoiceDesign.
+    /// A speaker of a CustomVoice model (empty: its first by name); not for the other models.
     pub voice: String,
     /// `english`, `russian`, ... or empty / `auto`.
     pub language: String,
     /// Style, or for VoiceDesign the voice, in plain words.
     pub instruct: String,
+    /// For Base models: whose voice to speak with.
+    pub sample: Option<Sample>,
 }
 
 /// config.json of a Qwen3-TTS model.
@@ -42,9 +78,9 @@ pub struct Config {
     pub predictor: crate::llama::Config,
     /// Width of the text embedding.
     pub text_hidden: usize,
-    /// `custom_voice` or `voice_design`.
+    /// `custom_voice`, `voice_design` or `base` (clones a recorded voice).
     pub kind: String,
-    /// The 0.6B models were not trained on instructions.
+    /// The 0.6B and the Base models were not trained on instructions.
     pub instruct: bool,
     voices: HashMap<String, u32>,
     dialects: HashMap<String, String>,
@@ -77,7 +113,7 @@ impl Config {
         ensure!(v["model_type"] == "qwen3_tts", "model_type {} is not qwen3_tts", v["model_type"]);
         ensure!(v["tokenizer_type"] == "qwen3_tts_tokenizer_12hz", "speech tokenizer {} is not supported (12 Hz only)", v["tokenizer_type"]);
         let kind = v["tts_model_type"].as_str().unwrap_or_default().to_string();
-        ensure!(matches!(kind.as_str(), "custom_voice" | "voice_design"), "Qwen3-TTS {kind:?}: only the CustomVoice and VoiceDesign models so far");
+        ensure!(matches!(kind.as_str(), "custom_voice" | "voice_design" | "base"), "Qwen3-TTS model type {kind:?} is not supported");
         let t = &v["talker_config"];
         // The three position axes of its M-RoPE are equal without images: plain RoPE.
         let decoder = |c: &Value| -> Result<crate::llama::Config> {
@@ -99,7 +135,7 @@ impl Config {
             talker: decoder(t).context("talker")?,
             predictor: decoder(&t["code_predictor_config"]).context("code predictor")?,
             text_hidden: id(t, "text_hidden_size")? as usize,
-            instruct: v["tts_model_size"] != "0b6",
+            instruct: v["tts_model_size"] != "0b6" && kind != "base",
             kind,
             voices: ids(&t["spk_id"]),
             dialects: t["spk_is_dialect"].as_object().into_iter().flatten().filter_map(|(k, x)| Some((k.to_lowercase(), x.as_str()?.to_string()))).collect(),
@@ -131,19 +167,24 @@ impl Config {
         v
     }
 
-    /// The prompt as (text token, codec token) pairs, a row being the sum of their embeddings.
-    /// `encode`: the text tokenizer. All the text comes first, as the reference does by default.
-    pub fn prompt(&self, r: &Request, encode: impl Fn(&str) -> Result<Vec<u32>>) -> Result<Vec<(Option<u32>, Option<u32>)>> {
+    /// The prompt for `r`, laid out as the reference does by default. `encode`: the text tokenizer.
+    pub fn prompt(&self, r: &Request, encode: impl Fn(&str) -> Result<Vec<u32>>) -> Result<Prompt> {
         ensure!(!r.text.trim().is_empty(), "no text to speak");
         let (voice, lang) = (r.voice.to_lowercase(), r.language.to_lowercase());
+        let base = self.kind == "base";
+        ensure!(base || r.sample.is_none(), "only the Base models clone a recorded voice");
         let speaker = if self.kind == "custom_voice" {
             let v = if voice.is_empty() { self.voices().first().context("the model has no speakers")?.to_string() } else { voice };
             Some((*self.voices.get(&v).with_context(|| format!("no voice {v:?}: the model has {}", self.voices().join(", ")))?, v))
+        } else if base {
+            ensure!(r.sample.is_some(), "a Base model speaks with a recorded voice: give a reference recording");
+            ensure!(voice.is_empty(), "a Base model has no named voices: leave the voice out");
+            None
         } else {
             ensure!(voice.is_empty(), "a VoiceDesign model has no named voices: describe the voice in the instructions");
             None
         };
-        ensure!(r.instruct.is_empty() || self.instruct, "the 0.6B models do not take instructions");
+        ensure!(r.instruct.is_empty() || self.instruct, "the {} models do not take instructions", if base { "Base" } else { "0.6B" });
         let auto = lang.is_empty() || lang == "auto";
         let mut language = if auto {
             None
@@ -157,21 +198,39 @@ impl Config {
             language = Some(*self.languages.get(d).with_context(|| format!("no dialect {d}"))?);
         }
 
-        let mut p: Vec<(Option<u32>, Option<u32>)> = Vec::new();
+        let mut p: Vec<(Option<u32>, Code)> = Vec::new();
         if !r.instruct.is_empty() {
-            p.extend(encode(&format!("<|im_start|>user\n{}<|im_end|>\n", r.instruct))?.into_iter().map(|t| (Some(t), None)));
+            p.extend(encode(&format!("<|im_start|>user\n{}<|im_end|>\n", r.instruct))?.into_iter().map(|t| (Some(t), Code::None)));
         }
-        p.extend(encode("<|im_start|>assistant\n")?.into_iter().map(|t| (Some(t), None)));
+        p.extend(encode("<|im_start|>assistant\n")?.into_iter().map(|t| (Some(t), Code::None)));
         let mut tags = match language {
             Some(l) => vec![self.think, self.think_bos, l, self.think_eos],
             None => vec![self.nothink, self.think_bos, self.think_eos],
         };
         tags.extend(speaker.map(|s| s.0));
-        p.extend(tags.into_iter().map(|c| (Some(self.text_pad), Some(c))));
-        p.push((Some(self.text_bos), Some(self.pad)));
-        p.extend(encode(&r.text)?.into_iter().chain([self.text_eos]).map(|t| (Some(t), Some(self.pad))));
-        p.push((Some(self.text_pad), Some(self.bos)));
-        Ok(p)
+        p.extend(tags.into_iter().map(|c| (Some(self.text_pad), Code::Id(c))));
+        if base {
+            p.push((Some(self.text_pad), Code::Speaker));
+        }
+        p.push((Some(self.text_bos), Code::Id(self.pad)));
+        let Some(s) = &r.sample else {
+            // All the text comes first.
+            p.extend(encode(&r.text)?.into_iter().chain([self.text_eos]).map(|t| (Some(t), Code::Id(self.pad))));
+            p.push((Some(self.text_pad), Code::Id(self.bos)));
+            return Ok(Prompt { rows: p, rest: Vec::new() });
+        };
+        // The text runs beside the frames, first those of the recording (after its own text).
+        let known = !s.text.trim().is_empty();
+        let mut text = if known { encode(&s.text)? } else { Vec::new() };
+        text.extend(encode(&r.text)?);
+        text.push(self.text_eos);
+        let frames = if known { s.audio.len().div_ceil(voice::FRAME) } else { 0 };
+        let rest = text.split_off(text.len().min(frames + 1));
+        for i in 0..=frames {
+            let t = text.get(i).copied().unwrap_or(self.text_pad);
+            p.push((Some(t), if i == 0 { Code::Id(self.bos) } else { Code::Sample(i - 1) }));
+        }
+        Ok(Prompt { rows: p, rest })
     }
 }
 
@@ -234,6 +293,7 @@ pub fn wav_header(rate: u32, bytes: Option<u32>) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use super::Code::Id;
     use super::*;
     use serde_json::json;
 
@@ -271,29 +331,61 @@ mod tests {
     fn prompt_layout() {
         let c = config("custom_voice", "0b6");
         let r = Request { text: "hi all".into(), voice: "RYAN".into(), language: "English".into(), ..Default::default() };
-        let codec: Vec<_> = c.prompt(&r, enc).unwrap().into_iter().map(|p| p.1).collect();
-        assert_eq!(codec, [None, Some(4), Some(6), Some(21), Some(7), Some(11), Some(3), Some(3), Some(3), Some(3), Some(2)]);
-        let text: Vec<_> = c.prompt(&r, enc).unwrap().into_iter().skip(1).map(|p| p.0.unwrap()).collect();
+        let codec: Vec<_> = c.prompt(&r, enc).unwrap().rows.into_iter().map(|p| p.1).collect();
+        assert_eq!(codec, [Code::None, Id(4), Id(6), Id(21), Id(7), Id(11), Id(3), Id(3), Id(3), Id(3), Id(2)]);
+        let text: Vec<_> = c.prompt(&r, enc).unwrap().rows.into_iter().skip(1).map(|p| p.0.unwrap()).collect();
         assert_eq!(text, [103, 103, 103, 103, 103, 101, 1002, 1003, 102, 103]);
         // A dialect speaker brings the dialect, unless another language is asked for.
-        let of = |lang: &str| c.prompt(&Request { voice: "eric".into(), language: lang.into(), ..r.clone() }, enc).unwrap()[3].1;
-        assert_eq!((of(""), of("chinese"), of("english")), (Some(23), Some(23), Some(21)));
+        let of = |lang: &str| c.prompt(&Request { voice: "eric".into(), language: lang.into(), ..r.clone() }, enc).unwrap().rows[3].1;
+        assert_eq!((of(""), of("chinese"), of("english")), (Id(23), Id(23), Id(21)));
         let bad = |r: Request| c.prompt(&r, enc).unwrap_err().to_string();
         assert!(bad(Request { voice: "bob".into(), ..r.clone() }).contains("eric, ryan"));
         assert!(bad(Request { language: "sichuan_dialect".into(), ..r.clone() }).contains("chinese, english"));
         assert!(bad(Request { instruct: "sad".into(), ..r.clone() }).contains("0.6B"));
-        assert!(bad(Request { text: " ".into(), ..r }).contains("no text"));
+        assert!(bad(Request { text: " ".into(), ..r.clone() }).contains("no text"));
+        assert!(bad(Request { sample: sample(1, ""), ..r }).contains("Base"));
     }
 
     #[test]
     fn voice_design_prompt() {
         let c = config("voice_design", "1b7");
         let r = Request { text: "hi".into(), instruct: "a calm voice".into(), ..Default::default() };
-        let p = c.prompt(&r, enc).unwrap();
+        let p = c.prompt(&r, enc).unwrap().rows;
         // (`enc` splits the instruction's turn into 4 words, the assistant's tag is 1.)
-        assert!(p[..5].iter().all(|x| x.1.is_none()));
-        assert_eq!(p[5..].iter().map(|x| x.1.unwrap()).collect::<Vec<_>>(), [5, 6, 7, 3, 3, 3, 2]);
+        assert!(p[..5].iter().all(|x| x.1 == Code::None));
+        assert_eq!(p[5..].iter().map(|x| x.1).collect::<Vec<_>>(), [5, 6, 7, 3, 3, 3, 2].map(Id));
         assert!(c.prompt(&Request { voice: "ryan".into(), ..r }, enc).is_err());
+    }
+
+    fn sample(frames: usize, text: &str) -> Option<Sample> {
+        Some(Sample { audio: Arc::new(vec![0.0; frames * voice::FRAME - 7]), text: text.into() })
+    }
+
+    #[test]
+    fn cloned_voice_prompt() {
+        let c = config("base", "1b7");
+        assert!(!c.instruct);
+        let r = Request { text: "hi all you".into(), language: "english".into(), ..Default::default() };
+        let of = |s: Option<Sample>| c.prompt(&Request { sample: s, ..r.clone() }, enc).unwrap();
+        // Only the voice: the text follows the frames, one token each.
+        let p = of(sample(2, ""));
+        let head = [(1021, Code::None), (103, Id(4)), (103, Id(6)), (103, Id(21)), (103, Id(7)), (103, Code::Speaker), (101, Id(3))].map(|(t, c)| (Some(t), c));
+        assert_eq!(p.rows[..7], head);
+        assert_eq!(p.rows[7..], [(Some(1002), Id(2))]);
+        assert_eq!(p.rest, [1003, 1003, 102]);
+        // The recording's text and the new one run beside its frames, and past them.
+        let p = of(sample(2, "abcd"));
+        assert_eq!(p.rows[..7], head);
+        assert_eq!(p.rows[7..], [(Some(1004), Id(2)), (Some(1002), Code::Sample(0)), (Some(1003), Code::Sample(1))]);
+        assert_eq!(p.rest, [1003, 102]);
+        // Padding when the recording is longer than the text.
+        let p = of(sample(6, "abcd"));
+        assert_eq!(p.rows[11..], [(Some(102), Code::Sample(3)), (Some(103), Code::Sample(4)), (Some(103), Code::Sample(5))]);
+        assert!(p.rest.is_empty());
+        let bad = |r: Request| c.prompt(&r, enc).unwrap_err().to_string();
+        assert!(bad(r.clone()).contains("reference recording"));
+        assert!(bad(Request { voice: "ryan".into(), sample: sample(2, ""), ..r.clone() }).contains("no named voices"));
+        assert!(bad(Request { instruct: "sad".into(), sample: sample(2, ""), ..r.clone() }).contains("Base models do not take"));
     }
 
     #[test]
