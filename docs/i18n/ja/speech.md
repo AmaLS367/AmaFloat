@@ -20,7 +20,7 @@ AmaFloat は [Qwen3-TTS](https://huggingface.co/collections/Qwen/qwen3-tts) で�
 
 ## 🚀 はじめに
 
-NVIDIA GPU と CUDA ビルドが必要です：
+CUDA（NVIDIA、最速）または Vulkan（`--features cuda` の代わりに `--no-default-features --features vulkan`）で動作します：
 
 ```bash
 cargo build --release -p amafloat-engine --bin amafloat-tts --bin amafloat-serve --features cuda
@@ -106,6 +106,7 @@ Qwen3-TTS 0.6B CustomVoice、RTX 3050 Laptop 4 GB、サーバー経由：
 
 - **4 GB で 1.7B：** Qwen3-TTS 1.7B VoiceDesign は BF16 ではこの GPU に収まりません。`--hz` では重みが 1982 MiB になり、実時間の 1.8 倍の速さで話します。31 秒の音声でピークは 3.6 GB だったため、ほかのプログラムが使える VRAM はわずかです。
 - **T4（16 GB）で 1.7B：** `--hz` では重みが 2910 MiB ではなく 1996 MiB になります。速さは実時間の 1.6–2.1 倍で、BF16 と同じか、最大 16% 遅くなります。
+- **同じ RTX 3050 での Vulkan：** `--hz` で 0.6B は実時間の 1.7 倍、1.7B は 1.3 倍の速さで話し、0.6B の最初の音は 0.44 秒後に出ます。ここでも `--hz` と BF16 の音声は同一です。NVIDIA で確認済み。Intel UHD 内蔵 GPU でも動きますが、実時間より約 14 倍遅くなります。AMD では未確認です。
 - **重み**は 2 つのデコーダーの分です。音声デコーダーは別に自分の重み（float32）を使い、テキスト埋め込みはホストの RAM に残ります（659 MiB）。
 - **長いテキストも収まります：** 51 秒の音声で、`--hz` 使用時の VRAM のピークは 2.6 GB でした。
 
@@ -129,6 +130,6 @@ Qwen3-TTS 0.6B CustomVoice、RTX 3050 Laptop 4 GB、サーバー経由：
 
 ## ⚠️ 制限事項
 
-- CUDA と GPU 1 台のみ。`--kvz`、`--spec`、`--offload`、`--bit-split`、`--parallel` とは併用できません。
+- CUDA または Vulkan（Metal は未対応）、GPU 1 台のみ。`--kvz`、`--spec`、`--offload`、`--bit-split`、`--parallel` とは併用できません。
 - 声のクローンに使えるのは 60 秒までの .wav ファイルです。ほかの形式は `ffmpeg -i IN OUT.wav` で変換してください。
 - mp3 と opus の出力、および `speed` には対応していません。

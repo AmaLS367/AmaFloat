@@ -543,7 +543,7 @@ hf download AmaLS367/Qwen3-TTS-12Hz-1.7B-VoiceDesign-AmaFloat --local-dir models
 
 [🔊 Auf den Modellseiten anhören](https://huggingface.co/collections/AmaLS367/amafloat-voice-6b3627ab8edf9a7e5fc6233a) · Stimmen, Serveroptionen und der Vergleich mit dem Original: [docs/speech.md](speech.md)
 
-<sub>Nur CUDA und vorerst nur aus dem Quellcode gebaut: Version 0.3.0 enthält noch keine Sprachausgabe.</sub>
+<sub>CUDA oder Vulkan. Vorerst aus dem Quellcode bauen: Version 0.3.0 enthält noch keine Sprachausgabe.</sub>
 
 ---
 
