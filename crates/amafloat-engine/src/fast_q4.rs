@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::sys as cu;
-use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PinnedHostSlice, PushKernelArg};
+use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
 use rayon::prelude::*;
 
 use crate::expert_file::{ALIGN, ExpertFile, Writer};
@@ -334,13 +334,16 @@ pub enum ExpertMem {
 
 /// One contiguous, 256-byte aligned layout for both decode and speculative verification.
 struct PleUpload {
-    host: PinnedHostSlice<u16>,
+    /// Pageable on purpose: the driver has taken the bytes when the copy call returns. From a
+    /// pinned buffer it reads them later, when the next token's rows may already be there
+    /// (cudarc records the buffer's event only in contexts with several streams).
+    host: Vec<u16>,
     dev: CudaSlice<u16>,
     offsets: Vec<usize>,
 }
 
 impl PleUpload {
-    fn new(ctx: &Arc<CudaContext>, stream: &Arc<CudaStream>, ples: &[qwen4::Ple]) -> Result<Option<Self>> {
+    fn new(stream: &Arc<CudaStream>, ples: &[qwen4::Ple]) -> Result<Option<Self>> {
         if ples.is_empty() {
             return Ok(None);
         }
@@ -350,10 +353,7 @@ impl PleUpload {
             offsets.push(len);
             len += p.key_proj.shape[1].next_multiple_of(128);
         }
-        // SAFETY: initialize the padding as well as the rows before the first upload.
-        let mut host = unsafe { ctx.alloc_pinned_with_flags::<u16>(len, 0)? };
-        unsafe { host.as_mut_ptr()?.write_bytes(0, len) };
-        Ok(Some(Self { host, dev: stream.alloc_zeros(len)?, offsets }))
+        Ok(Some(Self { host: vec![0; len], dev: stream.alloc_zeros(len)?, offsets }))
     }
 
     fn addresses(&self, base: u64) -> Vec<u64> {
@@ -361,10 +361,8 @@ impl PleUpload {
     }
 
     fn fill(&mut self, ples: &[qwen4::Ple], ctx: [u32; 2], t: u32, eos: u32, hpn: usize) -> Result<()> {
-        // cudarc waits for the previous H2D event before handing back the pinned buffer.
-        let host = self.host.as_mut_slice()?;
         for (p, &off) in ples.iter().zip(&self.offsets) {
-            p.fill_rows(ctx, t, eos, hpn, &mut host[off..off + p.key_proj.shape[1]])?;
+            p.fill_rows(ctx, t, eos, hpn, &mut self.host[off..off + p.key_proj.shape[1]])?;
         }
         Ok(())
     }

@@ -177,7 +177,7 @@ impl Q4Fast {
             r += al(b);
         }
         let emb_off = r;
-        r += self.ple_upload.as_ref().map_or(0, |u| u.host.num_bytes());
+        r += self.ple_upload.as_ref().map_or(0, |u| u.host.len() * 2);
         let erow_off = r;
         if self.erow.is_some() {
             r += al(self.net.d.h * 2);

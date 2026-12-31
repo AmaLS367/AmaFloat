@@ -412,7 +412,7 @@ impl Q4Fast {
             counts: counts_p,
             cap_ids: Vec::new(),
         };
-        let ple_upload = PleUpload::new(&cctx, &stream, &ples)?;
+        let ple_upload = PleUpload::new(&stream, &ples)?;
         let emb = ple_upload.as_ref().map_or_else(Vec::new, |u| u.addresses(u.dev.device_ptr(&stream).0));
         let mut bufs = Bufs::of(acts, tok_p, pos_p, emb);
         bufs.erow = erow.as_ref().map_or(0, |(_, e)| e.device_ptr(&stream).0);
