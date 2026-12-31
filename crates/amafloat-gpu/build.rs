@@ -46,6 +46,9 @@ const VARIANTS: &[(&str, &str, &str, &[&str])] = &[
     ("op_df_topk", "dflash.comp", "K_TOPK", &[]),
     ("op_df_select", "dflash.comp", "K_SELECT", &[]),
     ("op_df_tobf", "dflash.comp", "K_TOBF", &[]),
+    // The convolutions of the speech codec (amafloat-engine tts/convs.rs; Vulkan only).
+    ("op_tts_conv", "codec.comp", "K_CONV", &[]),
+    ("op_tts_snake", "codec.comp", "K_SNAKE", &[]),
 ];
 
 fn main() {

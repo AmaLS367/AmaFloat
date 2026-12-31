@@ -7,11 +7,14 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-31
+
 - **Text to speech:** the new `amafloat-tts` and `/v1/audio/speech` in `amafloat-serve` (wav or pcm, streamed or whole) speak with
   Qwen3-TTS in 10 languages. The 0.6B model runs at 2.8 times real time on an RTX 3050 with `--hz`, with 725 MiB of weights in
   VRAM instead of 1056 and the same audio; the first sound comes after 0.26 s. The 1.7B
   VoiceDesign model, which does not fit in 4 GB as BF16, runs there at 1.8 times real time. The Base models copy a voice from
-  a short .wav recording (`--ref-audio` and `--ref-text`, in the server `ref_audio` and `ref_text`). CUDA only
+  a short .wav recording (`--ref-audio` and `--ref-text`, in the server `ref_audio` and `ref_text`). On
+  CUDA and Vulkan, so the pip packages speak too; on Vulkan the 0.6B model runs at 1.7 times real time on the same card
   ([docs](docs/speech.md)).
 - **Vulkan `--hz`: less work per matrix slice.** The shaders computed slice borders with 64-bit divisions, which GPUs emulate.
   On AMD they made up more than half of the decode kernel's instructions (2953 -> 1310 when compiled for an RX 9070) and
@@ -98,7 +101,7 @@ Benchmark numbers come from the commits that introduced them; current results li
   LoRA in the compressed weights.
 - The one-command ComfyUI installer also installs the **AmaFloat LoRA** node, which was missing.
 - The ComfyUI installer now skips CPU-only PyTorch environments when auto-detecting a CUDA-enabled Python.
-- The prebuilt Linux CUDA archive (`amafloat-colab.tar.gz`) now includes `amafloat-tts`. The pip packages use Vulkan and cannot speak yet.
+- The pip packages, the ZIPs and the Linux CUDA archive (`amafloat-colab.tar.gz`) now include `amafloat-tts`.
 
 ### 🎨 `amafloat-torch` 0.4.0 — vLLM, AMD GPUs and faster LoRAs in ComfyUI
 - **`.amaf` models in vLLM:** `amafloat-torch` is now a vLLM plugin. `vllm serve AmaLS367/Qwen3-0.6B-AmaFloat` works without

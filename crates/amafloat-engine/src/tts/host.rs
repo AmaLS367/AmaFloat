@@ -15,6 +15,13 @@ pub fn bf16(x: f32) -> u16 {
     ((b + 0x7fff + ((b >> 16) & 1)) >> 16) as u16
 }
 
+/// The final RMSNorm of a row, rounded to BF16 after each step like transformers.
+#[cfg(any(feature = "cuda", feature = "gpu"))]
+pub(crate) fn rms_norm(h: &[f32], w: &[f32], eps: f32) -> Vec<u16> {
+    let inv = 1.0 / (h.iter().map(|x| x * x).sum::<f32>() / h.len() as f32 + eps).sqrt();
+    h.iter().zip(w).map(|(x, w)| bf16(wide(bf16(x * inv)) * w)).collect()
+}
+
 fn wide(x: u16) -> f32 {
     f32::from_bits((x as u32) << 16)
 }

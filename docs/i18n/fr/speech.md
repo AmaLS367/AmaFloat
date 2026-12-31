@@ -20,7 +20,7 @@ AmaFloat parle avec [Qwen3-TTS](https://huggingface.co/collections/Qwen/qwen3-tt
 
 ## 🚀 Démarrer
 
-Il faut un GPU NVIDIA et une compilation avec CUDA :
+Fonctionne avec CUDA (NVIDIA, le plus rapide) ou Vulkan (`--no-default-features --features vulkan` au lieu de `--features cuda`) :
 
 ```bash
 cargo build --release -p amafloat-engine --bin amafloat-tts --bin amafloat-serve --features cuda
@@ -106,6 +106,7 @@ Qwen3-TTS 0.6B CustomVoice sur une RTX 3050 Laptop de 4 GB, via le serveur :
 
 - **1.7B sur 4 GB :** Qwen3-TTS 1.7B VoiceDesign ne tient pas sur cette carte en BF16. Avec `--hz`, ses poids occupent 1982 MiB et il parle à 1.8× le temps réel. Pour 31 s de parole, le pic a atteint 3.6 GB : il reste donc peu de VRAM pour d'autres programmes.
 - **1.7B sur un T4 (16 GB) :** avec `--hz`, les poids occupent 1996 MiB au lieu de 2910 et la vitesse est de 1.6–2.1× le temps réel, égale à celle de BF16 ou jusqu'à 16% plus basse.
+- **Vulkan sur la même RTX 3050 :** avec `--hz`, le modèle 0.6B parle à 1.7× le temps réel et le 1.7B à 1.3× ; le premier son du 0.6B arrive après 0.44 s. Là aussi, `--hz` et BF16 donnent un audio identique. Testé sur NVIDIA ; un iGPU Intel UHD fonctionne, mais environ 14 fois plus lentement que le temps réel ; pas encore testé sur AMD.
 - **Les poids** sont ceux des deux décodeurs. Le décodeur audio ajoute les siens (float32) et les embeddings de texte restent en RAM (659 MiB).
 - **Les longs textes tiennent :** 51 s de parole ont atteint un pic de 2.6 GB de VRAM avec `--hz`.
 
@@ -129,6 +130,6 @@ AmaFloat est donc plus proche du float32 que l'original en BF16 ; pour l'audio, 
 
 ## ⚠️ Limites
 
-- CUDA uniquement, un seul GPU ; incompatible avec `--kvz`, `--spec`, `--offload`, `--bit-split` et `--parallel`.
+- CUDA ou Vulkan (pas encore Metal), un seul GPU ; incompatible avec `--kvz`, `--spec`, `--offload`, `--bit-split` et `--parallel`.
 - Le clonage de voix accepte des fichiers .wav de 60 s au plus ; convertissez les autres avec `ffmpeg -i IN OUT.wav`.
 - Pas de sortie mp3 ni opus, et pas de `speed`.

@@ -15,7 +15,7 @@ real time. With `--hz` the weights stay losslessly compressed in VRAM, and the a
 
 ## 🚀 Start
 
-Needs an NVIDIA GPU and a CUDA build:
+Runs on CUDA (NVIDIA, fastest) or Vulkan (`--no-default-features --features vulkan` instead of `--features cuda`):
 
 ```bash
 cargo build --release -p amafloat-engine --bin amafloat-tts --bin amafloat-serve --features cuda
@@ -103,6 +103,7 @@ Qwen3-TTS 0.6B CustomVoice on an RTX 3050 Laptop 4 GB, through the server:
 
 - **1.7B on 4 GB:** Qwen3-TTS 1.7B VoiceDesign does not fit on this card as BF16. With `--hz` its weights take 1982 MiB and it speaks at 1.8× real time. 31 s of speech peaked at 3.6 GB, so nothing else can use much VRAM.
 - **1.7B on a T4 (16 GB):** `--hz` takes 1996 MiB for the weights instead of 2910 and speaks at 1.6–2.1× real time, as fast as BF16 or up to 16% slower.
+- **Vulkan on the same RTX 3050:** the 0.6B model speaks at 1.7× real time with `--hz` and the 1.7B at 1.3×; the first sound of the 0.6B comes after 0.44 s. `--hz` and BF16 give identical audio there too. Tested on NVIDIA; an Intel UHD iGPU works but is about 14× slower than real time; not tested on AMD yet.
 - **Weights** are those of the two decoders. The audio decoder adds its own (float32), and the text embeddings stay in host
   RAM (659 MiB).
 - **Long texts fit:** 51 s of speech peaked at 2.6 GB of VRAM with `--hz`.
@@ -130,6 +131,6 @@ the rest follows from it.
 
 ## ⚠️ Limitations
 
-- CUDA only, one GPU; not with `--kvz`, `--spec`, `--offload`, `--bit-split` or `--parallel`.
+- CUDA or Vulkan (no Metal yet), one GPU; not with `--kvz`, `--spec`, `--offload`, `--bit-split` or `--parallel`.
 - Voice cloning takes .wav files up to 60 s; convert others with `ffmpeg -i IN OUT.wav`.
 - No mp3 or opus output, and no `speed`.

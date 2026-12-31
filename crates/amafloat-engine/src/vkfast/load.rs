@@ -4,7 +4,12 @@ use super::*;
 impl VkModel {
     /// `kvz`: lossless compressed KV caches (ops.comp KVZ builds; kvz.cuh format).
     pub fn new(arch: &Arch, hz: bool, kvz: bool, ctx: Option<usize>, api: Api, device: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
-        let vk = Gpu::new(api, device)?;
+        Self::on(Rc::new(Gpu::new(api, device)?), arch, hz, kvz, ctx, w)
+    }
+
+    /// As `new`, on a device shared with others.
+    pub fn on(vk: Rc<Gpu>, arch: &Arch, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
+        let api = vk.api;
         ensure!(vk.ops, "{}: the {} engine needs bufferDeviceAddress, scalarBlockLayout and 16-bit storage (Vulkan 1.2) / Metal 3", vk.name, vk.api.name());
         match arch {
             Arch::Llama(c) if matches!(c.family, Family::Llama | Family::Lfm3 | Family::Muse) => Self::new_llama(vk, c, hz, kvz, ctx, w),
@@ -17,7 +22,7 @@ impl VkModel {
     }
 
     /// Llama-like models (Nanbeige loops included), LFM3 and Muse Glimmer.
-    pub(super) fn new_llama(vk: Gpu, c: &crate::llama::Config, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
+    pub(super) fn new_llama(vk: Rc<Gpu>, c: &crate::llama::Config, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
         let (nh, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
         let lfm = c.family == Family::Lfm3;
         let muse = c.muse.as_ref();
@@ -54,6 +59,7 @@ impl VkModel {
             loops: c.loops,
             sandwich: lfm || muse.is_some(),
             kvz,
+            rows_input: c.rows_input,
             xcap: xcap(&vk),
             rope_mode: c.rope_mode(),
             muse: c.muse.as_ref().map(|m| (m.post_eps as f32, m.output_multiplier, m.softcap as i32)),
@@ -178,7 +184,13 @@ impl VkModel {
                 w_down: load(&[format!("{l}.{down}.weight")], inter, d.ip)?,
             });
         }
-        let embed = load(&[format!("{pre}.embed_tokens.weight")], h, d.hp)?;
+        // Rows input: the "embedding" is the rows to feed, and the token ids count them.
+        let embed = if c.rows_input {
+            ensure!(d.hp == h, "embedding input: hidden size {h} needs padding");
+            VMat::Bf { buf: vk.alloc_host(PF_TOKENS * h * 2, true)?, n: PF_TOKENS, k: h }
+        } else {
+            load(&[format!("{pre}.embed_tokens.weight")], h, d.hp)?
+        };
         let lm_head = if c.tie_word_embeddings { None } else { Some(load(&["lm_head.weight".into()], h, d.hp)?) };
         let final_name = if lfm { "model.embedding_norm.weight".to_string() } else { format!("{pre}.norm.weight") };
         let final_norm = norm_w(&final_name, d.hp)?;
@@ -187,7 +199,7 @@ impl VkModel {
         Self::finish(vk, hz, d, layers, embed, lm_head, final_norm, ropes, act)
     }
 
-    pub(super) fn new_gemma(vk: Gpu, c: &crate::llama::Config, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
+    pub(super) fn new_gemma(vk: Rc<Gpu>, c: &crate::llama::Config, hz: bool, kvz: bool, ctx: Option<usize>, w: &HashMap<String, RawTensor>) -> Result<Self> {
         let gm = c.gemma.as_ref().unwrap();
         let ctx = ctx.unwrap_or(DEFAULT_CONTEXT);
         let (nh, nkv) = (c.num_attention_heads, c.num_key_value_heads);
@@ -220,6 +232,7 @@ impl VkModel {
             loops: 1,
             sandwich: false,
             kvz,
+            rows_input: false,
             xcap: xcap(&vk),
             rope_mode: 0,
             muse: None,
@@ -308,7 +321,7 @@ impl VkModel {
     }
 
     pub(super) fn new_q35(
-        vk: Gpu,
+        vk: Rc<Gpu>,
         cfg: &crate::qwen35::Config,
         tied: bool,
         hz: bool,
@@ -346,6 +359,7 @@ impl VkModel {
             loops: 1,
             sandwich: false,
             kvz,
+            rows_input: false,
             xcap: xcap(&vk),
             rope_mode: 0,
             muse: None,
@@ -440,7 +454,7 @@ impl VkModel {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn finish(
-        vk: Gpu,
+        vk: Rc<Gpu>,
         hz: bool,
         d: Dims,
         layers: Vec<Layer>,
@@ -455,7 +469,7 @@ impl VkModel {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn finish_g(
-        vk: Gpu,
+        vk: Rc<Gpu>,
         hz: bool,
         d: Dims,
         layers: Vec<Layer>,
@@ -469,12 +483,14 @@ impl VkModel {
         let max_in = layers.iter().map(|l| l.mixer.mats()[0].n()).chain([2 * d.ip]).max().unwrap();
         let weight_bytes =
             layers.iter().map(|l| l.mixer.mats().iter().map(|m| m.bytes()).sum::<usize>() + l.w_gate_up.bytes() + l.w_down.bytes()).sum::<usize>()
-                + embed.bytes()
+                + if d.rows_input { 0 } else { embed.bytes() }
                 + lm_head.as_ref().map_or(0, |m| m.bytes())
                 + gemma.as_ref().map_or(0, |g| g.proj.bytes() + g.ple.iter().map(|p| p.gate.bytes() + p.proj.bytes()).sum::<usize>());
         let ctx = d.ctx;
         let mhc = layers.iter().any(|l| l.mhc.is_some());
+        let rows = if d.rows_input { Some(embeds::Rows::new(&vk, &d, &final_norm)?) } else { None };
         let mut m = Self {
+            rows,
             decode: None,
             prefill: None,
             pf: None,
@@ -494,7 +510,7 @@ impl VkModel {
             ebuf: vk.alloc(d.hp * 2)?,
             xstage: None,
             logits: vk.alloc(d.vocab * 4)?,
-            state: vk.alloc(16)?,
+            state: if d.rows_input { vk.alloc_host(16, true)? } else { vk.alloc(16)? },
             readback: vk.alloc_host(16, false)?,
             ids: vk.alloc(ctx * 4)?,
             table: vk.alloc(16)?,
@@ -510,6 +526,8 @@ impl VkModel {
             dflash: None,
             cap_ids: Vec::new(),
             cap: None,
+            heads: Vec::new(),
+            head: 0,
             d,
             vk,
         };
@@ -555,6 +573,11 @@ pub(super) fn load_mat(
             v.resize(start + r * kd, 0);
         }
     }
+    upload_mat(vk, v, kd, hz, warps)
+}
+
+/// `v` as rows of `kd` values; Huffman-coded under `hz`.
+pub(super) fn upload_mat(vk: &Gpu, v: Vec<u16>, kd: usize, hz: bool, warps: usize) -> Result<VMat> {
     let n = v.len() / kd;
     if !hz {
         return Ok(VMat::Bf { buf: vk.upload(&v)?, n, k: kd });

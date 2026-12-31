@@ -1,4 +1,4 @@
-//! Qwen3-TTS on the CUDA megakernel.
+//! Qwen3-TTS on the GPU: CUDA or Vulkan.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -8,13 +8,13 @@ use std::time::Instant;
 use anyhow::{Context, Result, ensure};
 use tokenizers::Tokenizer;
 
-use super::codec::Decoder;
+use super::codec::{Decoder, Place};
+use super::dec::{Dec, Gpu};
 use super::host::Embeds;
 use super::voice::{Cloner, Voice};
 use super::{CODES, Config, Frame, Prompt, Request};
-use crate::Arch;
-use crate::fast::FastModel;
 use crate::loader::{self, RawTensor};
+use crate::runtime::Backend;
 use crate::sampling::{Sampler, SamplingParams};
 
 /// How to load a model.
@@ -28,6 +28,10 @@ pub struct Options {
     pub ctx: Option<usize>,
     /// The codec on the CPU.
     pub codec_cpu: bool,
+    /// Default: CUDA in a build with it, else Vulkan.
+    pub backend: Option<Backend>,
+    /// Vulkan device index (default: the first discrete GPU, or AMAF_VK_DEVICE).
+    pub device: Option<usize>,
 }
 
 /// Times of one `generate`.
@@ -47,8 +51,8 @@ pub struct Stats {
 pub struct Tts {
     pub cfg: Config,
     tok: Tokenizer,
-    talker: FastModel,
-    predictor: FastModel,
+    talker: Dec,
+    predictor: Dec,
     embeds: Embeds,
     codec: Decoder,
     pad: Vec<f32>,
@@ -65,6 +69,29 @@ fn decoder(w: &mut HashMap<String, RawTensor>, layers: &str, head: &str) -> Resu
     let mut out: HashMap<String, RawTensor> = names.into_iter().map(|n| (format!("model.{}", &n[layers.len()..]), w.remove(&n).unwrap())).collect();
     out.insert("lm_head.weight".into(), w.remove(head).with_context(|| format!("missing tensor {head}"))?);
     Ok(out)
+}
+
+fn open(o: &Options) -> Result<Gpu> {
+    match o.backend.unwrap_or_else(Backend::default_for_build) {
+        #[cfg(feature = "cuda")]
+        Backend::Cuda => Ok(Gpu::Cuda),
+        #[cfg(feature = "gpu")]
+        Backend::Vulkan => Ok(Gpu::Vk(std::rc::Rc::new(amafloat_gpu::device::Gpu::new(amafloat_gpu::device::Api::Vulkan, o.device)?))),
+        b => anyhow::bail!("text to speech: no {b:?} in this build (it runs on CUDA and Vulkan)"),
+    }
+}
+
+/// The codec's place beside the decoders on `gpu`.
+fn codec_place(gpu: &Gpu, cpu: bool) -> Result<Place> {
+    Ok(match gpu {
+        _ if cpu => Place::Candle(candle_core::Device::Cpu),
+        #[cfg(feature = "cuda")]
+        Gpu::Cuda => Place::Candle(candle_core::Device::new_cuda(0)?),
+        #[cfg(feature = "gpu")]
+        Gpu::Vk(g) if super::convs::supported(g) => Place::Gpu(g.clone()),
+        #[cfg(feature = "gpu")]
+        Gpu::Vk(_) => Place::Candle(candle_core::Device::Cpu),
+    })
 }
 
 impl Tts {
@@ -86,16 +113,12 @@ impl Tts {
             })
             .collect::<Result<Vec<_>>>()?;
         let tw = decoder(&mut w, "talker.model.", "talker.codec_head.weight")?;
-        let build = |c: &crate::llama::Config, ctx: usize, w: &HashMap<String, RawTensor>| -> Result<FastModel> {
-            let mut m = FastModel::new(&Arch::Llama(c.clone()), o.hz, false, Some(ctx), w)?;
-            m.enable_mega(None)?;
-            Ok(m)
-        };
-        let talker = build(&cfg.talker, o.ctx.unwrap_or(crate::DEFAULT_CONTEXT), &tw).context("talker")?;
-        let mut predictor = build(&cfg.predictor, 32, &pw).context("code predictor")?;
+        let gpu = open(o)?;
+        let talker = Dec::new(&gpu, &cfg.talker, o.hz, o.ctx.unwrap_or(crate::DEFAULT_CONTEXT), &tw).context("talker")?;
+        let mut predictor = Dec::new(&gpu, &cfg.predictor, o.hz, 32, &pw).context("code predictor")?;
         predictor.add_heads(heads)?;
         let cloner = if cfg.kind == "base" { Some(Cloner::load(&files, &dir.join("speech_tokenizer"))?) } else { None };
-        let codec = Decoder::load(&dir.join("speech_tokenizer"), super::codec::device(o.codec_cpu)?)?;
+        let codec = Decoder::load(&dir.join("speech_tokenizer"), codec_place(&gpu, o.codec_cpu)?)?;
         let pad = embeds.text(cfg.text_pad)?;
         let g: serde_json::Value = std::fs::read(dir.join("generation_config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let params = |pre: &str| {

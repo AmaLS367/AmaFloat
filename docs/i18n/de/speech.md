@@ -20,7 +20,7 @@ AmaFloat spricht mit [Qwen3-TTS](https://huggingface.co/collections/Qwen/qwen3-t
 
 ## 🚀 Start
 
-Nötig sind eine NVIDIA-GPU und ein CUDA-Build:
+Läuft mit CUDA (NVIDIA, am schnellsten) oder Vulkan (`--no-default-features --features vulkan` statt `--features cuda`):
 
 ```bash
 cargo build --release -p amafloat-engine --bin amafloat-tts --bin amafloat-serve --features cuda
@@ -106,6 +106,7 @@ Qwen3-TTS 0.6B CustomVoice auf einer RTX 3050 Laptop mit 4 GB, über den Server:
 
 - **1.7B auf 4 GB:** Qwen3-TTS 1.7B VoiceDesign passt in BF16 nicht auf diese Karte. Mit `--hz` belegen die Gewichte 1982 MiB, und das Modell spricht mit 1.8× Echtzeit. Bei 31 s Sprache lag die Spitze bei 3.6 GB; für andere Programme bleibt also wenig VRAM.
 - **1.7B auf einer T4 (16 GB):** Mit `--hz` belegen die Gewichte 1996 MiB statt 2910; das Tempo liegt bei 1.6–2.1× Echtzeit, gleich schnell wie BF16 oder bis zu 16% langsamer.
+- **Vulkan auf derselben RTX 3050:** Das 0.6B-Modell spricht mit `--hz` mit 1.7× Echtzeit, das 1.7B mit 1.3×; der erste Ton des 0.6B kommt nach 0.44 s. Auch dort liefern `--hz` und BF16 identisches Audio. Getestet auf NVIDIA; eine Intel-UHD-iGPU funktioniert, ist aber etwa 14× langsamer als Echtzeit; auf AMD noch nicht getestet.
 - **Die Gewichte** sind die der beiden Decoder. Der Audio-Decoder bringt eigene mit (float32), und die Text-Embeddings bleiben im RAM (659 MiB).
 - **Lange Texte passen hinein:** 51 s Sprache brauchten mit `--hz` in der Spitze 2.6 GB VRAM.
 
@@ -129,6 +130,6 @@ AmaFloat liegt also näher an float32 als das Original in BF16; beim Audio liegt
 
 ## ⚠️ Einschränkungen
 
-- Nur CUDA und eine GPU; nicht mit `--kvz`, `--spec`, `--offload`, `--bit-split` oder `--parallel`.
+- CUDA oder Vulkan (noch kein Metal), eine GPU; nicht mit `--kvz`, `--spec`, `--offload`, `--bit-split` oder `--parallel`.
 - Das Klonen nimmt .wav-Dateien bis 60 s an; andere wandelt `ffmpeg -i IN OUT.wav` um.
 - Keine Ausgabe als mp3 oder opus und kein `speed`.

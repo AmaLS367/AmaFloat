@@ -10,7 +10,7 @@ mod anthropic;
 mod cache;
 mod ollama;
 mod openai;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "gpu"))]
 mod speech;
 mod worker;
 
@@ -201,10 +201,10 @@ fn main() -> Result<()> {
         CorsLayer::permissive().allow_origin(AllowOrigin::list(origins))
     };
     if amafloat_engine::tts::is_tts(&a.engine.model) {
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "gpu"))]
         return speech::serve(a, model_id, cors);
-        #[cfg(not(feature = "cuda"))]
-        anyhow::bail!("text to speech needs a CUDA build");
+        #[cfg(not(any(feature = "cuda", feature = "gpu")))]
+        anyhow::bail!("text to speech needs a CUDA or Vulkan build");
     }
     let defaults = generation_defaults(&a.engine.model);
     let metrics = Arc::new(Metrics::default());
