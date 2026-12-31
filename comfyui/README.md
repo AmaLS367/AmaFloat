@@ -41,8 +41,7 @@ touch ComfyUI's PyTorch.
 
 > [!IMPORTANT]
 > Needs an NVIDIA GPU with driver 550 or newer, on Windows or Linux x86-64 (glibc 2.28+).
-> AMD GPUs: experimental, with PyTorch for ROCm. Until the next `amafloat-torch` release they need the test wheel
-> linked in #45 (`install.py --wheel <file>`). The decoder is compiled for your card on first use. Tested on an RX 7900 XTX (bit-identical); please report other cards in [#45](https://github.com/AmaLS367/AmaFloat/issues/45).
+> AMD GPUs: experimental, with PyTorch for ROCm and `amafloat-torch` 0.4.0 or newer. The decoder is compiled for your card on first use. Tested on an RX 7900 XTX (bit-identical); please report other cards in [#45](https://github.com/AmaLS367/AmaFloat/issues/45).
 >
 > GTX 10xx: with a PyTorch build that still supports Pascal (CUDA 12.6); not tested on one yet.
 
@@ -78,7 +77,7 @@ Record the checkout commit and the wheel's version and SHA-256 separately. Run t
 installer with explicit paths, for example:
 
 ```bash
-python3 /path/to/AmaFloat/comfyui/install.py --comfyui /path/to/ComfyUI --python /path/to/python --wheel /path/to/amafloat_torch-0.3.0-cp39-abi3-manylinux_2_28_x86_64.whl
+python3 /path/to/AmaFloat/comfyui/install.py --comfyui /path/to/ComfyUI --python /path/to/python --wheel /path/to/amafloat_torch-0.4.0-cp39-abi3-manylinux_2_28_x86_64.whl
 ```
 
 The installer then copies the node files beside it, rather than fetching them from GitHub.

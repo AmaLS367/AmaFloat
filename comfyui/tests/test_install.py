@@ -131,15 +131,15 @@ class NodeFilesTests(unittest.TestCase):
                     ],
                 )
 
-    def test_released_wheel_gets_the_nodes_made_for_it(self):
+    def test_downloads_every_node_file(self):
         with tempfile.TemporaryDirectory() as temp:
             with (
                 patch.object(installer, "__file__", str(Path(temp) / "install.py")),
                 patch.object(installer.urllib.request, "urlopen", side_effect=lambda url, timeout: io.BytesIO(b"x")) as fetch,
             ):
-                files = installer.node_files(released=True)
-        self.assertEqual(set(files), set(installer.FILES) - {"state.py"})
-        self.assertTrue(all(f"/{installer.RELEASED}/comfyui/" in c.args[0] for c in fetch.call_args_list))
+                files = installer.node_files()
+        self.assertEqual(set(files), set(installer.FILES))
+        self.assertTrue(all("/master/comfyui/" in c.args[0] for c in fetch.call_args_list))
 
 
 if __name__ == "__main__":

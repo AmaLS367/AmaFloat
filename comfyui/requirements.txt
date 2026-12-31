@@ -1,2 +1,2 @@
-# Prebuilt amafloat-torch (NVIDIA GPU, driver 550+). No Rust or CUDA toolkit needed.
-amafloat-torch>=0.3.0 ; (sys_platform == "linux" and platform_machine == "x86_64") or (sys_platform == "win32" and platform_machine == "AMD64")
+# Prebuilt amafloat-torch (NVIDIA GPU with driver 550+; AMD with PyTorch for ROCm, experimental). No Rust or CUDA toolkit needed.
+amafloat-torch>=0.4.0 ; (sys_platform == "linux" and platform_machine == "x86_64") or (sys_platform == "win32" and platform_machine == "AMD64")
