@@ -1,18 +1,22 @@
 //! Text to speech: Qwen3-TTS (12 Hz tokenizer; CustomVoice, VoiceDesign and Base models).
 //!
-//! Two decoders run in the megakernel: the talker (Qwen3 layers) writes the first code of each
+//! Two decoders run on the CUDA megakernel or the Vulkan engine (`dec`): the talker (Qwen3 layers) writes the first code of each
 //! 80 ms frame, the code predictor (5 more layers, a head per code) the other 15. Their inputs
 //! are sums of embeddings, made on the host (`host`), so the text embedding, a third of the
 //! small model, takes no VRAM. `codec` turns the codes into 24 kHz audio. For a Base model, `voice` and
 //! `encoder` turn a recording into the voice to speak with.
 
 pub mod codec;
+#[cfg(feature = "gpu")]
+mod convs;
+#[cfg(any(feature = "cuda", feature = "gpu"))]
+mod dec;
 mod encoder;
 pub mod host;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "gpu"))]
 mod model;
 pub mod voice;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "gpu"))]
 pub use model::{Options, Stats, Tts};
 
 use std::collections::HashMap;

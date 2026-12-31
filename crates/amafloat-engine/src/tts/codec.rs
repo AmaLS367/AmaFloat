@@ -20,7 +20,7 @@ const PIECE: usize = 40;
 const MIN_PIECE: usize = 5;
 const REACH: usize = 12;
 
-type Weights = HashMap<String, RawTensor>;
+pub(super) type Weights = HashMap<String, RawTensor>;
 
 pub(super) fn get(w: &Weights, name: &str, dev: &Device) -> Result<Tensor> {
     let t = w.get(name).with_context(|| format!("speech tokenizer: missing tensor {name}"))?;
@@ -133,6 +133,20 @@ struct Layer {
     scale2: Tensor,
 }
 
+/// The upsampling convolutions: nearly all of the work.
+enum Tail {
+    Candle(Box<Candle>),
+    #[cfg(feature = "gpu")]
+    Gpu(super::convs::Convs),
+}
+
+struct Candle {
+    first: Conv,
+    blocks: Vec<Block>,
+    act: Snake,
+    last: Conv,
+}
+
 pub struct Decoder {
     dev: Device,
     /// [codebook][codes][dim], and the projections of the first and of the other codebooks.
@@ -144,10 +158,7 @@ pub struct Decoder {
     norm: Tensor,
     out_proj: (Tensor, Tensor),
     stages: Vec<Stage>,
-    first: Conv,
-    blocks: Vec<Block>,
-    act: Snake,
-    last: Conv,
+    tail: Tail,
     heads: usize,
     head_dim: usize,
     theta: f64,
@@ -195,7 +206,12 @@ fn rms(x: &Tensor, w: &Tensor, eps: f64) -> Result<Tensor> {
 
 impl Decoder {
     /// `dir`: `speech_tokenizer/` of the model (its .amaf files, else .safetensors).
-    pub fn load(dir: &Path, dev: Device) -> Result<Self> {
+    pub fn load(dir: &Path, on: Place) -> Result<Self> {
+        let dev = match &on {
+            Place::Candle(d) => d.clone(),
+            #[cfg(feature = "gpu")]
+            Place::Gpu(_) => Device::Cpu,
+        };
         let path = dir.join("config.json");
         let v: Value = serde_json::from_slice(&std::fs::read(&path).with_context(|| format!("read {}", path.display()))?)?;
         let c = &v["decoder_config"];
@@ -252,28 +268,36 @@ impl Decoder {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let blocks = rates
-            .iter()
-            .enumerate()
-            .map(|(i, &r)| {
-                let n = format!("decoder.{}.block", i + 1);
-                let res = [1, 3, 9]
-                    .iter()
-                    .enumerate()
-                    .map(|(j, &d)| {
-                        let n = format!("{n}.{}", j + 2);
-                        Ok(Residual {
-                            act1: snake(&format!("{n}.act1"))?,
-                            conv1: conv(&format!("{n}.conv1"), d)?,
-                            act2: snake(&format!("{n}.act2"))?,
-                            conv2: conv(&format!("{n}.conv2"), 1)?,
+        let candle = || -> Result<Candle> {
+            let blocks = rates
+                .iter()
+                .enumerate()
+                .map(|(i, &r)| {
+                    let n = format!("decoder.{}.block", i + 1);
+                    let res = [1, 3, 9]
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &d)| {
+                            let n = format!("{n}.{}", j + 2);
+                            Ok(Residual {
+                                act1: snake(&format!("{n}.act1"))?,
+                                conv1: conv(&format!("{n}.conv1"), d)?,
+                                act2: snake(&format!("{n}.act2"))?,
+                                conv2: conv(&format!("{n}.conv2"), 1)?,
+                            })
                         })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(Block { act: snake(&format!("{n}.0"))?, up: up(&format!("{n}.1"), r)?, res })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let end = rates.len() + 1;
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok(Block { act: snake(&format!("{n}.0"))?, up: up(&format!("{n}.1"), r)?, res })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let end = rates.len() + 1;
+            Ok(Candle { first: conv("decoder.0", 1)?, blocks, act: snake(&format!("decoder.{end}"))?, last: conv(&format!("decoder.{}", end + 1), 1)? })
+        };
+        let tail = match on {
+            Place::Candle(_) => Tail::Candle(Box::new(candle()?)),
+            #[cfg(feature = "gpu")]
+            Place::Gpu(g) => Tail::Gpu(super::convs::Convs::new(g, &w, &rates)?),
+        };
         Ok(Self {
             books,
             proj: [g("quantizer.rvq_first.output_proj.weight")?.squeeze(2)?, g("quantizer.rvq_rest.output_proj.weight")?.squeeze(2)?],
@@ -283,10 +307,7 @@ impl Decoder {
             norm: g("pre_transformer.norm.weight")?,
             out_proj: wb("pre_transformer.output_proj")?,
             stages,
-            first: conv("decoder.0", 1)?,
-            blocks,
-            act: snake(&format!("decoder.{end}"))?,
-            last: conv(&format!("decoder.{}", end + 1), 1)?,
+            tail,
             heads: u("num_attention_heads")?,
             head_dim: u("head_dim")?,
             theta: c["rope_theta"].as_f64().context("speech tokenizer config: rope_theta")?,
@@ -355,14 +376,20 @@ impl Decoder {
         for s in &self.stages {
             x = s.run(&x)?;
         }
-        x = self.first.run(&x)?;
-        for b in &self.blocks {
+        #[allow(clippy::infallible_destructuring_match)] // (without a GPU)
+        let c = match &self.tail {
+            Tail::Candle(c) => c,
+            #[cfg(feature = "gpu")]
+            Tail::Gpu(g) => return g.run(&x.squeeze(0)?.t()?.flatten_all()?.to_vec1::<f32>()?),
+        };
+        x = c.first.run(&x)?;
+        for b in &c.blocks {
             x = b.up.run(&b.act.run(&x)?)?;
             for r in &b.res {
                 x = (r.conv2.run(&r.act2.run(&r.conv1.run(&r.act1.run(&x)?)?)?)? + x)?;
             }
         }
-        let x = self.last.run(&self.act.run(&x)?)?;
+        let x = c.last.run(&c.act.run(&x)?)?;
         Ok(x.flatten_all()?.clamp(-1f32, 1f32)?.to_vec1()?)
     }
 
@@ -393,7 +420,10 @@ impl Stage {
     }
 }
 
-/// Where the codec runs: the GPU of a CUDA build, else the CPU.
-pub fn device(cpu: bool) -> Result<Device> {
-    Ok(if cpu || !cfg!(feature = "cuda") { Device::Cpu } else { Device::new_cuda(0)? })
+/// Where the codec runs: all of it on a candle device, or its convolutions on Vulkan and the
+/// small rest on the CPU.
+pub enum Place {
+    Candle(Device),
+    #[cfg(feature = "gpu")]
+    Gpu(std::rc::Rc<amafloat_gpu::device::Gpu>),
 }

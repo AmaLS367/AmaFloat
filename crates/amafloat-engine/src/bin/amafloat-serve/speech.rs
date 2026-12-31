@@ -187,12 +187,12 @@ pub fn serve(a: Args, model_id: String, cors: CorsLayer) -> Result<()> {
         (e.overlay.is_some(), "--overlay"),
         (!e.variants.is_empty(), "--variant"),
         (a.parallel > 1, "--parallel"),
-        (e.backend.is_some_and(|b| b != amafloat_engine::runtime::Backend::Cuda), "--backend other than cuda"),
+        (e.backend == Some(amafloat_engine::runtime::Backend::Metal), "--backend metal"),
     ] {
         ensure!(!on, "text to speech: not with {flag}");
     }
     let cfg = tts::Config::from_file(&e.model.join("config.json"))?;
-    let (dir, o) = (e.model.clone(), Options { weights: e.weights.clone(), hz: e.hz, ctx: e.ctx, codec_cpu: false });
+    let (dir, o) = (e.model.clone(), Options { weights: e.weights.clone(), hz: e.hz, ctx: e.ctx, codec_cpu: false, backend: e.backend, device: e.device });
     let (jobs, job_rx) = std_mpsc::channel();
     let (ready_tx, ready_rx) = std_mpsc::channel();
     let waiting = Arc::new(AtomicUsize::new(0));

@@ -1,8 +1,9 @@
-//! Text to speech with Qwen3-TTS: text in, .wav out.
+//! The command line of amafloat-tts.
 
 use std::io::Read;
 use std::path::PathBuf;
 
+use amafloat_engine::runtime::Backend;
 use amafloat_engine::tts::{self, Options, Request, Sample, Stats, Tts};
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -53,6 +54,12 @@ struct Args {
     temperature: Option<f32>,
     #[arg(long, default_value_t = 0)]
     seed: u64,
+    /// GPU API: cuda or vulkan (default: cuda when built with CUDA, else vulkan).
+    #[arg(long, value_enum)]
+    backend: Option<Backend>,
+    /// Vulkan device index (default: the first discrete GPU, or AMAF_VK_DEVICE).
+    #[arg(long)]
+    device: Option<usize>,
     /// Run the audio decoder on the CPU.
     #[arg(long)]
     codec_cpu: bool,
@@ -71,7 +78,7 @@ fn lines(f: &[tts::Frame]) -> String {
     f.iter().map(|f| f.map(|c| c.to_string()).join(" ") + "\n").collect()
 }
 
-fn main() -> Result<()> {
+pub fn main() -> Result<()> {
     let a = Args::parse();
     if a.voices {
         let c = tts::Config::from_file(&a.model.join("config.json"))?;
@@ -87,7 +94,7 @@ fn main() -> Result<()> {
         }
     };
     let t0 = std::time::Instant::now();
-    let mut m = Tts::load(&a.model, &Options { weights: a.weights, hz: a.hz, ctx: a.ctx, codec_cpu: a.codec_cpu })?;
+    let mut m = Tts::load(&a.model, &Options { weights: a.weights, hz: a.hz, ctx: a.ctx, codec_cpu: a.codec_cpu, backend: a.backend, device: a.device })?;
     let (vram, host) = m.bytes();
     println!("load: {:.2} s, weights {} MiB in VRAM, embeddings {} MiB in RAM", t0.elapsed().as_secs_f64(), vram >> 20, host >> 20);
     let mut sampling = m.sampling.clone();

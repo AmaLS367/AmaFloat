@@ -129,6 +129,9 @@ impl VkModel {
     }
 
     pub fn logits(&self) -> Result<Vec<f32>> {
+        if let Some(r) = &self.rows {
+            return Ok(r.logits());
+        }
         self.vk.read(&self.logits, self.d.vocab)
     }
 

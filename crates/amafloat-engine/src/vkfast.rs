@@ -14,12 +14,14 @@
 mod lanes;
 
 mod draft;
+mod embeds;
 mod kv;
 mod load;
 mod ops;
 pub(crate) use kv::{VkKvz, kv_bytes, restore_kv, rope_table, rope_table_scaled, save_kv};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use amafloat_gpu::device::{Api, Buffer, Gpu, Graph, HgemvGpu, Step};
@@ -34,8 +36,8 @@ use crate::sampling::Choose;
 use crate::snapshot::{KvRows, Snapshot, StateBuf};
 use crate::spec::accept;
 use crate::vkdflash::{DflashConfig, VkDflash, VkEmbed, VkHead};
-use crate::vkprefill::row_stride;
 use crate::vkprefill::{Act, BodyOp, Prefill};
+use crate::vkprefill::{PF_TOKENS, row_stride};
 use crate::vkspec::{SPEC_T, VkSpec, stage_kernel};
 
 /// Op table entry (layout of `Op` in ops.comp).
@@ -306,6 +308,8 @@ struct Dims {
     sandwich: bool,
     /// KVZ caches.
     kvz: bool,
+    /// Fed with embedding rows: `VkModel::embed` holds the rows of a chunk.
+    rows_input: bool,
     /// Bytes of GEMV input staged in shared memory at most.
     xcap: usize,
     /// OP_ATTN_STD RoPE bits (Phi-3 rotary dims << 16; llama::Config::rope_mode).
@@ -335,7 +339,7 @@ pub struct VkModel {
     lanes: Option<lanes::Lanes>,
     /// DFlash draft model fed the captures (before `vk`, as its graphs are).
     dflash: Option<Box<VkDflash>>,
-    vk: Gpu,
+    vk: Rc<Gpu>,
     hz: bool,
     d: Dims,
     layers: Vec<Layer>,
@@ -372,6 +376,11 @@ pub struct VkModel {
     /// capture row (`cap_ids.len()` x hidden bf16; the prefill and verify have per-token rows).
     cap_ids: Vec<usize>,
     cap: Option<Buffer>,
+    /// Fed with embedding rows (`feed_rows`): what the host reads after each step, copied by it.
+    rows: Option<embeds::Rows>,
+    /// More lm_heads of the same shape (`add_heads`), and the one in use (0: `lm_head`).
+    heads: Vec<VMat>,
+    head: usize,
 }
 
 /// Which capture rows a draft model reads: the last decode step's, prefill chunk's or
@@ -409,7 +418,14 @@ impl VkModel {
             ops.iter_mut().filter(|o| wide(o)).for_each(|o| o.p[5] = b.addr);
             self.xstage = Some(b);
         }
-        let table = self.vk.upload(&ops)?;
+        let table = if self.d.rows_input {
+            // (Mapped: `set_head` changes it without a transfer.)
+            let b = self.vk.alloc_host(std::mem::size_of_val(&ops[..]), true)?;
+            self.vk.write_at(&b, 0, &ops)?;
+            b
+        } else {
+            self.vk.upload(&ops)?
+        };
         self.vk.free_stage();
         let wgs = (self.vk.cores as usize * WG_PER_CORE).max(1);
         let mut steps: Vec<OpStep> = Vec::new();
@@ -454,6 +470,10 @@ impl VkModel {
                 v.push(Step::Op { kernel: s.kernel, spec: s.spec, idx: s.idx as i32, groups: s.groups });
             }
             v.push(Step::Copy { src: &self.state, src_off: 0, dst: &self.readback, dst_off: 0, size: 16 });
+            if let Some(r) = &self.rows {
+                v.push(Step::Copy { src: &self.logits, src_off: 0, dst: &r.logits, dst_off: 0, size: r.logits.size });
+                v.push(Step::Copy { src: &self.h, src_off: 0, dst: &r.h, dst_off: 0, size: r.h.size });
+            }
             v
         };
         let body: Vec<usize> = (0..head_ops).collect();

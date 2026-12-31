@@ -1,0 +1,90 @@
+// Convolutions of the Qwen3-TTS audio decoder (amafloat-engine tts/convs.rs), F32. Activations are
+// [time][channels] in vec4s of channels, weights [tap][out / 4][in / 4] in 4 x 4 blocks (a column
+// per input channel). Ops come from a table like ops.comp's.
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+
+#define K_CONV 1
+#define K_SNAKE 2
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer RV4 { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer RM4 { mat4 v[]; };
+
+struct Op {
+    int ty, in_mode, out_mode, N, K, i0, i1, i2, i3, i4;
+    float f0, f1, f2, f3;
+    uint64_t w, x, y;
+    uint64_t p[8];
+    uint64_t s[4];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer ROps { Op o[]; };
+layout(push_constant) uniform PC {
+    uint64_t ops;
+    int idx;
+    int pad;
+} pc;
+
+#if KERNEL == K_CONV
+// y[q S + r] = b + sum over taps a of W[r + a S] x[q - a D] (+ residual p1), for q < i0.
+// Stride S (i3) 1: a causal convolution of dilation D (i2), its taps stored last first; else a
+// causal transposed one (D = 1). i1: taps a. N, K: vec4s of output and input channels.
+// An invocation computes 4 steps q of 4 channels: they share the weights.
+layout(local_size_x = 8, local_size_y = 8) in;
+void main() {
+    const Op op = ROps(pc.ops).o[pc.idx];
+    const int len = op.i0, dil = op.i2, S = op.i3, CI = op.K, CO = op.N;
+    const int G = (len + 3) / 4;
+    const int co = int(gl_GlobalInvocationID.x), tg = int(gl_GlobalInvocationID.y);
+    if (co >= CO || tg >= G * S) return;
+    const int r = tg / G, q = tg % G * 4;
+    RV4 X = RV4(op.x), Y = RV4(op.y);
+    RM4 W = RM4(op.w);
+    vec4 a0 = vec4(0), a1 = vec4(0), a2 = vec4(0), a3 = vec4(0);
+    for (int a = 0; a < op.i1; a++) {
+        const ivec4 n = ivec4(q, q + 1, q + 2, q + 3) - a * dil;
+        const vec4 on = vec4(greaterThanEqual(n, ivec4(0))) * vec4(lessThan(n, ivec4(len)));
+        const ivec4 at = clamp(n, 0, len - 1) * CI;
+        const int w = ((r + a * S) * CO + co) * CI;
+        for (int i = 0; i < CI; i++) {
+            const mat4 m = W.v[w + i];
+            a0 += m * (X.v[at.x + i] * on.x);
+            a1 += m * (X.v[at.y + i] * on.y);
+            a2 += m * (X.v[at.z + i] * on.z);
+            a3 += m * (X.v[at.w + i] * on.w);
+        }
+    }
+    const vec4 b = RV4(op.p[0]).v[co];
+    const vec4 o[4] = vec4[4](a0, a1, a2, a3);
+    for (int j = 0; j < 4 && q + j < len; j++) {
+        const int at = ((q + j) * S + r) * CO + co;
+        Y.v[at] = o[j] + b + (op.p[1] != 0ul ? RV4(op.p[1]).v[at] : vec4(0));
+    }
+}
+#endif
+
+#if KERNEL == K_SNAKE
+// y = x + sin(w x)^2 p0, per channel; i0: steps, K: vec4s of channels.
+layout(local_size_x = 256) in;
+
+// sin(x)^2, the same on every GPU (GLSL promises sin only to 2^-11): period pi, odd polynomial.
+vec4 sin2(vec4 x) {
+    const vec4 k = roundEven(x * 0.318309886);
+    precise vec4 r = x - k * 3.140625;
+    r = r - k * 9.67653589793e-4;
+    const vec4 z = r * r;
+    const vec4 s = r * (1.0 + z * (-1.6666667e-1 + z * (8.3333333e-3 + z * (-1.98412698e-4 + z * (2.75573192e-6 - z * 2.50521084e-8)))));
+    return s * s;
+}
+
+void main() {
+    const Op op = ROps(pc.ops).o[pc.idx];
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(op.i0 * op.K)) return;
+    const uint c = i % uint(op.K);
+    const vec4 x = RV4(op.x).v[i];
+    RV4(op.y).v[i] = x + sin2(x * RV4(op.w).v[c]) * RV4(op.p[0]).v[c];
+}
+#endif

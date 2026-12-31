@@ -29,7 +29,7 @@ jobs:
           if ((Get-AuthenticodeSignature .\sdk.exe).Status -ne 'Valid') { throw 'Invalid SDK signature' }
           Start-Process .\sdk.exe -Wait -ArgumentList '--root C:\VulkanSDK\cli --accept-licenses --default-answer --confirm-command install'
           'C:\VulkanSDK\cli\Bin' >> $env:GITHUB_PATH
-      - run: cargo build --release --locked -p amafloat-cli -p amafloat-engine --no-default-features --features amafloat-engine/vulkan --bin amafloat --bin amafloat-run --bin amafloat-serve
+      - run: cargo build --release --locked -p amafloat-cli -p amafloat-engine --no-default-features --features amafloat-engine/vulkan --bin amafloat --bin amafloat-run --bin amafloat-serve --bin amafloat-tts
       - run: python -m pip install wheel
       - run: python scripts/package_cli.py
       - if: runner.os == 'Linux'
@@ -44,6 +44,7 @@ jobs:
           amafloat models
           amafloat-run --help
           amafloat-serve --help
+          amafloat-tts --help
       - uses: actions/upload-artifact@v4
         with:
           name: amafloat-${{ runner.os }}

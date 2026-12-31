@@ -62,6 +62,8 @@ const SHADERS: &[(&str, [&[u8]; 4])] = &[
     spv!("op_df_topk"),
     spv!("op_df_select"),
     spv!("op_df_tobf"),
+    spv!("op_tts_conv"),
+    spv!("op_tts_snake"),
     spv!("op_attn_std"),
     spv!("op_attn_std_kvz"),
     spv!("op_misc"),

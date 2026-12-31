@@ -60,9 +60,7 @@ impl FastModel {
         let h = self.stream.clone_dtoh(&self.h.slice(0..k))?;
         let w = self.stream.clone_dtoh(&self.final_norm.slice(0..k))?;
         let f: Vec<f32> = h.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
-        let inv = 1.0 / (f.iter().map(|x| x * x).sum::<f32>() / k as f32 + self.d.eps).sqrt();
-        let round = crate::tts::host::bf16;
-        Ok(f.iter().zip(&w).map(|(x, w)| round(f32::from_bits((round(x * inv) as u32) << 16) * w)).collect())
+        Ok(crate::tts::host::rms_norm(&f, &w, self.d.eps))
     }
 
     /// More lm_heads of the shape of the model's own, which becomes head 0.

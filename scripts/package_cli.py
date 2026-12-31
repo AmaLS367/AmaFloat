@@ -1,4 +1,4 @@
-"""Pack the three standalone executables for pip and direct download (Python 3.11+, wheel)."""
+"""Pack the standalone executables for pip and direct download (Python 3.11+, wheel)."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory() as tmp:
     shutil.copy(ROOT / "LICENSE", info)
     with zipfile.ZipFile(dist / f"amafloat-{platform}.zip", "w", zipfile.ZIP_DEFLATED) as archive:
         archive.write(ROOT / "LICENSE", "LICENSE")
-        for name in ("amafloat", "amafloat-run", "amafloat-serve"):
+        for name in ("amafloat", "amafloat-run", "amafloat-serve", "amafloat-tts"):
             binary = scripts / (name + suffix)
             shutil.copy(ROOT / "target/release" / binary.name, binary)
             if sys.platform.startswith("linux"):
