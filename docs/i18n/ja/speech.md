@@ -80,6 +80,11 @@ curl http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' \
 
 Qwen3-TTS 0.6B CustomVoice、RTX 3050 Laptop 4 GB、サーバー経由：
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/speech-benchmarks-dark.svg">
+  <img src="../../assets/speech-benchmarks-light.svg" alt="Qwen3-TTS, RTX 3050 4 GB: BF16 vs --hz" width="900">
+</picture>
+
 | | BF16 | `--hz` | |
 |---|---:|---:|---:|
 | VRAM 内の重み、MiB | 1056 | **725** | −31% |

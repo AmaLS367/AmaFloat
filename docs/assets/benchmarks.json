@@ -52,5 +52,9 @@
     {"model": "LFM3-1.7B",     "card": "3 GB", "bf16_vram": 3496, "hz_vram": 2440},
     {"model": "Phi-4-mini",    "card": "8 GB", "bf16_vram": 8050, "hz_vram": 5938},
     {"model": "Phi-3.5-mini",  "card": "8 GB", "bf16_vram": 9042, "hz_vram": 6930}
+  ],
+  "speech": [
+    {"model": "0.6B CustomVoice", "bf16_weights": 1056, "hz_weights": 725, "bf16_speed": 2.5, "hz_speed": 2.8},
+    {"model": "1.7B VoiceDesign", "bf16_weights": null, "hz_weights": 1982, "bf16_speed": null, "hz_speed": 1.8}
   ]
 }

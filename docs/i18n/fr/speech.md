@@ -80,6 +80,11 @@ Les requêtes sont traitées une par une, les autres attendent dans la file. `--
 
 Qwen3-TTS 0.6B CustomVoice sur une RTX 3050 Laptop de 4 GB, via le serveur :
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/speech-benchmarks-dark.svg">
+  <img src="../../assets/speech-benchmarks-light.svg" alt="Qwen3-TTS, RTX 3050 4 GB: BF16 vs --hz" width="900">
+</picture>
+
 | | BF16 | `--hz` | |
 |---|---:|---:|---:|
 | Poids en VRAM, MiB | 1056 | **725** | −31% |

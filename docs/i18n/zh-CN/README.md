@@ -49,6 +49,7 @@
   <a href="#qwen4-moe">Qwen4 MoE</a> ·
   <a href="#variants">模型变体</a> ·
   <a href="#diffusion">扩散模型与 ComfyUI</a> ·
+  <a href="#speech">语音</a> ·
   <a href="#vulkan-engine">Vulkan &amp; Metal</a> ·
   <a href="#mistralrs">mistral.rs</a> ·
   <a href="serving.md">服务器</a> ·
@@ -68,6 +69,7 @@
   - *实话实说：* 在速度极快或 ALU 较弱的 GPU 上，0.6B 的微型模型可能受限于 ALU（`+15.9%` RTX 3050，`+2.0%` RTX 4080M，`−8.3%` RTX 5080，`−34.8%` RTX 2050，`~−10%` T4）。提速最明显的是 1.7B 以上的模型，或显存紧张的场合。
 - ⚡ **完整的无损加速方案。** **推测解码（`--spec` / `--mtp`）** 达到 **×2.5–×2.7**（Qwen3.5-0.8B 修改代码时 `102 → 277 tok/s`，输出逐字节一致），**无损 KV 缓存（`--kvz`）** 把 KV 显存降到 **0.77–0.81×**，**MoE 专家缓存（`--expert-cache`）** 让 114 GB 的 **Qwen4-35B-A3B** 在 32 GB GPU 预算下达到 **57.1 tok/s**（**×2.6**）。
 - 🎨 **在 `diffusers` 和 ComfyUI 中逐位一致的扩散推理。** 即插即用的 `amafloat-torch` 在 SANA 600M 上节省 **−280 MiB**（2048² 时每步 `+0.7%`），在 4 GB 显卡上运行 Wan2.1 1.3B 时峰值显存减少 **−896 MiB**，并支持自适应显存预算（`set_budget`）。
+- 🗣️ **4 GB 笔记本上的语音。** Qwen3-TTS 通过 `amafloat-tts` 或 OpenAI 语音 API 说 10 种语言；1.7B 模型在 BF16 放不下的显卡上以 **1.8 倍实时速度**运行（[详情](#speech)）。
 - 🌐 **一行安装，生态广泛。** `pip install amafloat`（Windows 和 Linux 上的 Vulkan）、可移植的 CUDA 巨型内核（`sm_75+`）、面向 Apple Silicon 的 Metal 3、OpenAI / Ollama / Anthropic API 服务器（`amafloat serve`）、`mistral.rs --isq amaf`，以及纯 Rust 的 `.amaf` 编解码器（`amafloat-core`，不依赖任何 ML/GPU 库）。
 
 ---
@@ -511,6 +513,35 @@ curl -fsSL https://raw.githubusercontent.com/AmaLS367/AmaFloat/master/comfyui/in
 [GavChap](https://github.com/GavChap) 把 OpenMOSS-Team 的 [MOSS Image Base](https://huggingface.co/anyMODE/MOSS-Image-AmaFloat/blob/main/moss_image_base_bf16.amaf.safetensors) 和 [MOSS Image SFT](https://huggingface.co/anyMODE/MOSS-Image-AmaFloat/blob/main/moss_image_sft_bf16.amaf.safetensors) 转换为 AmaFloat。每个检查点从 10.16 GB 降到 7.00 GB（小 31.18%）。
 
 在 GavChap 的测试中，无论是否使用 LoRA，SFT 生成的图像都与 BF16 参考逐像素一致。安装说明和验证细节见[模型卡](https://huggingface.co/anyMODE/MOSS-Image-AmaFloat)。
+
+---
+
+<a id="speech"></a>
+
+## 🗣️ 文本转语音：Qwen3-TTS
+
+**`amafloat-tts`** 和 `amafloat-serve` 中的 **`/v1/audio/speech`** 使用 [Qwen3-TTS](https://huggingface.co/collections/Qwen/qwen3-tts) 说 10 种语言，在 4 GB 笔记本上快于实时。权重在显存中保持 Huffman 编码。**1.7B 模型以 BF16 运行时放不进 4 GB；压缩后可在其上以 1.8 倍实时速度运行。**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/speech-benchmarks-dark.svg">
+  <img src="../../assets/speech-benchmarks-light.svg" alt="RTX 3050 4 GB: Qwen3-TTS 的显存权重与速度，BF16 对比 AmaFloat" width="900">
+</picture>
+
+| 模型（RTX 3050 4 GB） | 显存中的权重 | 速度，× 实时 | 首段音频 | 与 BF16 的输出对比 |
+| :--- | ---: | ---: | ---: | :--- |
+| **[0.6B CustomVoice](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-0.6B-CustomVoice-AmaFloat)**, 9 种现成声音 | `1056 → 725 MiB` (**−31%**) | `2.5 → 2.8` | `279 → 261 ms` | **音频逐字节相同** |
+| **[1.7B VoiceDesign](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-VoiceDesign-AmaFloat)**, 按描述生成声音 | BF16 放不下 → `1982 MiB` | `1.8` | `414 ms` | 未比较：BF16 放不下 |
+
+```bash
+cargo build --release -p amafloat-engine --bin amafloat-tts --features cuda
+hf download AmaLS367/Qwen3-TTS-12Hz-1.7B-VoiceDesign-AmaFloat --local-dir models/tts
+./target/release/amafloat-tts --model models/tts --hz --language english \
+  --instruct "A calm, deep male voice, speaking slowly and warmly." -t "Hello! This is a test." -o hello.wav
+```
+
+[🔊 在模型页面试听](https://huggingface.co/collections/AmaLS367/amafloat-voice-6b3627ab8edf9a7e5fc6233a) · 声音、服务器选项以及与原版的比较: [docs/speech.md](speech.md)
+
+<sub>仅支持 CUDA，目前需从源码构建：0.3.0 版本尚无语音功能。</sub>
 
 ---
 

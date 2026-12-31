@@ -80,6 +80,11 @@ Le richieste vengono elaborate una alla volta; le altre aspettano in coda. `--ap
 
 Qwen3-TTS 0.6B CustomVoice su una RTX 3050 Laptop da 4 GB, tramite il server:
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/speech-benchmarks-dark.svg">
+  <img src="../../assets/speech-benchmarks-light.svg" alt="Qwen3-TTS, RTX 3050 4 GB: BF16 vs --hz" width="900">
+</picture>
+
 | | BF16 | `--hz` | |
 |---|---:|---:|---:|
 | Pesi nella VRAM, MiB | 1056 | **725** | −31% |

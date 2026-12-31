@@ -49,6 +49,7 @@
   <a href="#qwen4-moe">Qwen4 MoE</a> ·
   <a href="#variants">Variantes de modelo</a> ·
   <a href="#diffusion">Difusión y ComfyUI</a> ·
+  <a href="#speech">Voz</a> ·
   <a href="#vulkan-engine">Vulkan &amp; Metal</a> ·
   <a href="#mistralrs">mistral.rs</a> ·
   <a href="serving.md">Servidor</a> ·
@@ -68,6 +69,7 @@ Cada peso BF16 recibe solo los bits que su exponente necesita de verdad, en luga
   - *Límite honesto:* los modelos diminutos de 0.6B pueden quedar limitados por la ALU en GPU muy rápidas o con poca ALU (`+15.9%` RTX 3050, `+2.0%` RTX 4080M, `−8.3%` RTX 5080, `−34.8%` RTX 2050, `~−10%` T4); las mayores aceleraciones llegan con modelos de 1.7B+ o cuando la VRAM va justa.
 - ⚡ **Pila completa de aceleración sin pérdidas.** La **decodificación especulativa (`--spec` / `--mtp`)** alcanza **×2.5–×2.7** (`102 → 277 tok/s` en ediciones de código con Qwen3.5-0.8B, salida idéntica byte a byte), la **caché KV sin pérdidas (`--kvz`)** reduce la VRAM de KV a **0.77–0.81×**, y la **caché de expertos MoE (`--expert-cache`)** ejecuta los 114 GB de **Qwen4-35B-A3B** a **57.1 tok/s** (**×2.6**) con un presupuesto de GPU de 32 GB.
 - 🎨 **Difusión idéntica bit a bit en `diffusers` y ComfyUI.** `amafloat-torch` se integra sin cambios y ahorra **−280 MiB** en SANA 600M (`+0.7%` por paso a 2048²) y **−896 MiB** de VRAM máxima en Wan2.1 1.3B en una tarjeta de 4 GB, con presupuesto de VRAM adaptativo (`set_budget`).
+- 🗣️ **Voz en un portátil de 4 GB.** Qwen3-TTS habla 10 idiomas con `amafloat-tts` o la API de voz de OpenAI; el modelo 1.7B funciona a **1.8× tiempo real** donde BF16 no cabe ([más](#speech)).
 - 🌐 **Instalación en una línea y ecosistema amplio.** `pip install amafloat` (Vulkan en Windows y Linux), megakernel CUDA portable (`sm_75+`), Metal 3 para Apple Silicon, servidor de API OpenAI / Ollama / Anthropic (`amafloat serve`), `mistral.rs --isq amaf` y el códec `.amaf` en Rust puro (`amafloat-core`, sin dependencias de ML ni de GPU).
 
 ---
@@ -511,6 +513,35 @@ curl -fsSL https://raw.githubusercontent.com/AmaLS367/AmaFloat/master/comfyui/in
 [GavChap](https://github.com/GavChap) convirtió a AmaFloat [MOSS Image Base](https://huggingface.co/anyMODE/MOSS-Image-AmaFloat/blob/main/moss_image_base_bf16.amaf.safetensors) y [MOSS Image SFT](https://huggingface.co/anyMODE/MOSS-Image-AmaFloat/blob/main/moss_image_sft_bf16.amaf.safetensors) del OpenMOSS-Team. Cada checkpoint ocupa 7.00 GB en lugar de 10.16 GB (un 31.18% menos).
 
 En las pruebas de GavChap, SFT produjo imágenes idénticas píxel a píxel a la referencia BF16, con y sin LoRA. Consulta la [ficha del modelo](https://huggingface.co/anyMODE/MOSS-Image-AmaFloat) para las instrucciones de instalación y los detalles de verificación.
+
+---
+
+<a id="speech"></a>
+
+## 🗣️ Texto a voz: Qwen3-TTS
+
+**`amafloat-tts`** y **`/v1/audio/speech`** en `amafloat-serve` hablan 10 idiomas con [Qwen3-TTS](https://huggingface.co/collections/Qwen/qwen3-tts), más rápido que en tiempo real en un portátil de 4 GB. Los pesos siguen codificados con Huffman en la VRAM. **El modelo 1.7B no cabe en 4 GB en BF16; comprimido, funciona ahí a 1.8× tiempo real.**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/speech-benchmarks-dark.svg">
+  <img src="../../assets/speech-benchmarks-light.svg" alt="RTX 3050 4 GB: pesos en VRAM y velocidad de Qwen3-TTS, BF16 frente a AmaFloat" width="900">
+</picture>
+
+| Modelo (RTX 3050 4 GB) | Pesos en VRAM | Velocidad, × tiempo real | Primer audio | Salida frente a BF16 |
+| :--- | ---: | ---: | ---: | :--- |
+| **[0.6B CustomVoice](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-0.6B-CustomVoice-AmaFloat)**, 9 voces preparadas | `1056 → 725 MiB` (**−31%**) | `2.5 → 2.8` | `279 → 261 ms` | **Audio idéntico byte a byte** |
+| **[1.7B VoiceDesign](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-VoiceDesign-AmaFloat)**, una voz según tu descripción | BF16 no cabe → `1982 MiB` | `1.8` | `414 ms` | Sin comparar: BF16 no cabe |
+
+```bash
+cargo build --release -p amafloat-engine --bin amafloat-tts --features cuda
+hf download AmaLS367/Qwen3-TTS-12Hz-1.7B-VoiceDesign-AmaFloat --local-dir models/tts
+./target/release/amafloat-tts --model models/tts --hz --language english \
+  --instruct "A calm, deep male voice, speaking slowly and warmly." -t "Hello! This is a test." -o hello.wav
+```
+
+[🔊 Escuchar en las páginas de los modelos](https://huggingface.co/collections/AmaLS367/amafloat-voice-6b3627ab8edf9a7e5fc6233a) · Voces, opciones del servidor y comparación con el original: [docs/speech.md](speech.md)
+
+<sub>Solo CUDA y, por ahora, compilando desde el código fuente: la versión 0.3.0 aún no incluye voz.</sub>
 
 ---
 

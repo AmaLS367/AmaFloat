@@ -49,6 +49,7 @@
   <a href="#qwen4-moe">Qwen4 MoE</a> ·
   <a href="#variants">Варианты модели</a> ·
   <a href="#diffusion">Диффузия и ComfyUI</a> ·
+  <a href="#speech">Речь</a> ·
   <a href="#vulkan-engine">Vulkan &amp; Metal</a> ·
   <a href="#mistralrs">mistral.rs</a> ·
   <a href="serving.md">Сервер</a> ·
@@ -68,6 +69,7 @@
   - *Честная граница:* крошечные модели 0.6B могут упираться в ALU на очень быстрых GPU или на GPU со слабыми ALU (`+15.9%` RTX 3050, `+2.0%` RTX 4080M, `−8.3%` RTX 5080, `−34.8%` RTX 2050, `~−10%` T4). Самый большой прирост дают модели от 1.7B и случаи, когда VRAM впритык.
 - ⚡ **Полный набор ускорений без потерь.** **Спекулятивное декодирование (`--spec` / `--mtp`)** даёт **×2.5–×2.7** (`102 → 277 tok/s` на правках кода с Qwen3.5-0.8B, вывод совпадает байт в байт), **KV-кэш без потерь (`--kvz`)** сокращает VRAM под KV до **0.77–0.81×**, а **кэш экспертов MoE (`--expert-cache`)** запускает **Qwen4-35B-A3B** на 114 GB со скоростью **57.1 tok/s** (**×2.6**) при бюджете GPU 32 GB.
 - 🎨 **Диффузия бит в бит в `diffusers` и ComfyUI.** Подключаемый `amafloat-torch` экономит **−280 MiB** на SANA 600M (`+0.7%` к шагу при 2048²) и **−896 MiB** пиковой VRAM на Wan2.1 1.3B на карте с 4 GB, с настраиваемым бюджетом VRAM (`set_budget`).
+- 🗣️ **Речь на ноутбуке с 4 GB.** Qwen3-TTS говорит на 10 языках через `amafloat-tts` или речевой API OpenAI; модель 1.7B работает в **1.8 раза быстрее реального времени** там, где BF16 не помещается ([подробнее](#speech)).
 - 🌐 **Установка одной строкой и широкая экосистема.** `pip install amafloat` (Vulkan на Windows и Linux), переносимое мегаядро CUDA (`sm_75+`), Metal 3 для Apple Silicon, сервер с API OpenAI / Ollama / Anthropic (`amafloat serve`), `mistral.rs --isq amaf` и кодек `.amaf` на чистом Rust (`amafloat-core`, без зависимостей от ML и GPU).
 
 ---
@@ -511,6 +513,35 @@ curl -fsSL https://raw.githubusercontent.com/AmaLS367/AmaFloat/master/comfyui/in
 [GavChap](https://github.com/GavChap) сконвертировал [MOSS Image Base](https://huggingface.co/anyMODE/MOSS-Image-AmaFloat/blob/main/moss_image_base_bf16.amaf.safetensors) и [MOSS Image SFT](https://huggingface.co/anyMODE/MOSS-Image-AmaFloat/blob/main/moss_image_sft_bf16.amaf.safetensors) от OpenMOSS-Team в AmaFloat. Каждый чекпоинт занимает 7.00 GB вместо 10.16 GB (на 31.18% меньше).
 
 В тестах GavChap модель SFT выдала изображения, попиксельно равные эталону BF16, с LoRA и без них. Инструкции по настройке и подробности проверки есть в [карточке модели](https://huggingface.co/anyMODE/MOSS-Image-AmaFloat).
+
+---
+
+<a id="speech"></a>
+
+## 🗣️ Синтез речи: Qwen3-TTS
+
+**`amafloat-tts`** и **`/v1/audio/speech`** в `amafloat-serve` говорят на 10 языках с помощью [Qwen3-TTS](https://huggingface.co/collections/Qwen/qwen3-tts), быстрее реального времени на ноутбуке с 4 GB. Веса лежат в VRAM в кодах Хаффмана. **Модель 1.7B в BF16 в 4 GB не помещается, а сжатая говорит там в 1.8 раза быстрее реального времени.**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/speech-benchmarks-dark.svg">
+  <img src="../../assets/speech-benchmarks-light.svg" alt="RTX 3050 4 GB: веса в VRAM и скорость Qwen3-TTS, BF16 против AmaFloat" width="900">
+</picture>
+
+| Модель (RTX 3050 4 GB) | Веса в VRAM | Скорость, × реального времени | Первый звук | Вывод против BF16 |
+| :--- | ---: | ---: | ---: | :--- |
+| **[0.6B CustomVoice](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-0.6B-CustomVoice-AmaFloat)**, 9 готовых голосов | `1056 → 725 MiB` (**−31%**) | `2.5 → 2.8` | `279 → 261 ms` | **Звук байт в байт** |
+| **[1.7B VoiceDesign](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-VoiceDesign-AmaFloat)**, голос по вашему описанию | BF16 не помещается → `1982 MiB` | `1.8` | `414 ms` | Не сравнивали: BF16 не помещается |
+
+```bash
+cargo build --release -p amafloat-engine --bin amafloat-tts --features cuda
+hf download AmaLS367/Qwen3-TTS-12Hz-1.7B-VoiceDesign-AmaFloat --local-dir models/tts
+./target/release/amafloat-tts --model models/tts --hz --language english \
+  --instruct "A calm, deep male voice, speaking slowly and warmly." -t "Hello! This is a test." -o hello.wav
+```
+
+[🔊 Послушать на страницах моделей](https://huggingface.co/collections/AmaLS367/amafloat-voice-6b3627ab8edf9a7e5fc6233a) · Голоса, параметры сервера и сравнение с оригиналом: [docs/speech.md](speech.md)
+
+<sub>Только CUDA и пока только сборка из исходников: в релизе 0.3.0 речи ещё нет.</sub>
 
 ---
 

@@ -80,6 +80,11 @@ Anfragen werden einzeln gesprochen, die übrigen warten in der Schlange. `--api-
 
 Qwen3-TTS 0.6B CustomVoice auf einer RTX 3050 Laptop mit 4 GB, über den Server:
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/speech-benchmarks-dark.svg">
+  <img src="../../assets/speech-benchmarks-light.svg" alt="Qwen3-TTS, RTX 3050 4 GB: BF16 vs --hz" width="900">
+</picture>
+
 | | BF16 | `--hz` | |
 |---|---:|---:|---:|
 | Gewichte im VRAM, MiB | 1056 | **725** | −31% |

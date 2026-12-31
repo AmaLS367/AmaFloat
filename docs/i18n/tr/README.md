@@ -49,6 +49,7 @@
   <a href="#qwen4-moe">Qwen4 MoE</a> ·
   <a href="#variants">Model varyantları</a> ·
   <a href="#diffusion">Difüzyon ve ComfyUI</a> ·
+  <a href="#speech">Konuşma</a> ·
   <a href="#vulkan-engine">Vulkan &amp; Metal</a> ·
   <a href="#mistralrs">mistral.rs</a> ·
   <a href="serving.md">Sunucu</a> ·
@@ -68,6 +69,7 @@ Her BF16 ağırlığı, sabit 16 bit yerine yalnızca üssünün gerçekten ihti
   - *Dürüst sınır:* küçük 0.6B modeller çok hızlı ya da ALU gücü düşük GPU'larda ALU sınırına takılabilir (`+15.9%` RTX 3050, `+2.0%` RTX 4080M, `−8.3%` RTX 5080, `−34.8%` RTX 2050, `~−10%` T4) — en büyük kazanç 1.7B ve üzeri modellerde ya da VRAM dar olduğunda gelir.
 - ⚡ **Eksiksiz kayıpsız hızlandırma yığını.** **Spekülatif kod çözme (`--spec` / `--mtp`)** **×2.5–×2.7** hıza ulaşır (Qwen3.5-0.8B ile kod düzenlemede `102 → 277 tok/s`, çıktı bayt düzeyinde aynı), **kayıpsız KV önbelleği (`--kvz`)** KV VRAM'ini **0.77–0.81×** düzeyine indirir, **MoE uzman önbelleği (`--expert-cache`)** ise 114 GB'lık **Qwen4-35B-A3B**'yi 32 GB'lık bir GPU bütçesiyle **57.1 tok/s** hızında (**×2.6**) çalıştırır.
 - 🎨 **`diffusers` ve ComfyUI'de bit düzeyinde aynı difüzyon.** Doğrudan takılan `amafloat-torch`, 4 GB'lık bir kartta SANA 600M'de **−280 MiB** (2048²'de adım başına `+0.7%`), Wan2.1 1.3B'de tepe VRAM'de **−896 MiB** tasarruf sağlar; uyarlanabilir VRAM bütçesi (`set_budget`) sunar.
+- 🗣️ **4 GB'lik dizüstünde konuşma.** Qwen3-TTS, `amafloat-tts` veya OpenAI konuşma API'si ile 10 dil konuşur; 1.7B model, BF16'nın sığmadığı yerde **gerçek zamanın 1.8 katı** hızda çalışır ([ayrıntılar](#speech)).
 - 🌐 **Tek satırda kurulum ve geniş ekosistem.** `pip install amafloat` (Windows ve Linux'ta Vulkan), taşınabilir CUDA megakernel'i (`sm_75+`), Apple Silicon için Metal 3, OpenAI / Ollama / Anthropic API sunucusu (`amafloat serve`), `mistral.rs --isq amaf` ve saf Rust `.amaf` codec'i (`amafloat-core`, sıfır ML/GPU bağımlılığı).
 
 ---
@@ -511,6 +513,35 @@ curl -fsSL https://raw.githubusercontent.com/AmaLS367/AmaFloat/master/comfyui/in
 [GavChap](https://github.com/GavChap), OpenMOSS-Team'in [MOSS Image Base](https://huggingface.co/anyMODE/MOSS-Image-AmaFloat/blob/main/moss_image_base_bf16.amaf.safetensors) ve [MOSS Image SFT](https://huggingface.co/anyMODE/MOSS-Image-AmaFloat/blob/main/moss_image_sft_bf16.amaf.safetensors) modellerini AmaFloat'a dönüştürdü. Her checkpoint 10.16 GB'tan 7.00 GB'a indi (31.18% daha küçük).
 
 GavChap'in denemelerinde SFT, LoRA'lı ve LoRA'sız olarak BF16 referansıyla pikseli pikseline aynı görüntüleri üretti. Kurulum yönergeleri ve doğrulama ayrıntıları için [model kartına](https://huggingface.co/anyMODE/MOSS-Image-AmaFloat) bak.
+
+---
+
+<a id="speech"></a>
+
+## 🗣️ Metinden sese: Qwen3-TTS
+
+**`amafloat-tts`** ve `amafloat-serve` içindeki **`/v1/audio/speech`**, [Qwen3-TTS](https://huggingface.co/collections/Qwen/qwen3-tts) ile 10 dil konuşur; 4 GB'lik bir dizüstünde gerçek zamandan hızlıdır. Ağırlıklar VRAM'de Huffman kodlu kalır. **1.7B model BF16 olarak 4 GB'ye sığmaz; sıkıştırılmış hâliyle orada gerçek zamanın 1.8 katı hızda çalışır.**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/speech-benchmarks-dark.svg">
+  <img src="../../assets/speech-benchmarks-light.svg" alt="RTX 3050 4 GB: Qwen3-TTS'nin VRAM'deki ağırlıkları ve hızı, BF16 ve AmaFloat" width="900">
+</picture>
+
+| Model (RTX 3050 4 GB) | VRAM'deki ağırlıklar | Hız, × gerçek zaman | İlk ses | BF16'ya göre çıktı |
+| :--- | ---: | ---: | ---: | :--- |
+| **[0.6B CustomVoice](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-0.6B-CustomVoice-AmaFloat)**, 9 hazır ses | `1056 → 725 MiB` (**−31%**) | `2.5 → 2.8` | `279 → 261 ms` | **Bayt bayt aynı ses** |
+| **[1.7B VoiceDesign](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-VoiceDesign-AmaFloat)**, tarifinize göre bir ses | BF16 sığmıyor → `1982 MiB` | `1.8` | `414 ms` | Karşılaştırılmadı: BF16 sığmıyor |
+
+```bash
+cargo build --release -p amafloat-engine --bin amafloat-tts --features cuda
+hf download AmaLS367/Qwen3-TTS-12Hz-1.7B-VoiceDesign-AmaFloat --local-dir models/tts
+./target/release/amafloat-tts --model models/tts --hz --language english \
+  --instruct "A calm, deep male voice, speaking slowly and warmly." -t "Hello! This is a test." -o hello.wav
+```
+
+[🔊 Model sayfalarında dinleyin](https://huggingface.co/collections/AmaLS367/amafloat-voice-6b3627ab8edf9a7e5fc6233a) · Sesler, sunucu seçenekleri ve orijinalle karşılaştırma: [docs/speech.md](speech.md)
+
+<sub>Yalnızca CUDA; şimdilik kaynaktan derlenir: 0.3.0 sürümünde konuşma henüz yok.</sub>
 
 ---
 

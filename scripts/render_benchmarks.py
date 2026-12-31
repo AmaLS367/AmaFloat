@@ -31,7 +31,8 @@ WIDTH = 1440
 DOCS = {"rtx3050": "model-benchmarks.md", "t4": "model-benchmarks.md",
         "qwen4": "model-benchmarks.md", "eightbit": "varbit-and-8bit.md",
         "diffusion": "diffusion.md", "rtx5080": "community-benchmarks.md",
-        "oldgpu": "older-gpus.md", "qwen4laptop": "qwen4-laptop.md"}
+        "oldgpu": "older-gpus.md", "qwen4laptop": "qwen4-laptop.md",
+        "speech": "speech.md"}
 OUTPUT = {}  # file name -> SVG text, filled by Chart.save
 
 
@@ -162,6 +163,18 @@ def render(theme):
     c.panel(750, "Peak VRAM while generating, MiB · lower is better", dpair("bf16_peak", "amaf_peak"),
             4000, [0, 1000, 2000, 3000, 4000], label_w=250, width=380)
     c.save("diffusion-benchmarks" + sfx)
+
+    sp = data["speech"]
+    def spair(a, b, d):
+        return [(r["model"], [(r[a], fmt(r[a], d) if r[a] is not None else "BF16 does not fit", False),
+                              (r[b], fmt(r[b], d), True)]) for r in sp]
+    c = Chart(theme, "Qwen3-TTS on an RTX 3050 Laptop 4 GB · BF16 vs AmaFloat --hz",
+              "text to speech through amafloat-serve · gray: BF16 · teal: --hz", 330)
+    c.panel(30, "Weights in VRAM, MiB · lower is better", spair("bf16_weights", "hz_weights", 0),
+            3000, [0, 1500, 3000])
+    c.panel(750, "Speed, × real time (line: real time) · higher is better", spair("bf16_speed", "hz_speed", 1),
+            4, [0, 1])
+    c.save("speech-benchmarks" + sfx)
 
     r50 = data["rtx5080"]
     c = Chart(theme, "RTX 5080 16 GB (community) · BF16 vs AmaFloat --hz (4B–9B)",

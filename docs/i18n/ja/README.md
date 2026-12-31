@@ -49,6 +49,7 @@
   <a href="#qwen4-moe">Qwen4 MoE</a> ·
   <a href="#variants">モデルのバリアント</a> ·
   <a href="#diffusion">拡散モデルと ComfyUI</a> ·
+  <a href="#speech">音声</a> ·
   <a href="#vulkan-engine">Vulkan &amp; Metal</a> ·
   <a href="#mistralrs">mistral.rs</a> ·
   <a href="serving.md">サーバー</a> ·
@@ -68,6 +69,7 @@
   - *正直な限界:* 非常に高速な GPU や ALU の弱い GPU では、0.6B の極小モデルは ALU 律速になることがあります（`+15.9%` RTX 3050、`+2.0%` RTX 4080M、`−8.3%` RTX 5080、`−34.8%` RTX 2050、`~−10%` T4）。大きく高速化するのは 1.7B 以上のモデル、または VRAM に余裕がない場合です。
 - ⚡ **可逆の高速化スタック一式。** **投機的デコード（`--spec` / `--mtp`）** は **×2.5–×2.7** に達し（Qwen3.5-0.8B のコード編集で `102 → 277 tok/s`、出力はバイト単位で同一）、**可逆 KV キャッシュ（`--kvz`）** は KV の VRAM を **0.77–0.81×** に減らし、**MoE エキスパートキャッシュ（`--expert-cache`）** は 114 GB の **Qwen4-35B-A3B** を 32 GB の GPU 予算で **57.1 tok/s**（**×2.6**）で動かします。
 - 🎨 **`diffusers` と ComfyUI でビット単位に同一の拡散推論。** そのまま組み込める `amafloat-torch` は、SANA 600M で **−280 MiB**（2048² でステップ `+0.7%`）、4 GB カードの Wan2.1 1.3B でピーク VRAM を **−896 MiB** 節約し、適応的な VRAM 予算（`set_budget`）も備えます。
+- 🗣️ **4 GB のノート PC で音声合成。** Qwen3-TTS が `amafloat-tts` または OpenAI の音声 API で 10 言語を話します。BF16 が収まらない環境で 1.7B モデルが**実時間の 1.8 倍**で動きます（[詳細](#speech)）。
 - 🌐 **1 行でインストール、幅広いエコシステム。** `pip install amafloat`（Windows と Linux の Vulkan）、可搬な CUDA メガカーネル（`sm_75+`）、Apple Silicon 向け Metal 3、OpenAI / Ollama / Anthropic API サーバー（`amafloat serve`）、`mistral.rs --isq amaf`、そして純粋な Rust の `.amaf` コーデック（`amafloat-core`、ML/GPU 依存なし）。
 
 ---
@@ -511,6 +513,35 @@ curl -fsSL https://raw.githubusercontent.com/AmaLS367/AmaFloat/master/comfyui/in
 [GavChap](https://github.com/GavChap) が OpenMOSS-Team の [MOSS Image Base](https://huggingface.co/anyMODE/MOSS-Image-AmaFloat/blob/main/moss_image_base_bf16.amaf.safetensors) と [MOSS Image SFT](https://huggingface.co/anyMODE/MOSS-Image-AmaFloat/blob/main/moss_image_sft_bf16.amaf.safetensors) を AmaFloat に変換しました。各チェックポイントは 10.16 GB から 7.00 GB になりました（31.18% 縮小）。
 
 GavChap のテストでは、SFT は LoRA の有無にかかわらず BF16 の基準とピクセル単位で同一の画像を生成しました。セットアップ手順と検証の詳細は[モデルカード](https://huggingface.co/anyMODE/MOSS-Image-AmaFloat)を参照してください。
+
+---
+
+<a id="speech"></a>
+
+## 🗣️ 音声合成：Qwen3-TTS
+
+**`amafloat-tts`** と `amafloat-serve` の **`/v1/audio/speech`** は [Qwen3-TTS](https://huggingface.co/collections/Qwen/qwen3-tts) で 10 言語を話し、4 GB のノート PC で実時間より速く動きます。重みは VRAM 内でハフマン符号化されたままです。**1.7B モデルは BF16 では 4 GB に収まりませんが、圧縮すると実時間の 1.8 倍の速さで動きます。**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/speech-benchmarks-dark.svg">
+  <img src="../../assets/speech-benchmarks-light.svg" alt="RTX 3050 4 GB: Qwen3-TTS の VRAM 内の重みと速度、BF16 と AmaFloat" width="900">
+</picture>
+
+| モデル（RTX 3050 4 GB） | VRAM 内の重み | 速度、実時間比 | 最初の音声 | BF16 との出力比較 |
+| :--- | ---: | ---: | ---: | :--- |
+| **[0.6B CustomVoice](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-0.6B-CustomVoice-AmaFloat)**, 用意された 9 つの声 | `1056 → 725 MiB` (**−31%**) | `2.5 → 2.8` | `279 → 261 ms` | **音声はバイト単位で同一** |
+| **[1.7B VoiceDesign](https://huggingface.co/AmaLS367/Qwen3-TTS-12Hz-1.7B-VoiceDesign-AmaFloat)**, 説明文から作る声 | BF16 は収まらない → `1982 MiB` | `1.8` | `414 ms` | 未比較：BF16 が収まらない |
+
+```bash
+cargo build --release -p amafloat-engine --bin amafloat-tts --features cuda
+hf download AmaLS367/Qwen3-TTS-12Hz-1.7B-VoiceDesign-AmaFloat --local-dir models/tts
+./target/release/amafloat-tts --model models/tts --hz --language english \
+  --instruct "A calm, deep male voice, speaking slowly and warmly." -t "Hello! This is a test." -o hello.wav
+```
+
+[🔊 モデルページで聴く](https://huggingface.co/collections/AmaLS367/amafloat-voice-6b3627ab8edf9a7e5fc6233a) · 声、サーバーのオプション、オリジナルとの比較: [docs/speech.md](speech.md)
+
+<sub>CUDA のみ。現在はソースからのビルドが必要です（リリース 0.3.0 に音声機能はまだありません）。</sub>
 
 ---
 
