@@ -394,6 +394,23 @@ impl Gpu {
         })
     }
 
+    /// Independent copies and small table updates (4-byte multiples, up to 64 KiB each).
+    pub fn copy_and_update(&self, copies: &[(&Buffer, usize, &Buffer, usize, usize)], updates: &[(&Buffer, usize, &[u8])]) -> Result<()> {
+        match &self.imp {
+            #[cfg(feature = "vulkan")]
+            Imp::Vk(d) => {
+                let c: Vec<_> = copies.iter().map(|&(s, so, t, to, n)| (vkb(s), so, vkb(t), to, n)).collect();
+                let u: Vec<_> = updates.iter().map(|&(b, o, x)| (vkb(b), o, x)).collect();
+                d.copy_and_update(&c, &u)
+            }
+            #[allow(unreachable_patterns)]
+            _ => {
+                self.copy_many(copies)?;
+                self.write_many(updates)
+            }
+        }
+    }
+
     /// Writes `(buffer, byte offset, bytes)` in one transfer.
     pub fn write_many(&self, writes: &[(&Buffer, usize, &[u8])]) -> Result<()> {
         on!(self, d => {

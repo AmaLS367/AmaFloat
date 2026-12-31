@@ -371,17 +371,11 @@ impl Q4Fast {
             ctx = [ctx[1], t];
         }
         let rows = |p: &qwen4::Ple| -> Result<Vec<u16>> {
-            let row = |i: usize| -> Result<Vec<u16>> {
-                let mut v = Vec::with_capacity(st);
-                for r in p.ids(ctxs[i], ids[i], eos, hpn) {
-                    v.extend_from_slice(&p.row(r)?);
-                }
-                v.resize(st, 0);
-                Ok(v)
-            };
-            Ok((0..ids.len()).into_par_iter().map(row).collect::<Result<Vec<_>>>()?.concat())
+            let mut out = vec![0; st * ids.len()];
+            out.par_chunks_mut(st).enumerate().try_for_each(|(i, dst)| p.fill_rows(ctxs[i], ids[i], eos, hpn, &mut dst[..p.key_proj.shape[1]]))?;
+            Ok(out)
         };
-        Ok((self.ples.iter().map(|(p, _)| rows(p)).collect::<Result<_>>()?, ctx))
+        Ok((self.ples.iter().map(rows).collect::<Result<_>>()?, ctx))
     }
 
     /// Run a step other than the experts on the first `n` tokens of the chunk buffers, the first
@@ -622,6 +616,7 @@ impl Q4Fast {
         let (up_len, down_len) = (2 * im * h, h * im);
         let w_down = wbuf + (ps.wb * up_len * 2) as u64;
         let (mut at, mut first, mut k) = (0, 0, 0);
+        let mut pending = Vec::new();
         while at < used.len() {
             // As many experts as the buffers take (every token at most once per expert).
             let (mut len, mut slots) = (0, 0);
@@ -637,8 +632,12 @@ impl Q4Fast {
                 if let Some(ev) = ps.free[k].take() {
                     pf.dma.wait(&ev)?;
                 }
-                for (j, u) in batch.iter().enumerate() {
-                    ssd.wait_for(l, u.0)?;
+                // DMA in completion order, keeping the slot and GEMM order of the batch.
+                pending.extend(0..batch.len());
+                while !pending.is_empty() {
+                    let pos = ssd.wait_any(pending.iter().map(|&j| l * ne + batch[j].0))?;
+                    let j = pending.swap_remove(pos);
+                    let u = &batch[j];
                     let entry = &ssd.file().entries()[l * ne + u.0];
                     let to = ring + (j * ssd.stride()) as u64;
                     // SAFETY: the expert's page-locked slot, not refilled before the next layer's

@@ -471,14 +471,14 @@ impl VkQ4 {
     /// `slot` = Some(j), into row j of their prefill copies).
     fn write_ple_at(&mut self, t: u32, to: PleRow) -> Result<()> {
         for (p, emb) in &mut self.ples {
-            let rows = ple_rows(p, &p.ids(self.ple_ctx, t, self.eos, self.hpn))?;
             let at = |j: usize| j * row_stride(emb.size as usize);
             let (dst, off) = match to {
                 PleRow::Prefill(j) => (self.pf.as_mut().and_then(|pf| pf.rows(emb.addr)).context("prefill PLE rows")?, at(j)),
                 PleRow::Verify(j) => (self.spec.as_mut().and_then(|s| s.rows_mut(emb.addr)).context("verify PLE rows")?, at(j)),
                 PleRow::Step => (emb, 0),
             };
-            dst.host_mut().context("PLE rows not mapped")?[off..off + rows.len() * 2].copy_from_slice(bytemuck::cast_slice(&rows));
+            let bytes = &mut dst.host_mut().context("PLE rows not mapped")?[off..off + p.key_proj.shape[1] * 2];
+            p.fill_rows(self.ple_ctx, t, self.eos, self.hpn, bytemuck::cast_slice_mut(bytes))?;
         }
         self.ple_ctx = [self.ple_ctx[1], t];
         Ok(())
@@ -713,9 +713,4 @@ impl VkQ4 {
     pub fn prefill_stats(&self) -> Option<(usize, usize)> {
         self.pf.as_ref().map(Prefill::stats)
     }
-}
-
-/// The n-gram embedding rows `ids` of `p`, one after another.
-fn ple_rows(p: &qwen4::Ple, ids: &[usize]) -> Result<Vec<u16>> {
-    Ok(ids.par_iter().map(|&r| p.row(r).map(|v| v.into_owned())).collect::<Result<Vec<_>>>()?.concat())
 }

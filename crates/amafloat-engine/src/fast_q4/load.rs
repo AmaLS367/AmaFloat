@@ -197,7 +197,7 @@ impl Q4Fast {
                 let n_kv = kv.len() / k_emb;
                 let (norm_key, norm_query, norm_conv, conv_w) =
                     (w1p(&host.norm_key, nsh), w1p(&host.norm_query, nsh), w1p(&host.norm_conv, nsh), host.conv_w.clone());
-                ples.push((host, stream.alloc_zeros::<u16>(k_emb)?));
+                ples.push(host);
                 Some(PleL {
                     kv: enc.mat(&mut mem, kv, k_emb, false)?,
                     n_kv: n_kv as i32,
@@ -412,7 +412,9 @@ impl Q4Fast {
             counts: counts_p,
             cap_ids: Vec::new(),
         };
-        let mut bufs = Bufs::of(acts, tok_p, pos_p, ples.iter().map(|(_, e): &(qwen4::Ple, CudaSlice<u16>)| e.device_ptr(&stream).0).collect());
+        let ple_upload = PleUpload::new(&cctx, &stream, &ples)?;
+        let emb = ple_upload.as_ref().map_or_else(Vec::new, |u| u.addresses(u.dev.device_ptr(&stream).0));
+        let mut bufs = Bufs::of(acts, tok_p, pos_p, emb);
         bufs.erow = erow.as_ref().map_or(0, |(_, e)| e.device_ptr(&stream).0);
         let (mut ops, mut labels, _) = net.ops(&bufs);
         let (xn, hcu) = (bufs.xn, bufs.hcu);
@@ -519,6 +521,7 @@ impl Q4Fast {
             logits,
             state,
             ples,
+            ple_upload,
             erow,
             ple_ctx: [c.eos(); 2],
             eos: c.eos(),

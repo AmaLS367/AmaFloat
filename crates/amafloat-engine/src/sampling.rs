@@ -83,9 +83,14 @@ impl Sampler {
         // less than vocab * 1e-9 of the mass, and skipping them avoids sorting the vocab.
         let floor = max - p.temperature * 20.7;
         let mut c: Vec<(u32, f32)> = logits.iter().enumerate().filter(|(_, x)| **x >= floor).map(|(i, &x)| (i as u32, x)).collect();
-        c.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-        if p.top_k > 0 {
+        if p.top_k > 0 && p.top_k < c.len() {
+            // Give ties a total order both at the cutoff and in the seeded draw.
+            let rank = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+            c.select_nth_unstable_by(p.top_k, rank);
             c.truncate(p.top_k);
+            c.sort_unstable_by(rank);
+        } else {
+            c.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
         }
         let mut sum = 0.0f64;
         let mut probs: Vec<f64> = c.iter().map(|&(_, x)| ((x - max) as f64 / p.temperature as f64).exp()).collect();
@@ -142,6 +147,22 @@ mod tests {
         assert_eq!(s.sample(&mut [0.1, 3.0, 2.0]), 1);
         let mut s = Sampler::new(SamplingParams { top_k: 1, ..Default::default() }, &[]);
         assert_eq!(s.sample(&mut [0.1, 3.0, 2.0]), 1);
+    }
+
+    #[test]
+    fn top_k_matches_sorted_prefix_with_ties() {
+        let mut logits: Vec<_> = (0..1000).map(|i| ((i * 71) % 83) as f32 / 10.0).collect();
+        let mut ids: Vec<_> = (0..logits.len()).collect();
+        ids.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+        for k in [2, 12, 40, 999] {
+            let mut prefix: Vec<_> = ids[..k].iter().map(|&i| logits[i]).collect();
+            let p = SamplingParams { seed: 123, top_p: 0.92, min_p: 0.01, ..Default::default() };
+            let mut actual = Sampler::new(SamplingParams { top_k: k, ..p.clone() }, &[]);
+            let mut reference = Sampler::new(p, &[]);
+            for _ in 0..32 {
+                assert_eq!(actual.sample(&mut logits) as usize, ids[reference.sample(&mut prefix) as usize]);
+            }
+        }
     }
 
     #[test]

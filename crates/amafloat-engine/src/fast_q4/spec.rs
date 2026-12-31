@@ -23,8 +23,8 @@ pub(super) struct Q4Spec {
     pub(super) ts: usize,
     /// Byte offset of the logits in a token's region.
     pub(super) logits: usize,
-    /// Byte offsets of the PLE layers' n-gram rows in a token's region.
-    pub(super) emb_off: Vec<usize>,
+    /// Byte offset of the PLE block in a token's region.
+    pub(super) emb_off: usize,
     /// The embedding row's offset (`Net::embed_host`).
     pub(super) erow_off: usize,
     pub(super) tok: CudaSlice<u32>,
@@ -54,7 +54,7 @@ impl Q4Fast {
         self.net.d.cap = row;
         self.net.cap_ids = ids;
         // The same ops, the captured layers' with a store: patch the tables before lm_head.
-        let emb = self.ples.iter().map(|(_, e)| e.device_ptr(&self.stream).0).collect();
+        let emb = self.ple_upload.as_ref().map_or_else(Vec::new, |u| u.addresses(u.dev.device_ptr(&self.stream).0));
         let mut b = Bufs::of(self.acts, self.tok.device_ptr(&self.stream).0, self.pos.device_ptr(&self.stream).0, emb);
         b.cap = cap.device_ptr(&self.stream).0;
         b.erow = self.erow.as_ref().map_or(0, |(_, e)| e.device_ptr(&self.stream).0);
@@ -176,11 +176,8 @@ impl Q4Fast {
             *o = r;
             r += al(b);
         }
-        let mut emb_off = Vec::new();
-        for (_, e) in &self.ples {
-            emb_off.push(r);
-            r += al(e.len() * 2);
-        }
+        let emb_off = r;
+        r += self.ple_upload.as_ref().map_or(0, |u| u.host.num_bytes());
         let erow_off = r;
         if self.erow.is_some() {
             r += al(self.net.d.h * 2);
@@ -197,7 +194,8 @@ impl Q4Fast {
             .map(|i| {
                 let base = rb + (i * ts) as u64;
                 let a: [u64; 11] = std::array::from_fn(|k| base + offs[k] as u64);
-                let mut b = Bufs::of(a, tb + 4 * i as u64, pb + 4 * i as u64, emb_off.iter().map(|&o| base + o as u64).collect());
+                let mut b =
+                    Bufs::of(a, tb + 4 * i as u64, pb + 4 * i as u64, self.ple_upload.as_ref().map_or_else(Vec::new, |u| u.addresses(base + emb_off as u64)));
                 b.cap = base + offs[11] as u64;
                 b.erow = base + erow_off as u64;
                 let mut ops = self.net.ops(&b).0;
@@ -317,10 +315,10 @@ impl Q4Fast {
             let at = (i * sp.ts + sp.erow_off) / 2;
             s.memcpy_htod(&row[..], &mut sp.region.slice_mut(at..at + row.len()))?;
         }
-        for ((p, _), &off) in self.ples.iter().zip(&sp.emb_off) {
-            let rows: Vec<u16> = p.ids(ctx, id, self.eos, self.hpn).par_iter().map(|&r| p.row(r).map(|v| v.into_owned())).collect::<Result<Vec<_>>>()?.concat();
-            let at = (i * sp.ts + off) / 2;
-            s.memcpy_htod(&rows, &mut sp.region.slice_mut(at..at + rows.len()))?;
+        if let Some(u) = &mut self.ple_upload {
+            u.fill(&self.ples, ctx, id, self.eos, self.hpn)?;
+            let at = (i * sp.ts + sp.emb_off) / 2;
+            s.memcpy_htod(&u.host, &mut sp.region.slice_mut(at..at + u.host.len()))?;
         }
         Ok(())
     }

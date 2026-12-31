@@ -110,10 +110,9 @@ impl ExpertCache {
             self.slot[i] = s;
             self.swaps += s.is_some() as u64;
         }
-        vk.copy_many(&copies)?;
         let rl = if self.hz { 6 } else { 1 };
         let writes: Vec<(&Buffer, usize, &[u8])> = recs.iter().map(|(b, e, r)| (&keep[*b], e * rl * 8, bytemuck::cast_slice(&r[..rl]))).collect();
-        vk.write_many(&writes)
+        vk.copy_and_update(&copies, &writes)
     }
 
     /// After a token: decay the scores, add the selections, swap the most used experts outside

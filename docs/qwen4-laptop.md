@@ -199,8 +199,16 @@ copies**, the rest is computing.
 | `AMAF_Q4_SSD_GUESS` | 1 | Read the next layer's experts ahead |
 | `AMAF_Q4_SSD_GUESS_K` | 6 | How many to guess |
 | `AMAF_Q4_SSD_THREADS` | 4 | Reader threads |
+| `AMAF_Q4_SSD_REUSE_ROUTE` | 1 | Reuse the expert IDs and weights from the SSD request. Set to 0 to recompute them in MoE up |
 | `AMAF_Q4_SSD_NAP` | 20 | µs between CPU polls; 0 spins |
 | `AMAF_Q4_PROFILE` | off | Print the time per operation |
+
+To compare both routing paths on a CUDA GPU, run
+`cargo test --release -p amafloat-engine --test ssd_experts_cuda -- --nocapture`.
+The test checks logits bit for bit against the in-memory model. Compare the runs with
+`guess 1` and the same cache sizes at `reuse 0` and `reuse 1`. For decode timing on the
+laptop model, alternate the two settings in the command above with `--ignore-eos --max-tokens 128`.
+Use `AMAF_Q4_PROFILE=1` in a separate run to inspect `moe.ssd` and `moe.up` together.
 
 ## 📐 Methodology
 

@@ -146,9 +146,9 @@ impl VkQ4 {
         for (p, emb) in &self.ples {
             let dst = l.batch.rows_mut(emb.addr).and_then(|b| b.host_mut()).context("batch PLE rows")?;
             for (i, &(k, t)) in by_lane.iter().enumerate() {
-                let rows = ple_rows(p, &p.ids(l.ctx[k], t, self.eos, self.hpn))?;
                 let off = i * row_stride(emb.size as usize);
-                dst[off..off + rows.len() * 2].copy_from_slice(bytemuck::cast_slice(&rows));
+                let bytes = &mut dst[off..off + p.key_proj.shape[1] * 2];
+                p.fill_rows(l.ctx[k], t, self.eos, self.hpn, bytemuck::cast_slice_mut(bytes))?;
             }
         }
         if let Some(k) = self.kvz.as_mut() {

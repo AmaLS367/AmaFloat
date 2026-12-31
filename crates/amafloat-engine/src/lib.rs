@@ -33,6 +33,8 @@ pub mod snapshot;
 pub mod spec;
 #[cfg(feature = "cuda")]
 mod ssd_q4;
+#[cfg(any(feature = "cuda", test))]
+mod ssd_slots;
 pub mod tools;
 pub mod tts;
 pub mod tui;

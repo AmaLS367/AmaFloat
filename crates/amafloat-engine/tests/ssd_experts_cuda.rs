@@ -183,26 +183,36 @@ fn experts_from_the_ssd() {
         // with guesses of the next layer's experts; read from host memory, or copied to VRAM
         // that holds a few.
         let few = std::env::var("AMAF_TEST_SSD_VRAM").unwrap_or("2.3".into());
-        for (ram, guess, vram) in
-            [(&ram[..], "0", "0"), (&ram[..], "1", "0"), ("2048", "1", "0"), (&ram[..], "0", &few[..]), (&ram[..], "1", &few[..]), ("2048", "1", &few[..])]
-        {
+        // Compare both routing paths with the same RAM, VRAM, prompts and predictions.
+        let cases = [
+            (&ram[..], "0", "0", "1"),
+            (&ram[..], "1", "0", "1"),
+            ("2048", "1", "0", "1"),
+            (&ram[..], "0", &few[..], "1"),
+            (&ram[..], "1", &few[..], "0"),
+            (&ram[..], "1", &few[..], "1"),
+            ("2048", "1", &few[..], "1"),
+        ];
+        for (ram, guess, vram, reuse) in cases {
             // SAFETY: as in `load`.
             unsafe {
                 std::env::set_var("AMAF_Q4_SSD_GUESS", guess);
                 std::env::set_var("AMAF_Q4_SSD_VRAM", vram);
+                std::env::set_var("AMAF_Q4_SSD_REUSE_ROUTE", reuse);
             }
             let mut r = load(dir, hz, kvz, batched, Some((&file, ram))).unwrap();
             let t0 = std::time::Instant::now();
             let got = run(&mut r).unwrap();
+            let elapsed = t0.elapsed();
             let bad = (0..want.len()).filter(|&i| got[i] != want[i]).collect::<Vec<_>>();
-            assert!(bad.is_empty(), "hz {hz}, kvz {kvz}, {batched:?}, {ram} MiB, {vram} in VRAM: other logits at {bad:?}");
+            assert!(bad.is_empty(), "hz {hz}, kvz {kvz}, {batched:?}, {ram} MiB, {vram} in VRAM, guess {guess}, reuse {reuse}: other logits at {bad:?}");
             let Runner::Q4(m) = &r else { panic!("not Qwen4") };
             let (s, mem) = (m.ssd_stats().unwrap(), m.mem_bytes());
             println!(
-                "hz {hz}, kvz {kvz}, {batched:?}, {ram} MiB, {vram} in VRAM: {} KiB VRAM, {:.1} copies/token, {:.1} ms/token, {:.1}% hits, {:.2} ms/token waiting for the SSD, {} of {} guesses right",
+                "hz {hz}, kvz {kvz}, {batched:?}, {ram} MiB, {vram} in VRAM, guess {guess}, reuse {reuse}: {} KiB VRAM, {:.1} copies/token, {:.1} ms/token, {:.1}% hits, {:.2} ms/token waiting for the SSD, {} of {} guesses right",
                 mem.0 >> 10,
                 s.copies as f64 / s.tokens as f64,
-                t0.elapsed().as_secs_f64() * 1e3 / s.tokens as f64,
+                elapsed.as_secs_f64() * 1e3 / s.tokens as f64,
                 s.hits as f64 / s.reads as f64 * 100.0,
                 s.wait.as_secs_f64() * 1e3 / s.tokens as f64,
                 s.right,

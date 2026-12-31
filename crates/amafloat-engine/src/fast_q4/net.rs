@@ -98,6 +98,7 @@ impl Net {
         };
         let mut labels: Vec<&'static str> = if self.embed != 0 || self.embed_host { vec!["embed"] } else { vec![] };
         let mut pi = 0;
+        let reuse_route = ask != 0 && env_or("AMAF_Q4_SSD_REUSE_ROUTE", 1u32) != 0;
         for (i, l) in self.layers.iter().enumerate() {
             if let Some(pl) = &l.ple {
                 let emb = b.emb[pi];
@@ -228,7 +229,7 @@ impl Net {
                     i2: guess_width(topk) as i32,
                     i3: d.norm_topk as i32,
                     w: m.gate_up,
-                    p: [b.proj, ask, m.down, guessed.unwrap_or(0), 0, 0, 0],
+                    p: [b.proj, ask, m.down, guessed.unwrap_or(0), if reuse_route { b.route } else { 0 }, 0, 0],
                     ..Default::default()
                 });
             }
@@ -238,6 +239,7 @@ impl Net {
                 k: hi,
                 i0: ne as i32,
                 i1: topk as i32,
+                i2: reuse_route as i32,
                 i3: d.norm_topk as i32,
                 i4: m.u_up,
                 w: m.gate_up,

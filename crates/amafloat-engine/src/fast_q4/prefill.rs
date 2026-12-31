@@ -208,7 +208,7 @@ impl Q4Fast {
         let free = free - nreg * region;
         // Per token.
         let strides = d.buf_bytes().map(|b| b.next_multiple_of(256));
-        let emb_st = self.ples.iter().map(|(_, e)| e.len().next_multiple_of(128)).max().unwrap_or(0);
+        let emb_st = self.ples.iter().map(|p| p.key_proj.shape[1].next_multiple_of(128)).max().unwrap_or(0);
         let (xw, yw, aw) = (kmax.max(topk * h), nmax.max(topk * 2 * im).max((topk + 1) * h), (topk + 1) * im);
         let per_tok = strides.iter().sum::<usize>()
             + emb_st * 2 * self.ples.len()
@@ -537,6 +537,7 @@ impl Q4Fast {
                         s.memcpy_htod(&l, &mut pf.list.slice_mut(0..l.len()))?;
                     }
                     // gate_up [2I x H], then down [H x I]: per expert, batches of wb decoded (hz).
+                    let mut pending = Vec::new();
                     for (half, rows, k, sl) in [(0usize, 2 * im, h, moe.u_up), (1, h, im, moe.u_down)] {
                         let (xin, stride) = if half == 0 { (x, h) } else { (a, im) };
                         let stride_w = (rows * k) as i64;
@@ -546,9 +547,20 @@ impl Q4Fast {
                         }
                         for (bi, batch) in used.chunks(if pf.wb > 0 { pf.wb } else { usize::MAX }).enumerate() {
                             if let Some(x) = self.ssd.as_mut() {
-                                for (j, &(e, ..)) in batch.iter().enumerate() {
-                                    x.wait_for(layer, e)?;
-                                    if !hz {
+                                if hz {
+                                    // Dequantization consumes the whole batch at once.
+                                    if half == 0 {
+                                        for &(e, ..) in batch {
+                                            x.wait_for(layer, e)?;
+                                        }
+                                    }
+                                } else {
+                                    pending.extend(0..batch.len());
+                                    while !pending.is_empty() {
+                                        // Both matrices share one read, completed during gate_up.
+                                        let pos = if half == 0 { x.wait_any(pending.iter().map(|&j| layer * ne + batch[j].0))? } else { 0 };
+                                        let j = pending.swap_remove(pos);
+                                        let e = batch[j].0;
                                         let (dev, host) = x.place(layer, e);
                                         let from = host.wrapping_add((rec(e, half) - dev) as usize);
                                         // SAFETY: the expert's matrix in its page-locked slot, not refilled

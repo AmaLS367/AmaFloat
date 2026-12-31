@@ -187,6 +187,9 @@ pub struct Vulkan {
     pdev: vk::PhysicalDevice,
     queue: vk::Queue,
     pool: vk::CommandPool,
+    // Submissions are synchronous and Vulkan is !Sync: these are idle between calls.
+    transfer: vk::CommandBuffer,
+    fence: vk::Fence,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     /// Device name.
     pub name: String,
@@ -251,10 +254,10 @@ impl Vulkan {
     /// Open device `index` (enumeration order); `None`: `AMAF_VK_DEVICE`, else the
     /// first discrete GPU, else device 0.
     pub fn new(index: Option<usize>) -> Result<Self> {
-        unsafe { Self::create(index) }
+        unsafe { Self::create(index, false) }
     }
 
-    unsafe fn create(index: Option<usize>) -> Result<Self> {
+    unsafe fn create(index: Option<usize>, transfers_only: bool) -> Result<Self> {
         let entry = unsafe { ash::Entry::load() }.context("loading the Vulkan loader")?;
         let app = vk::ApplicationInfo::default().application_name(c"amafloat").api_version(vk::API_VERSION_1_3);
         let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)? };
@@ -343,7 +346,7 @@ impl Vulkan {
             && sgc.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
         let require_32 = if can_32 && !(sgc.min_subgroup_size == 32 && sgc.max_subgroup_size == 32) {
             true
-        } else if sg.subgroup_size >= 32 {
+        } else if sg.subgroup_size >= 32 || transfers_only {
             false
         } else {
             bail!("{name}: needs subgroup size >= 32 (has {}, control {ctrl})", sg.subgroup_size)
@@ -456,6 +459,12 @@ impl Vulkan {
             t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE)
                 && heaps[t.heap_index as usize].0 * 2 >= max_heap
         });
+        let transfer = unsafe {
+            d.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1),
+            )?[0]
+        };
+        let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None)? };
         let mut me = Self {
             dummy: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), size: 0, addr: 0, map: 0, inner: inner.clone() },
             ops,
@@ -468,6 +477,8 @@ impl Vulkan {
             pdev,
             queue,
             pool,
+            transfer,
+            fence,
             mem_props,
             name,
             timestamp_period: props.limits.timestamp_period as f64,
@@ -719,15 +730,12 @@ impl Vulkan {
         Ok(out)
     }
 
-    fn submit_wait(&self, cb: vk::CommandBuffer) -> Result<()> {
+    fn submit_wait(&self, cbs: &[vk::CommandBuffer]) -> Result<()> {
         let d = &self.inner.device;
         unsafe {
-            let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
-            let cbs = [cb];
-            let r =
-                d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence).and_then(|_| d.wait_for_fences(&[fence], true, u64::MAX));
-            d.destroy_fence(fence, None);
-            r?;
+            d.reset_fences(&[self.fence])?;
+            d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(cbs)], self.fence)?;
+            d.wait_for_fences(&[self.fence], true, u64::MAX)?;
         }
         Ok(())
     }
@@ -735,9 +743,8 @@ impl Vulkan {
     fn one_shot(&self, rec: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<()> {
         let d = &self.inner.device;
         unsafe {
-            let cb = d.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1),
-            )?[0];
+            // RESET_COMMAND_BUFFER on the pool allows begin to reset the completed buffer.
+            let cb = self.transfer;
             d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
             // Earlier dispatches / transfers -> this transfer (fences order execution, not memory).
             let before = [vk::MemoryBarrier::default()
@@ -771,9 +778,7 @@ impl Vulkan {
                 &[],
             );
             d.end_command_buffer(cb)?;
-            let r = self.submit_wait(cb);
-            d.free_command_buffers(self.pool, &[cb]);
-            r
+            self.submit_wait(&[cb])
         }
     }
 
@@ -910,7 +915,7 @@ impl Vulkan {
                 }
                 d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qpool, 1);
                 d.end_command_buffer(cb)?;
-                let r = self.submit_wait(cb);
+                let r = self.submit_wait(&[cb]);
                 d.free_command_buffers(self.pool, &[cb]);
                 r?;
                 let mut ts = [0u64; 2];
@@ -1206,15 +1211,7 @@ impl Vulkan {
         if cbs.is_empty() {
             return Ok(());
         }
-        let d = &self.inner.device;
-        unsafe {
-            let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
-            let r =
-                d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence).and_then(|_| d.wait_for_fences(&[fence], true, u64::MAX));
-            d.destroy_fence(fence, None);
-            r.context("queue submit")?;
-        }
-        Ok(())
+        self.submit_wait(&cbs).context("queue submit")
     }
 
     /// Copy `data` to byte offset `off` of `b` (mapped buffers: directly).
@@ -1308,18 +1305,37 @@ impl Vulkan {
 
     /// Buffer-to-buffer copies `(src, src offset, dst, dst offset, bytes)` in one transfer.
     pub fn copy_many(&self, copies: &[(&Buffer, usize, &Buffer, usize, usize)]) -> Result<()> {
+        self.copy_and_update(copies, &[])
+    }
+
+    /// Independent copies and small word-aligned table updates in one submission.
+    /// The update bytes are recorded inline, so there is no staging buffer to keep alive.
+    pub fn copy_and_update(&self, copies: &[(&Buffer, usize, &Buffer, usize, usize)], updates: &[(&Buffer, usize, &[u8])]) -> Result<()> {
         for &(s, so, d, doff, n) in copies {
             self.owns(s)?;
             self.owns(d)?;
-            ensure!((so + n) as u64 <= s.size && (doff + n) as u64 <= d.size, "copy past the buffer end");
+            ensure!(
+                so.checked_add(n).is_some_and(|x| x as u64 <= s.size) && doff.checked_add(n).is_some_and(|x| x as u64 <= d.size),
+                "copy past the buffer end"
+            );
         }
-        if copies.iter().all(|c| c.4 == 0) {
+        for &(b, off, data) in updates {
+            self.owns(b)?;
+            ensure!(off.checked_add(data.len()).is_some_and(|x| x as u64 <= b.size), "update past the buffer end");
+            ensure!(off.is_multiple_of(4) && data.len().is_multiple_of(4) && data.len() <= 65536, "invalid inline buffer update");
+        }
+        if copies.iter().all(|c| c.4 == 0) && updates.iter().all(|u| u.2.is_empty()) {
             return Ok(());
         }
         self.one_shot(|d, cb| unsafe {
             for &(s, so, dst, doff, n) in copies.iter().filter(|c| c.4 > 0) {
                 let region = [vk::BufferCopy::default().src_offset(so as u64).dst_offset(doff as u64).size(n as u64)];
                 d.cmd_copy_buffer(cb, s.buf, dst.buf, &region);
+            }
+            // The table and weight destinations are disjoint. one_shot publishes both
+            // to subsequent compute/transfer commands with the same trailing barrier.
+            for &(b, off, data) in updates.iter().filter(|u| !u.2.is_empty()) {
+                d.cmd_update_buffer(cb, b.buf, off as u64, data);
             }
         })
     }
@@ -1426,9 +1442,40 @@ impl Drop for Vulkan {
                 d.destroy_descriptor_pool(p, None);
             }
             d.destroy_descriptor_set_layout(self.set_layout, None);
+            d.destroy_fence(self.fence, None);
             d.destroy_command_pool(self.pool, None);
         }
     }
 }
 
 const _: () = assert!(NT == 256);
+
+#[test]
+fn expert_updates_and_copies_share_a_transfer() {
+    // Transfers also run on software drivers whose subgroups are too small for the shaders.
+    let Ok(names) = devices() else { return };
+    for (i, name) in names.iter().enumerate() {
+        let v = match unsafe { Vulkan::create(Some(i), true) } {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{name}: skipped ({e:#})");
+                continue;
+            }
+        };
+        eprintln!("checking expert transfers on {name}");
+        let src = v.upload(&[10u64, 11, 12, 13]).unwrap();
+        let dst = v.alloc(32).unwrap();
+        let table = v.alloc(64).unwrap();
+        let mapped = v.alloc_host(16, false).unwrap();
+        for i in 0..4 {
+            let record = [i as u64; 6];
+            let bytes = bytemuck::cast_slice(&record);
+            v.copy_and_update(&[(&src, i * 8, &dst, 8, 8)], &[(&table, 8, bytes), (&mapped, 0, &bytes[..8])]).unwrap();
+            assert_eq!(v.read::<u64>(&dst, 3).unwrap(), [0, 10 + i as u64, 0]);
+            assert_eq!(&v.read::<u64>(&table, 8).unwrap()[1..7], &record);
+            assert_eq!(&mapped.host().unwrap()[..8], &bytes[..8]);
+        }
+        assert!(v.copy_and_update(&[], &[(&table, 2, &[0; 4])]).is_err());
+        assert!(v.copy_and_update(&[], &[(&table, 64, &[0; 4])]).is_err());
+    }
+}

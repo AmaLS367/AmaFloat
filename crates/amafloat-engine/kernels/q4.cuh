@@ -334,12 +334,18 @@ __device__ void moe_up_op(const Op& op, float* sm, float* red) {
     __shared__ float wt[16];
     __shared__ float pr[1024];
     const int E = op.i0, k = op.i1, N = op.N, K = op.K, t = threadIdx.x;
-    q4_route((const bf16*)op.p[0], E, k, op.i3, sel, wt, pr);
-    if (blockIdx.x == 0 && t < k) {
-        ((int*)op.p[1])[t] = sel[t];
-        ((float*)op.p[1])[16 + t] = wt[t];
-        if (op.p[2]) ((unsigned*)op.p[2])[sel[t]] += 1u;
+    if (op.i2) {
+        // OP_ASK published the current route before the grid barrier. The weights
+        // stay in p1 for injection. The x staging barrier below also covers sel.
+        if (t < k) sel[t] = __ldcg((const int*)op.p[1] + t);
+    } else {
+        q4_route((const bf16*)op.p[0], E, k, op.i3, sel, wt, pr);
+        if (blockIdx.x == 0 && t < k) {
+            ((int*)op.p[1])[t] = sel[t];
+            ((float*)op.p[1])[16 + t] = wt[t];
+        }
     }
+    if (blockIdx.x == 0 && t < k && op.p[2]) ((unsigned*)op.p[2])[sel[t]] += 1u;
     float* xs = sm;
     for (int i = t; i < K; i += NT) xs[i] = ldf((const bf16*)op.x + i);
     __syncthreads();
@@ -371,6 +377,11 @@ __device__ void ask_op(const Op& op, float* sm) {
         const int n = r ? op.i2 : k;
         if (r) q4_route<true>(lg, op.i0, n, false, sr, sm + 32, sm + 48);
         else q4_route(lg, op.i0, k, op.i3, sr, sm + 32, sm + 48);
+        // Save the route before the prediction reuses the shared weights.
+        if (!r && op.p[4] && t < k) {
+            ((int*)op.p[4])[t] = sr[t];
+            ((float*)op.p[4])[16 + t] = sm[32 + t];
+        }
         if (t < n) ((volatile int*)(m + 16 + 8 * r))[t] = sr[t];
         __syncthreads();
     }

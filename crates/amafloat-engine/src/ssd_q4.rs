@@ -14,8 +14,8 @@ use cudarc::driver::{CudaEvent, CudaSlice, CudaStream, DevicePtr, sys as cu};
 
 use crate::expert_file::{ExpertFile, Reader, Ticket};
 use crate::fast::Pinned;
+use crate::ssd_slots::{NONE, Slots};
 
-const NONE: u32 = u32::MAX;
 /// Mailbox, in u64 words (kernels/q4.cuh `ask_op`): bell, routing (i32 [16]),
 /// the next layer's expected routing (i32 [16]), answer, addresses [16][4].
 const BELL: usize = 0;
@@ -61,6 +61,7 @@ struct Vram {
     /// Per expert its slot, per slot its expert (NONE: none).
     slot: Vec<u32>,
     who: Vec<u32>,
+    pool: Slots,
     /// Per slot the last request (`seq`) that used it, and whether a copy into it is in flight.
     used: Vec<u64>,
     busy: Vec<bool>,
@@ -80,6 +81,10 @@ impl Vram {
             }
         }
         Ok(())
+    }
+
+    fn plan(&mut self, n: usize, score: &[f64], guard: u64, keep: &[usize]) {
+        self.pool.plan(n, &self.who, score, |s| self.used[s] >= guard || self.busy[s] || keep.contains(&(self.who[s] as usize)));
     }
 
     fn holds(&self, i: usize) -> bool {
@@ -118,6 +123,7 @@ pub(crate) struct SsdExperts {
     /// Per expert its slot, per slot its expert (NONE: none).
     slot: Vec<u32>,
     who: Vec<u32>,
+    pool: Slots,
     /// Per slot the last step that used it (`now`: a token, or a layer of a batched prompt). A
     /// slot is not refilled within the step that read it: the GPU may be reading it, or still
     /// hold its old bytes in a cache.
@@ -204,6 +210,7 @@ impl SsdExperts {
             stride,
             slot: vec![NONE; all],
             who: vec![NONE; n],
+            pool: Slots::new(n),
             used: vec![0; n],
             flying_slot: vec![false; n],
             parked: 0,
@@ -240,6 +247,7 @@ impl SsdExperts {
             base,
             slot: vec![NONE; self.slot.len()],
             who: vec![NONE; n],
+            pool: Slots::new(n),
             used: vec![0; n],
             busy: vec![false; n],
             copies: Vec::new(),
@@ -323,27 +331,30 @@ impl SsdExperts {
             return None;
         }
         let first = self.who.len() - k;
-        for f in std::mem::take(&mut self.flying) {
+        self.flying.retain(|f| {
             let s = self.slot[f.0];
             if s != NONE && s as usize >= first {
                 // Whether it succeeds does not matter: nobody waits for this expert.
                 let _ = f.1.wait();
                 self.flying_slot[s as usize] = false;
+                false
             } else {
-                self.flying.push(f);
+                true
             }
-        }
+        });
         for s in first..self.who.len() {
             if self.who[s] != NONE {
                 self.clear(self.who[s] as usize);
             }
         }
+        self.pool.free.retain(|&s| s < first);
         self.parked = k;
         // SAFETY: inside the slots.
         Some(unsafe { (self.slots.host_ptr() as *mut u8).add(self.slots_off + first * self.stride) })
     }
 
     pub(crate) fn unpark(&mut self) {
+        self.pool.free.extend((self.who.len() - self.parked..self.who.len()).rev());
         self.parked = 0;
     }
 
@@ -354,7 +365,7 @@ impl SsdExperts {
 
     /// A layer of a batched prompt of `n` tokens: start reading the experts it uses (expert,
     /// tokens). Nothing on the GPU reads experts of the layers before any more. Its GPU work
-    /// may read an expert once `wait_for` returns.
+    /// may read an expert once `wait_for` or `wait_any` returns it.
     pub(crate) fn start_layer(&mut self, l: usize, used: &[(usize, usize)], n: usize) -> Result<()> {
         self.now += 1;
         self.guess.clear();
@@ -461,29 +472,16 @@ impl SsdExperts {
             }
         }
         self.want(&left.iter().map(|&i| (i, 1.0)).collect::<Vec<_>>())?;
+        self.vram.as_mut().unwrap().plan(left.len(), &self.score, self.guard, &[]);
         while !left.is_empty() {
-            let p = loop {
-                let seq = self.reader.done_seq();
-                if let Some(p) = left.iter().position(|&i| {
-                    let s = self.slot[i];
-                    s != NONE && (!self.flying_slot[s as usize] || self.flying.iter().any(|f| f.0 == i && f.1.ended()))
-                }) {
-                    break p;
-                }
-                if !left.iter().any(|&i| self.flying.iter().any(|f| f.0 == i)) {
-                    break 0;
-                }
-                let t0 = Instant::now();
-                self.reader.wait_done(seq);
-                self.stats.wait += t0.elapsed();
-            };
+            let p = self.wait_any(left.iter().copied())?;
             let i = left.swap_remove(p);
-            self.wait(i)?;
-            while !self.copy(i, &[])? {
+            while !self.copy(i)? {
                 let v = self.vram.as_mut().unwrap();
                 ensure!(!v.copies.is_empty(), "no free slot in VRAM");
                 v.copies[0].2.synchronize()?;
                 v.poll()?;
+                v.plan(left.len() + 1, &self.score, self.guard, &[]);
             }
             let v = self.vram.as_mut().unwrap();
             v.used[v.slot[i] as usize] = self.seq;
@@ -511,30 +509,27 @@ impl SsdExperts {
         Ok(())
     }
 
-    /// Start copying expert `i`, which has landed in its host slot, to the VRAM slot of the
-    /// expert used least of late. False: every slot is in use, being filled, or holds one of `keep`.
-    fn copy(&mut self, i: usize, keep: &[usize]) -> Result<bool> {
+    /// Start a copy to the next planned VRAM slot. False if all candidates were used.
+    fn copy(&mut self, i: usize) -> Result<bool> {
         let v = self.vram.as_mut().unwrap();
-        let mut best: Option<(f64, usize)> = None;
-        for s in 0..v.who.len() {
-            let e = v.who[s];
-            let r = if e == NONE { -1.0 } else { self.score[e as usize] };
-            if best.is_none_or(|b| r < b.0) && v.used[s] < self.guard && !v.busy[s] && (e == NONE || !keep.contains(&(e as usize))) {
-                best = Some((r, s));
-            }
-        }
-        let Some((_, s)) = best else { return Ok(false) };
+        let Some(s) = v.pool.take() else { return Ok(false) };
         let from = self.slot[i] as usize;
         // SAFETY: both slots hold any expert and live until the copy has ended (`Vram::drop`);
         // the host one is not refilled before (`load`), and the kernel is done with the VRAM one.
-        unsafe {
+        let result = unsafe {
             cu::cuMemcpyHtoDAsync_v2(
                 v.base + (s * self.stride) as u64,
                 (self.slots.host_ptr() as *const u8).add(self.slots_off + from * self.stride) as *const std::ffi::c_void,
                 self.reader.file().entries()[i].len,
                 v.dma.cu_stream(),
             )
-            .result()?;
+            .result()
+        };
+        if let Err(e) = result {
+            if v.who[s] == NONE {
+                v.pool.free.push(s);
+            }
+            return Err(e.into());
         }
         if v.who[s] != NONE {
             v.slot[v.who[s] as usize] = NONE;
@@ -549,30 +544,33 @@ impl SsdExperts {
     /// Start copying the guessed experts that have landed. An error is left to the layer.
     fn copy_ahead(&mut self) {
         self.settle();
-        if self.vram.as_mut().is_none_or(|v| v.poll().is_err()) {
+        let Some(v) = self.vram.as_mut() else { return self.ahead.clear() };
+        if v.poll().is_err() {
             return self.ahead.clear();
         }
+        let capacity = self.ahead_max.saturating_sub(v.copies.len());
+        if capacity == 0 {
+            return;
+        }
+        let ready = |i: usize| self.slot[i] != NONE && !self.flying_slot[self.slot[i] as usize];
+        let n = self.ahead.iter().filter(|&&i| ready(i)).take(capacity).count();
+        if n == 0 {
+            self.ahead.retain(|&i| self.slot[i] != NONE);
+            return;
+        }
+        v.plan(n, &self.score, self.guard, &self.guess);
         let mut ahead = std::mem::take(&mut self.ahead);
         ahead.retain(|&i| {
             let s = self.slot[i];
-
             if s == NONE {
                 return false;
             }
-
-            if self.flying_slot[s as usize]
-                || self.vram.as_ref().is_some_and(|v| v.copies.len() >= self.ahead_max)
-            {
+            if self.flying_slot[s as usize] || self.vram.as_ref().unwrap().copies.len() >= self.ahead_max {
                 return true;
             }
-
-            let keep = std::mem::take(&mut self.guess);
-            let _ = self.copy(i, &keep);
-            self.guess = keep;
-
+            let _ = self.copy(i);
             false
         });
-
         self.ahead = ahead;
     }
 
@@ -581,6 +579,7 @@ impl SsdExperts {
         let s = std::mem::replace(&mut self.slot[i], NONE);
         if s != NONE {
             self.who[s as usize] = NONE;
+            self.pool.free.push(s as usize);
         }
     }
 
@@ -588,7 +587,9 @@ impl SsdExperts {
     fn settle(&mut self) {
         let mut i = 0;
         while i < self.flying.len() {
-            if !self.flying[i].1.ended() {
+            // A failed required read must reach wait(), even if we settle guesses
+            // while making room for the rest of this batch.
+            if !self.flying[i].1.ended() || (!self.flying[i].2 && self.flying[i].1.wait().is_err()) {
                 i += 1;
             } else {
                 let f = self.flying.swap_remove(i);
@@ -596,33 +597,26 @@ impl SsdExperts {
                 if s != NONE {
                     self.flying_slot[s as usize] = false;
                 }
-                if f.1.wait().is_err() {
+                if f.2 && f.1.wait().is_err() {
                     self.clear(f.0);
                 }
             }
         }
     }
 
-    /// Give expert `i` the slot of the expert used least of late, and start reading it. None:
-    /// every slot is in use by this step, being filled, or holds one of `keep`.
-    fn load(&mut self, i: usize, keep: &[usize], guess: bool) -> Option<()> {
+    fn plan_reads(&mut self, n: usize, keep: &[usize]) -> Result<()> {
         if let Some(v) = &mut self.vram {
-            v.poll().ok()?;
+            v.poll()?;
         }
-        let rank = |s: usize| if self.who[s] == NONE { -1.0 } else { self.score[self.who[s] as usize] };
-        let busy = |s: usize| {
-            let e = self.who[s] as usize;
-            self.used[s] == self.now || self.flying_slot[s] || keep.contains(&e) || self.vram.as_ref().is_some_and(|v| v.reads(s))
-        };
-        // The best slot first, `busy` only when it matters: it is slower.
-        let mut best: Option<(f64, usize)> = None;
-        for s in 0..self.who.len() - self.parked {
-            let r = rank(s);
-            if best.is_none_or(|b| r < b.0) && !busy(s) {
-                best = Some((r, s));
-            }
-        }
-        let s = best?.1;
+        self.pool.plan(n, &self.who[..self.who.len() - self.parked], &self.score, |s| {
+            self.used[s] == self.now || self.flying_slot[s] || keep.contains(&(self.who[s] as usize)) || self.vram.as_ref().is_some_and(|v| v.reads(s))
+        });
+        Ok(())
+    }
+
+    /// Give expert `i` the next planned slot and start its read.
+    fn load(&mut self, i: usize, guess: bool) -> Option<()> {
+        let s = self.pool.take()?;
         if self.who[s] != NONE {
             self.slot[self.who[s] as usize] = NONE;
         }
@@ -635,7 +629,7 @@ impl SsdExperts {
     fn submit(&mut self, i: usize, guess: bool) {
         self.stats.bytes += self.reader.file().entries()[i].read_len() as u64;
         // SAFETY: slots are page aligned, hold any expert and outlive the reader. The GPU reads
-        // this one only after `wait_for`; until the read has ended the slot is not given to
+        // this one only after a successful wait; until the read has ended the slot is not given to
         // another expert (`flying`).
         let s = self.slot[i] as usize;
         self.flying_slot[s] = true;
@@ -667,6 +661,7 @@ impl SsdExperts {
         }
         self.settle();
         self.stats.reads += sel.len() as u64;
+        let mut missing = 0;
         // Those already here first, so that none of them is evicted for another.
         for &(i, weight) in sel {
             self.score[i] += self.gain * weight;
@@ -674,18 +669,25 @@ impl SsdExperts {
                 let s = self.slot[i] as usize;
                 self.used[s] = self.now;
                 self.stats.hits += !self.flying_slot[s] as u64;
+            } else {
+                missing += 1;
             }
         }
         for f in self.flying.iter_mut().filter(|f| f.2 && wanted(f.0)) {
             self.reader.promote(&f.1);
             f.2 = false;
         }
+        if missing == 0 {
+            return Ok(());
+        }
+        self.plan_reads(missing, &[])?;
         for &(i, _) in sel {
             if self.slot[i] == NONE {
                 self.stats.late += 1;
-                while self.load(i, &[], false).is_none() {
+                while self.load(i, false).is_none() {
                     if let Some(c) = self.vram.as_mut().and_then(|v| v.copies.first()) {
                         c.2.synchronize()?;
+                        self.plan_reads(missing, &[])?;
                         continue;
                     }
                     let Some(p) = self.flying.iter().position(|f| !wanted(f.0)) else {
@@ -703,7 +705,9 @@ impl SsdExperts {
                         self.clear(e);
                     }
                     self.settle();
+                    self.plan_reads(missing, &[])?;
                 }
+                missing -= 1;
                 self.used[self.slot[i] as usize] = self.now;
             }
         }
@@ -735,6 +739,36 @@ impl SsdExperts {
         Ok(())
     }
 
+    /// Return the position of the first completed expert, consuming its ticket (including errors).
+    pub(crate) fn wait_any(&mut self, experts: impl ExactSizeIterator<Item = usize> + Clone) -> Result<usize> {
+        let first = experts.clone().next().context("empty expert batch")?;
+        let slot = self.slot[first];
+        if slot != NONE && !self.flying_slot[slot as usize] {
+            return Ok(0);
+        }
+        if experts.len() == 1 {
+            self.wait(first)?;
+            return Ok(0);
+        }
+        loop {
+            let seq = self.reader.done_seq();
+            for (p, i) in experts.clone().enumerate() {
+                let s = self.slot[i];
+                ensure!(s != NONE, "expert {i} has no slot");
+                if !self.flying_slot[s as usize] {
+                    return Ok(p);
+                }
+                if self.flying.iter().any(|f| f.0 == i && f.1.ended()) {
+                    self.wait(i)?;
+                    return Ok(p);
+                }
+            }
+            let t0 = Instant::now();
+            self.reader.wait_done(seq);
+            self.stats.wait += t0.elapsed();
+        }
+    }
+
     /// Wait until expert `e` of layer `l` has landed (after `start_layer`).
     pub(crate) fn wait_for(&mut self, l: usize, e: usize) -> Result<()> {
         self.wait(l * self.ne + e).context("streaming experts from the SSD")
@@ -746,7 +780,8 @@ impl SsdExperts {
         match &self.vram {
             Some(v) => {
                 let miss: Vec<_> = sel.iter().copied().filter(|&i| !v.holds(i)).collect();
-                self.ahead = sel.iter().take(self.topk).copied().filter(|&i| !v.holds(i)).collect();
+                self.ahead.clear();
+                self.ahead.extend(sel.iter().take(self.topk).copied().filter(|&i| !v.holds(i)));
                 self.read_ahead(&miss);
                 self.guess = sel;
                 self.copy_ahead();
@@ -761,9 +796,13 @@ impl SsdExperts {
     /// Read these experts when nothing needed is left to read.
     fn read_ahead(&mut self, sel: &[usize]) {
         self.settle();
+        let missing = sel.iter().filter(|&&i| self.slot[i] == NONE).count();
+        if missing == 0 || self.plan_reads(missing, sel).is_err() {
+            return;
+        }
         for &i in sel {
             // Without a free slot the layer reads the expert itself.
-            if self.slot[i] == NONE && self.load(i, sel, true).is_none() {
+            if self.slot[i] == NONE && self.load(i, true).is_none() {
                 break;
             }
         }
@@ -823,13 +862,38 @@ mod tests {
             // on worker threads.
             let used1: Vec<_> = (0..ne).map(|e| (e, 1)).collect();
             ssd.start_layer(1, &used1, ne).unwrap();
-            for &(e, _) in &used1 {
-                ssd.wait_for(1, e).unwrap();
+            let mut pending: Vec<_> = (0..used1.len()).collect();
+            while !pending.is_empty() {
+                let pos = ssd.wait_any(pending.iter().map(|&j| ne + used1[j].0)).unwrap();
+                let e = used1[pending.swap_remove(pos)].0;
+                assert!(ssd.is_ready(1, e));
                 let (_, host) = ssd.place(1, e);
-                // SAFETY: slot is live and wait_for completed.
+                // SAFETY: slot is live and wait_any completed.
                 let got = unsafe { std::slice::from_raw_parts(host, 5000) };
                 assert_eq!(got, expert_bytes(ne + e).as_slice(), "round {round} layer 1 expert {e}");
             }
+        }
+
+        // Park a tail containing both occupied and empty slots. No slot may be
+        // returned twice when it comes back, even after a second park/unpark.
+        let mut full = SsdExperts::new_with_threads(file.clone(), layers * ne * stride, topk, ne, false, threads).unwrap();
+        let all: Vec<_> = (0..layers * ne).map(|i| (i, 1.0)).collect();
+        full.now += 1;
+        full.want(&all[..40]).unwrap();
+        for i in 0..40 {
+            full.wait(i).unwrap();
+        }
+        for _ in 0..2 {
+            full.park(10 * stride).unwrap();
+            assert!(full.pool.free.is_empty());
+            full.unpark();
+            assert_eq!(full.pool.free.len(), 10);
+        }
+        full.now += 1;
+        full.want(&all).unwrap();
+        for i in 0..all.len() {
+            full.wait(i).unwrap();
+            assert_eq!(full.who[full.slot[i] as usize], i as u32);
         }
 
         // Also test direct want() when guesses occupy more slots than remain free for wanted

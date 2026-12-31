@@ -185,13 +185,24 @@ impl W {
     /// Row `r` of a 2D table.
     pub fn row(&self, r: usize) -> Result<Cow<'_, [u16]>> {
         let d = self.shape[1];
-        if let (Some(cb), Bytes::Amaf(f, i)) = (&self.coded, &self.t.bytes) {
-            let v = f.bf16_view(&f.manifest.tensors[*i])?.context("not BF16-coded")?;
+        if self.coded.is_some() {
             let mut out = vec![0u16; d];
-            decode_bf16_range(&v, cb, (r * d) as u64, &mut out)?;
+            self.row_into(r, &mut out)?;
             return Ok(Cow::Owned(out));
         }
         Ok(Cow::Borrowed(&self.data()[r * d..(r + 1) * d]))
+    }
+
+    fn row_into(&self, r: usize, out: &mut [u16]) -> Result<()> {
+        let d = self.shape[1];
+        debug_assert_eq!(out.len(), d);
+        if let (Some(cb), Bytes::Amaf(f, i)) = (&self.coded, &self.t.bytes) {
+            let v = f.bf16_view(&f.manifest.tensors[*i])?.context("not BF16-coded")?;
+            decode_bf16_range(&v, cb, (r * d) as u64, out)?;
+        } else {
+            out.copy_from_slice(&self.data()[r * d..(r + 1) * d]);
+        }
+        Ok(())
     }
 
     pub fn data(&self) -> &[u16] {
@@ -295,17 +306,31 @@ impl Ple {
     /// Table row ids (one per n-gram head) of the token `tok` after context `ctx`
     /// (`ctx[1]` = previous token), EOS-reset as `_shift_right_ignore_eos`.
     pub fn ids(&self, ctx: [u32; 2], tok: u32, eos: u32, heads_per_ngram: usize) -> Vec<usize> {
+        (0..2 * heads_per_ngram).map(self.row_id(ctx, tok, eos, heads_per_ngram)).collect()
+    }
+
+    fn row_id(&self, ctx: [u32; 2], tok: u32, eos: u32, heads_per_ngram: usize) -> impl Fn(usize) -> usize + '_ {
         let s1 = ctx[1] as i64;
         let s2 = if ctx[1] == eos { eos as i64 } else { ctx[0] as i64 };
         let m = &self.multipliers;
         let x2 = (tok as i64).wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1]);
         let x3 = x2 ^ s2.wrapping_mul(m[2]);
-        (0..2 * heads_per_ngram)
-            .map(|h| {
-                let x = if h < heads_per_ngram { x2 } else { x3 };
-                (x.rem_euclid(self.vocab[h]) + self.offsets[h]) as usize
-            })
-            .collect()
+        move |h| {
+            let x = if h < heads_per_ngram { x2 } else { x3 };
+            (x.rem_euclid(self.vocab[h]) + self.offsets[h]) as usize
+        }
+    }
+
+    /// Gather the token directly into its final buffer, decoding coded rows in place.
+    #[cfg(any(feature = "cuda", feature = "gpu", test))]
+    pub(crate) fn fill_rows(&self, ctx: [u32; 2], tok: u32, eos: u32, hpn: usize, out: &mut [u16]) -> Result<()> {
+        let width = self.table[0].shape[1];
+        ensure!(width > 0 && out.len() == width * 2 * hpn, "unexpected PLE row dimensions");
+        let id = self.row_id(ctx, tok, eos, hpn);
+        out.par_chunks_mut(width).enumerate().try_for_each(|(h, dst)| {
+            let r = id(h);
+            self.table[r / self.shard_rows].row_into(r % self.shard_rows, dst)
+        })
     }
 
     pub fn row(&self, r: usize) -> Result<Cow<'_, [u16]>> {
@@ -785,6 +810,38 @@ fn inject(hs: &mut [f32], out: &[f32], inj: &[f32]) {
     for (s, &w) in inj.iter().enumerate() {
         for i in 0..h {
             hs[s * h + i] = bf(hs[s * h + i] + bf(out[i] * w));
+        }
+    }
+}
+
+#[cfg(test)]
+mod ple_tests {
+    use super::*;
+
+    #[test]
+    fn gather_matches_individual_rows_across_shards_and_eos() {
+        let shard = |start: u16| {
+            let data: Vec<u16> = (start..start + 24).collect();
+            W::new_rows(RawTensor { dtype: "BF16".into(), shape: vec![8, 3], bytes: Bytes::Owned(bytemuck::cast_slice(&data).to_vec()), file: None }).unwrap()
+        };
+        let p = Ple {
+            table: vec![shard(0), shard(24)],
+            shard_rows: 8,
+            multipliers: vec![7, 11, 13],
+            vocab: vec![4; 4],
+            offsets: vec![0, 4, 8, 12],
+            key_proj: shard(0),
+            value_proj: shard(0),
+            norm_key: vec![],
+            norm_query: vec![],
+            norm_conv: vec![],
+            conv_w: vec![],
+        };
+        let mut out = [0; 12];
+        for ctx in [[1, 2], [2, 9], [9, 9]] {
+            p.fill_rows(ctx, 23, 9, 2, &mut out).unwrap();
+            let expected: Vec<_> = p.ids(ctx, 23, 9, 2).into_iter().flat_map(|r| p.row(r).unwrap().into_owned()).collect();
+            assert_eq!(out.as_slice(), expected);
         }
     }
 }

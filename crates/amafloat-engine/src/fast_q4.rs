@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::sys as cu;
-use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PinnedHostSlice, PushKernelArg};
 use rayon::prelude::*;
 
 use crate::expert_file::{ALIGN, ExpertFile, Writer};
@@ -280,7 +280,8 @@ pub struct Q4Fast {
     logits: CudaSlice<f32>,
     /// `mem.keep` indices of the (live lane's) recurrent / cache state and what they hold.
     state: Vec<(usize, Q4Part)>,
-    ples: Vec<(qwen4::Ple, CudaSlice<u16>)>,
+    ples: Vec<qwen4::Ple>,
+    ple_upload: Option<PleUpload>,
     /// AMAF_Q4_EMBED_HOST: the embedding in the checkpoint and the current token's row.
     erow: Option<(qwen4::W, CudaSlice<u16>)>,
     ple_ctx: [u32; 2],
@@ -331,7 +332,53 @@ pub enum ExpertMem {
     Auto { reserve: usize },
 }
 
+/// One contiguous, 256-byte aligned layout for both decode and speculative verification.
+struct PleUpload {
+    host: PinnedHostSlice<u16>,
+    dev: CudaSlice<u16>,
+    offsets: Vec<usize>,
+}
+
+impl PleUpload {
+    fn new(ctx: &Arc<CudaContext>, stream: &Arc<CudaStream>, ples: &[qwen4::Ple]) -> Result<Option<Self>> {
+        if ples.is_empty() {
+            return Ok(None);
+        }
+        let mut len = 0;
+        let mut offsets = Vec::with_capacity(ples.len());
+        for p in ples {
+            offsets.push(len);
+            len += p.key_proj.shape[1].next_multiple_of(128);
+        }
+        // SAFETY: initialize the padding as well as the rows before the first upload.
+        let mut host = unsafe { ctx.alloc_pinned_with_flags::<u16>(len, 0)? };
+        unsafe { host.as_mut_ptr()?.write_bytes(0, len) };
+        Ok(Some(Self { host, dev: stream.alloc_zeros(len)?, offsets }))
+    }
+
+    fn addresses(&self, base: u64) -> Vec<u64> {
+        self.offsets.iter().map(|&off| base + (off * 2) as u64).collect()
+    }
+
+    fn fill(&mut self, ples: &[qwen4::Ple], ctx: [u32; 2], t: u32, eos: u32, hpn: usize) -> Result<()> {
+        // cudarc waits for the previous H2D event before handing back the pinned buffer.
+        let host = self.host.as_mut_slice()?;
+        for (p, &off) in ples.iter().zip(&self.offsets) {
+            p.fill_rows(ctx, t, eos, hpn, &mut host[off..off + p.key_proj.shape[1]])?;
+        }
+        Ok(())
+    }
+}
+
 impl Q4Fast {
+    fn upload_ple(&mut self, t: u32) -> Result<()> {
+        if let Some(u) = &mut self.ple_upload {
+            u.fill(&self.ples, self.ple_ctx, t, self.eos, self.hpn)?;
+            self.stream.memcpy_htod(&u.host, &mut u.dev)?;
+        }
+        Ok(())
+    }
+
     /// Bytes in VRAM and in mapped host memory (weights, caches, buffers).
     pub fn mem_bytes(&self) -> (usize, usize) {
         (self.mem.dev_bytes, self.mem.host_bytes)
@@ -357,11 +404,7 @@ impl Q4Fast {
         if let Some((w, e)) = &mut self.erow {
             self.stream.memcpy_htod(&w.row(t as usize)?[..], e)?;
         }
-        for (p, emb) in &mut self.ples {
-            let ids = p.ids(self.ple_ctx, t, self.eos, self.hpn);
-            let rows: Vec<u16> = ids.par_iter().map(|&r| p.row(r).map(|v| v.into_owned())).collect::<Result<Vec<_>>>()?.concat();
-            self.stream.memcpy_htod(&rows, emb)?;
-        }
+        self.upload_ple(t)?;
         let cfg = LaunchConfig { grid_dim: (self.grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: self.smem };
         let nops = if pre { self.pre_nops } else { self.nops };
         // SAFETY: arguments match mega_step's signature; the op table points at live buffers.
@@ -396,12 +439,7 @@ impl Q4Fast {
         if let Some((w, e)) = &mut self.erow {
             self.stream.memcpy_htod(&w.row(t as usize)?[..], e)?;
         }
-        for (p, emb) in &mut self.ples {
-            // The rows are scattered over the (mapped or coded) table: read them in parallel.
-            let ids = p.ids(self.ple_ctx, t, self.eos, self.hpn);
-            let rows: Vec<u16> = ids.par_iter().map(|&r| p.row(r).map(|v| v.into_owned())).collect::<Result<Vec<_>>>()?.concat();
-            self.stream.memcpy_htod(&rows, emb)?;
-        }
+        self.upload_ple(t)?;
         let cfg = LaunchConfig { grid_dim: (self.grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: self.smem };
         // SAFETY: arguments match mega_step's signature; the op table points at live buffers.
         unsafe {
