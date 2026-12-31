@@ -330,7 +330,8 @@ impl Config {
         let window = u("sliding_window")?;
         let rope = |ty: &str| -> Result<Vec<f32>> {
             let p = &v["rope_parameters"][ty];
-            ensure!(p["rope_type"].as_str().unwrap_or("default") == "default", "LFM3 {ty}: only default RoPE");
+            let kind = p["rope_type"].as_str().unwrap_or("default");
+            ensure!(matches!(kind, "default" | "proportional"), "LFM3 {ty}: RoPE {kind}");
             let theta = p["rope_theta"].as_f64().with_context(|| format!("rope_parameters.{ty}.rope_theta"))?;
             let pairs = (p["partial_rotary_factor"].as_f64().unwrap_or(1.0) * hd as f64) as usize / 2;
             Ok((0..hd / 2).map(|i| if i < pairs { 1.0 / (theta as f32).powf((2 * i) as f32 / hd as f32) } else { 0.0 }).collect())
