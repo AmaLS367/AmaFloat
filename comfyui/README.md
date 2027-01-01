@@ -77,7 +77,7 @@ Record the checkout commit and the wheel's version and SHA-256 separately. Run t
 installer with explicit paths, for example:
 
 ```bash
-python3 /path/to/AmaFloat/comfyui/install.py --comfyui /path/to/ComfyUI --python /path/to/python --wheel /path/to/amafloat_torch-0.4.0-cp39-abi3-manylinux_2_28_x86_64.whl
+python3 /path/to/AmaFloat/comfyui/install.py --comfyui /path/to/ComfyUI --python /path/to/python --wheel /path/to/amafloat_torch-0.4.1-cp39-abi3-manylinux_2_28_x86_64.whl
 ```
 
 The installer then copies the node files beside it, rather than fetching them from GitHub.
