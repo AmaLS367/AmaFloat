@@ -8,9 +8,9 @@
 
 # 🌍 社区基准测试
 
-社区测量结果和维护者的参考运行。每个独立结果都来自 [`scripts/benchmark.py`](../../../scripts/benchmark.py) 和附有完整 JSON 的[基准测试 issue](https://github.com/AmaLS367/AmaFloat/issues/new?template=benchmark.yml)。维护者精选的运行：[model-benchmarks.md](model-benchmarks.md)。
+社区测量结果和维护者的参考运行。除 [ComfyUI 报告](#comfyui-results)外，每个独立结果都来自 [`scripts/benchmark.py`](../../../scripts/benchmark.py) 和附有完整 JSON 的[基准测试 issue](https://github.com/AmaLS367/AmaFloat/issues/new?template=benchmark.yml)。维护者精选的运行：[model-benchmarks.md](model-benchmarks.md)。
 
-[结果](#results) · [RTX 5080 图表](#rtx-5080-4b-9b) · [GPU 表](#gpu-results) · [CPU 与编解码器](#cpu-results) · [提交记录](#submissions) · [运行方法](#run-it) · [选项](#options) · [测试方法](#what-is-measured)
+[结果](#results) · [RTX 5080 图表](#rtx-5080-4b-9b) · [GPU 表](#gpu-results) · [CPU 与编解码器](#cpu-results) · [ComfyUI](#comfyui-results) · [提交记录](#submissions) · [运行方法](#run-it) · [选项](#options) · [测试方法](#what-is-measured)
 
 > [!TIP]
 > **测一测你的机器：** 运行 `python3 scripts/benchmark.py`（一条命令，GPU 或仅 CPU 均可），并通过它打印的链接提交 — 见[运行方法](#run-it)。
@@ -31,7 +31,9 @@
 - **显存放得下的 4B–7B 模型（RTX 5080 16 GB）：** `--hz` 使解码加快 **+16.8% 至 +27.2%**（`Qwen3-4B` +21.0%，`Gemma 4 E4B` +16.8%，`Mistral-7B-v0.2` +27.2%），同时节省 **2.0–3.7 GiB** 显存。
 - **16 GB 显卡上的 8B–9B 模型：** 在 Windows WDDM 上，BF16 权重加 KV 缓存会溢出到主机内存（`2.6–5.3 tok/s`）；`--hz` 把一切留在显存中，达到 **70.6–79.4 tok/s**（快 **×15.0 至 ×27.1**）。
 - **16 GB 上的 19 GB 模型：** `SenseNova-Loop-9B` 的 BF16 无法加载（内存不足）；`--hz` 以 **41.4 tok/s** 运行（[#11](#11-nvidia-geforce-rtx-5080)）。
-- **0.6B 微型模型与 CPU：** 在 `Qwen3-0.6B` 上，内核与霍夫曼的固定开销在快速或 ALU 较弱的 GPU 上占主导（参考 RTX 3050 为 `+15.9%`，RTX 4080 Laptop 为 `+2.0%`，RTX 5080 为 `−8.3%`，RTX 2050 为 `−34.8%`）。在 CPU GEMV 上，AmaFloat 以速度（`−79% to −84%`）换取 `~31%` 的内存节省。每次运行都验证了逐位一致的 `.amaf` 压缩（BF16 大小的 `66.9–67.7%`）。
+- **0.6B 微型模型与 CPU：** 在 `Qwen3-0.6B` 上，内核与霍夫曼的固定开销在快速或 ALU 较弱的 GPU 上占主导（参考 RTX 3050 为 `+15.9%`，RTX 4080 Laptop 为 `+2.0%`，RTX 5080 为 `−8.3%`，RTX 2050 为 `−34.8%`）。在 CPU GEMV 上，AmaFloat 以速度（`−69% to −84%`）换取 `~31%` 的内存节省。每次运行都验证了逐位一致的 `.amaf` 压缩（BF16 大小的 `66.9–67.7%`；重复的 `lm_head` 只存一次时为 `53.6%`）。
+- **RX 9070 16 GB 上的 Vulkan：** `--hz` 在 `Qwen3-4B`（+3.5%）和 `Qwen3-8B`（+4.1%）上略快于 BF16，且少用 2.1–4.4 GiB 显存；在超小的 `Qwen3.5-0.8B` 上慢 20.9%。
+- **Apple M3 Max，Metal 引擎首次在真实硬件上运行：** BF16 与 `--hz` 的 logits 一致。`--hz` 让权重内存减少 28–30%，但解码速度只有 BF16 的 35–42%：Metal 内核尚未调优。
 
 <a id="gpu-results"></a>
 
@@ -50,13 +52,18 @@
 | RTX 5080 16G | Qwen3.5-9B | 3.0 *（溢出）* | **71.1** | **×23.4** | −2160 MiB | `\|diff\|` ≤ 0.125 | [#4](#4-nvidia-geforce-rtx-5080) · [#15](https://github.com/AmaLS367/AmaFloat/issues/15) |
 | RTX 5080 16G | SenseNova-Loop-9B | OOM | **41.4** | — | — | — | [#11](#11-nvidia-geforce-rtx-5080) · [#36](https://github.com/AmaLS367/AmaFloat/issues/36) |
 | RTX 4080M 12G | Qwen3-0.6B | 267.1 | **272.4** | +2.0% | −256 MiB | 一致 | [#10](#10-nvidia-geforce-rtx-4080-laptop-gpu) · [#21](https://github.com/AmaLS367/AmaFloat/issues/21) |
+| RX 9070 16G (Vulkan) | Qwen3.5-0.8B | 271.7 | 215.0 | −20.9% | −384 MiB | 一致 | [#14](#14-amd-radeon-rx-9070) · [#48](https://github.com/AmaLS367/AmaFloat/issues/48) |
+| RX 9070 16G (Vulkan) | Qwen3-4B-Instruct-2507 | 67.9 | **70.2** | **+3.5%** | −2190 MiB | 一致 | [#14](#14-amd-radeon-rx-9070) · [#48](https://github.com/AmaLS367/AmaFloat/issues/48) |
+| RX 9070 16G (Vulkan) | Qwen3-8B | 37.4 | **38.9** | **+4.1%** | −4461 MiB | `\|diff\|` ≤ 0.406 | [#14](#14-amd-radeon-rx-9070) · [#48](https://github.com/AmaLS367/AmaFloat/issues/48) |
+| M3 Max 40-core (Metal) | Qwen3-0.6B | 209.1 | 88.1 | −57.9% | −313 MiB *(权重)* | 一致 | [#12](#12-apple-m3-max) · [#49](https://github.com/AmaLS367/AmaFloat/issues/49) |
+| M3 Max 40-core (Metal) | Qwen3-8B | 22.8 | 8.1 | −64.7% | −4731 MiB *(权重)* | 一致 | [#13](#13-apple-m3-max) · [#50](https://github.com/AmaLS367/AmaFloat/issues/50) |
 | RTX 2050 4G | Qwen3-0.6B | 43.9 | 28.6 | −34.8% | −320 MiB | 一致 | [#2](#2-nvidia-geforce-rtx-2050) · [#4](https://github.com/AmaLS367/AmaFloat/issues/4) |
 
 <a id="cpu-results"></a>
 
 ## 🧮 CPU GEMV 与 🗜️ 编解码器
 
-全部 11 份提交都通过了 `.amaf` 逐位一致验证（BF16 大小的 `66.85–67.68%`；各模型的编解码速度见各份提交）。请注意，`amafloat bench` 对比的是 AVX2+FMA / NEON 向量化的 BF16 GEMV 内核（受限于内存），而端到端的 `mistral.rs --cpu` 解码速度与 BF16 相同，同时稳态内存减少约 ~46%（[README](README.md#cpu-benchmarks)）。
+全部 14 份提交都通过了 `.amaf` 逐位一致验证（BF16 大小的 `66.85–67.68%`，Qwen3-0.6B 因重复的 `lm_head` 只存一次而为 `53.57%`；各模型的编解码速度见各份提交）。请注意，`amafloat bench` 对比的是 AVX2+FMA / NEON 向量化的 BF16 GEMV 内核（受限于内存），而端到端的 `mistral.rs --cpu` 解码速度与 BF16 相同，同时稳态内存减少约 ~46%（[README](README.md#cpu-benchmarks)）。
 
 | CPU | 模型 | BF16 | AmaFloat | Δ | 编解码器（压缩 / 验证） | 运行 |
 | :--- | :--- | ---: | ---: | ---: | :--- | :--- |
@@ -64,6 +71,25 @@
 | Intel Core i7-12650H (16T) | Qwen3-0.6B | 24.2 ms (49.2 GB/s) | 151.4 ms (5.4 GB/s) | −84% | 0.426 / 1.854 GB/s | [#2](#2-nvidia-geforce-rtx-2050) · [#4](https://github.com/AmaLS367/AmaFloat/issues/4) |
 | AMD Ryzen 7 5700X3D (16T) | Qwen3-0.6B | 33.0 ms (36.1 GB/s) | 172.9 ms (4.8 GB/s) | −80.9% | 1.052 / 1.82 GB/s | [#3](#3-nvidia-geforce-rtx-5080) · [#12](https://github.com/AmaLS367/AmaFloat/issues/12) |
 | Intel Core Ultra 9 185H (22T) | Qwen3-0.6B | 96.9 ms (12.3 GB/s) | 466.7 ms (1.76 GB/s) | −79.2% | 0.475 / 0.81 GB/s | [#10](#10-nvidia-geforce-rtx-4080-laptop-gpu) · [#21](https://github.com/AmaLS367/AmaFloat/issues/21) |
+| Apple M3 Max (16T) | Qwen3-0.6B | 34.7 ms (34.4 GB/s) | 113.3 ms (7.27 GB/s) | −69.4% | 1.152 / 5.836 GB/s | [#12](#12-apple-m3-max) · [#49](https://github.com/AmaLS367/AmaFloat/issues/49) |
+| Apple M3 Max (16T) | Qwen3-8B | 174.2 ms (86.9 GB/s) | 891.2 ms (11.68 GB/s) | −80.5% | 1.61 / 6.516 GB/s | [#13](#13-apple-m3-max) · [#50](https://github.com/AmaLS367/AmaFloat/issues/50) |
+
+---
+
+<a id="comfyui-results"></a>
+
+## 🎨 ComfyUI 中的图像
+
+由用户在自己的帖子中报告，并非用 `scripts/benchmark.py` 测量。
+
+| GPU | 模型 | 文件 | 估计显存峰值 ¹ | 每张图时间 | 图像 | 报告 |
+| :--- | :--- | ---: | ---: | ---: | :--- | :--- |
+| RX 9070 XT 16G | MOSS-Image INT8 (OneObsession, `int8_tensorwise`) | 5414 → **4651 MB** (−14.1%) | 12,123 → **7772 MiB** | 32.6 → 31.4 s | 逐像素一致 | [@LOREbeginning](https://x.com/LOREbeginning/status/2138923196875239474), 2027-01-01 |
+
+<sub>¹ 作者根据 ComfyUI 的 `/system_stats`（每 0.2 秒读取一次）估算。880×1184，25 步，cfg 2.5，er_sde，相同种子，每组在模型卸载状态下运行两次。</sub>
+
+- 🎯 **在 INT8 之上无损：** 全部 756 个张量通过校验，解压文件的 SHA-256 与原文件一致。另一位用户确认了文件大小和像素一致。
+- 💾 **显存差异并非全部来自压缩。** 权重缩小约 730 MiB。其余可能是因为采样时卸载了空闲模型（如文本编码器）；这一点没有单独测量。
 
 ---
 
@@ -371,6 +397,127 @@ Qwen3-0.6B，596 M 参数，权重 1137 → 785 MiB，16 线程，10 次遍历�
 | `.safetensors` → `.amaf` | 比例 | 压缩 | 验证（解码） | 逐位一致 |
 | :--- | ---: | ---: | ---: | :--- |
 | 1503.3 → 1015.0 MB | 67.52 % | 0.426 GB/s | 1.854 GB/s | 是 |
+
+</details>
+
+---
+
+### 🔴 AMD Radeon RX 9070 (16 GB) · AMD Ryzen 5 9600X
+
+**贡献者：** @juanda-097 · **GPU:** AMD Radeon RX 9070 (`16304 MiB`, `gfx1201`, Mesa 26.3.3 RADV) · **CPU:** AMD Ryzen 5 9600X · **RAM / OS:** `45.9 GiB`, PikaOS 4, Linux 7.4.0
+
+<a id="14-amd-radeon-rx-9070"></a>
+<details>
+<summary><b>#14 · Qwen3.5-0.8B, Qwen3-4B, Qwen3-8B</b> — Vulkan, −20.9% / <b>+3.5%</b> / <b>+4.1%</b> · <code>29681d087419</code> · #48</summary>
+
+**提交者：** @juanda-097 于 [#48](https://github.com/AmaLS367/AmaFloat/issues/48) · **日期：** 2026-12-30 (`benchmark.py`), 2026-12-29 （4B 和 8B）
+
+#### 💻 GPU：用 `benchmark.py --suite vulkan,codec` 测 Qwen3.5-0.8B
+
+400 个 token × 3 轮交错运行，AmaFloat `29681d087419`。
+
+| 变体 | 解码，tok/s | 显存 | GEMV 权重 | 加载 | Prefill | Logits 对比 BF16 |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| safetensors → BF16 | 271.7 (270.9–272.3) | 1518 MiB | 1434.1 MiB | 0.57 s | 357.2 tok/s | — |
+| `.amaf` → `--hz` | 215.0 (214.7–215.3) | 1134 MiB | 1032.6 MiB | 1.55 s | 342.6 tok/s | 一致 |
+| **Δ** | **−20.9%** | **−384 MiB** | | | | |
+
+#### 💻 GPU：用 `amafloat-run` 测 Qwen3-4B-Instruct-2507 和 Qwen3-8B
+
+PyPI 0.3.0，400 token 的提示词，解码 255 个 token，`--ctx 4096`，交替顺序下 3 次全新运行的平均值。
+
+| 模型 | 变体 | 解码，tok/s | 显存 | 加载 | Prefill |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| Qwen3-4B-Instruct-2507 | BF16 | 67.87 | 8310 MiB | 2.97 s | 985.7 tok/s |
+| Qwen3-4B-Instruct-2507 | `--hz` | 70.21 | 6120 MiB | 6.93 s | 799.9 tok/s |
+| Qwen3-8B | BF16 | 37.41 | 16212 MiB | 5.54 s | 41.8 tok/s |
+| Qwen3-8B | `--hz` | 38.93 | 11751 MiB | 12.88 s | 430.7 tok/s |
+
+BF16 的 Qwen3-8B 没有留出批量 prefill 所需的显存，只能逐 token 读取提示词，舍入方式不同（最大 \|diff\| 0.4062）。两边都设 `AMAF_VK_PREFILL=0` 时，logits 完全一致。
+
+#### 🗜️ 编解码器
+
+| `.safetensors` → `.amaf` | 比率 | 压缩 | 校验（解码） | 逐位一致 |
+| :--- | ---: | ---: | ---: | :--- |
+| 1746.9 → 1177.3 MB | 67.39 % | 1.925 GB/s | 4.653 GB/s | 是 |
+
+</details>
+
+---
+
+### 🍎 Apple M3 Max (40-core GPU, 128 GB)
+
+**贡献者：** @MarchLiu · **GPU:** Apple M3 Max, 40 cores （集成显卡，Metal 4） · **CPU:** Apple M3 Max （`16` 线程） · **RAM / OS:** `128 GiB` 统一内存, macOS 26.6.2
+
+<a id="12-apple-m3-max"></a>
+<details>
+<summary><b>#12 · Qwen3-0.6B</b> — 209.1 → 88.1 tok/s (−57.9%), −313 MiB 权重 · <code>a9bfac396195</code> · #49</summary>
+
+**提交者：** @MarchLiu 于 [#49](https://github.com/AmaLS367/AmaFloat/issues/49) · **日期：** 2026-12-30 · **AmaFloat:** `a9bfac396195` · **模型：** Qwen3-0.6B
+
+#### 💻 GPU：解码，BF16 对比 `--hz`（`--backend metal`）
+
+128 个 token，预热后 3 次运行的中位数，`--ctx 8192`。用 `amafloat-run` 测量：`benchmark.py` 还没有 Metal 套件。
+
+| 变体 | 解码，tok/s | GEMV 权重 | 内存峰值 | Prefill (23 tok) | Prefill (361 tok) | Logits 对比 BF16 |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| safetensors → BF16 | 209.1 | 1136.8 MiB | 3.07 GB | 804.9 tok/s | 2531.8 tok/s | — |
+| `.amaf` → `--hz` | 88.1 | 823.5 MiB | 3.23 GB | 516.5 tok/s | 2069.3 tok/s | 一致 |
+| **Δ** | **−57.9%** | **−313 MiB** | | | | |
+
+该提交还与 llama.cpp 在相同 BF16 权重上做了对比：解码 179.4 tok/s，文本相同。
+
+#### 🧮 CPU：GEMV 单次遍历
+
+Qwen3-0.6B，596 M 参数，权重 1136.8 → 785.3 MiB，16 线程，10 次遍历的中位数。
+
+| 变体 | 每次，ms | GB/s |
+| :--- | ---: | ---: |
+| BF16 | 34.693 | 34.36 |
+| AmaFloat | 113.341 | 7.27 |
+| **Δ** | **−69.4%** | |
+
+#### 🗜️ 编解码器
+
+| `.safetensors` → `.amaf` | 比率 | 压缩 | 校验（解码） | 逐位一致 |
+| :--- | ---: | ---: | ---: | :--- |
+| 1503.3 → 805.3 MB | 53.57 % | 1.152 GB/s | 5.836 GB/s | 是 |
+
+</details>
+
+<a id="13-apple-m3-max"></a>
+<details>
+<summary><b>#13 · Qwen3-8B</b> — 22.8 → 8.1 tok/s (−64.7%), −4731 MiB 权重 · <code>a9bfac396195</code> · #50</summary>
+
+**提交者：** @MarchLiu 于 [#50](https://github.com/AmaLS367/AmaFloat/issues/50) · **日期：** 2026-12-30 · **AmaFloat:** `a9bfac396195` · **模型：** Qwen3-8B
+
+#### 💻 GPU：解码，BF16 对比 `--hz`（`--backend metal`）
+
+128 个 token，预热后 3 次运行的中位数，`--ctx 8192`。用 `amafloat-run` 测量：`benchmark.py` 还没有 Metal 套件。
+
+| 变体 | 解码，tok/s | GEMV 权重 | 内存峰值 | Prefill (23 tok) | Prefill (361 tok) | Logits 对比 BF16 |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| safetensors → BF16 | 22.8 | 15622.0 MiB | 21.91 GB | 119.1 tok/s | 241.4 tok/s | — |
+| `.amaf` → `--hz` | 8.1 | 10891.2 MiB | 16.92 GB | 35.6 tok/s | 148.1 tok/s | 一致 |
+| **Δ** | **−64.7%** | **−4731 MiB** | | | | |
+
+该提交还与 llama.cpp 在相同 BF16 权重上做了对比：解码 21.3 tok/s，文本相同。
+
+#### 🧮 CPU：GEMV 单次遍历
+
+Qwen3-8B，7568 M 参数，权重 14435.0 → 9927.4 MiB，16 线程，10 次遍历的中位数。
+
+| 变体 | 每次，ms | GB/s |
+| :--- | ---: | ---: |
+| BF16 | 174.209 | 86.89 |
+| AmaFloat | 891.209 | 11.68 |
+| **Δ** | **−80.5%** | |
+
+#### 🗜️ 编解码器
+
+| `.safetensors` → `.amaf` | 比率 | 压缩 | 校验（解码） | 逐位一致 |
+| :--- | ---: | ---: | ---: | :--- |
+| 16381.5 → 11087.0 MB | 67.68 % | 1.61 GB/s | 6.516 GB/s | 是 |
 
 </details>
 

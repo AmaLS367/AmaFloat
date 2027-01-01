@@ -8,9 +8,9 @@
 
 # 🌍 Benchmarks da comunidade
 
-Medições da comunidade e execuções de referência do mantenedor. Cada resultado independente vem do [`scripts/benchmark.py`](../../../scripts/benchmark.py) e de uma [issue de benchmark](https://github.com/AmaLS367/AmaFloat/issues/new?template=benchmark.yml) com o JSON completo anexado. Execuções selecionadas do mantenedor: [model-benchmarks.md](model-benchmarks.md).
+Medições da comunidade e execuções de referência do mantenedor. Exceto os [relatos do ComfyUI](#comfyui-results), Cada resultado independente vem do [`scripts/benchmark.py`](../../../scripts/benchmark.py) e de uma [issue de benchmark](https://github.com/AmaLS367/AmaFloat/issues/new?template=benchmark.yml) com o JSON completo anexado. Execuções selecionadas do mantenedor: [model-benchmarks.md](model-benchmarks.md).
 
-[Resultados](#results) · [Gráfico da RTX 5080](#rtx-5080-4b-9b) · [Tabela de GPUs](#gpu-results) · [CPU e codec](#cpu-results) · [Envios](#submissions) · [Rodar](#run-it) · [Opções](#options) · [Metodologia](#what-is-measured)
+[Resultados](#results) · [Gráfico da RTX 5080](#rtx-5080-4b-9b) · [Tabela de GPUs](#gpu-results) · [CPU e codec](#cpu-results) · [ComfyUI](#comfyui-results) · [Envios](#submissions) · [Rodar](#run-it) · [Opções](#options) · [Metodologia](#what-is-measured)
 
 > [!TIP]
 > **Meça sua máquina:** rode `python3 scripts/benchmark.py` (um comando, GPU ou só CPU) e envie pelo link que ele imprime; veja [Rodar](#run-it).
@@ -31,7 +31,9 @@ Medições da comunidade e execuções de referência do mantenedor. Cada result
 - **Modelos de 4B–7B na VRAM (RTX 5080 16 GB):** o `--hz` acelera a decodificação de **+16.8% a +27.2%** (`Qwen3-4B` +21.0%, `Gemma 4 E4B` +16.8%, `Mistral-7B-v0.2` +27.2%) e economiza **2.0–3.7 GiB** de VRAM.
 - **Modelos de 8B–9B em placas de 16 GB:** os pesos BF16 + o cache KV transbordam para a RAM do host no Windows WDDM (`2.6–5.3 tok/s`); o `--hz` mantém tudo na VRAM e dá **70.6–79.4 tok/s** (de **×15.0 a ×27.1** mais rápido).
 - **Modelo de 19 GB em 16 GB:** o `SenseNova-Loop-9B` em BF16 não carrega (memória insuficiente); o `--hz` o roda a **41.4 tok/s** ([#11](#11-nvidia-geforce-rtx-5080)).
-- **Modelos minúsculos de 0.6B e CPUs:** no `Qwen3-0.6B`, o custo fixo do kernel e do Huffman domina em GPUs rápidas ou com pouca ALU (`+15.9%` na RTX 3050 de referência, `+2.0%` na RTX 4080 Laptop, `−8.3%` na RTX 5080, `−34.8%` na RTX 2050). Em GEMV na CPU, o AmaFloat troca velocidade (`−79% to −84%`) por `~31%` de economia de RAM. Todas as execuções verificaram a compressão `.amaf` idêntica bit a bit (`66.9–67.7%` do tamanho BF16).
+- **Modelos minúsculos de 0.6B e CPUs:** no `Qwen3-0.6B`, o custo fixo do kernel e do Huffman domina em GPUs rápidas ou com pouca ALU (`+15.9%` na RTX 3050 de referência, `+2.0%` na RTX 4080 Laptop, `−8.3%` na RTX 5080, `−34.8%` na RTX 2050). Em GEMV na CPU, o AmaFloat troca velocidade (`−69% to −84%`) por `~31%` de economia de RAM. Todas as execuções verificaram a compressão `.amaf` idêntica bit a bit (`66.9–67.7%` do tamanho BF16; `53.6%` onde um `lm_head` duplicado é guardado uma só vez).
+- **Vulkan numa RX 9070 de 16 GB:** `--hz` é um pouco mais rápido que BF16 no `Qwen3-4B` (+3.5%) e no `Qwen3-8B` (+4.1%) com 2.1–4.4 GiB a menos de VRAM, e 20.9% mais lento no minúsculo `Qwen3.5-0.8B`.
+- **Apple M3 Max, a primeira execução do motor Metal em hardware real:** BF16 e `--hz` dão logits idênticos. `--hz` reduz a memória dos pesos em 28–30%, mas decodifica a 35–42% da velocidade do BF16: os kernels Metal ainda não foram ajustados.
 
 <a id="gpu-results"></a>
 
@@ -50,13 +52,18 @@ Compare linhas só dentro do mesmo modelo e da mesma GPU. `×N` marca execuçõe
 | RTX 5080 16G | Qwen3.5-9B | 3.0 *(transborda)* | **71.1** | **×23.4** | −2160 MiB | `\|diff\|` ≤ 0.125 | [#4](#4-nvidia-geforce-rtx-5080) · [#15](https://github.com/AmaLS367/AmaFloat/issues/15) |
 | RTX 5080 16G | SenseNova-Loop-9B | OOM | **41.4** | — | — | — | [#11](#11-nvidia-geforce-rtx-5080) · [#36](https://github.com/AmaLS367/AmaFloat/issues/36) |
 | RTX 4080M 12G | Qwen3-0.6B | 267.1 | **272.4** | +2.0% | −256 MiB | idênticos | [#10](#10-nvidia-geforce-rtx-4080-laptop-gpu) · [#21](https://github.com/AmaLS367/AmaFloat/issues/21) |
+| RX 9070 16G (Vulkan) | Qwen3.5-0.8B | 271.7 | 215.0 | −20.9% | −384 MiB | idênticos | [#14](#14-amd-radeon-rx-9070) · [#48](https://github.com/AmaLS367/AmaFloat/issues/48) |
+| RX 9070 16G (Vulkan) | Qwen3-4B-Instruct-2507 | 67.9 | **70.2** | **+3.5%** | −2190 MiB | idênticos | [#14](#14-amd-radeon-rx-9070) · [#48](https://github.com/AmaLS367/AmaFloat/issues/48) |
+| RX 9070 16G (Vulkan) | Qwen3-8B | 37.4 | **38.9** | **+4.1%** | −4461 MiB | `\|diff\|` ≤ 0.406 | [#14](#14-amd-radeon-rx-9070) · [#48](https://github.com/AmaLS367/AmaFloat/issues/48) |
+| M3 Max 40-core (Metal) | Qwen3-0.6B | 209.1 | 88.1 | −57.9% | −313 MiB *(pesos)* | idênticos | [#12](#12-apple-m3-max) · [#49](https://github.com/AmaLS367/AmaFloat/issues/49) |
+| M3 Max 40-core (Metal) | Qwen3-8B | 22.8 | 8.1 | −64.7% | −4731 MiB *(pesos)* | idênticos | [#13](#13-apple-m3-max) · [#50](https://github.com/AmaLS367/AmaFloat/issues/50) |
 | RTX 2050 4G | Qwen3-0.6B | 43.9 | 28.6 | −34.8% | −320 MiB | idênticos | [#2](#2-nvidia-geforce-rtx-2050) · [#4](https://github.com/AmaLS367/AmaFloat/issues/4) |
 
 <a id="cpu-results"></a>
 
 ## 🧮 GEMV na CPU e 🗜️ codec
 
-Todos os 11 envios passaram na verificação `.amaf` idêntica bit a bit (`66.85–67.68%` do tamanho BF16; veja em cada envio as velocidades do codec por modelo). Note que o `amafloat bench` compara com um kernel GEMV BF16 vetorizado AVX2+FMA / NEON (limitado pela memória), enquanto o `mistral.rs --cpu` de ponta a ponta iguala a velocidade de decodificação do BF16 e corta a RAM em regime estável em ~46% ([README](README.md#cpu-benchmarks)).
+Todos os 14 envios passaram na verificação `.amaf` idêntica bit a bit (`66.85–67.68%` do tamanho BF16, `53.57%` no Qwen3-0.6B, pois seu `lm_head` duplicado é guardado uma só vez; veja em cada envio as velocidades do codec por modelo). Note que o `amafloat bench` compara com um kernel GEMV BF16 vetorizado AVX2+FMA / NEON (limitado pela memória), enquanto o `mistral.rs --cpu` de ponta a ponta iguala a velocidade de decodificação do BF16 e corta a RAM em regime estável em ~46% ([README](README.md#cpu-benchmarks)).
 
 | CPU | Modelo | BF16 | AmaFloat | Δ | Codec (compr. / verif.) | Execução |
 | :--- | :--- | ---: | ---: | ---: | :--- | :--- |
@@ -64,6 +71,27 @@ Todos os 11 envios passaram na verificação `.amaf` idêntica bit a bit (`66.85
 | Intel Core i7-12650H (16T) | Qwen3-0.6B | 24.2 ms (49.2 GB/s) | 151.4 ms (5.4 GB/s) | −84% | 0.426 / 1.854 GB/s | [#2](#2-nvidia-geforce-rtx-2050) · [#4](https://github.com/AmaLS367/AmaFloat/issues/4) |
 | AMD Ryzen 7 5700X3D (16T) | Qwen3-0.6B | 33.0 ms (36.1 GB/s) | 172.9 ms (4.8 GB/s) | −80.9% | 1.052 / 1.82 GB/s | [#3](#3-nvidia-geforce-rtx-5080) · [#12](https://github.com/AmaLS367/AmaFloat/issues/12) |
 | Intel Core Ultra 9 185H (22T) | Qwen3-0.6B | 96.9 ms (12.3 GB/s) | 466.7 ms (1.76 GB/s) | −79.2% | 0.475 / 0.81 GB/s | [#10](#10-nvidia-geforce-rtx-4080-laptop-gpu) · [#21](https://github.com/AmaLS367/AmaFloat/issues/21) |
+| Apple M3 Max (16T) | Qwen3-0.6B | 34.7 ms (34.4 GB/s) | 113.3 ms (7.27 GB/s) | −69.4% | 1.152 / 5.836 GB/s | [#12](#12-apple-m3-max) · [#49](https://github.com/AmaLS367/AmaFloat/issues/49) |
+| Apple M3 Max (16T) | Qwen3-8B | 174.2 ms (86.9 GB/s) | 891.2 ms (11.68 GB/s) | −80.5% | 1.61 / 6.516 GB/s | [#13](#13-apple-m3-max) · [#50](https://github.com/AmaLS367/AmaFloat/issues/50) |
+
+---
+
+<a id="comfyui-results"></a>
+
+## 🎨 Imagens no ComfyUI
+
+Relatados por usuários em suas próprias publicações, não medidos com `scripts/benchmark.py`.
+
+| GPU | Modelo | Arquivo | Pico de VRAM estimado ¹ | Tempo por imagem | Imagem | Relato |
+| :--- | :--- | ---: | ---: | ---: | :--- | :--- |
+| RX 9070 XT 16G | MOSS-Image INT8 (OneObsession, `int8_tensorwise`) | 5414 → **4651 MB** (−14.1%) | 12,123 → **7772 MiB** | 32.6 → 31.4 s | idêntica, pixel a pixel | [@LOREbeginning](https://x.com/LOREbeginning/status/2138923196875239474), 2027-01-01 |
+
+<sub>¹ Estimativa do autor a partir do `/system_stats` do ComfyUI, lido a cada 0.2 s. 880×1184, 25 passos, cfg 2.5, er_sde, mesma semente, duas execuções cada com o modelo descarregado.</sub>
+
+- 🎯 **Sem perdas sobre INT8:** os 756 tensores foram verificados e o arquivo descompactado tem o SHA-256 do original. Uma segunda
+  pessoa confirmou o tamanho do arquivo e os pixels idênticos.
+- 💾 **Nem toda a diferença de VRAM é compressão.** Os pesos encolhem cerca de 730 MiB. O resto provavelmente vem do descarregamento de
+  modelos ociosos, como o codificador de texto, para o sampler; isso não foi medido separadamente.
 
 ---
 
@@ -371,6 +399,127 @@ Qwen3-0.6B, 596 M de parâmetros, pesos 1137 → 785 MiB, 16 threads, mediana de
 | `.safetensors` → `.amaf` | Proporção | Compressão | Verificação (decodificação) | Idêntico bit a bit |
 | :--- | ---: | ---: | ---: | :--- |
 | 1503.3 → 1015.0 MB | 67.52 % | 0.426 GB/s | 1.854 GB/s | sim |
+
+</details>
+
+---
+
+### 🔴 AMD Radeon RX 9070 (16 GB) · AMD Ryzen 5 9600X
+
+**Colaborador:** @juanda-097 · **GPU:** AMD Radeon RX 9070 (`16304 MiB`, `gfx1201`, Mesa 26.3.3 RADV) · **CPU:** AMD Ryzen 5 9600X · **RAM / OS:** `45.9 GiB`, PikaOS 4, Linux 7.4.0
+
+<a id="14-amd-radeon-rx-9070"></a>
+<details>
+<summary><b>#14 · Qwen3.5-0.8B, Qwen3-4B, Qwen3-8B</b> — Vulkan, −20.9% / <b>+3.5%</b> / <b>+4.1%</b> · <code>29681d087419</code> · #48</summary>
+
+**Enviado por:** @juanda-097 em [#48](https://github.com/AmaLS367/AmaFloat/issues/48) · **Data:** 2026-12-30 (`benchmark.py`), 2026-12-29 (4B e 8B)
+
+#### 💻 GPU: Qwen3.5-0.8B com `benchmark.py --suite vulkan,codec`
+
+400 tokens × 3 rodadas intercaladas, AmaFloat `29681d087419`.
+
+| Variante | Decodificação, tok/s | VRAM | Pesos GEMV | Carga | Prefill | Logits vs BF16 |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| safetensors → BF16 | 271.7 (270.9–272.3) | 1518 MiB | 1434.1 MiB | 0.57 s | 357.2 tok/s | — |
+| `.amaf` → `--hz` | 215.0 (214.7–215.3) | 1134 MiB | 1032.6 MiB | 1.55 s | 342.6 tok/s | idênticos |
+| **Δ** | **−20.9%** | **−384 MiB** | | | | |
+
+#### 💻 GPU: Qwen3-4B-Instruct-2507 e Qwen3-8B com `amafloat-run`
+
+PyPI 0.3.0, um prompt de 400 tokens e 255 tokens decodificados, `--ctx 4096`, média de 3 execuções novas em ordem alternada.
+
+| Modelo | Variante | Decodificação, tok/s | VRAM | Carga | Prefill |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| Qwen3-4B-Instruct-2507 | BF16 | 67.87 | 8310 MiB | 2.97 s | 985.7 tok/s |
+| Qwen3-4B-Instruct-2507 | `--hz` | 70.21 | 6120 MiB | 6.93 s | 799.9 tok/s |
+| Qwen3-8B | BF16 | 37.41 | 16212 MiB | 5.54 s | 41.8 tok/s |
+| Qwen3-8B | `--hz` | 38.93 | 11751 MiB | 12.88 s | 430.7 tok/s |
+
+O Qwen3-8B em BF16 não deixa VRAM para o prefill em lote e lê o prompt token por token, o que arredonda de outra forma (máx. \|diff\| 0.4062). Com `AMAF_VK_PREFILL=0` nos dois, os logits são idênticos.
+
+#### 🗜️ Codec
+
+| `.safetensors` → `.amaf` | Razão | Comprimir | Verificar (decodificar) | Idêntico bit a bit |
+| :--- | ---: | ---: | ---: | :--- |
+| 1746.9 → 1177.3 MB | 67.39 % | 1.925 GB/s | 4.653 GB/s | sim |
+
+</details>
+
+---
+
+### 🍎 Apple M3 Max (40-core GPU, 128 GB)
+
+**Colaborador:** @MarchLiu · **GPU:** Apple M3 Max, 40 cores (integrada, Metal 4) · **CPU:** Apple M3 Max (`16` threads) · **RAM / OS:** `128 GiB` unificada, macOS 26.6.2
+
+<a id="12-apple-m3-max"></a>
+<details>
+<summary><b>#12 · Qwen3-0.6B</b> — 209.1 → 88.1 tok/s (−57.9%), −313 MiB de pesos · <code>a9bfac396195</code> · #49</summary>
+
+**Enviado por:** @MarchLiu em [#49](https://github.com/AmaLS367/AmaFloat/issues/49) · **Data:** 2026-12-30 · **AmaFloat:** `a9bfac396195` · **Modelo:** Qwen3-0.6B
+
+#### 💻 GPU: decodificação, BF16 vs `--hz` (`--backend metal`)
+
+128 tokens, mediana de 3 execuções após um aquecimento, `--ctx 8192`. Medido com `amafloat-run`: o `benchmark.py` ainda não tem suíte para Metal.
+
+| Variante | Decodificação, tok/s | Pesos GEMV | Pico de memória | Prefill (23 tok) | Prefill (361 tok) | Logits vs BF16 |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| safetensors → BF16 | 209.1 | 1136.8 MiB | 3.07 GB | 804.9 tok/s | 2531.8 tok/s | — |
+| `.amaf` → `--hz` | 88.1 | 823.5 MiB | 3.23 GB | 516.5 tok/s | 2069.3 tok/s | idênticos |
+| **Δ** | **−57.9%** | **−313 MiB** | | | | |
+
+O envio também compara com o llama.cpp nos mesmos pesos em BF16: decodificação a 179.4 tok/s e o mesmo texto.
+
+#### 🧮 CPU: passada GEMV
+
+Qwen3-0.6B, 596 M parâmetros, pesos 1136.8 → 785.3 MiB, 16 threads, mediana de 10 passadas.
+
+| Variante | Passada, ms | GB/s |
+| :--- | ---: | ---: |
+| BF16 | 34.693 | 34.36 |
+| AmaFloat | 113.341 | 7.27 |
+| **Δ** | **−69.4%** | |
+
+#### 🗜️ Codec
+
+| `.safetensors` → `.amaf` | Razão | Comprimir | Verificar (decodificar) | Idêntico bit a bit |
+| :--- | ---: | ---: | ---: | :--- |
+| 1503.3 → 805.3 MB | 53.57 % | 1.152 GB/s | 5.836 GB/s | sim |
+
+</details>
+
+<a id="13-apple-m3-max"></a>
+<details>
+<summary><b>#13 · Qwen3-8B</b> — 22.8 → 8.1 tok/s (−64.7%), −4731 MiB de pesos · <code>a9bfac396195</code> · #50</summary>
+
+**Enviado por:** @MarchLiu em [#50](https://github.com/AmaLS367/AmaFloat/issues/50) · **Data:** 2026-12-30 · **AmaFloat:** `a9bfac396195` · **Modelo:** Qwen3-8B
+
+#### 💻 GPU: decodificação, BF16 vs `--hz` (`--backend metal`)
+
+128 tokens, mediana de 3 execuções após um aquecimento, `--ctx 8192`. Medido com `amafloat-run`: o `benchmark.py` ainda não tem suíte para Metal.
+
+| Variante | Decodificação, tok/s | Pesos GEMV | Pico de memória | Prefill (23 tok) | Prefill (361 tok) | Logits vs BF16 |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| safetensors → BF16 | 22.8 | 15622.0 MiB | 21.91 GB | 119.1 tok/s | 241.4 tok/s | — |
+| `.amaf` → `--hz` | 8.1 | 10891.2 MiB | 16.92 GB | 35.6 tok/s | 148.1 tok/s | idênticos |
+| **Δ** | **−64.7%** | **−4731 MiB** | | | | |
+
+O envio também compara com o llama.cpp nos mesmos pesos em BF16: decodificação a 21.3 tok/s e o mesmo texto.
+
+#### 🧮 CPU: passada GEMV
+
+Qwen3-8B, 7568 M parâmetros, pesos 14435.0 → 9927.4 MiB, 16 threads, mediana de 10 passadas.
+
+| Variante | Passada, ms | GB/s |
+| :--- | ---: | ---: |
+| BF16 | 174.209 | 86.89 |
+| AmaFloat | 891.209 | 11.68 |
+| **Δ** | **−80.5%** | |
+
+#### 🗜️ Codec
+
+| `.safetensors` → `.amaf` | Razão | Comprimir | Verificar (decodificar) | Idêntico bit a bit |
+| :--- | ---: | ---: | ---: | :--- |
+| 16381.5 → 11087.0 MB | 67.68 % | 1.61 GB/s | 6.516 GB/s | sim |
 
 </details>
 

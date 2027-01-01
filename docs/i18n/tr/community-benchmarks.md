@@ -8,9 +8,9 @@
 
 # 🌍 Topluluk ölçümleri
 
-Topluluk ölçümleri ve geliştiricinin referans çalıştırmaları. Her bağımsız sonuç [`scripts/benchmark.py`](../../../scripts/benchmark.py)'den ve tam JSON'u ekli bir [ölçüm issue'sundan](https://github.com/AmaLS367/AmaFloat/issues/new?template=benchmark.yml) gelir. Geliştiricinin seçilmiş çalıştırmaları: [model-benchmarks.md](model-benchmarks.md).
+Topluluk ölçümleri ve geliştiricinin referans çalıştırmaları. [ComfyUI bildirimleri](#comfyui-results) dışında, Her bağımsız sonuç [`scripts/benchmark.py`](../../../scripts/benchmark.py)'den ve tam JSON'u ekli bir [ölçüm issue'sundan](https://github.com/AmaLS367/AmaFloat/issues/new?template=benchmark.yml) gelir. Geliştiricinin seçilmiş çalıştırmaları: [model-benchmarks.md](model-benchmarks.md).
 
-[Sonuçlar](#results) · [RTX 5080 grafiği](#rtx-5080-4b-9b) · [GPU tablosu](#gpu-results) · [CPU ve codec](#cpu-results) · [Gönderimler](#submissions) · [Çalıştır](#run-it) · [Seçenekler](#options) · [Yöntem](#what-is-measured)
+[Sonuçlar](#results) · [RTX 5080 grafiği](#rtx-5080-4b-9b) · [GPU tablosu](#gpu-results) · [CPU ve codec](#cpu-results) · [ComfyUI](#comfyui-results) · [Gönderimler](#submissions) · [Çalıştır](#run-it) · [Seçenekler](#options) · [Yöntem](#what-is-measured)
 
 > [!TIP]
 > **Makineni ölç:** `python3 scripts/benchmark.py` çalıştır (tek komut, GPU ya da yalnızca CPU) ve yazdırdığı bağlantıyla gönder — bkz. [Çalıştır](#run-it).
@@ -31,7 +31,9 @@ Topluluk ölçümleri ve geliştiricinin referans çalıştırmaları. Her bağ�
 - **VRAM'e sığan 4B–7B modeller (RTX 5080 16 GB):** `--hz` kod çözmeyi **+16.8% ile +27.2%** arası hızlandırır (`Qwen3-4B` +21.0%, `Gemma 4 E4B` +16.8%, `Mistral-7B-v0.2` +27.2%) ve **2.0–3.7 GiB** VRAM kazandırır.
 - **16 GB'lık kartlarda 8B–9B modeller:** BF16 ağırlıklar + KV önbelleği, Windows WDDM'de ana makine RAM'ine taşar (`2.6–5.3 tok/s`); `--hz` her şeyi VRAM'de tutar ve **70.6–79.4 tok/s** verir (**×15.0 ile ×27.1** arası daha hızlı).
 - **16 GB'ta 19 GB'lık model:** `SenseNova-Loop-9B` BF16'da yüklenmez (bellek yetmiyor); `--hz` onu **41.4 tok/s** hızında çalıştırır ([#11](#11-nvidia-geforce-rtx-5080)).
-- **Küçük 0.6B modeller ve CPU'lar:** `Qwen3-0.6B`'de hızlı ya da ALU gücü düşük GPU'larda sabit çekirdek / Huffman yükü baskındır (ref. RTX 3050'de `+15.9%`, RTX 4080 Laptop'ta `+2.0%`, RTX 5080'de `−8.3%`, RTX 2050'de `−34.8%`). CPU GEMV'de AmaFloat, `~31%` RAM tasarrufu karşılığında hızdan verir (`−79% to −84%`). Her çalıştırma, bit düzeyinde aynı `.amaf` sıkıştırmasını doğruladı (BF16 boyutunun `66.9–67.7%`'si).
+- **Küçük 0.6B modeller ve CPU'lar:** `Qwen3-0.6B`'de hızlı ya da ALU gücü düşük GPU'larda sabit çekirdek / Huffman yükü baskındır (ref. RTX 3050'de `+15.9%`, RTX 4080 Laptop'ta `+2.0%`, RTX 5080'de `−8.3%`, RTX 2050'de `−34.8%`). CPU GEMV'de AmaFloat, `~31%` RAM tasarrufu karşılığında hızdan verir (`−69% to −84%`). Her çalıştırma, bit düzeyinde aynı `.amaf` sıkıştırmasını doğruladı (BF16 boyutunun `66.9–67.7%`'si; yinelenen `lm_head` bir kez saklandığında `53.6%`).
+- **RX 9070 16 GB üzerinde Vulkan:** `--hz`, `Qwen3-4B` (+%3.5) ve `Qwen3-8B` (+%4.1) üzerinde 2.1–4.4 GiB daha az VRAM ile BF16'dan biraz hızlı, küçücük `Qwen3.5-0.8B` üzerinde ise %20.9 yavaş.
+- **Apple M3 Max, Metal motorunun gerçek donanımdaki ilk çalışması:** BF16 ve `--hz` aynı logit'leri veriyor. `--hz` ağırlık belleğini %28–30 azaltıyor ama BF16 hızının %35–42'siyle çözüyor: Metal çekirdekleri henüz ayarlanmadı.
 
 <a id="gpu-results"></a>
 
@@ -50,13 +52,18 @@ Satırları yalnızca aynı model ve GPU içinde karşılaştır. `×N`, BF16'n�
 | RTX 5080 16G | Qwen3.5-9B | 3.0 *(taşıyor)* | **71.1** | **×23.4** | −2160 MiB | `\|diff\|` ≤ 0.125 | [#4](#4-nvidia-geforce-rtx-5080) · [#15](https://github.com/AmaLS367/AmaFloat/issues/15) |
 | RTX 5080 16G | SenseNova-Loop-9B | OOM | **41.4** | — | — | — | [#11](#11-nvidia-geforce-rtx-5080) · [#36](https://github.com/AmaLS367/AmaFloat/issues/36) |
 | RTX 4080M 12G | Qwen3-0.6B | 267.1 | **272.4** | +2.0% | −256 MiB | aynı | [#10](#10-nvidia-geforce-rtx-4080-laptop-gpu) · [#21](https://github.com/AmaLS367/AmaFloat/issues/21) |
+| RX 9070 16G (Vulkan) | Qwen3.5-0.8B | 271.7 | 215.0 | −20.9% | −384 MiB | aynı | [#14](#14-amd-radeon-rx-9070) · [#48](https://github.com/AmaLS367/AmaFloat/issues/48) |
+| RX 9070 16G (Vulkan) | Qwen3-4B-Instruct-2507 | 67.9 | **70.2** | **+3.5%** | −2190 MiB | aynı | [#14](#14-amd-radeon-rx-9070) · [#48](https://github.com/AmaLS367/AmaFloat/issues/48) |
+| RX 9070 16G (Vulkan) | Qwen3-8B | 37.4 | **38.9** | **+4.1%** | −4461 MiB | `\|diff\|` ≤ 0.406 | [#14](#14-amd-radeon-rx-9070) · [#48](https://github.com/AmaLS367/AmaFloat/issues/48) |
+| M3 Max 40-core (Metal) | Qwen3-0.6B | 209.1 | 88.1 | −57.9% | −313 MiB *(ağırlık)* | aynı | [#12](#12-apple-m3-max) · [#49](https://github.com/AmaLS367/AmaFloat/issues/49) |
+| M3 Max 40-core (Metal) | Qwen3-8B | 22.8 | 8.1 | −64.7% | −4731 MiB *(ağırlık)* | aynı | [#13](#13-apple-m3-max) · [#50](https://github.com/AmaLS367/AmaFloat/issues/50) |
 | RTX 2050 4G | Qwen3-0.6B | 43.9 | 28.6 | −34.8% | −320 MiB | aynı | [#2](#2-nvidia-geforce-rtx-2050) · [#4](https://github.com/AmaLS367/AmaFloat/issues/4) |
 
 <a id="cpu-results"></a>
 
 ## 🧮 CPU GEMV ve 🗜️ codec
 
-11 gönderimin hepsi bit düzeyinde aynı `.amaf` doğrulamasını geçti (BF16 boyutunun `66.85–67.68%`'i; model bazında codec hızları için tek tek gönderimlere bak). `amafloat bench`'in vektörleştirilmiş bir AVX2+FMA / NEON BF16 GEMV çekirdeğiyle (bellekle sınırlı) karşılaştırdığını unutma; uçtan uca `mistral.rs --cpu` ise BF16 kod çözme hızını yakalarken kararlı durum RAM'ini ~46% azaltır ([README](README.md#cpu-benchmarks)).
+14 gönderimin hepsi bit düzeyinde aynı `.amaf` doğrulamasını geçti (BF16 boyutunun `66.85–67.68%`'i, yinelenen `lm_head` bir kez saklandığı için Qwen3-0.6B'de `53.57%`; model bazında codec hızları için tek tek gönderimlere bak). `amafloat bench`'in vektörleştirilmiş bir AVX2+FMA / NEON BF16 GEMV çekirdeğiyle (bellekle sınırlı) karşılaştırdığını unutma; uçtan uca `mistral.rs --cpu` ise BF16 kod çözme hızını yakalarken kararlı durum RAM'ini ~46% azaltır ([README](README.md#cpu-benchmarks)).
 
 | CPU | Model | BF16 | AmaFloat | Δ | Codec (sıkıştırma / doğrulama) | Çalıştırma |
 | :--- | :--- | ---: | ---: | ---: | :--- | :--- |
@@ -64,6 +71,27 @@ Satırları yalnızca aynı model ve GPU içinde karşılaştır. `×N`, BF16'n�
 | Intel Core i7-12650H (16T) | Qwen3-0.6B | 24.2 ms (49.2 GB/s) | 151.4 ms (5.4 GB/s) | −84% | 0.426 / 1.854 GB/s | [#2](#2-nvidia-geforce-rtx-2050) · [#4](https://github.com/AmaLS367/AmaFloat/issues/4) |
 | AMD Ryzen 7 5700X3D (16T) | Qwen3-0.6B | 33.0 ms (36.1 GB/s) | 172.9 ms (4.8 GB/s) | −80.9% | 1.052 / 1.82 GB/s | [#3](#3-nvidia-geforce-rtx-5080) · [#12](https://github.com/AmaLS367/AmaFloat/issues/12) |
 | Intel Core Ultra 9 185H (22T) | Qwen3-0.6B | 96.9 ms (12.3 GB/s) | 466.7 ms (1.76 GB/s) | −79.2% | 0.475 / 0.81 GB/s | [#10](#10-nvidia-geforce-rtx-4080-laptop-gpu) · [#21](https://github.com/AmaLS367/AmaFloat/issues/21) |
+| Apple M3 Max (16T) | Qwen3-0.6B | 34.7 ms (34.4 GB/s) | 113.3 ms (7.27 GB/s) | −69.4% | 1.152 / 5.836 GB/s | [#12](#12-apple-m3-max) · [#49](https://github.com/AmaLS367/AmaFloat/issues/49) |
+| Apple M3 Max (16T) | Qwen3-8B | 174.2 ms (86.9 GB/s) | 891.2 ms (11.68 GB/s) | −80.5% | 1.61 / 6.516 GB/s | [#13](#13-apple-m3-max) · [#50](https://github.com/AmaLS367/AmaFloat/issues/50) |
+
+---
+
+<a id="comfyui-results"></a>
+
+## 🎨 ComfyUI'da görüntüler
+
+Kullanıcıların kendi gönderilerinde bildirdikleri sonuçlar; `scripts/benchmark.py` ile ölçülmedi.
+
+| GPU | Model | Dosya | Tahmini VRAM tepesi ¹ | Görüntü başına süre | Görüntü | Bildirim |
+| :--- | :--- | ---: | ---: | ---: | :--- | :--- |
+| RX 9070 XT 16G | MOSS-Image INT8 (OneObsession, `int8_tensorwise`) | 5414 → **4651 MB** (−14.1%) | 12,123 → **7772 MiB** | 32.6 → 31.4 s | piksel piksel aynı | [@LOREbeginning](https://x.com/LOREbeginning/status/2138923196875239474), 2027-01-01 |
+
+<sub>¹ Yazarın ComfyUI `/system_stats` çıktısını 0.2 sn'de bir okuyarak yaptığı tahmin. 880×1184, 25 adım, cfg 2.5, er_sde, aynı tohum, her biri model bellekte değilken iki çalıştırma.</sub>
+
+- 🎯 **INT8 üzerine kayıpsız:** 756 tensörün tümü doğrulandı ve açılan dosyanın SHA-256'sı özgün dosyayla aynı. İkinci bir kişi de
+  dosya boyutunu ve piksellerin aynılığını onayladı.
+- 💾 **VRAM farkının tamamı sıkıştırmadan gelmiyor.** Ağırlıklar yaklaşık 730 MiB küçülüyor. Gerisi büyük olasılıkla örnekleyici için
+  metin kodlayıcı gibi boştaki modellerin boşaltılmasından; bu ayrıca ölçülmedi.
 
 ---
 
@@ -371,6 +399,127 @@ Qwen3-0.6B, 596 M parametre, ağırlıklar 1137 → 785 MiB, 16 iş parçacığ�
 | `.safetensors` → `.amaf` | Oran | Sıkıştırma | Doğrulama (kod çözme) | Bit düzeyinde aynı |
 | :--- | ---: | ---: | ---: | :--- |
 | 1503.3 → 1015.0 MB | 67.52 % | 0.426 GB/s | 1.854 GB/s | evet |
+
+</details>
+
+---
+
+### 🔴 AMD Radeon RX 9070 (16 GB) · AMD Ryzen 5 9600X
+
+**Katkıda bulunan:** @juanda-097 · **GPU:** AMD Radeon RX 9070 (`16304 MiB`, `gfx1201`, Mesa 26.3.3 RADV) · **CPU:** AMD Ryzen 5 9600X · **RAM / OS:** `45.9 GiB`, PikaOS 4, Linux 7.4.0
+
+<a id="14-amd-radeon-rx-9070"></a>
+<details>
+<summary><b>#14 · Qwen3.5-0.8B, Qwen3-4B, Qwen3-8B</b> — Vulkan, −20.9% / <b>+3.5%</b> / <b>+4.1%</b> · <code>29681d087419</code> · #48</summary>
+
+**Gönderen:** @juanda-097 — [#48](https://github.com/AmaLS367/AmaFloat/issues/48) · **Tarih:** 2026-12-30 (`benchmark.py`), 2026-12-29 (4B ve 8B)
+
+#### 💻 GPU: `benchmark.py --suite vulkan,codec` ile Qwen3.5-0.8B
+
+400 token × 3 dönüşümlü tur, AmaFloat `29681d087419`.
+
+| Biçim | Çözme, tok/s | VRAM | GEMV ağırlıkları | Yükleme | Prefill | BF16'ya göre logit |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| safetensors → BF16 | 271.7 (270.9–272.3) | 1518 MiB | 1434.1 MiB | 0.57 s | 357.2 tok/s | — |
+| `.amaf` → `--hz` | 215.0 (214.7–215.3) | 1134 MiB | 1032.6 MiB | 1.55 s | 342.6 tok/s | aynı |
+| **Δ** | **−20.9%** | **−384 MiB** | | | | |
+
+#### 💻 GPU: `amafloat-run` ile Qwen3-4B-Instruct-2507 ve Qwen3-8B
+
+PyPI 0.3.0, 400 token'lık istem ve 255 üretilen token, `--ctx 4096`, sırayla değişen 3 yeni çalıştırmanın ortalaması.
+
+| Model | Biçim | Çözme, tok/s | VRAM | Yükleme | Prefill |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| Qwen3-4B-Instruct-2507 | BF16 | 67.87 | 8310 MiB | 2.97 s | 985.7 tok/s |
+| Qwen3-4B-Instruct-2507 | `--hz` | 70.21 | 6120 MiB | 6.93 s | 799.9 tok/s |
+| Qwen3-8B | BF16 | 37.41 | 16212 MiB | 5.54 s | 41.8 tok/s |
+| Qwen3-8B | `--hz` | 38.93 | 11751 MiB | 12.88 s | 430.7 tok/s |
+
+BF16 Qwen3-8B toplu prefill için VRAM bırakmıyor ve istemi token token okuyor; bu da farklı yuvarlıyor (en fazla \|diff\| 0.4062). İkisinde de `AMAF_VK_PREFILL=0` ile logit'ler aynıdır.
+
+#### 🗜️ Kodek
+
+| `.safetensors` → `.amaf` | Oran | Sıkıştırma | Doğrulama (çözme) | Bit düzeyinde aynı |
+| :--- | ---: | ---: | ---: | :--- |
+| 1746.9 → 1177.3 MB | 67.39 % | 1.925 GB/s | 4.653 GB/s | evet |
+
+</details>
+
+---
+
+### 🍎 Apple M3 Max (40-core GPU, 128 GB)
+
+**Katkıda bulunan:** @MarchLiu · **GPU:** Apple M3 Max, 40 cores (tümleşik, Metal 4) · **CPU:** Apple M3 Max (`16` iş parçacığı) · **RAM / OS:** `128 GiB` birleşik, macOS 26.6.2
+
+<a id="12-apple-m3-max"></a>
+<details>
+<summary><b>#12 · Qwen3-0.6B</b> — 209.1 → 88.1 tok/s (−57.9%), −313 MiB ağırlık · <code>a9bfac396195</code> · #49</summary>
+
+**Gönderen:** @MarchLiu — [#49](https://github.com/AmaLS367/AmaFloat/issues/49) · **Tarih:** 2026-12-30 · **AmaFloat:** `a9bfac396195` · **Model:** Qwen3-0.6B
+
+#### 💻 GPU: çözme, BF16 ile `--hz` karşılaştırması (`--backend metal`)
+
+128 token, ısınmadan sonra 3 çalıştırmanın medyanı, `--ctx 8192`. `amafloat-run` ile ölçüldü: `benchmark.py` içinde henüz Metal paketi yok.
+
+| Biçim | Çözme, tok/s | GEMV ağırlıkları | Bellek tepesi | Prefill (23 tok) | Prefill (361 tok) | BF16'ya göre logit |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| safetensors → BF16 | 209.1 | 1136.8 MiB | 3.07 GB | 804.9 tok/s | 2531.8 tok/s | — |
+| `.amaf` → `--hz` | 88.1 | 823.5 MiB | 3.23 GB | 516.5 tok/s | 2069.3 tok/s | aynı |
+| **Δ** | **−57.9%** | **−313 MiB** | | | | |
+
+Gönderi aynı BF16 ağırlıklarla llama.cpp ile de karşılaştırıyor: 179.4 tok/s çözme ve aynı metin.
+
+#### 🧮 CPU: GEMV geçişi
+
+Qwen3-0.6B, 596 M parametre, ağırlıklar 1136.8 → 785.3 MiB, 16 iş parçacığı, 10 geçişin medyanı.
+
+| Biçim | Geçiş, ms | GB/s |
+| :--- | ---: | ---: |
+| BF16 | 34.693 | 34.36 |
+| AmaFloat | 113.341 | 7.27 |
+| **Δ** | **−69.4%** | |
+
+#### 🗜️ Kodek
+
+| `.safetensors` → `.amaf` | Oran | Sıkıştırma | Doğrulama (çözme) | Bit düzeyinde aynı |
+| :--- | ---: | ---: | ---: | :--- |
+| 1503.3 → 805.3 MB | 53.57 % | 1.152 GB/s | 5.836 GB/s | evet |
+
+</details>
+
+<a id="13-apple-m3-max"></a>
+<details>
+<summary><b>#13 · Qwen3-8B</b> — 22.8 → 8.1 tok/s (−64.7%), −4731 MiB ağırlık · <code>a9bfac396195</code> · #50</summary>
+
+**Gönderen:** @MarchLiu — [#50](https://github.com/AmaLS367/AmaFloat/issues/50) · **Tarih:** 2026-12-30 · **AmaFloat:** `a9bfac396195` · **Model:** Qwen3-8B
+
+#### 💻 GPU: çözme, BF16 ile `--hz` karşılaştırması (`--backend metal`)
+
+128 token, ısınmadan sonra 3 çalıştırmanın medyanı, `--ctx 8192`. `amafloat-run` ile ölçüldü: `benchmark.py` içinde henüz Metal paketi yok.
+
+| Biçim | Çözme, tok/s | GEMV ağırlıkları | Bellek tepesi | Prefill (23 tok) | Prefill (361 tok) | BF16'ya göre logit |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| safetensors → BF16 | 22.8 | 15622.0 MiB | 21.91 GB | 119.1 tok/s | 241.4 tok/s | — |
+| `.amaf` → `--hz` | 8.1 | 10891.2 MiB | 16.92 GB | 35.6 tok/s | 148.1 tok/s | aynı |
+| **Δ** | **−64.7%** | **−4731 MiB** | | | | |
+
+Gönderi aynı BF16 ağırlıklarla llama.cpp ile de karşılaştırıyor: 21.3 tok/s çözme ve aynı metin.
+
+#### 🧮 CPU: GEMV geçişi
+
+Qwen3-8B, 7568 M parametre, ağırlıklar 14435.0 → 9927.4 MiB, 16 iş parçacığı, 10 geçişin medyanı.
+
+| Biçim | Geçiş, ms | GB/s |
+| :--- | ---: | ---: |
+| BF16 | 174.209 | 86.89 |
+| AmaFloat | 891.209 | 11.68 |
+| **Δ** | **−80.5%** | |
+
+#### 🗜️ Kodek
+
+| `.safetensors` → `.amaf` | Oran | Sıkıştırma | Doğrulama (çözme) | Bit düzeyinde aynı |
+| :--- | ---: | ---: | ---: | :--- |
+| 16381.5 → 11087.0 MB | 67.68 % | 1.61 GB/s | 6.516 GB/s | evet |
 
 </details>
 
