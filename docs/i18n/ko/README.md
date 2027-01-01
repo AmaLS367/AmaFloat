@@ -104,7 +104,7 @@ amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
 >
 > 🧟 **Fermi에서도 돌아갑니다.** 2010년의 GT 730(Vulkan도 CUDA도 없음)이 전체 정밀도 BF16 가중치로 18 tok/s로 대화합니다: [OpenGL 백엔드](older-gpus.md#opengl).
 >
-> **[CLI 패키지 가이드](cli.md)** · [독립 실행형 ZIP 다운로드](https://github.com/AmaLS367/AmaFloat/releases/latest) · [서버와 클라이언트 가이드](serving.md) · [음성 합성](speech.md) · [디퓨전과 ComfyUI](diffusion.md) · [숨은 양자화](hidden-quantization.md)
+> **[CLI 패키지 가이드](cli.md)** · [독립 실행형 ZIP 다운로드](https://github.com/AmaLS367/AmaFloat/releases/latest) · [서버와 클라이언트 가이드](serving.md) · [vLLM](../../vllm.md) · [음성 합성](speech.md) · [디퓨전과 ComfyUI](diffusion.md) · [숨은 양자화](hidden-quantization.md)
 
 ---
 
@@ -282,11 +282,12 @@ RTX 3050, T4, L40S의 모든 수치를 나란히 보기: [docs/model-benchmarks.
 
 ## ⚡ 추측 디코딩(`--spec`)과 MTP(`--mtp`)
 
-CUDA 메가커널에는 Llama 계열, Qwen3.5, SenseNova-Loop, LFM3, Gemma 4, Phi-3/4, Nanbeige, Muse Glimmer, Qwen4 MoE를 위한 **T토큰 검증 경로(`SPEC_T = 4`)**가 있습니다(BF16, `--hz`, `--kvz`, split-K). 모든 GEMV는 전체 후보 토큰에 대해 가중치를 한 번만 읽거나 디코딩하면서 디코딩 시의 합산 순서를 그대로 유지합니다. 그래서 **탐욕 출력은 일반 디코딩과 바이트 단위로 동일**합니다.
+CUDA 메가커널에는 Llama 계열, Qwen3.5, SenseNova-Loop, LFM3, Gemma 4, Phi-3/4, Nanbeige, Muse Glimmer, Qwen4 MoE를 위한 **T토큰 검증 경로(`SPEC_T = 4`)**가 있습니다(BF16, `--hz`, `--kvz`, split-K). 모든 GEMV는 전체 후보 토큰에 대해 가중치를 한 번만 읽거나 디코딩하면서 디코딩 시의 합산 순서를 그대로 유지합니다. 그래서 **탐욕 출력은 일반 디코딩과 바이트 단위로 동일**합니다. `amafloat-serve`는 **샘플링 요청**에도 추측 디코딩을 합니다. 모든 토큰은 정확한 logits에서 샘플링되고 드래프트는 실제로 뽑힌 토큰일 때만 인정되므로, 같은 seed는 같은 텍스트를 냅니다.
 
 - **`--spec`(프롬프트 룩업)**: 현재 컨텍스트에서 오버헤드 없이 n-gram으로 초안을 만들고, 수락률이 낮으면 EMA로 자동 후퇴합니다. Dory 2.0을 제외한 모든 지원 모델에서 작동합니다.
 - **`--mtp`(다중 토큰 예측, Qwen3.5와 SenseNova-Loop)**: 모델에 내장된 `mtp.*` 헤드를 로드해(`--spec` 포함. BF16과 `--hz` 지원, `--kvz` 불가) 자유 텍스트, 요약, 코드에서 여러 토큰을 미리 작성합니다.
-- **`--dflash <dir>`(DFlash 2 초안 모델)**: CUDA 또는 `--backend vulkan`에서 [DFlash 2](https://github.com/z-lab/dflash) 블록 디퓨전 초안 모델(예: [Nanbeige4.3-3B-Dflash2](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2), `.amaf` 또는 `.safetensors`)을 Llama 계열, Muse Glimmer, Qwen4 타깃과 함께 실행합니다(예: [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), [Muse-Glimmer-1.5-30B-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant). 이 둘은 단일 GPU에서 실행되며 초안 모델과 임베딩 및 `lm_head` 사본에 각각 약 3 GB와 11 GB의 VRAM이 더 필요). 메가커널에서 타깃의 은닉 상태를 읽어 7토큰 블록을 작성하고, 4토큰 검증이 그중 3개를 확인합니다(`--spec` 포함. BF16과 `--hz` 지원, `--kvz` 불가).
+- **`--dflash <dir>`(DFlash 2 초안 모델)**: CUDA 또는 `--backend vulkan`에서 [DFlash 2](https://github.com/z-lab/dflash) 블록 디퓨전 초안 모델(예: [Nanbeige4.3-3B-Dflash2](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2), `.amaf` 또는 `.safetensors`)을 Llama 계열, Muse Glimmer, Qwen4 타깃과 함께 실행합니다(예: [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), [Muse-Glimmer-1.5-30B-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant). 이 둘은 GPU 한 개; 드래프트 모델은 대상 모델의 임베딩과 `lm_head`를 그대로 쓰며, `--hz`에서는 행렬 대부분이 CUDA에서 압축된 채로 유지됩니다). 메가커널에서 타깃의 은닉 상태를 읽어 7토큰 블록을 작성하고, 4토큰 검증이 그중 3개를 확인합니다(`--spec` 포함. BF16과 `--hz` 지원, `--kvz` 불가).
+- **`--assistant <dir>` (Gemma 4 어시스턴트)**: Google의 작은 드래프트 모델([E2B](https://huggingface.co/google/gemma-4-E2B-it-assistant), [E4B](https://huggingface.co/google/gemma-4-E4B-it-assistant))을 CUDA GPU 한 개에서 Gemma 4와 함께 씁니다. 대상 모델의 KV 캐시를 직접 참조하고 드래프트당 약 0.4 ms가 걸리며, 그 확신도에 따라 한 단계에서 0, 1, 3개 중 몇 개를 검증할지 정합니다(`--spec` 포함; BF16과 `--hz` 지원, `--kvz`와 `--bit-split`은 미지원).
 
 **RTX 3050 Laptop (4 GB)**에서 측정, 탐욕 디코딩, **바이트 단위로 동일한 출력**:
 
@@ -299,6 +300,21 @@ CUDA 메가커널에는 Llama 계열, Qwen3.5, SenseNova-Loop, LFM3, Gemma 4, Ph
 | **Qwen3.5-0.8B** (`--hz --spec`) | 코드 편집 | `121 tok/s` | **`246 tok/s`** | **×2.04** |
 | **Qwen3.5-0.8B**(`BF16 --mtp`, 400 tok) | 이야기 / 요약 / 코드 / 코드 편집 | `102 tok/s` | **`129 / 133 / 189 / 253 tok/s`** | **×1.27 – ×2.49** |
 | **Qwen3.5-0.8B**(`--hz --mtp`, 400 tok) | 이야기 / 요약 / 코드 / 코드 편집 | `121 tok/s` | `116 / 121 /` **`171 / 229 tok/s`** | **최대 ×1.90** |
+| **Gemma-4-E2B-it** (`--hz --assistant`, 256 tok) | 이야기 / 설명 / 코드 | `42 / 42 / 43 tok/s` | **`44 / 55 / 59 tok/s`** | **×1.05 – ×1.37** |
+
+같은 GPU에서 `amafloat-serve`를 통한 **샘플링 요청**(`top_p 0.95`, 최대 300토큰, 각 1회, **추측 없이 얻은 것과 같은 텍스트**):
+
+| 모델과 방식 | 작업 | `T = 0` | `T = 0.7` | `T = 1.0` |
+| :--- | :--- | ---: | ---: | ---: |
+| **Qwen3.5-0.8B** (`BF16 --mtp`) | 이야기 | `101 → 139 tok/s` (×1.37) | `95 → 106` (×1.12) | `83 → 87` (×1.05) |
+| | 코드 | `101 → 202` (×2.00) | `96 → 161` (**×1.68**) | `93 → 136` (**×1.47**) |
+| | 코드 수정 | `100 → 241` (×2.41) | `96 → 212` (**×2.21**) | `94 → 177` (**×1.88**) |
+| **Qwen3.5-0.8B** (`--hz --mtp`) | 이야기 | `122 → 118` (×0.97) | `114 → 103` (×0.90) | `98 → 89` (×0.91) |
+| | 코드 | `121 → 180` (×1.48) | `115 → 149` (×1.30) | `111 → 129` (×1.16) |
+| | 코드 수정 | `119 → 214` (×1.79) | `115 → 194` (**×1.69**) | `112 → 163` (**×1.45**) |
+| **Qwen3-0.6B** (`BF16 --spec`) | 이야기 | `122 → 118` (×0.97) | `118 → 111` (×0.95) | `114 → 110` (×0.96) |
+| | 코드 | `122 → 144` (×1.18) | `118 → 133` (×1.13) | `117 → 143` (×1.23) |
+| | 코드 수정 | `121 → 279` (×2.30) | `117 → 244` (**×2.09**) | `117 → 259` (**×2.21**) |
 
 **T4에서의 Nanbeige4.3-3B**(`.amaf`, 400토큰), 프롬프트 룩업과 DFlash 2를 각각 일반 디코딩과 비교:
 
@@ -311,7 +327,7 @@ CUDA 메가커널에는 Llama 계열, Qwen3.5, SenseNova-Loop, LFM3, Gemma 4, Ph
 
 ```bash
 amafloat-run --model models/qwen3.5-0.8B --hz --mtp --chat --prompt "Refactor this function..."
-amafloat-serve --model models/qwen3.5-0.8B --hz --mtp   # accelerates greedy API requests
+amafloat-serve --model models/qwen3.5-0.8B --hz --mtp   # greedy 및 샘플링 API 요청
 amafloat-run --model models/nanbeige4.3-3b --dflash models/nanbeige4.3-3b-dflash2 --chat --prompt "Write a parser..."
 ```
 
@@ -481,6 +497,21 @@ amafloat-serve --model base --hz --variant heretic=derived.amaf
 
 ---
 
+## 🧩 압축 모델에 LoRA, DoRA, Heretic 적용 (`amafloat mod`)
+
+LoRA, rsLoRA, DoRA, IA³, Heretic, 델타 또는 교체 가중치를 `.amaf` 모델을 풀지 않고 적용합니다. 새 모델로
+병합하거나, 모델 옆에 오버레이로 둡니다.
+
+```bash
+amafloat mod merge ./model ./model-styled -m ./my-lora@0.8
+amafloat mod overlay ./model ./styled -m ./my-lora@0.8 && amafloat run ./model --overlay ./styled
+```
+
+수정이 건드리지 않는 가중치는 비트가 그대로 유지되며, 오버레이는 병합과 같은 비트를 냅니다.
+가이드와 측정값: [docs/modifications.md](../../modifications.md).
+
+---
+
 <a id="diffusion"></a>
 
 ## 🎨 디퓨전 모델: `diffusers`와 ComfyUI
@@ -579,9 +610,9 @@ target/release/vk-check --model models/qwen3-0.6b --chat --both   # compare agai
 <summary><strong>Vulkan 엔진 기술 세부 사항과 장치 요구 사항</strong></summary>
 
 - **실행 모델**: 토큰의 각 연산이 compute dispatch 하나가 되며(`shaders/ops.comp`가 버퍼 장치 주소로 연산 표를 읽음), dispatch 사이에 배리어를 두고 명령 버퍼에 한 번만 기록합니다. RTX 3050에서는 CUDA 메가커널이 여전히 빠릅니다(Qwen3-0.6B, BF16/`--hz`에서 `127/147` 대 `112/116`). dispatch 배리어 때문에 연산 사이에 GPU가 쉬기 때문입니다.
-- **배치 프리필**: 프롬프트를 최대 256토큰 청크로 처리합니다(`AMAF_VK_PF_SECS`, `AMAF_VK_PF_MB`, 16토큰에서 시작하고 자동 폴백이 있는 지연 버퍼 확장, 16개 항목 LRU 그래프 캐시, `AMAF_VK_PREFILL=0`으로 끔). Intel UHD (TGL)에서 프리필이 `10 → 28 tok/s`로 빨라집니다(534토큰).
+- **배치 프리필**: 프롬프트를 최대 256토큰 청크로 처리합니다(`AMAF_VK_PF_SECS`, `AMAF_VK_PF_MB`, 16토큰에서 시작하고 자동 폴백이 있는 지연 버퍼 확장, 16개 항목 LRU 그래프 캐시, `AMAF_VK_PREFILL=0`으로 끔). Intel UHD (TGL)에서 프리필이 `10 → 28 tok/s`로 빨라집니다(534토큰). 배치로 처리한 프롬프트는 토큰 단위 처리와 반올림이 다릅니다. BF16에는 배치용 VRAM이 남지 않고 `--hz`에는 남으면 logits가 다를 수 있으며, 양쪽 모두 `AMAF_VK_PREFILL=0`이면 비트 단위로 동일합니다.
 - **`--kvz`와 스냅샷**: 비트 단위로 동일한 KVZ(`Gemma 4 E2B`, `--ctx 2048`: KV `36 → 27.6 MiB`. `Qwen3-0.6B`, 300토큰: 오버플로 109 KB). 스냅샷은 모든 모델에서, `--kvz`와 함께도 작동합니다.
-- **요구 사항**: 버퍼 장치 주소, 스칼라 블록 레이아웃, 16비트 스토리지, `shaderInt64`, 서브그룹 크기 32를 갖춘 Vulkan 1.2(wave64는 32레인 클러스터 두 개로 실행). 빌드에는 `glslc`가 필요합니다(`GLSLC=path`). `lavapipe`는 지원하지 않습니다. AMD에서는 실행되지만 아직 튜닝하지 않았습니다. Strix Halo의 첫 보고는 [#25](https://github.com/AmaLS367/AmaFloat/issues/25)에 있습니다. Intel UHD (TGL)는 올바르게 실행됩니다(Gemma 4 E2B에서 `0.2 tok/s`).
+- **요구 사항**: 버퍼 장치 주소, 스칼라 블록 레이아웃, 16비트 스토리지, `shaderInt64`, 서브그룹 크기 32를 갖춘 Vulkan 1.2(wave64는 32레인 클러스터 두 개로 실행). 빌드에는 `glslc`가 필요합니다(`GLSLC=path`). `lavapipe`는 지원하지 않습니다. AMD에서는 실행되지만 아직 튜닝하지 않았습니다. Strix Halo 보고는 [#25](https://github.com/AmaLS367/AmaFloat/issues/25), Radeon RX 9070 보고는 [#48](https://github.com/AmaLS367/AmaFloat/issues/48)에 있습니다. Intel UHD (TGL)는 올바르게 실행됩니다(Gemma 4 E2B에서 `0.2 tok/s`).
 - **검증**: `AMAF_REQUIRE_VULKAN=1` / `scripts/check.sh --vulkan`(`.github/workflows/vulkan-hw.yml`에도 반영).
 
 </details>
@@ -612,7 +643,7 @@ target/release/amafloat-run --model models/qwen3-0.6b --hz --chat --prompt "Hi" 
 <details>
 <summary><strong>Metal 에뮬레이터와 macOS 빌드 참고 사항</strong></summary>
 
-- Apple GPU의 스레드그룹 메모리는 32 KB입니다(입력을 bf16으로 올리면 `K`가 ~14k까지 들어가 8B까지 대부분의 모델을 지원). `AMAF_MTL_CORES`는 추정한 GPU 코어 수를 덮어쓰고, `AMAF_MTL_U64=1`은 64비트 스트림 빌드를 고릅니다.
+- Apple GPU의 threadgroup 메모리는 32 KB입니다(bf16으로 준비하는 행렬 입력은 `K` = 15360까지 들어가며, Muse Glimmer 30B의 MLP처럼 더 넓은 입력은 디바이스 메모리에 준비합니다). `AMAF_MTL_CORES`는 추정한 GPU 코어 수를 덮어쓰고, `AMAF_MTL_U64=1`은 64비트 스트림 빌드를 고릅니다.
 - Linux CPU 에뮬레이터 검사: `AMAF_TEST_BACKEND=metal cargo test --release -p amafloat-engine --no-default-features --features metal-emu --test vulkan_synthetic`.
 
 </details>
@@ -692,9 +723,11 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 | :--- | :--- |
 | [`crates/amafloat-core`](../../../crates/amafloat-core) | 순수 Rust(ML/GPU 의존성 없음) 허프만, varbit(`1..=64`비트), 숨은 양자화 격자 코덱(`rowint.rs`), `.amaf` 컨테이너(v3–v6, v1과 v2도 읽음. 텐서별 CRC-32), safetensors 리더, 엔트로피 통계, GPU 레이아웃(`hgemv.rs`, `hgemv2.rs`), rayon CPU GEMV / 역양자화 / 행 수집(`cpu.rs`) |
 | [`crates/amafloat-cli`](../../../crates/amafloat-cli) | `amafloat` CLI: `run`, `serve`, `benchmark`, `pull`, `models`, `list`, `doctor`, `analyze`, `compress`, `decompress`, `verify`, `check`, `info`, `bench`, `scan`([가이드](cli.md)) |
+| [`crates/amafloat-mods`](../../../crates/amafloat-mods) | `.amaf` 모델의 가중치 수정(LoRA, DoRA, IA³, Heretic, 델타, 교체): CPU와 CUDA에서 병합과 오버레이([문서](../../modifications.md)) |
 | [`crates/amafloat-scan`](../../../crates/amafloat-scan) | `amafloat scan`의 패턴 스캐너: `.gguf`, `.safetensors`, `.amaf` 모델에서 압축 가능한 구조를 찾아 바이트로 환산합니다([문서](cli.md#pattern-scan)) |
 | [`crates/amafloat-engine`](../../../crates/amafloat-engine) | CUDA 상주형 메가커널(`fast.rs`, `fast_q4.rs`, `mega.cu`, `--spec`/`--mtp`, `--kvz`, 배치 프리필), Vulkan과 Metal 엔진(`vkfast.rs`, `vkq4.rs`, `vkprefill.rs`), candle 레퍼런스(`qwen35.rs`, `llama.rs`, `qwen4.rs`), `amafloat-run`, OpenAI/Ollama/Anthropic용 `amafloat-serve`, `gemv-bench`, `vk-check` |
 | [`crates/amafloat-gpu`](../../../crates/amafloat-gpu) | Vulkan(`amafloat.comp`, `vulkan.rs`)과 Metal(`amafloat.metal`, `metal.rs`) 커널(BF16 / 8비트 GEMV, 역양자화, 수집), `device.rs` 뒤의 통합 엔진 커널(`ops.comp` → SPIR-V / MSL), CPU 복제본(`reference.rs`), `gpu-bench`, MSL CPU 에뮬레이터(`tools/metal-emu`, `emu.rs`) |
+| [`crates/amafloat-cuda`](../../../crates/amafloat-cuda) | CLI와 PyTorch 어댑터가 함께 쓰는 CUDA 블록/사전 디코더, VRAM 측정, 수식 탐색. Python과 PyTorch 없이 빌드됩니다 |
 | [`crates/amafloat-torch`](../../../crates/amafloat-torch) | PyTorch / `diffusers` 패키지 **`amafloat-torch`**(`import amafloat`, PyPI의 `amafloat` CLI 패키지와 별개): VRAM의 허프만 부호화 BF16/FP16/F32 가중치와 패킹된 사전 양자화 격자 가중치를 그룹별로 디코딩(`kernels/flat.cu`). 별도 스트림 프리페치, 공유 가중치, `pin_large`, `save` / `load`, `set_budget`, [`comfyui/`](../../../comfyui)의 ComfyUI 노드 포함([docs/diffusion.md](diffusion.md), [docs/hidden-quantization.md](hidden-quantization.md)) |
 | `mistralrs-quant` 통합 | `AmaFloatLayer`(`QuantMethod`), `IsqType::AmaFloat`(`--isq amaf`), CUDA 커널(`amafloat_hgemv`, `amafloat_dequant_bf16`, `amafloat_gather_rows`), `amafloat_core::cpu`를 통한 CPU 경로, `UnquantLinear` 폴백 |
 

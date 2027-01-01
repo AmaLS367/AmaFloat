@@ -104,7 +104,7 @@ amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
 >
 > 🧟 **连 Fermi 都能跑。** 一张 2010 年的 GT 730（没有 Vulkan，也没有 CUDA）用全精度 BF16 权重以 18 tok/s 对话：[OpenGL 后端](older-gpus.md#opengl)。
 >
-> **[CLI 使用指南](cli.md)** · [独立 ZIP 下载](https://github.com/AmaLS367/AmaFloat/releases/latest) · [服务器与客户端指南](serving.md) · [文本转语音](speech.md) · [扩散模型与 ComfyUI](diffusion.md) · [隐藏的量化](hidden-quantization.md)
+> **[CLI 使用指南](cli.md)** · [独立 ZIP 下载](https://github.com/AmaLS367/AmaFloat/releases/latest) · [服务器与客户端指南](serving.md) · [vLLM](../../vllm.md) · [文本转语音](speech.md) · [扩散模型与 ComfyUI](diffusion.md) · [隐藏的量化](hidden-quantization.md)
 
 ---
 
@@ -282,11 +282,12 @@ RTX 3050、T4 和 L40S 的全部数据并列于 [docs/model-benchmarks.md](model
 
 ## ⚡ 推测解码（`--spec`）与 MTP（`--mtp`）
 
-CUDA 巨型内核包含 **T token 验证路径（`SPEC_T = 4`）**，覆盖类 Llama 模型、Qwen3.5、SenseNova-Loop、LFM3、Gemma 4、Phi-3/4、Nanbeige、Muse Glimmer 和 Qwen4 MoE（BF16、`--hz`、`--kvz` 和 split-K）。每个 GEMV 只为所有候选 token 读取或解码一次权重，并保持与解码完全相同的求和顺序，因此**贪心输出与普通解码逐字节一致**。
+CUDA 巨型内核包含 **T token 验证路径（`SPEC_T = 4`）**，覆盖类 Llama 模型、Qwen3.5、SenseNova-Loop、LFM3、Gemma 4、Phi-3/4、Nanbeige、Muse Glimmer 和 Qwen4 MoE（BF16、`--hz`、`--kvz` 和 split-K）。每个 GEMV 只为所有候选 token 读取或解码一次权重，并保持与解码完全相同的求和顺序，因此**贪心输出与普通解码逐字节一致**。`amafloat-serve` 对**采样请求**同样做推测解码：每个 token 都从精确的 logits 中采样，只有草稿正是采到的 token 时才算数，因此相同的 seed 给出相同的文本。
 
 - **`--spec`（提示查找）**：从当前上下文以 n-gram 零开销起草，接受率低时按 EMA 自动退避。除 Dory 2.0 外，所有支持的模型都可用。
 - **`--mtp`（多 token 预测，Qwen3.5 和 SenseNova-Loop）**：加载模型自带的 `mtp.*` 头（隐含 `--spec`；支持 BF16 和 `--hz`，不支持 `--kvz`），为自由文本、摘要和代码起草多个 token。
-- **`--dflash <dir>`（DFlash 2 草稿模型）**：在 CUDA 或 `--backend vulkan` 上，让 [DFlash 2](https://github.com/z-lab/dflash) 块扩散草稿模型（例如 [Nanbeige4.3-3B-Dflash2](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2)，`.amaf` 或 `.safetensors`）与类 Llama、Muse Glimmer 或 Qwen4 目标模型一起运行（例如 [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)、[Muse-Glimmer-1.5-30B-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant)；这两者限单 GPU，草稿模型以及嵌入层和 `lm_head` 的副本分别多占约 3 GB 和 11 GB 显存）。它从巨型内核读取目标模型的隐藏状态，每次起草 7 个 token 的块，4 token 验证会检查其中 3 个（隐含 `--spec`；支持 BF16 和 `--hz`，不支持 `--kvz`）。
+- **`--dflash <dir>`（DFlash 2 草稿模型）**：在 CUDA 或 `--backend vulkan` 上，让 [DFlash 2](https://github.com/z-lab/dflash) 块扩散草稿模型（例如 [Nanbeige4.3-3B-Dflash2](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2)，`.amaf` 或 `.safetensors`）与类 Llama、Muse Glimmer 或 Qwen4 目标模型一起运行（例如 [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)、[Muse-Glimmer-1.5-30B-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant)；后两者限单 GPU；草稿模型使用目标模型自己的嵌入和 `lm_head`，配合 `--hz` 时它的大部分矩阵在 CUDA 上保持压缩）。它从巨型内核读取目标模型的隐藏状态，每次起草 7 个 token 的块，4 token 验证会检查其中 3 个（隐含 `--spec`；支持 BF16 和 `--hz`，不支持 `--kvz`）。
+- **`--assistant <dir>`（Gemma 4 助手模型）**：Google 的小型草稿模型（[E2B](https://huggingface.co/google/gemma-4-E2B-it-assistant)、[E4B](https://huggingface.co/google/gemma-4-E4B-it-assistant)），在单个 CUDA GPU 上配合 Gemma 4。它直接关注目标模型自己的 KV 缓存，每次草稿约 0.4 ms，并由其置信度决定这一步验证 0、1 还是 3 个草稿（隐含 `--spec`；支持 BF16 和 `--hz`，不支持 `--kvz` 或 `--bit-split`）。
 
 在 **RTX 3050 Laptop (4 GB)** 上测量，贪心解码，**输出逐字节一致**：
 
@@ -299,6 +300,21 @@ CUDA 巨型内核包含 **T token 验证路径（`SPEC_T = 4`）**，覆盖类 L
 | **Qwen3.5-0.8B** (`--hz --spec`) | 代码修改 | `121 tok/s` | **`246 tok/s`** | **×2.04** |
 | **Qwen3.5-0.8B**（`BF16 --mtp`，400 tok） | 故事 / 摘要 / 代码 / 代码修改 | `102 tok/s` | **`129 / 133 / 189 / 253 tok/s`** | **×1.27 – ×2.49** |
 | **Qwen3.5-0.8B**（`--hz --mtp`，400 tok） | 故事 / 摘要 / 代码 / 代码修改 | `121 tok/s` | `116 / 121 /` **`171 / 229 tok/s`** | **最高 ×1.90** |
+| **Gemma-4-E2B-it** (`--hz --assistant`, 256 tok) | 故事 / 解释 / 代码 | `42 / 42 / 43 tok/s` | **`44 / 55 / 59 tok/s`** | **×1.05 – ×1.37** |
+
+同一 GPU 上经 `amafloat-serve` 的**采样请求**（`top_p 0.95`，最多 300 token，各运行一次，**文本与不做推测时相同**）：
+
+| 模型与模式 | 任务 | `T = 0` | `T = 0.7` | `T = 1.0` |
+| :--- | :--- | ---: | ---: | ---: |
+| **Qwen3.5-0.8B** (`BF16 --mtp`) | 故事 | `101 → 139 tok/s` (×1.37) | `95 → 106` (×1.12) | `83 → 87` (×1.05) |
+| | 代码 | `101 → 202` (×2.00) | `96 → 161` (**×1.68**) | `93 → 136` (**×1.47**) |
+| | 代码修改 | `100 → 241` (×2.41) | `96 → 212` (**×2.21**) | `94 → 177` (**×1.88**) |
+| **Qwen3.5-0.8B** (`--hz --mtp`) | 故事 | `122 → 118` (×0.97) | `114 → 103` (×0.90) | `98 → 89` (×0.91) |
+| | 代码 | `121 → 180` (×1.48) | `115 → 149` (×1.30) | `111 → 129` (×1.16) |
+| | 代码修改 | `119 → 214` (×1.79) | `115 → 194` (**×1.69**) | `112 → 163` (**×1.45**) |
+| **Qwen3-0.6B** (`BF16 --spec`) | 故事 | `122 → 118` (×0.97) | `118 → 111` (×0.95) | `114 → 110` (×0.96) |
+| | 代码 | `122 → 144` (×1.18) | `118 → 133` (×1.13) | `117 → 143` (×1.23) |
+| | 代码修改 | `121 → 279` (×2.30) | `117 → 244` (**×2.09**) | `117 → 259` (**×2.21**) |
 
 **T4 上的 Nanbeige4.3-3B**（`.amaf`，400 个 token），提示查找与 DFlash 2 分别对比普通解码：
 
@@ -311,7 +327,7 @@ CUDA 巨型内核包含 **T token 验证路径（`SPEC_T = 4`）**，覆盖类 L
 
 ```bash
 amafloat-run --model models/qwen3.5-0.8B --hz --mtp --chat --prompt "Refactor this function..."
-amafloat-serve --model models/qwen3.5-0.8B --hz --mtp   # accelerates greedy API requests
+amafloat-serve --model models/qwen3.5-0.8B --hz --mtp   # 贪心和采样 API 请求
 amafloat-run --model models/nanbeige4.3-3b --dflash models/nanbeige4.3-3b-dflash2 --chat --prompt "Write a parser..."
 ```
 
@@ -481,6 +497,21 @@ amafloat-serve --model base --hz --variant heretic=derived.amaf
 
 ---
 
+## 🧩 压缩模型上的 LoRA、DoRA 与 Heretic（`amafloat mod`）
+
+无需解包即可对 `.amaf` 模型应用 LoRA、rsLoRA、DoRA、IA³、Heretic、增量或替换权重：合并成新模型，
+或作为旁挂的叠加层。
+
+```bash
+amafloat mod merge ./model ./model-styled -m ./my-lora@0.8
+amafloat mod overlay ./model ./styled -m ./my-lora@0.8 && amafloat run ./model --overlay ./styled
+```
+
+未被修改触及的权重保持原样的位，叠加层与合并给出相同的位。
+指南与测量：[docs/modifications.md](../../modifications.md)。
+
+---
+
 <a id="diffusion"></a>
 
 ## 🎨 扩散模型：`diffusers` 与 ComfyUI
@@ -579,9 +610,9 @@ target/release/vk-check --model models/qwen3-0.6b --chat --both   # compare agai
 <summary><strong>Vulkan 引擎技术细节与设备要求</strong></summary>
 
 - **执行模型**：一个 token 的每个算子对应一次 compute dispatch（`shaders/ops.comp`，通过缓冲区设备地址读取算子表），一次性录制到命令缓冲区，dispatch 之间设有屏障。在 RTX 3050 上 CUDA 巨型内核仍然更快（Qwen3-0.6B，BF16/`--hz`：`127/147` 对 `112/116`），因为算子之间的屏障会让 GPU 空闲。
-- **批量预填充**：提示按最多 256 个 token 的块处理（`AMAF_VK_PF_SECS`、`AMAF_VK_PF_MB`；缓冲区从 16 个 token 起按需增长并可自动回退；16 项的 LRU 图缓存；`AMAF_VK_PREFILL=0` 可关闭）。在 Intel UHD (TGL) 上，预填充从 `10 → 28 tok/s`（534 个 token）。
+- **批量预填充**：提示按最多 256 个 token 的块处理（`AMAF_VK_PF_SECS`、`AMAF_VK_PF_MB`；缓冲区从 16 个 token 起按需增长并可自动回退；16 项的 LRU 图缓存；`AMAF_VK_PREFILL=0` 可关闭）。在 Intel UHD (TGL) 上，预填充从 `10 → 28 tok/s`（534 个 token）。批量处理的提示词与逐 token 处理的舍入不同：当 BF16 没有剩余显存做批处理而 `--hz` 有时，两者的 logits 可能不同；双方都设 `AMAF_VK_PREFILL=0` 时逐位一致。
 - **`--kvz` 与快照**：KVZ 逐位一致（`Gemma 4 E2B`，`--ctx 2048`：KV `36 → 27.6 MiB`；`Qwen3-0.6B`，300 个 token：溢出 109 KB）。快照适用于所有模型，也可配合 `--kvz`。
-- **要求**：Vulkan 1.2，具备缓冲区设备地址、标量块布局、16 位存储、`shaderInt64`，子组大小为 32（wave64 作为两个 32 通道簇运行）。构建需要 `glslc`（`GLSLC=path`）。不支持 `lavapipe`。AMD 上可以运行但尚未调优：首份 Strix Halo 报告见 [#25](https://github.com/AmaLS367/AmaFloat/issues/25)。Intel UHD (TGL) 运行正确（Gemma 4 E2B 为 `0.2 tok/s`）。
+- **要求**：Vulkan 1.2，具备缓冲区设备地址、标量块布局、16 位存储、`shaderInt64`，子组大小为 32（wave64 作为两个 32 通道簇运行）。构建需要 `glslc`（`GLSLC=path`）。不支持 `lavapipe`。AMD 上可以运行但尚未调优：Strix Halo 的报告见 [#25](https://github.com/AmaLS367/AmaFloat/issues/25)，Radeon RX 9070 见 [#48](https://github.com/AmaLS367/AmaFloat/issues/48)。Intel UHD (TGL) 运行正确（Gemma 4 E2B 为 `0.2 tok/s`）。
 - **验证**：`AMAF_REQUIRE_VULKAN=1` / `scripts/check.sh --vulkan`（与 `.github/workflows/vulkan-hw.yml` 一致）。
 
 </details>
@@ -612,7 +643,7 @@ target/release/amafloat-run --model models/qwen3-0.6b --hz --chat --prompt "Hi" 
 <details>
 <summary><strong>Metal 模拟器与 macOS 构建说明</strong></summary>
 
-- Apple GPU 的 threadgroup 内存为 32 KB（以 bf16 暂存的输入最多支持 `K` ~14k，覆盖 8B 以内的大多数模型）。`AMAF_MTL_CORES` 覆盖自动猜测的 GPU 核心数；`AMAF_MTL_U64=1` 选择 64 位流的构建。
+- Apple GPU 的 threadgroup 内存为 32 KB（以 bf16 暂存的矩阵输入最多支持 `K` = 15360；更宽的输入，例如 Muse Glimmer 30B 的 MLP，暂存在设备内存中）。`AMAF_MTL_CORES` 覆盖自动猜测的 GPU 核心数；`AMAF_MTL_U64=1` 选择 64 位流的构建。
 - Linux 上的 CPU 模拟器检查：`AMAF_TEST_BACKEND=metal cargo test --release -p amafloat-engine --no-default-features --features metal-emu --test vulkan_synthetic`。
 
 </details>
@@ -691,10 +722,12 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 | 组件 | 作用 |
 | :--- | :--- |
 | [`crates/amafloat-core`](../../../crates/amafloat-core) | 纯 Rust（不依赖 ML/GPU）的霍夫曼、varbit（`1..=64` 位）和隐藏量化网格编解码器（`rowint.rs`），`.amaf` 容器（v3–v6，可读 v1 和 v2；每个张量带 CRC-32），safetensors 读取器，熵统计，GPU 布局（`hgemv.rs`、`hgemv2.rs`），以及基于 rayon 的 CPU GEMV / 反量化 / 行收集（`cpu.rs`） |
-| [`crates/amafloat-cli`](../../../crates/amafloat-cli) | `amafloat` CLI：`run`、`serve`、`benchmark`、`pull`、`models`、`list`、`doctor`、`analyze`、`compress`、`decompress`、`verify`、`check`、`info`、`bench`、`scan`（[指南](cli.md)） |
+| [`crates/amafloat-cli`](../../../crates/amafloat-cli) | `amafloat` CLI：`run`、`serve`、`benchmark`、`pull`、`models`、`list`、`doctor`、`analyze`、`compress`、`decompress`、`verify`、`check`、`info`、`bench`、`scan`、`mod`（[指南](cli.md)） |
+| [`crates/amafloat-mods`](../../../crates/amafloat-mods) | `.amaf` 模型的权重修改（LoRA、DoRA、IA³、Heretic、增量、替换）：在 CPU 和 CUDA 上合并与叠加（[文档](../../modifications.md)） |
 | [`crates/amafloat-scan`](../../../crates/amafloat-scan) | `amafloat scan` 背后的模式扫描器：在 `.gguf`、`.safetensors` 和 `.amaf` 模型中寻找可压缩的结构，并以字节计价（[文档](cli.md#pattern-scan)） |
 | [`crates/amafloat-engine`](../../../crates/amafloat-engine) | CUDA 常驻巨型内核（`fast.rs`、`fast_q4.rs`、`mega.cu`、`--spec`/`--mtp`、`--kvz`、批量预填充），Vulkan 与 Metal 引擎（`vkfast.rs`、`vkq4.rs`、`vkprefill.rs`），candle 参考实现（`qwen35.rs`、`llama.rs`、`qwen4.rs`），`amafloat-run`，支持 OpenAI/Ollama/Anthropic 的 `amafloat-serve`，`gemv-bench`，`vk-check` |
 | [`crates/amafloat-gpu`](../../../crates/amafloat-gpu) | Vulkan（`amafloat.comp`、`vulkan.rs`）与 Metal（`amafloat.metal`、`metal.rs`）内核（BF16 / 8 位 GEMV、反量化、收集）；`device.rs` 之后的统一引擎内核（`ops.comp` → SPIR-V / MSL）；CPU 复制实现（`reference.rs`）、`gpu-bench`、CPU 上的 MSL 模拟器（`tools/metal-emu`、`emu.rs`） |
+| [`crates/amafloat-cuda`](../../../crates/amafloat-cuda) | CLI 与 PyTorch 适配器共用的 CUDA 块/字典解码器、显存测量和公式搜索；构建不依赖 Python 和 PyTorch |
 | [`crates/amafloat-torch`](../../../crates/amafloat-torch) | PyTorch / `diffusers` 包 **`amafloat-torch`**（`import amafloat`，与 PyPI 上的 CLI 包 `amafloat` 相互独立）：显存中的霍夫曼编码 BF16/FP16/F32 权重和打包的预量化网格权重，按组解码（`kernels/flat.cu`），支持旁路流预取、共享权重、`pin_large`、`save` / `load`、`set_budget`，以及 [`comfyui/`](../../../comfyui) 中的 ComfyUI 节点（[docs/diffusion.md](diffusion.md)、[docs/hidden-quantization.md](hidden-quantization.md)） |
 | `mistralrs-quant` 集成 | `AmaFloatLayer`（`QuantMethod`）、`IsqType::AmaFloat`（`--isq amaf`）、CUDA 内核（`amafloat_hgemv`、`amafloat_dequant_bf16`、`amafloat_gather_rows`）、经由 `amafloat_core::cpu` 的 CPU 路径，以及 `UnquantLinear` 回退 |
 

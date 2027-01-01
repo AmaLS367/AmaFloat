@@ -104,7 +104,7 @@ Herhangi bir OpenAI istemcisini `http://127.0.0.1:8080/v1` adresine yönlendir (
 >
 > 🧟 **Fermi bile çalışıyor.** 2010'dan kalma, ne Vulkan'ı ne CUDA'sı olan bir GT 730, tam hassasiyetli BF16 ağırlıklarla 18 tok/s hızında sohbet ediyor: [OpenGL arka ucu](older-gpus.md#opengl).
 >
-> **[CLI paketi kılavuzu](cli.md)** · [Bağımsız ZIP indirmeleri](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Sunucu ve istemci kılavuzu](serving.md) · [Metinden sese](speech.md) · [Difüzyon ve ComfyUI](diffusion.md) · [Gizli kuantizasyon](hidden-quantization.md)
+> **[CLI paketi kılavuzu](cli.md)** · [Bağımsız ZIP indirmeleri](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Sunucu ve istemci kılavuzu](serving.md) · [vLLM](../../vllm.md) · [Metinden sese](speech.md) · [Difüzyon ve ComfyUI](diffusion.md) · [Gizli kuantizasyon](hidden-quantization.md)
 
 ---
 
@@ -282,11 +282,12 @@ RTX 3050, T4 ve L40S sayılarının tümü yan yana: [docs/model-benchmarks.md](
 
 ## ⚡ Spekülatif kod çözme (`--spec`) ve MTP (`--mtp`)
 
-CUDA megakernel'inde Llama benzeri modeller, Qwen3.5, SenseNova-Loop, LFM3, Gemma 4, Phi-3/4, Nanbeige, Muse Glimmer ve Qwen4 MoE için **T token'lık bir doğrulama yolu (`SPEC_T = 4`)** vardır (BF16, `--hz`, `--kvz` ve bölünmüş K). Her GEMV ağırlıklarını tüm aday token'lar için bir kez okur ya da çözer ve kod çözmenin toplama sırasını aynen korur — bu yüzden **açgözlü çıktı, normal kod çözmeninkiyle bayt düzeyinde aynı kalır**.
+CUDA megakernel'inde Llama benzeri modeller, Qwen3.5, SenseNova-Loop, LFM3, Gemma 4, Phi-3/4, Nanbeige, Muse Glimmer ve Qwen4 MoE için **T token'lık bir doğrulama yolu (`SPEC_T = 4`)** vardır (BF16, `--hz`, `--kvz` ve bölünmüş K). Her GEMV ağırlıklarını tüm aday token'lar için bir kez okur ya da çözer ve kod çözmenin toplama sırasını aynen korur — bu yüzden **açgözlü çıktı, normal kod çözmeninkiyle bayt düzeyinde aynı kalır**. `amafloat-serve` **örneklemeli isteklerde** de spekülasyon yapar: her token kesin logit'lerden örneklenir ve taslak yalnızca örneklenen token ise sayılır; böylece aynı seed aynı metni verir.
 
 - **`--spec` (prompt lookup)**: o anki bağlamdan maliyetsiz n-gram taslakları; kabul oranı düşükse EMA ile kendiliğinden geri çekilir. Dory 2.0 dışında desteklenen her modelde çalışır.
 - **`--mtp` (Multi-Token Prediction, Qwen3.5 ve SenseNova-Loop)**: serbest metin, özet ve kodda birden çok token'lık devam taslakları için modelin yerleşik `mtp.*` başlığını yükler (`--spec`'i içerir; BF16 ve `--hz`, `--kvz` ile değil).
-- **`--dflash <dir>` (DFlash 2 taslak modeli)**: CUDA'da ya da `--backend vulkan` ile, Llama benzeri, Muse Glimmer ya da Qwen4 hedef modelinin yanında (ör. [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), [Muse-Glimmer-1.5-30B-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant); bu ikisi tek GPU'da, taslak model ile embedding ve `lm_head` kopyaları için yaklaşık 3 GB ve 11 GB fazladan VRAM ile) bir [DFlash 2](https://github.com/z-lab/dflash) blok difüzyon taslak modeli çalıştırır (ör. [Nanbeige4.3-3B-Dflash2](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2), `.amaf` ya da `.safetensors` olarak); hedefin gizli durumlarını megakernel'den okur ve 7 token'lık bir blok taslağı çıkarır, 4 token'lık doğrulama bunların 3'ünü denetler (`--spec`'i içerir; BF16 ve `--hz`, `--kvz` ile değil).
+- **`--dflash <dir>` (DFlash 2 taslak modeli)**: CUDA'da ya da `--backend vulkan` ile, Llama benzeri, Muse Glimmer ya da Qwen4 hedef modelinin yanında (ör. [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), [Muse-Glimmer-1.5-30B-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant); bu ikisi tek GPU'da; taslak modeli hedefin kendi gömme matrisini ve `lm_head`'ini kullanır, `--hz` ile matrislerinin çoğu CUDA'da sıkıştırılmış kalır) bir [DFlash 2](https://github.com/z-lab/dflash) blok difüzyon taslak modeli çalıştırır (ör. [Nanbeige4.3-3B-Dflash2](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2), `.amaf` ya da `.safetensors` olarak); hedefin gizli durumlarını megakernel'den okur ve 7 token'lık bir blok taslağı çıkarır, 4 token'lık doğrulama bunların 3'ünü denetler (`--spec`'i içerir; BF16 ve `--hz`, `--kvz` ile değil).
+- **`--assistant <dir>` (Gemma 4 asistanı)**: Google'ın küçük taslak modeli ([E2B](https://huggingface.co/google/gemma-4-E2B-it-assistant), [E4B](https://huggingface.co/google/gemma-4-E4B-it-assistant)), tek CUDA GPU'da Gemma 4'ün yanında. Hedefin kendi KV önbelleğine bakar, taslak başına yaklaşık 0.4 ms sürer ve güven değeri bir adımda 0, 1 ya da 3 taslağın denetleneceğine karar verir (`--spec` içerir; BF16 ve `--hz`, `--kvz` ya da `--bit-split` yok).
 
 **RTX 3050 Laptop (4 GB)** üzerinde ölçüldü, açgözlü kod çözme, **bayt düzeyinde aynı çıktı**:
 
@@ -299,6 +300,21 @@ CUDA megakernel'inde Llama benzeri modeller, Qwen3.5, SenseNova-Loop, LFM3, Gemm
 | **Qwen3.5-0.8B** (`--hz --spec`) | Kod düzenleme | `121 tok/s` | **`246 tok/s`** | **×2.04** |
 | **Qwen3.5-0.8B** (`BF16 --mtp`, 400 tok) | Öykü / Özet / Kod / Kod düzenleme | `102 tok/s` | **`129 / 133 / 189 / 253 tok/s`** | **×1.27 – ×2.49** |
 | **Qwen3.5-0.8B** (`--hz --mtp`, 400 tok) | Öykü / Özet / Kod / Kod düzenleme | `121 tok/s` | `116 / 121 /` **`171 / 229 tok/s`** | **×1.90'a kadar** |
+| **Gemma-4-E2B-it** (`--hz --assistant`, 256 tok) | Hikâye / Açıklama / Kod | `42 / 42 / 43 tok/s` | **`44 / 55 / 59 tok/s`** | **×1.05 – ×1.37** |
+
+Aynı GPU'da `amafloat-serve` üzerinden **örneklemeli istekler** (`top_p 0.95`, en fazla 300 token, her biri tek çalıştırma, **spekülasyonsuzla aynı metin**):
+
+| Model ve mod | Görev | `T = 0` | `T = 0.7` | `T = 1.0` |
+| :--- | :--- | ---: | ---: | ---: |
+| **Qwen3.5-0.8B** (`BF16 --mtp`) | Hikâye | `101 → 139 tok/s` (×1.37) | `95 → 106` (×1.12) | `83 → 87` (×1.05) |
+| | Kod | `101 → 202` (×2.00) | `96 → 161` (**×1.68**) | `93 → 136` (**×1.47**) |
+| | Kod düzenleme | `100 → 241` (×2.41) | `96 → 212` (**×2.21**) | `94 → 177` (**×1.88**) |
+| **Qwen3.5-0.8B** (`--hz --mtp`) | Hikâye | `122 → 118` (×0.97) | `114 → 103` (×0.90) | `98 → 89` (×0.91) |
+| | Kod | `121 → 180` (×1.48) | `115 → 149` (×1.30) | `111 → 129` (×1.16) |
+| | Kod düzenleme | `119 → 214` (×1.79) | `115 → 194` (**×1.69**) | `112 → 163` (**×1.45**) |
+| **Qwen3-0.6B** (`BF16 --spec`) | Hikâye | `122 → 118` (×0.97) | `118 → 111` (×0.95) | `114 → 110` (×0.96) |
+| | Kod | `122 → 144` (×1.18) | `118 → 133` (×1.13) | `117 → 143` (×1.23) |
+| | Kod düzenleme | `121 → 279` (×2.30) | `117 → 244` (**×2.09**) | `117 → 259` (**×2.21**) |
 
 **T4 üzerinde Nanbeige4.3-3B** (`.amaf`, 400 token); prompt lookup ve DFlash 2 ayrı ayrı normal kod çözmeyle karşılaştırıldı:
 
@@ -311,7 +327,7 @@ Ayrıntılar, döngü başına maliyetler ve 8 token'lık doğrulama denemesi: [
 
 ```bash
 amafloat-run --model models/qwen3.5-0.8B --hz --mtp --chat --prompt "Refactor this function..."
-amafloat-serve --model models/qwen3.5-0.8B --hz --mtp   # accelerates greedy API requests
+amafloat-serve --model models/qwen3.5-0.8B --hz --mtp   # açgözlü ve örneklemeli API istekleri
 amafloat-run --model models/nanbeige4.3-3b --dflash models/nanbeige4.3-3b-dflash2 --chat --prompt "Write a parser..."
 ```
 
@@ -481,6 +497,21 @@ amafloat-serve --model base --hz --variant heretic=derived.amaf
 
 ---
 
+## 🧩 Sıkıştırılmış modellerde LoRA, DoRA ve Heretic (`amafloat mod`)
+
+LoRA, rsLoRA, DoRA, IA³, Heretic, delta ya da yedek ağırlıkları bir `.amaf` modeline onu açmadan uygulayın: yeni bir
+modele birleştirilmiş ya da yanında bir katman (overlay) olarak.
+
+```bash
+amafloat mod merge ./model ./model-styled -m ./my-lora@0.8
+amafloat mod overlay ./model ./styled -m ./my-lora@0.8 && amafloat run ./model --overlay ./styled
+```
+
+Değişikliğin dokunmadığı ağırlıklar bitlerini aynen korur; overlay ile birleştirme aynı bitleri verir.
+Rehber ve ölçümler: [docs/modifications.md](../../modifications.md).
+
+---
+
 <a id="diffusion"></a>
 
 ## 🎨 Difüzyon modelleri: `diffusers` ve ComfyUI
@@ -579,9 +610,9 @@ target/release/vk-check --model models/qwen3-0.6b --chat --both   # compare agai
 <summary><strong>Vulkan motorunun teknik ayrıntıları ve aygıt gereksinimleri</strong></summary>
 
 - **Çalışma modeli**: bir token'ın her işlemi tek bir hesaplama dispatch'idir (`shaders/ops.comp`, işlem tablosunu buffer device address ile okur); aralarına bariyer konarak bir komut arabelleğine bir kez kaydedilir. RTX 3050'de CUDA megakernel'i daha hızlı kalır (Qwen3-0.6B'de `127/147`, Vulkan `112/116`, BF16/`--hz`), çünkü dispatch bariyerleri işlemler arasında GPU'yu boşta bırakır.
-- **Toplu prefill**: istemler en çok 256 token'lık parçalarla çalışır (`AMAF_VK_PF_SECS`, `AMAF_VK_PF_MB`, 16 token'dan başlayan tembel arabellek büyümesi ve otomatik geri düşme, 16 girdilik LRU grafik önbelleği, `AMAF_VK_PREFILL=0` kapatır). Intel UHD'de (TGL) prefill `10 → 28 tok/s` hızlanır (534 token). Toplu çalışan bir istem, token token çalışandan farklı yuvarlanır: BF16'ya toplu prefill için VRAM kalmaz ama `--hz`'ye kalırsa logitleri farklı olabilir; ikisinde de `AMAF_VK_PREFILL=0` ile bit düzeyinde aynıdır.
+- **Toplu prefill**: istemler en çok 256 token'lık parçalarla çalışır (`AMAF_VK_PF_SECS`, `AMAF_VK_PF_MB`, 16 token'dan başlayan tembel arabellek büyümesi ve otomatik geri düşme, 16 girdilik LRU grafik önbelleği, `AMAF_VK_PREFILL=0` kapatır). Intel UHD'de (TGL) prefill `10 → 28 tok/s` hızlanır (534 token). Toplu çalışan bir istem, token token çalışandan farklı yuvarlanır: BF16'ya toplu prefill için VRAM kalmaz ama `--hz`'ye kalırsa logitleri farklı olabilir; ikisinde de `AMAF_VK_PREFILL=0` ile bit düzeyinde aynıdır. Toplu işlenen istem, token token işlenenden farklı yuvarlar: BF16'ya toplu işleme için VRAM kalmayıp `--hz`'ye kaldığında logit'ler farklı olabilir; ikisinde de `AMAF_VK_PREFILL=0` ile bit düzeyinde aynıdır.
 - **`--kvz` ve anlık görüntüler**: bit düzeyinde aynı KVZ (`--ctx 2048` ile `Gemma 4 E2B`: KV `36 → 27.6 MiB`; 300 token'da `Qwen3-0.6B`: 109 KB taşma). Anlık görüntüler tüm modellerde, `--kvz` ile de çalışır.
-- **Gereksinimler**: buffer device address, scalar block layout, 16 bit depolama, `shaderInt64` ve 32'lik alt grup boyutu olan Vulkan 1.2 (wave64, 32 şeritlik iki küme olarak çalışır). Derlemek için `glslc` gerekir (`GLSLC=path`). `lavapipe` desteklenmez. AMD'de çalışır ama henüz ayarlanmadı: raporlar: Strix Halo [#25](https://github.com/AmaLS367/AmaFloat/issues/25), Radeon RX 9070 [#48](https://github.com/AmaLS367/AmaFloat/issues/48). Intel UHD (TGL) doğru çalışır (Gemma 4 E2B'de `0.2 tok/s`).
+- **Gereksinimler**: buffer device address, scalar block layout, 16 bit depolama, `shaderInt64` ve 32'lik alt grup boyutu olan Vulkan 1.2 (wave64, 32 şeritlik iki küme olarak çalışır). Derlemek için `glslc` gerekir (`GLSLC=path`). `lavapipe` desteklenmez. AMD'de çalışır ama henüz ayarlanmadı: raporlar: Strix Halo raporları [#25](https://github.com/AmaLS367/AmaFloat/issues/25), Radeon RX 9070 raporu [#48](https://github.com/AmaLS367/AmaFloat/issues/48). Intel UHD (TGL) doğru çalışır (Gemma 4 E2B'de `0.2 tok/s`).
 - **Doğrulama**: `AMAF_REQUIRE_VULKAN=1` / `scripts/check.sh --vulkan` (`.github/workflows/vulkan-hw.yml` içinde de yinelenir).
 
 </details>
@@ -612,7 +643,7 @@ target/release/amafloat-run --model models/qwen3-0.6b --hz --chat --prompt "Hi" 
 <details>
 <summary><strong>Metal emülatörü ve macOS derlemesi üzerine notlar</strong></summary>
 
-- Apple GPU'larda threadgroup belleği 32 KB'tır (bf16 olarak hazırlanan girdi, `K` için ~14k'ya kadar yeter; bu da 8B'ye kadar modellerin çoğunu kapsar). `AMAF_MTL_CORES` tahmin edilen GPU çekirdek sayısını değiştirir; `AMAF_MTL_U64=1` 64 bit akışlı derlemeleri seçer.
+- Apple GPU'larda threadgroup belleği 32 KB'tır (bf16 olarak hazırlanan matris girdisi `K` = 15360'a kadar sığar; Muse Glimmer 30B'nin MLP'si gibi daha genişleri cihaz belleğinde hazırlanır). `AMAF_MTL_CORES` tahmin edilen GPU çekirdek sayısını değiştirir; `AMAF_MTL_U64=1` 64 bit akışlı derlemeleri seçer.
 - Linux'ta CPU emülatörüyle denetim: `AMAF_TEST_BACKEND=metal cargo test --release -p amafloat-engine --no-default-features --features metal-emu --test vulkan_synthetic`.
 
 </details>
@@ -691,10 +722,12 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 | Bileşen | Görev |
 | :--- | :--- |
 | [`crates/amafloat-core`](../../../crates/amafloat-core) | Saf Rust (sıfır ML/GPU bağımlılığı) Huffman, varbit (`1..=64` bit) ve gizli kuantizasyon ızgarası codec'i (`rowint.rs`), `.amaf` kabı (v3–v6, v1 ve v2'yi okur; tensör başına CRC-32), safetensors okuyucu, entropi istatistikleri, GPU düzenleri (`hgemv.rs`, `hgemv2.rs`) ve rayon ile CPU GEMV / geri açma / satır toplama (`cpu.rs`) |
-| [`crates/amafloat-cli`](../../../crates/amafloat-cli) | `amafloat` CLI'si: `run`, `serve`, `benchmark`, `pull`, `models`, `list`, `doctor`, `analyze`, `compress`, `decompress`, `verify`, `check`, `info`, `bench`, `scan` ([kılavuz](cli.md)) |
+| [`crates/amafloat-cli`](../../../crates/amafloat-cli) | `amafloat` CLI'si: `run`, `serve`, `benchmark`, `pull`, `models`, `list`, `doctor`, `analyze`, `compress`, `decompress`, `verify`, `check`, `info`, `bench`, `scan`, `mod` ([kılavuz](cli.md)) |
+| [`crates/amafloat-mods`](../../../crates/amafloat-mods) | `.amaf` modelleri için ağırlık değişiklikleri (LoRA, DoRA, IA³, Heretic, delta, değiştirme): CPU ve CUDA'da birleştirme ve overlay ([belgeler](../../modifications.md)) |
 | [`crates/amafloat-scan`](../../../crates/amafloat-scan) | `amafloat scan`'in arkasındaki örüntü tarayıcı: `.gguf`, `.safetensors` ve `.amaf` modellerinde sıkıştırılabilir yapı bulur ve değerini bayt olarak hesaplar ([belgeler](cli.md#pattern-scan)) |
 | [`crates/amafloat-engine`](../../../crates/amafloat-engine) | Kalıcı CUDA megakernel'i (`fast.rs`, `fast_q4.rs`, `mega.cu`, `--spec`/`--mtp`, `--kvz`, toplu prefill), Vulkan ve Metal motorları (`vkfast.rs`, `vkq4.rs`, `vkprefill.rs`), candle referansları (`qwen35.rs`, `llama.rs`, `qwen4.rs`), `amafloat-run`, OpenAI/Ollama/Anthropic `amafloat-serve`, `gemv-bench`, `vk-check` |
 | [`crates/amafloat-gpu`](../../../crates/amafloat-gpu) | Vulkan (`amafloat.comp`, `vulkan.rs`) ve Metal (`amafloat.metal`, `metal.rs`) çekirdekleri (BF16 / 8 bit GEMV, geri açma, toplama); `device.rs` arkasında birleşik motor çekirdekleri (`ops.comp` → SPIR-V / MSL); CPU kopyası (`reference.rs`), `gpu-bench`, CPU'da MSL emülatörleri (`tools/metal-emu`, `emu.rs`) |
+| [`crates/amafloat-cuda`](../../../crates/amafloat-cuda) | CLI ile PyTorch bağdaştırıcısının ortak CUDA blok/sözlük çözücüleri, VRAM ölçümleri ve formül araması; Python ve PyTorch olmadan derlenir |
 | [`crates/amafloat-torch`](../../../crates/amafloat-torch) | PyTorch / `diffusers` paketi **`amafloat-torch`** (`import amafloat`, PyPI'daki `amafloat` CLI paketinden ayrı): VRAM'de Huffman kodlu BF16/FP16/F32 ve paketlenmiş önceden kuantize ızgara ağırlıkları, grup başına çözülür (`kernels/flat.cu`); yan akışta önceden getirme, bağlı ağırlıkların paylaşımı, `pin_large`, `save` / `load`, `set_budget` ve [`comfyui/`](../../../comfyui) içinde ComfyUI düğümleri ([docs/diffusion.md](diffusion.md), [docs/hidden-quantization.md](hidden-quantization.md)) |
 | `mistralrs-quant` entegrasyonu | `AmaFloatLayer` (`QuantMethod`), `IsqType::AmaFloat` (`--isq amaf`), CUDA çekirdekleri (`amafloat_hgemv`, `amafloat_dequant_bf16`, `amafloat_gather_rows`), `amafloat_core::cpu` üzerinden CPU yolu ve `UnquantLinear`'a geri düşme |
 

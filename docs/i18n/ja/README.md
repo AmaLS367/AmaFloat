@@ -104,7 +104,7 @@ amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
 >
 > 🧟 **Fermi でも動きます。** 2010 年の GT 730（Vulkan も CUDA もなし）が、フル精度の BF16 重みのまま 18 tok/s で会話します：[OpenGL バックエンド](older-gpus.md#opengl)。
 >
-> **[CLI パッケージガイド](cli.md)** · [スタンドアロン ZIP のダウンロード](https://github.com/AmaLS367/AmaFloat/releases/latest) · [サーバーとクライアントのガイド](serving.md) · [音声合成](speech.md) · [拡散モデルと ComfyUI](diffusion.md) · [隠れた量子化](hidden-quantization.md)
+> **[CLI パッケージガイド](cli.md)** · [スタンドアロン ZIP のダウンロード](https://github.com/AmaLS367/AmaFloat/releases/latest) · [サーバーとクライアントのガイド](serving.md) · [vLLM](../../vllm.md) · [音声合成](speech.md) · [拡散モデルと ComfyUI](diffusion.md) · [隠れた量子化](hidden-quantization.md)
 
 ---
 
@@ -282,11 +282,12 @@ RTX 3050、T4、L40S の全数値の一覧：[docs/model-benchmarks.md](model-be
 
 ## ⚡ 投機的デコード（`--spec`）と MTP（`--mtp`）
 
-CUDA メガカーネルには **T トークン検証パス（`SPEC_T = 4`）** があり、Llama 系、Qwen3.5、SenseNova-Loop、LFM3、Gemma 4、Phi-3/4、Nanbeige、Muse Glimmer、Qwen4 MoE（BF16、`--hz`、`--kvz`、split-K）に対応します。各 GEMV はすべての候補トークンに対して重みを 1 回だけ読み取りまたはデコードし、デコード時とまったく同じ加算順序を保ちます。そのため**貪欲な出力は通常のデコードとバイト単位で同一**です。
+CUDA メガカーネルには **T トークン検証パス（`SPEC_T = 4`）** があり、Llama 系、Qwen3.5、SenseNova-Loop、LFM3、Gemma 4、Phi-3/4、Nanbeige、Muse Glimmer、Qwen4 MoE（BF16、`--hz`、`--kvz`、split-K）に対応します。各 GEMV はすべての候補トークンに対して重みを 1 回だけ読み取りまたはデコードし、デコード時とまったく同じ加算順序を保ちます。そのため**貪欲な出力は通常のデコードとバイト単位で同一**です。`amafloat-serve` は**サンプリングするリクエスト**でも投機的デコードを行います。各トークンは正確な logits からサンプリングされ、ドラフトは実際に引かれたトークンと一致した場合だけ採用されるため、同じ seed なら同じテキストになります。
 
 - **`--spec`（プロンプトルックアップ）**：現在のコンテキストから n-gram でオーバーヘッドなしにドラフトを作り、受理率が低いときは EMA で自動的に控えます。Dory 2.0 を除くすべての対応モデルで使えます。
 - **`--mtp`（マルチトークン予測、Qwen3.5 と SenseNova-Loop）**：モデル内蔵の `mtp.*` ヘッドを読み込み（`--spec` を含む。BF16 と `--hz` に対応、`--kvz` は不可）、自由文、要約、コードで複数トークンの続きをドラフトします。
-- **`--dflash <dir>`（DFlash 2 ドラフトモデル）**：CUDA または `--backend vulkan` 上で、[DFlash 2](https://github.com/z-lab/dflash) ブロック拡散ドラフター（例：[Nanbeige4.3-3B-Dflash2](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2)、`.amaf` または `.safetensors`）を Llama 系、Muse Glimmer、Qwen4 のターゲットと並べて動かします（例：[Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)、[Muse-Glimmer-1.5-30B-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant)。この 2 つは単一 GPU で、ドラフターと埋め込み・`lm_head` のコピーにそれぞれ約 3 GB と 11 GB の VRAM が追加で必要）。メガカーネルからターゲットの隠れ状態を読み、7 トークンのブロックをドラフトし、そのうち 3 つを 4 トークン検証が確認します（`--spec` を含む。BF16 と `--hz` に対応、`--kvz` は不可）。
+- **`--dflash <dir>`（DFlash 2 ドラフトモデル）**：CUDA または `--backend vulkan` 上で、[DFlash 2](https://github.com/z-lab/dflash) ブロック拡散ドラフター（例：[Nanbeige4.3-3B-Dflash2](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2)、`.amaf` または `.safetensors`）を Llama 系、Muse Glimmer、Qwen4 のターゲットと並べて動かします（例：[Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)、[Muse-Glimmer-1.5-30B-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant)。この 2 つは 1 GPU。ドラフトモデルはターゲット自身の埋め込みと `lm_head` を使い、`--hz` では行列の大部分が CUDA 上で圧縮されたままです）。メガカーネルからターゲットの隠れ状態を読み、7 トークンのブロックをドラフトし、そのうち 3 つを 4 トークン検証が確認します（`--spec` を含む。BF16 と `--hz` に対応、`--kvz` は不可）。
+- **`--assistant <dir>`（Gemma 4 アシスタント）**: Google の小型ドラフトモデル（[E2B](https://huggingface.co/google/gemma-4-E2B-it-assistant)、[E4B](https://huggingface.co/google/gemma-4-E4B-it-assistant)）を 1 基の CUDA GPU で Gemma 4 と併用します。ターゲット自身の KV キャッシュを参照し、ドラフト 1 回は約 0.4 ms で、その確信度によって 1 ステップで 0、1、3 個のどれを検証するかが決まります（`--spec` を含む。BF16 と `--hz` に対応し、`--kvz` と `--bit-split` は非対応）。
 
 **RTX 3050 Laptop (4 GB)** で測定、貪欲デコード、**出力はバイト単位で同一**：
 
@@ -299,6 +300,21 @@ CUDA メガカーネルには **T トークン検証パス（`SPEC_T = 4`）** �
 | **Qwen3.5-0.8B** (`--hz --spec`) | コード編集 | `121 tok/s` | **`246 tok/s`** | **×2.04** |
 | **Qwen3.5-0.8B**（`BF16 --mtp`、400 tok） | 物語 / 要約 / コード / コード編集 | `102 tok/s` | **`129 / 133 / 189 / 253 tok/s`** | **×1.27 – ×2.49** |
 | **Qwen3.5-0.8B**（`--hz --mtp`、400 tok） | 物語 / 要約 / コード / コード編集 | `121 tok/s` | `116 / 121 /` **`171 / 229 tok/s`** | **最大 ×1.90** |
+| **Gemma-4-E2B-it** (`--hz --assistant`, 256 tok) | 物語 / 説明 / コード | `42 / 42 / 43 tok/s` | **`44 / 55 / 59 tok/s`** | **×1.05 – ×1.37** |
+
+同じ GPU で `amafloat-serve` を通した**サンプリングリクエスト**（`top_p 0.95`、最大 300 トークン、各 1 回、**投機なしと同じテキスト**）：
+
+| モデルと方式 | タスク | `T = 0` | `T = 0.7` | `T = 1.0` |
+| :--- | :--- | ---: | ---: | ---: |
+| **Qwen3.5-0.8B** (`BF16 --mtp`) | 物語 | `101 → 139 tok/s` (×1.37) | `95 → 106` (×1.12) | `83 → 87` (×1.05) |
+| | コード | `101 → 202` (×2.00) | `96 → 161` (**×1.68**) | `93 → 136` (**×1.47**) |
+| | コード修正 | `100 → 241` (×2.41) | `96 → 212` (**×2.21**) | `94 → 177` (**×1.88**) |
+| **Qwen3.5-0.8B** (`--hz --mtp`) | 物語 | `122 → 118` (×0.97) | `114 → 103` (×0.90) | `98 → 89` (×0.91) |
+| | コード | `121 → 180` (×1.48) | `115 → 149` (×1.30) | `111 → 129` (×1.16) |
+| | コード修正 | `119 → 214` (×1.79) | `115 → 194` (**×1.69**) | `112 → 163` (**×1.45**) |
+| **Qwen3-0.6B** (`BF16 --spec`) | 物語 | `122 → 118` (×0.97) | `118 → 111` (×0.95) | `114 → 110` (×0.96) |
+| | コード | `122 → 144` (×1.18) | `118 → 133` (×1.13) | `117 → 143` (×1.23) |
+| | コード修正 | `121 → 279` (×2.30) | `117 → 244` (**×2.09**) | `117 → 259` (**×2.21**) |
 
 **T4 上の Nanbeige4.3-3B**（`.amaf`、400 トークン）。プロンプトルックアップと DFlash 2 をそれぞれ通常のデコードと比較：
 
@@ -311,7 +327,7 @@ CUDA メガカーネルには **T トークン検証パス（`SPEC_T = 4`）** �
 
 ```bash
 amafloat-run --model models/qwen3.5-0.8B --hz --mtp --chat --prompt "Refactor this function..."
-amafloat-serve --model models/qwen3.5-0.8B --hz --mtp   # accelerates greedy API requests
+amafloat-serve --model models/qwen3.5-0.8B --hz --mtp   # 貪欲法とサンプリングの API リクエスト
 amafloat-run --model models/nanbeige4.3-3b --dflash models/nanbeige4.3-3b-dflash2 --chat --prompt "Write a parser..."
 ```
 
@@ -481,6 +497,21 @@ amafloat-serve --model base --hz --variant heretic=derived.amaf
 
 ---
 
+## 🧩 圧縮モデルへの LoRA・DoRA・Heretic（`amafloat mod`）
+
+LoRA、rsLoRA、DoRA、IA³、Heretic、差分や置換の重みを、`.amaf` モデルを展開せずに適用できます。新しいモデルへの
+マージ、またはモデルの横に置くオーバーレイです。
+
+```bash
+amafloat mod merge ./model ./model-styled -m ./my-lora@0.8
+amafloat mod overlay ./model ./styled -m ./my-lora@0.8 && amafloat run ./model --overlay ./styled
+```
+
+変更が触れない重みはビットがそのまま保たれ、オーバーレイはマージと同じビットになります。
+ガイドと測定値：[docs/modifications.md](../../modifications.md)。
+
+---
+
 <a id="diffusion"></a>
 
 ## 🎨 拡散モデル：`diffusers` と ComfyUI
@@ -579,9 +610,9 @@ target/release/vk-check --model models/qwen3-0.6b --chat --both   # compare agai
 <summary><strong>Vulkan エンジンの技術詳細とデバイス要件</strong></summary>
 
 - **実行モデル**：トークンの各演算が 1 回の compute dispatch になります（`shaders/ops.comp` がバッファデバイスアドレス経由で演算表を読みます）。dispatch 間にバリアを挟んでコマンドバッファに 1 度だけ記録します。RTX 3050 では、バリアによって演算間で GPU が遊ぶため、CUDA メガカーネルのほうが高速です（Qwen3-0.6B、BF16/`--hz` で `127/147` 対 `112/116`）。
-- **バッチプリフィル**：プロンプトは最大 256 トークンのチャンクで処理します（`AMAF_VK_PF_SECS`、`AMAF_VK_PF_MB`、16 トークンから始まり自動フォールバックを伴う遅延バッファ拡張、16 エントリの LRU グラフキャッシュ、`AMAF_VK_PREFILL=0` で無効）。Intel UHD (TGL) ではプリフィルが `10 → 28 tok/s` に高速化します（534 トークン）。
+- **バッチプリフィル**：プロンプトは最大 256 トークンのチャンクで処理します（`AMAF_VK_PF_SECS`、`AMAF_VK_PF_MB`、16 トークンから始まり自動フォールバックを伴う遅延バッファ拡張、16 エントリの LRU グラフキャッシュ、`AMAF_VK_PREFILL=0` で無効）。Intel UHD (TGL) ではプリフィルが `10 → 28 tok/s` に高速化します（534 トークン）。バッチ処理したプロンプトは 1 トークンずつの場合と丸め方が異なります。BF16 ではバッチ用の VRAM が残らず `--hz` では残る場合、logits が異なることがあります。両方で `AMAF_VK_PREFILL=0` にするとビット単位で一致します。
 - **`--kvz` とスナップショット**：KVZ はビット単位で同一です（`Gemma 4 E2B`、`--ctx 2048`：KV `36 → 27.6 MiB`。`Qwen3-0.6B`、300 トークン：オーバーフロー 109 KB）。スナップショットは全モデルで、`--kvz` 使用時も動作します。
-- **要件**：バッファデバイスアドレス、スカラーブロックレイアウト、16 ビットストレージ、`shaderInt64`、サブグループサイズ 32 を備えた Vulkan 1.2（wave64 は 32 レーンのクラスター 2 つとして動作）。ビルドには `glslc` が必要です（`GLSLC=path`）。`lavapipe` は非対応です。AMD では動作しますが未調整です。Strix Halo からの最初の報告は [#25](https://github.com/AmaLS367/AmaFloat/issues/25) にあります。Intel UHD (TGL) は正しく動作します（Gemma 4 E2B で `0.2 tok/s`）。
+- **要件**：バッファデバイスアドレス、スカラーブロックレイアウト、16 ビットストレージ、`shaderInt64`、サブグループサイズ 32 を備えた Vulkan 1.2（wave64 は 32 レーンのクラスター 2 つとして動作）。ビルドには `glslc` が必要です（`GLSLC=path`）。`lavapipe` は非対応です。AMD では動作しますが未調整です。Strix Halo の報告は [#25](https://github.com/AmaLS367/AmaFloat/issues/25)、Radeon RX 9070 は [#48](https://github.com/AmaLS367/AmaFloat/issues/48)。Intel UHD (TGL) は正しく動作します（Gemma 4 E2B で `0.2 tok/s`）。
 - **検証**：`AMAF_REQUIRE_VULKAN=1` / `scripts/check.sh --vulkan`（`.github/workflows/vulkan-hw.yml` にも同じ内容があります）。
 
 </details>
@@ -612,7 +643,7 @@ target/release/amafloat-run --model models/qwen3-0.6b --hz --chat --prompt "Hi" 
 <details>
 <summary><strong>Metal エミュレーターと macOS ビルドの注意点</strong></summary>
 
-- Apple GPU のスレッドグループメモリは 32 KB です（入力を bf16 で置くと `K` は ~14k まで収まり、8B までのほとんどのモデルに対応）。`AMAF_MTL_CORES` は推定された GPU コア数を上書きし、`AMAF_MTL_U64=1` は 64 ビットストリームのビルドを選びます。
+- Apple GPU の threadgroup メモリは 32 KB です（bf16 でステージングする行列入力は `K` = 15360 まで。Muse Glimmer 30B の MLP のようなより幅の広い入力はデバイスメモリにステージングします）。`AMAF_MTL_CORES` は推定された GPU コア数を上書きし、`AMAF_MTL_U64=1` は 64 ビットストリームのビルドを選びます。
 - Linux での CPU エミュレーター検査：`AMAF_TEST_BACKEND=metal cargo test --release -p amafloat-engine --no-default-features --features metal-emu --test vulkan_synthetic`。
 
 </details>
@@ -691,10 +722,12 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 | コンポーネント | 役割 |
 | :--- | :--- |
 | [`crates/amafloat-core`](../../../crates/amafloat-core) | 純粋な Rust（ML/GPU 依存なし）のハフマン、varbit（`1..=64` ビット）、隠れた量子化グリッドのコーデック（`rowint.rs`）、`.amaf` コンテナ（v3–v6、v1 と v2 も読み取り可。テンソルごとに CRC-32）、safetensors リーダー、エントロピー統計、GPU レイアウト（`hgemv.rs`、`hgemv2.rs`）、rayon による CPU の GEMV / 逆量子化 / 行の収集（`cpu.rs`） |
-| [`crates/amafloat-cli`](../../../crates/amafloat-cli) | `amafloat` CLI：`run`、`serve`、`benchmark`、`pull`、`models`、`list`、`doctor`、`analyze`、`compress`、`decompress`、`verify`、`check`、`info`、`bench`、`scan`（[ガイド](cli.md)） |
+| [`crates/amafloat-cli`](../../../crates/amafloat-cli) | `amafloat` CLI：`run`、`serve`、`benchmark`、`pull`、`models`、`list`、`doctor`、`analyze`、`compress`、`decompress`、`verify`、`check`、`info`、`bench`、`scan`、`mod`（[ガイド](cli.md)） |
+| [`crates/amafloat-mods`](../../../crates/amafloat-mods) | `.amaf` モデルの重み変更（LoRA、DoRA、IA³、Heretic、差分、置換）：CPU と CUDA でのマージとオーバーレイ（[docs](../../modifications.md)） |
 | [`crates/amafloat-scan`](../../../crates/amafloat-scan) | `amafloat scan` の背後にあるパターンスキャナー：`.gguf`、`.safetensors`、`.amaf` モデルから圧縮可能な構造を見つけ、バイト単位で見積もります（[ドキュメント](cli.md#pattern-scan)） |
 | [`crates/amafloat-engine`](../../../crates/amafloat-engine) | CUDA の常駐メガカーネル（`fast.rs`、`fast_q4.rs`、`mega.cu`、`--spec`/`--mtp`、`--kvz`、バッチプリフィル）、Vulkan と Metal のエンジン（`vkfast.rs`、`vkq4.rs`、`vkprefill.rs`）、candle のリファレンス（`qwen35.rs`、`llama.rs`、`qwen4.rs`）、`amafloat-run`、OpenAI/Ollama/Anthropic 対応の `amafloat-serve`、`gemv-bench`、`vk-check` |
 | [`crates/amafloat-gpu`](../../../crates/amafloat-gpu) | Vulkan（`amafloat.comp`、`vulkan.rs`）と Metal（`amafloat.metal`、`metal.rs`）のカーネル（BF16 / 8 ビット GEMV、逆量子化、収集）、`device.rs` の背後にある統一エンジンカーネル（`ops.comp` → SPIR-V / MSL）、CPU レプリカ（`reference.rs`）、`gpu-bench`、MSL の CPU エミュレーター（`tools/metal-emu`、`emu.rs`） |
+| [`crates/amafloat-cuda`](../../../crates/amafloat-cuda) | CLI と PyTorch アダプターが共有する CUDA のブロック／辞書デコーダー、VRAM 計測、式の探索。Python と PyTorch なしでビルドできます |
 | [`crates/amafloat-torch`](../../../crates/amafloat-torch) | PyTorch / `diffusers` 用パッケージ **`amafloat-torch`**（`import amafloat`。PyPI の CLI パッケージ `amafloat` とは別物）：VRAM 内のハフマン符号化 BF16/FP16/F32 重みと、パックされた量子化済みグリッド重みをグループごとにデコードします（`kernels/flat.cu`）。別ストリームでの先読み、重み共有、`pin_large`、`save` / `load`、`set_budget`、[`comfyui/`](../../../comfyui) の ComfyUI ノードを備えます（[docs/diffusion.md](diffusion.md)、[docs/hidden-quantization.md](hidden-quantization.md)） |
 | `mistralrs-quant` への統合 | `AmaFloatLayer`（`QuantMethod`）、`IsqType::AmaFloat`（`--isq amaf`）、CUDA カーネル（`amafloat_hgemv`、`amafloat_dequant_bf16`、`amafloat_gather_rows`）、`amafloat_core::cpu` 経由の CPU パス、`UnquantLinear` へのフォールバック |
 

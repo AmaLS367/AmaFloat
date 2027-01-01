@@ -104,7 +104,7 @@ Apunta cualquier cliente de OpenAI a `http://127.0.0.1:8080/v1` (el mismo servid
 >
 > 🧟 **Hasta Fermi funciona.** Una GT 730 de 2010, sin Vulkan ni CUDA, conversa a 18 tok/s con pesos BF16 de precisión completa: [backend OpenGL](older-gpus.md#opengl).
 >
-> **[Guía del paquete CLI](cli.md)** · [Descargas ZIP independientes](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Guía de servidor y clientes](serving.md) · [Texto a voz](speech.md) · [Difusión y ComfyUI](diffusion.md) · [Cuantización oculta](hidden-quantization.md)
+> **[Guía del paquete CLI](cli.md)** · [Descargas ZIP independientes](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Guía de servidor y clientes](serving.md) · [vLLM](../../vllm.md) · [Texto a voz](speech.md) · [Difusión y ComfyUI](diffusion.md) · [Cuantización oculta](hidden-quantization.md)
 
 ---
 
@@ -282,11 +282,12 @@ Todas las cifras de RTX 3050, T4 y L40S juntas: [docs/model-benchmarks.md](model
 
 ## ⚡ Decodificación especulativa (`--spec`) y MTP (`--mtp`)
 
-El megakernel CUDA incluye una **ruta de verificación de T tokens (`SPEC_T = 4`)** para modelos tipo Llama, Qwen3.5, SenseNova-Loop, LFM3, Gemma 4, Phi-3/4, Nanbeige, Muse Glimmer y Qwen4 MoE (BF16, `--hz`, `--kvz` y split-K). Cada GEMV lee o decodifica sus pesos una sola vez para todos los tokens candidatos y conserva el orden de suma exacto de la decodificación, de modo que **la salida voraz sigue siendo idéntica byte a byte** a la decodificación normal.
+El megakernel CUDA incluye una **ruta de verificación de T tokens (`SPEC_T = 4`)** para modelos tipo Llama, Qwen3.5, SenseNova-Loop, LFM3, Gemma 4, Phi-3/4, Nanbeige, Muse Glimmer y Qwen4 MoE (BF16, `--hz`, `--kvz` y split-K). Cada GEMV lee o decodifica sus pesos una sola vez para todos los tokens candidatos y conserva el orden de suma exacto de la decodificación, de modo que **la salida voraz sigue siendo idéntica byte a byte** a la decodificación normal. `amafloat-serve` especula también en **peticiones con muestreo**: cada token se extrae de los logits exactos y un borrador solo cuenta si es el token extraído, así que la misma semilla da el mismo texto.
 
 - **`--spec` (búsqueda en el prompt)**: borradores de n-gramas sin coste a partir del contexto actual, con retroceso EMA automático cuando la aceptación es baja. Funciona en todos los modelos compatibles menos Dory 2.0.
 - **`--mtp` (predicción de varios tokens, Qwen3.5 y SenseNova-Loop)**: carga el cabezal `mtp.*` integrado en el modelo (implica `--spec`; BF16 y `--hz`, no `--kvz`) para proponer continuaciones de varios tokens en texto libre, resúmenes y código.
-- **`--dflash <dir>` (modelo de borrador DFlash 2)**: ejecuta, en CUDA o con `--backend vulkan`, un generador de borradores por difusión de bloques [DFlash 2](https://github.com/z-lab/dflash) (p. ej. [Nanbeige4.3-3B-Dflash2](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2), como `.amaf` o `.safetensors`) junto a un modelo objetivo tipo Llama, Muse Glimmer o Qwen4 (p. ej. [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), [Muse-Glimmer-1.5-30B-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant); estos dos en una GPU, con unos 3 GB y 11 GB más de VRAM para el modelo de borrador y copias del embedding y de `lm_head`); lee los estados ocultos del objetivo desde el megakernel y propone un bloque de 7 tokens, de los que la verificación de 4 tokens comprueba 3 (implica `--spec`; BF16 y `--hz`, no `--kvz`).
+- **`--dflash <dir>` (modelo de borrador DFlash 2)**: ejecuta, en CUDA o con `--backend vulkan`, un generador de borradores por difusión de bloques [DFlash 2](https://github.com/z-lab/dflash) (p. ej. [Nanbeige4.3-3B-Dflash2](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2), como `.amaf` o `.safetensors`) junto a un modelo objetivo tipo Llama, Muse Glimmer o Qwen4 (p. ej. [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), [Muse-Glimmer-1.5-30B-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant); estos dos en una sola GPU; el borrador usa el embedding y el `lm_head` del propio modelo objetivo, y con `--hz` la mayoría de sus matrices siguen comprimidas en CUDA); lee los estados ocultos del objetivo desde el megakernel y propone un bloque de 7 tokens, de los que la verificación de 4 tokens comprueba 3 (implica `--spec`; BF16 y `--hz`, no `--kvz`).
+- **`--assistant <dir>` (asistente de Gemma 4)**: el pequeño modelo borrador de Google ([E2B](https://huggingface.co/google/gemma-4-E2B-it-assistant), [E4B](https://huggingface.co/google/gemma-4-E4B-it-assistant)) junto a Gemma 4 en una GPU CUDA. Atiende a la propia caché KV del modelo objetivo, tarda unos 0.4 ms por borrador, y su confianza decide si un paso verifica 0, 1 o 3 borradores (implica `--spec`; BF16 y `--hz`, no `--kvz` ni `--bit-split`).
 
 Medido en **RTX 3050 Laptop (4 GB)**, decodificación voraz, **salida idéntica byte a byte**:
 
@@ -299,6 +300,21 @@ Medido en **RTX 3050 Laptop (4 GB)**, decodificación voraz, **salida idéntica 
 | **Qwen3.5-0.8B** (`--hz --spec`) | Edición de código | `121 tok/s` | **`246 tok/s`** | **×2.04** |
 | **Qwen3.5-0.8B** (`BF16 --mtp`, 400 tok) | Relato / Resumen / Código / Edición de código | `102 tok/s` | **`129 / 133 / 189 / 253 tok/s`** | **×1.27 – ×2.49** |
 | **Qwen3.5-0.8B** (`--hz --mtp`, 400 tok) | Relato / Resumen / Código / Edición de código | `121 tok/s` | `116 / 121 /` **`171 / 229 tok/s`** | **hasta ×1.90** |
+| **Gemma-4-E2B-it** (`--hz --assistant`, 256 tok) | Historia / Explicación / Código | `42 / 42 / 43 tok/s` | **`44 / 55 / 59 tok/s`** | **×1.05 – ×1.37** |
+
+**Peticiones con muestreo** a través de `amafloat-serve` en la misma GPU (`top_p 0.95`, hasta 300 tokens, una ejecución cada una, **el mismo texto que sin especulación**):
+
+| Modelo y modo | Tarea | `T = 0` | `T = 0.7` | `T = 1.0` |
+| :--- | :--- | ---: | ---: | ---: |
+| **Qwen3.5-0.8B** (`BF16 --mtp`) | Historia | `101 → 139 tok/s` (×1.37) | `95 → 106` (×1.12) | `83 → 87` (×1.05) |
+| | Código | `101 → 202` (×2.00) | `96 → 161` (**×1.68**) | `93 → 136` (**×1.47**) |
+| | Edición de código | `100 → 241` (×2.41) | `96 → 212` (**×2.21**) | `94 → 177` (**×1.88**) |
+| **Qwen3.5-0.8B** (`--hz --mtp`) | Historia | `122 → 118` (×0.97) | `114 → 103` (×0.90) | `98 → 89` (×0.91) |
+| | Código | `121 → 180` (×1.48) | `115 → 149` (×1.30) | `111 → 129` (×1.16) |
+| | Edición de código | `119 → 214` (×1.79) | `115 → 194` (**×1.69**) | `112 → 163` (**×1.45**) |
+| **Qwen3-0.6B** (`BF16 --spec`) | Historia | `122 → 118` (×0.97) | `118 → 111` (×0.95) | `114 → 110` (×0.96) |
+| | Código | `122 → 144` (×1.18) | `118 → 133` (×1.13) | `117 → 143` (×1.23) |
+| | Edición de código | `121 → 279` (×2.30) | `117 → 244` (**×2.09**) | `117 → 259` (**×2.21**) |
 
 **Nanbeige4.3-3B en una T4** (`.amaf`, 400 tokens), búsqueda en el prompt y DFlash 2 medidos por separado frente a la decodificación normal:
 
@@ -311,7 +327,7 @@ Detalles, costes por ciclo y el experimento de verificación de 8 tokens: [Nanbe
 
 ```bash
 amafloat-run --model models/qwen3.5-0.8B --hz --mtp --chat --prompt "Refactor this function..."
-amafloat-serve --model models/qwen3.5-0.8B --hz --mtp   # accelerates greedy API requests
+amafloat-serve --model models/qwen3.5-0.8B --hz --mtp   # peticiones de API voraces y con muestreo
 amafloat-run --model models/nanbeige4.3-3b --dflash models/nanbeige4.3-3b-dflash2 --chat --prompt "Write a parser..."
 ```
 
@@ -481,6 +497,21 @@ amafloat-serve --model base --hz --variant heretic=derived.amaf
 
 ---
 
+## 🧩 LoRA, DoRA y Heretic en modelos comprimidos (`amafloat mod`)
+
+Aplica pesos LoRA, rsLoRA, DoRA, IA³, Heretic, delta o de reemplazo a un modelo `.amaf` sin desempaquetarlo: fusionados en un
+modelo nuevo, o como una capa superpuesta a su lado.
+
+```bash
+amafloat mod merge ./model ./model-styled -m ./my-lora@0.8
+amafloat mod overlay ./model ./styled -m ./my-lora@0.8 && amafloat run ./model --overlay ./styled
+```
+
+Los pesos que la modificación no toca conservan sus bits exactos, y una capa superpuesta da los mismos bits que una fusión.
+Guía y mediciones: [docs/modifications.md](../../modifications.md).
+
+---
+
 <a id="diffusion"></a>
 
 ## 🎨 Modelos de difusión: `diffusers` y ComfyUI
@@ -579,9 +610,9 @@ target/release/vk-check --model models/qwen3-0.6b --chat --both   # compare agai
 <summary><strong>Detalles técnicos del motor Vulkan y requisitos del dispositivo</strong></summary>
 
 - **Modelo de ejecución**: cada operación de un token es un dispatch de cómputo (`shaders/ops.comp`, que lee una tabla de operaciones mediante direcciones de búfer de dispositivo), grabado una sola vez en un búfer de comandos con barreras entre dispatches. En la RTX 3050 el megakernel CUDA sigue siendo más rápido (`127/147` frente a `112/116` en Qwen3-0.6B, BF16/`--hz`) porque las barreras entre dispatches dejan la GPU ociosa entre operaciones.
-- **Prefill por lotes**: los prompts se procesan en bloques de hasta 256 tokens (`AMAF_VK_PF_SECS`, `AMAF_VK_PF_MB`, crecimiento diferido de búferes desde 16 tokens con retroceso automático, caché LRU de grafos de 16 entradas, `AMAF_VK_PREFILL=0` lo desactiva). En Intel UHD (TGL) el prefill se acelera `10 → 28 tok/s` (534 tokens).
+- **Prefill por lotes**: los prompts se procesan en bloques de hasta 256 tokens (`AMAF_VK_PF_SECS`, `AMAF_VK_PF_MB`, crecimiento diferido de búferes desde 16 tokens con retroceso automático, caché LRU de grafos de 16 entradas, `AMAF_VK_PREFILL=0` lo desactiva). En Intel UHD (TGL) el prefill se acelera `10 → 28 tok/s` (534 tokens). Un prompt procesado por lotes redondea distinto que uno token a token: cuando a BF16 no le queda VRAM para los lotes y a `--hz` sí, sus logits pueden diferir; con `AMAF_VK_PREFILL=0` en ambos son idénticos bit a bit.
 - **`--kvz` e instantáneas**: KVZ idéntico bit a bit (`Gemma 4 E2B` con `--ctx 2048`: KV `36 → 27.6 MiB`; `Qwen3-0.6B` con 300 tokens: 109 KB de desbordamiento). Las instantáneas funcionan en todos los modelos, también con `--kvz`.
-- **Requisitos**: Vulkan 1.2 con buffer device address, scalar block layout, almacenamiento de 16 bits, `shaderInt64` y tamaño de subgrupo 32 (wave64 funciona como dos grupos de 32 carriles). Para compilar hace falta `glslc` (`GLSLC=path`). `lavapipe` no es compatible. En AMD funciona, pero aún no está ajustado: primer informe de una Strix Halo en [#25](https://github.com/AmaLS367/AmaFloat/issues/25). Intel UHD (TGL) funciona correctamente (`0.2 tok/s` en Gemma 4 E2B).
+- **Requisitos**: Vulkan 1.2 con buffer device address, scalar block layout, almacenamiento de 16 bits, `shaderInt64` y tamaño de subgrupo 32 (wave64 funciona como dos grupos de 32 carriles). Para compilar hace falta `glslc` (`GLSLC=path`). `lavapipe` no es compatible. En AMD funciona, pero aún no está ajustado: informes de un Strix Halo en [#25](https://github.com/AmaLS367/AmaFloat/issues/25) y de una Radeon RX 9070 en [#48](https://github.com/AmaLS367/AmaFloat/issues/48). Intel UHD (TGL) funciona correctamente (`0.2 tok/s` en Gemma 4 E2B).
 - **Validación**: `AMAF_REQUIRE_VULKAN=1` / `scripts/check.sh --vulkan` (reproducido en `.github/workflows/vulkan-hw.yml`).
 
 </details>
@@ -612,7 +643,7 @@ target/release/amafloat-run --model models/qwen3-0.6b --hz --chat --prompt "Hi" 
 <details>
 <summary><strong>Notas sobre el emulador de Metal y la compilación en macOS</strong></summary>
 
-- La memoria de threadgroup es de 32 KB en las GPU de Apple (con la entrada preparada en bf16 cabe un `K` de hasta ~14k, suficiente para la mayoría de los modelos hasta 8B). `AMAF_MTL_CORES` sustituye el número estimado de núcleos de GPU; `AMAF_MTL_U64=1` selecciona compilaciones con flujo de 64 bits.
+- La memoria threadgroup es de 32 KB en las GPU de Apple (una entrada de matriz preparada como bf16 cabe hasta `K` = 15360; las más anchas, como la MLP de Muse Glimmer 30B, se preparan en la memoria del dispositivo). `AMAF_MTL_CORES` sustituye el número estimado de núcleos de GPU; `AMAF_MTL_U64=1` selecciona compilaciones con flujo de 64 bits.
 - Comprobación con el emulador de CPU en Linux: `AMAF_TEST_BACKEND=metal cargo test --release -p amafloat-engine --no-default-features --features metal-emu --test vulkan_synthetic`.
 
 </details>
@@ -691,10 +722,12 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 | Componente | Función |
 | :--- | :--- |
 | [`crates/amafloat-core`](../../../crates/amafloat-core) | Códec en Rust puro (sin dependencias de ML/GPU): Huffman, varbit (`1..=64` bits) y rejilla de cuantización oculta (`rowint.rs`), contenedor `.amaf` (v3–v6, lee v1 y v2; CRC-32 por tensor), lector de safetensors, estadísticas de entropía, disposiciones para GPU (`hgemv.rs`, `hgemv2.rs`) y GEMV / dequant / lectura de filas en CPU con rayon (`cpu.rs`) |
-| [`crates/amafloat-cli`](../../../crates/amafloat-cli) | CLI `amafloat`: `run`, `serve`, `benchmark`, `pull`, `models`, `list`, `doctor`, `analyze`, `compress`, `decompress`, `verify`, `check`, `info`, `bench`, `scan` ([guía](cli.md)) |
+| [`crates/amafloat-cli`](../../../crates/amafloat-cli) | CLI `amafloat`: `run`, `serve`, `benchmark`, `pull`, `models`, `list`, `doctor`, `analyze`, `compress`, `decompress`, `verify`, `check`, `info`, `bench`, `scan`, `mod` ([guía](cli.md)) |
+| [`crates/amafloat-mods`](../../../crates/amafloat-mods) | Modificaciones de pesos (LoRA, DoRA, IA³, Heretic, delta, reemplazo) para modelos `.amaf`: fusión y superposición, en CPU y CUDA ([docs](../../modifications.md)) |
 | [`crates/amafloat-scan`](../../../crates/amafloat-scan) | Buscador de patrones detrás de `amafloat scan`: encuentra estructura comprimible en modelos `.gguf`, `.safetensors` y `.amaf` y la valora en bytes ([documentación](cli.md#pattern-scan)) |
 | [`crates/amafloat-engine`](../../../crates/amafloat-engine) | Megakernel CUDA persistente (`fast.rs`, `fast_q4.rs`, `mega.cu`, `--spec`/`--mtp`, `--kvz`, prefill por lotes), motores Vulkan y Metal (`vkfast.rs`, `vkq4.rs`, `vkprefill.rs`), referencias candle (`qwen35.rs`, `llama.rs`, `qwen4.rs`), `amafloat-run`, `amafloat-serve` para OpenAI/Ollama/Anthropic, `gemv-bench`, `vk-check` |
 | [`crates/amafloat-gpu`](../../../crates/amafloat-gpu) | Kernels Vulkan (`amafloat.comp`, `vulkan.rs`) y Metal (`amafloat.metal`, `metal.rs`) (GEMV BF16 / 8 bits, dequant, gather); kernels unificados del motor (`ops.comp` → SPIR-V / MSL) tras `device.rs`; réplica en CPU (`reference.rs`), `gpu-bench`, emuladores de MSL en CPU (`tools/metal-emu`, `emu.rs`) |
+| [`crates/amafloat-cuda`](../../../crates/amafloat-cuda) | Decodificadores CUDA de bloques y diccionarios, mediciones de VRAM y búsqueda de fórmulas que comparten la CLI y el adaptador de PyTorch; se compila sin Python ni PyTorch |
 | [`crates/amafloat-torch`](../../../crates/amafloat-torch) | Paquete para PyTorch / `diffusers` **`amafloat-torch`** (`import amafloat`, distinto del paquete CLI `amafloat` de PyPI): pesos BF16/FP16/F32 codificados con Huffman y pesos de rejilla precuantizados y empaquetados en VRAM, decodificados por grupo (`kernels/flat.cu`) con precarga en un flujo secundario, pesos compartidos, `pin_large`, `save` / `load`, `set_budget` y nodos de ComfyUI en [`comfyui/`](../../../comfyui) ([docs/diffusion.md](diffusion.md), [docs/hidden-quantization.md](hidden-quantization.md)) |
 | Integración con `mistralrs-quant` | `AmaFloatLayer` (`QuantMethod`), `IsqType::AmaFloat` (`--isq amaf`), kernels CUDA (`amafloat_hgemv`, `amafloat_dequant_bf16`, `amafloat_gather_rows`), ruta de CPU mediante `amafloat_core::cpu` y respaldo con `UnquantLinear` |
 
