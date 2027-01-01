@@ -162,6 +162,49 @@ fn layer_by_layer(dir: &Path) {
     }
 }
 
+/// The matrices of a layer decoded once for all chunks of a pass: the same bits whether the
+/// buffer holds all of them or (smaller and smaller) only some.
+fn dense_once(dir: &Path) {
+    let logits = |dense, wb| -> Vec<u32> {
+        // SAFETY: as in `load`.
+        unsafe {
+            std::env::set_var("AMAF_Q4_PF_DENSE", dense);
+            std::env::set_var("AMAF_Q4_PF_WB", wb);
+        }
+        let mut r = load(dir, true, false, Pass(32), None).unwrap();
+        r.feed(&(0..400u32).map(|i| (i * i * 31 + i * 7 + 5) % 500).collect::<Vec<_>>()).unwrap();
+        unsafe {
+            std::env::remove_var("AMAF_Q4_PF_DENSE");
+            std::env::remove_var("AMAF_Q4_PF_WB");
+        }
+        r.logits().unwrap().iter().map(|x| x.to_bits()).collect()
+    };
+    let want = logits("1", "8");
+    for wb in ["1", "2", "3", "4", "8"] {
+        assert!(logits("0", wb) == want, "{wb} experts per batch: other logits");
+    }
+}
+
+/// Attention over selected groups for all tokens of a chunk at once: the bits of one by one.
+fn batched_qsa(dir: &Path) {
+    let logits = |hz, kvz, on| -> Vec<u32> {
+        // SAFETY: as in `load`.
+        unsafe { std::env::set_var("AMAF_Q4_PF_QSA", on) };
+        let mut r = load(dir, hz, kvz, Chunks(150), None).unwrap();
+        let ids: Vec<u32> = (0..700u32).map(|i| (i * i * 31 + i * 7 + 5) % 500).collect();
+        let mut v = Vec::new();
+        for c in [&ids[..7], &ids[7..420], &ids[420..]] {
+            r.feed(c).unwrap();
+            v.extend(r.logits().unwrap().iter().map(|x| x.to_bits()));
+        }
+        unsafe { std::env::remove_var("AMAF_Q4_PF_QSA") };
+        v
+    };
+    for (hz, kvz) in [(false, false), (true, false), (true, true)] {
+        assert!(logits(hz, kvz, "1") == logits(hz, kvz, "0"), "hz {hz}, kvz {kvz}: batched QSA has other logits");
+    }
+}
+
 #[test]
 fn experts_from_the_ssd() {
     if !cudarc::driver::CudaContext::device_count().is_ok_and(|n| n > 0) {
@@ -173,6 +216,8 @@ fn experts_from_the_ssd() {
     let dir = real.as_deref().unwrap_or(synthetic.path());
     let tmp = std::env::var_os("AMAF_TEST_DIR").map_or_else(tempfile::tempdir, tempfile::tempdir_in).unwrap();
     let ram = std::env::var("AMAF_TEST_SSD_RAM").unwrap_or("4".into());
+    dense_once(dir);
+    batched_qsa(dir);
     layer_by_layer(dir);
     for (hz, kvz, batched) in
         [(false, false, Tokens), (true, false, Tokens), (true, false, Chunks(128)), (false, false, Pass(32)), (true, false, Pass(32)), (true, true, Pass(32))]

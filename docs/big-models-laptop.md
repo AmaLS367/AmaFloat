@@ -144,8 +144,8 @@ RTX 3050 Laptop 4 GB (PCIe 4.0 x8), Intel Core i5-11400H, 16 GB RAM, Kingston NV
 - 🏆 **7.07 is the best run** (127 tokens after a 27-token prompt). With the idle naps that keep the laptop
   cooler, expect about 6.7.
 - ⏳ **Start-up:** 34 s to load. A 27-token prompt took 6.1 s in the first version.
-- 📚 **Long prompts:** 3878 tokens are read in 17.6 s (220 tok/s), 10,477 tokens in 55 s (190 tok/s, context
-  10752, 6000 MiB of RAM and 104 MiB of VRAM for experts).
+- 📚 **Long prompts:** 3730 tokens are read in 12.6 s (296 tok/s), 10,480 tokens in 28.6 s (366 tok/s, context
+  11264, 6000 MiB of RAM and 104 MiB of VRAM for experts).
 - 📦 **Disk:** 72 GiB of `.amaf` checkpoint plus a 44.8 GB expert file, written once in about 100 s.
 
 <a id="run-it"></a>

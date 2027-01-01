@@ -18,8 +18,8 @@ pub(super) struct Routes {
 /// activation buffers. A chunk's GEMVs run as pf_stage -> cuBLAS GEMM -> pf_finish (hz:
 /// pf_dequant to BF16 first), OP_HCNORM for all tokens at once, DeltaNet in pf_delta, the
 /// MoE grouped by expert (every selected expert read once per chunk; experts outside VRAM
-/// copied by DMA into a staging region ahead of their layer), the rest (PLE, QSA) token by
-/// token in mega_step.
+/// copied by DMA into a staging region ahead of their layer), QSA in pf_qsa_*, the rest (PLE)
+/// token by token in mega_step.
 pub(super) struct Q4Pf {
     pub(super) t: usize,
     pub(super) blas: cudarc::cublas::CudaBlas,
@@ -45,7 +45,9 @@ pub(super) struct Q4Pf {
     pub(super) y: CudaSlice<f32>,
     pub(super) a: CudaSlice<u16>,
     /// hz: a decoded dense matrix or a batch of `wb` experts (BF16: such a batch from the SSD).
-    pub(super) w: CudaSlice<u16>,
+    pub(super) w: u64,
+    pub(super) w_len: usize,
+    pub(super) _w: Option<CudaSlice<u16>>,
     pub(super) wb: usize,
     /// MoE: slots (pf_q4_group), tokens per expert, the used experts (hz).
     pub(super) slot: CudaSlice<i32>,
@@ -78,7 +80,10 @@ pub(super) struct PfFuncs {
     pub(super) qsa_kv: CudaFunction,
     pub(super) qsa_comp: CudaFunction,
     pub(super) qsa_tail: CudaFunction,
-    pub(super) qsa_attn: CudaFunction,
+    pub(super) qsa_score: CudaFunction,
+    pub(super) qsa_sel: CudaFunction,
+    /// With its shared memory.
+    pub(super) qsa_attn: (CudaFunction, u32),
 }
 
 #[derive(Clone, Copy)]
@@ -93,9 +98,14 @@ pub(super) enum PfStep {
     Delta { at: usize, items: u32, conv: u32 },
     /// MOE_UP ops from `at`, MOE_DOWN ops from `at + t`; MoE layer `layer`.
     Moe { at: usize, layer: usize },
-    /// OP_QSA, OP_QSA_SEL, OP_QSA_ATTN per token, token-major from `at`: tokens that take every
-    /// group batched (pf_qsa_*), the rest in mega_step.
+    /// OP_QSA, OP_QSA_SEL, OP_QSA_ATTN per token, token-major from `at`: pf_qsa_*.
     Qsa { at: usize },
+}
+
+/// Shared memory of pf_qsa_attn: 8 bf16 scores per attended token and the `b` selected groups of
+/// `r` tokens; before them 8 queries and a scratch row.
+fn qsa_smem(b: usize, r: usize) -> u32 {
+    (((b + 1) * r * 16 + b * 4).max(9 * 256 * 4)) as u32
 }
 
 /// Host ranges (address, offset in the staging region, bytes) to copy for a layer.
@@ -232,7 +242,7 @@ impl Q4Fast {
         }
         ensure!(plan.is_some() || pass.is_none() || self.ssd.is_some(), "not enough free VRAM for a pass of {t} tokens");
         let slots = plan.as_ref().map_or(0, |p| p.cap);
-        let wmax = plan.as_ref().map_or(wmax, |p| dense.max(p.w));
+        let wmax = plan.as_ref().map_or(wmax, |p| p.w);
         let mut acts = Vec::new();
         for &st in &strides {
             acts.push(s.alloc_zeros::<u8>(t * st)?);
@@ -324,9 +334,12 @@ impl Q4Fast {
             qsa_kv: m.load_function("pf_qsa_kv")?,
             qsa_comp: m.load_function("pf_qsa_comp")?,
             qsa_tail: m.load_function("pf_qsa_tail")?,
-            qsa_attn: m.load_function("pf_qsa_attn")?,
+            qsa_score: m.load_function("pf_qsa_score")?,
+            qsa_sel: m.load_function("pf_qsa_sel")?,
+            qsa_attn: (m.load_function("pf_qsa_attn")?, qsa_smem(d.budget_g, d.ratio)),
         };
-        for g in [&f.stage, &f.par, &f.qsa_kv, &f.qsa_comp, &f.qsa_attn] {
+        f.qsa_attn.0.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, f.qsa_attn.1 as i32)?;
+        for g in [&f.stage, &f.par, &f.qsa_kv, &f.qsa_comp, &f.qsa_score, &f.qsa_sel] {
             g.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, self.smem as i32)?;
         }
         let mut regions = Vec::new();
@@ -351,6 +364,10 @@ impl Q4Fast {
         if std::env::var_os("AMAF_PF_PROF").is_some() {
             eprintln!("q4 prefill: chunk {t}, {} steps, staging {nreg} x {} MiB, {} MiB per token", steps.len(), region >> 20, per_tok >> 10 >> 10);
         }
+        // Decoded matrices: in VRAM lent for the prompt if there is room.
+        let lent = plan.as_ref().map_or(0, |p| p.decoded);
+        let own_w = if lent == 0 { Some(s.alloc_zeros::<u16>(wmax.max(1))?) } else { None };
+        let w = own_w.as_ref().map_or(lent, |w| w.device_ptr(&s).0);
         let pass = plan.map(|p| self.pass_setup(p, &tables[0][..body])).transpose()?;
         self.pf = Some(Q4Pf {
             pass,
@@ -372,7 +389,9 @@ impl Q4Fast {
             x: s.alloc_zeros((t * xw).max(slots * h))?,
             y: s.alloc_zeros((t * yw).max(slots * h.max(2 * im)))?,
             a: s.alloc_zeros((t * aw).max(slots * im))?,
-            w: s.alloc_zeros(wmax.max(1))?,
+            w,
+            w_len: wmax,
+            _w: own_w,
             wb,
             slot: s.alloc_zeros(t * topk)?,
             cnt: s.alloc_zeros(d.ne)?,
@@ -479,7 +498,7 @@ impl Q4Fast {
         let t = pf.t;
         let ops0 = pf.ops.device_ptr(&s).0;
         let osz = std::mem::size_of::<Op>() as u64;
-        let (x, y, a, wbuf) = (pf.x.device_ptr(&s).0, pf.y.device_ptr(&s).0, pf.a.device_ptr(&s).0, pf.w.device_ptr(&s).0);
+        let (x, y, a, wbuf) = (pf.x.device_ptr(&s).0, pf.y.device_ptr(&s).0, pf.a.device_ptr(&s).0, pf.w);
         let (slot, cnt, list, prec) = (pf.slot.device_ptr(&s).0, pf.cnt.device_ptr(&s).0, pf.list.device_ptr(&s).0, pf.prec.device_ptr(&s).0);
         let handle = *pf.blas.handle();
         let gemm = |w: u64, m: i32, nn: i32, k: i32, xp: u64, yp: u64| gemm(handle, w, m, nn, k, xp, yp);
@@ -609,7 +628,7 @@ impl Q4Fast {
                     unsafe { s.launch_builder(&pf.f.scatter).arg(&dn).arg(&slot).arg(&(tk as i32)).arg(&y).launch(cfg(((tk + n) as u32, 1), 256, 0))? };
                     prof.tick(&s, 8)?;
                 }
-                _ => self.pf_step(pf, st, n, p0, &mut prof)?,
+                _ => self.pf_step(pf, st, n, p0, None, &mut prof)?,
             }
         }
         if prof.on() {

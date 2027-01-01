@@ -146,8 +146,8 @@ RTX 3050 Laptop 4 GB (PCIe 4.0 x8), Intel Core i5-11400H, 16 GB RAM, Kingston NV
 - 🎯 **Auf jeder Stufe derselbe Text.** Platzierung, Raten und Kopierreihenfolge ändern nur, *wann* die Bytes ankommen.
 - 🏆 **7.07 ist der beste Lauf** (127 Token nach einem Prompt aus 27). Mit den Ruhepausen, die den Laptop kühlen, rechne mit etwa 6.7.
 - ⏳ **Start:** 34 s zum Laden. Ein Prompt aus 27 Token brauchte in der ersten Version 6.1 s.
-- 📚 **Lange Prompts:** 3878 Token werden in 17.6 s gelesen (220 tok/s), 10,477 Token in 55 s (190 tok/s, Kontext
-  10752, 6000 MiB RAM und 104 MiB VRAM für Experten).
+- 📚 **Lange Prompts:** 3730 Token werden in 12.6 s gelesen (296 tok/s), 10,480 Token in 28.6 s (366 tok/s, Kontext
+  11264, 6000 MiB RAM und 104 MiB VRAM für Experten).
 - 📦 **Platte:** 72 GiB `.amaf`-Checkpoint plus eine Expertendatei von 44.8 GB, einmal in etwa 100 s geschrieben.
 
 <a id="run-it"></a>

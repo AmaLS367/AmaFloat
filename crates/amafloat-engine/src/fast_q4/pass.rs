@@ -112,6 +112,10 @@ const ROUTE: usize = 10;
 const STORE: [usize; 5] = [HS, HCD, MIXED, PROJ, ROUTE];
 const LOAD: [usize; 5] = [HS, HCD, PROJ, YBUF, ROUTE];
 
+/// After the 12 activation buffers in `fit_pass`: the experts' ring, the decoded matrices.
+const RING: usize = 12;
+const DECODED: usize = 13;
+
 /// Sizes of a pass (`Q4Fast::pass_plan`).
 pub(super) struct Plan {
     /// Tokens per chunk and per pass.
@@ -124,8 +128,9 @@ pub(super) struct Plan {
     /// (0: to be allocated).
     width: [usize; 12],
     at: [u64; 12],
-    /// The same for the ring.
+    /// The same for the ring and for the decoded matrices.
     ring: u64,
+    pub(super) decoded: u64,
 }
 
 pub(super) struct Pass {
@@ -148,6 +153,44 @@ pub(super) struct Pass {
     /// the last use of each.
     ring: [u64; 2],
     free: [Option<CudaEvent>; 2],
+}
+
+/// The most tokens up to `want` (at least `t`) of a pass whose buffers fit in `left` bytes and the
+/// blocks `lent`: `width` bytes per token and buffer, `row` more that are never lent, and the
+/// `fixed` buffers (index, bytes). With where they go in `lent` (0: nowhere).
+fn fit_pass(
+    want: usize,
+    lent: &[(u64, usize)],
+    left: usize,
+    t: usize,
+    row: usize,
+    fixed: [(usize, usize); 2],
+    width: &[usize; 12],
+) -> Option<(usize, [u64; 14])> {
+    let place = |cap: usize| {
+        let mut need: Vec<_> = (0..12).map(|b| (b, cap * width[b])).chain(fixed).filter(|n| n.1 > 0).collect();
+        need.sort_by_key(|n| std::cmp::Reverse(n.1));
+        let mut blocks = lent.to_vec();
+        let (mut at, mut own) = ([0u64; 14], cap * row);
+        for (b, need) in need {
+            match blocks.iter_mut().filter(|k| k.1 >= need).min_by_key(|k| k.1) {
+                Some(k) => {
+                    at[b] = k.0;
+                    *k = (k.0 + need as u64, k.1 - need);
+                }
+                None => own += need,
+            }
+        }
+        (own <= left).then_some(at)
+    };
+    let mut cap = want;
+    while cap >= t {
+        if let Some(at) = place(cap) {
+            return Some((cap, at));
+        }
+        cap -= cap.div_ceil(64);
+    }
+    None
 }
 
 impl Q4Fast {
@@ -248,7 +291,7 @@ impl Q4Fast {
         let d = self.net.d;
         let hz = !self.hzinfo.is_empty();
         let wb = env_or("AMAF_Q4_PF_WB", 8usize).max(1);
-        let w = if hz { wb * 3 * d.im * d.h } else { 0 };
+        let experts = if hz { wb * 3 * d.im * d.h } else { 0 };
         let mut width = [0; 12];
         for (i, b) in d.buf_bytes().into_iter().enumerate().filter(|(i, _)| STORE.contains(i) || LOAD.contains(i)) {
             width[i] = b.next_multiple_of(256);
@@ -259,39 +302,43 @@ impl Q4Fast {
         let kvz = self.kvz.as_ref().map_or(0, |k| 2 * k.step * 16);
         let slots = d.h * 2 + d.h.max(2 * d.im) * 4 + d.im * 2 + d.topk * 4;
         let row = 2 * size_of_val(&one[0]) + 8 + slots + kvz;
-        let left = free.checked_sub(wmax.max(w) * 2 + (64 << 20))?;
+        // Tokens per chunk: 128 or 256, fewer while their buffers take more than a third.
+        let left = free.checked_sub(wmax.max(experts) * 2 + (64 << 20))?;
         let small = if left < 1 << 30 { 128 } else { 256 };
-        let mut t = std::env::var("AMAF_PREFILL_T").ok().and_then(|v| v.parse().ok()).unwrap_or(small).clamp(1, want.max(1));
+        let most = std::env::var("AMAF_PREFILL_T").ok().and_then(|v| v.parse().ok()).unwrap_or(small).clamp(1, want.max(1));
+        let mut t = most;
         while t > 16 && t * per_tok > left / 3 {
             t /= 2;
         }
-        let left = left.checked_sub(t * per_tok)?;
-        // The rows a token keeps, the largest first, go to the blocks lent while they fit.
-        let mut order: Vec<usize> = (0..12).filter(|&b| width[b] > 0).collect();
-        order.sort_by_key(|&b| std::cmp::Reverse(width[b]));
-        let place = |cap: usize| {
-            let mut blocks = lent.to_vec();
-            let (mut at, mut own) = ([0u64; 13], cap * row);
-            // (Last the ring.)
-            for (b, need) in order.iter().map(|&b| (b, cap * width[b])).chain([(12, 2 * self.ring_bytes(wb))]) {
-                match blocks.iter_mut().filter(|k| k.1 >= need).min_by_key(|k| k.1) {
-                    Some(k) => {
-                        at[b] = k.0;
-                        *k = (k.0 + need as u64, k.1 - need);
-                    }
-                    None => own += need,
-                }
-            }
-            (own <= left).then_some(at)
+        let fit = |w: usize, t: usize| {
+            let left = free.checked_sub((64 << 20) + t * per_tok)?;
+            let fixed = [(RING, 2 * self.ring_bytes(wb)), (DECODED, (w * 2).next_multiple_of(256))];
+            fit_pass(want, lent, left, t, row, fixed, &width).map(|(cap, at)| (w, t, cap, at))
         };
-        let mut cap = want;
-        while cap >= t {
-            if let Some(at) = place(cap) {
-                return Some(Plan { t, cap, wb, w, width, at: std::array::from_fn(|b| at[b]), ring: at[12] });
-            }
-            cap -= cap.div_ceil(64);
-        }
-        None
+        let least = wmax.max(experts);
+        let plan = fit(least, t)?;
+        // VRAM that saves no pass goes to all matrices of a layer but the experts (`pass_dense`),
+        // then to longer chunks. (AMAF_Q4_PF_DENSE=0: neither, for tests.)
+        let mut room = self.dense_elems(one);
+        room.retain(|&w| w > least);
+        room.push(least);
+        let longer = || std::iter::successors(Some(most), |&x| (x > t).then_some(x / 2));
+        let spare = env_or("AMAF_Q4_PF_DENSE", 1u32) != 0;
+        let better = room.iter().filter(|_| spare).flat_map(|&w| longer().map(move |t| (w, t))).filter_map(|(w, t)| fit(w, t));
+        let (w, t, cap, at) = better.into_iter().find(|p| want.div_ceil(p.2) == want.div_ceil(plan.2)).unwrap_or(plan);
+        Some(Plan { t, cap, wb, w, width, at: std::array::from_fn(|b| at[b]), ring: at[RING], decoded: at[DECODED] })
+    }
+
+    /// Elements of every layer's matrices (hz) other than the experts, decoded; the largest first.
+    fn dense_elems(&self, one: &[Op]) -> Vec<usize> {
+        let layer = |ops: &[Op]| {
+            let size = |o: &Op| self.hzinfo.get(&o.w).map(|i| (o.w, (i.1 * i.2).next_multiple_of(128)));
+            ops.iter().filter(|o| o.ty == OP_GEMV).filter_map(size).collect::<HashMap<_, _>>().values().sum()
+        };
+        let mut v: Vec<usize> = one.split(|o| o.ty == OP_MOE_UP).map(layer).collect();
+        v.sort_by_key(|&x| std::cmp::Reverse(x));
+        v.dedup();
+        v
     }
 
     /// The buffers of a pass; `one`: a token's op table.
@@ -379,13 +426,13 @@ impl Q4Fast {
     }
 
     /// Run a step other than the experts on the first `n` tokens of the chunk buffers, the first
-    /// at position `p0`.
-    pub(super) fn pf_step(&mut self, pf: &mut Q4Pf, st: PfStep, n: usize, p0: usize, prof: &mut PfProf) -> Result<()> {
+    /// at position `p0`; `ready`: its matrix in BF16, if that has been decoded before.
+    pub(super) fn pf_step(&mut self, pf: &mut Q4Pf, st: PfStep, n: usize, p0: usize, ready: Option<u64>, prof: &mut PfProf) -> Result<()> {
         let s = self.stream.clone();
         let d = self.net.d;
         let osz = size_of::<Op>() as u64;
         let ops0 = pf.ops.device_ptr(&s).0;
-        let (x, y, wbuf) = (pf.x.device_ptr(&s).0, pf.y.device_ptr(&s).0, pf.w.device_ptr(&s).0);
+        let (x, y, wbuf) = (pf.x.device_ptr(&s).0, pf.y.device_ptr(&s).0, pf.w);
         let handle = *pf.blas.handle();
         let nt = n as i32;
         // AMAF_Q4_PF_QSA=0: QSA token by token (A/B).
@@ -396,9 +443,10 @@ impl Q4Fast {
                 // SAFETY (launches below): arguments match the kernels; the tables point at live buffers.
                 unsafe { s.launch_builder(&pf.f.stage).arg(&ops).arg(&x).launch(cfg((n as u32, 1), 256, self.smem))? };
                 prof.tick(&s, 0)?;
-                let wd = match hzi {
-                    None => w,
-                    Some((sl, _, _, split)) => {
+                let wd = match (ready, hzi) {
+                    (Some(at), _) => at,
+                    (None, None) => w,
+                    (None, Some((sl, _, _, split))) => {
                         let sp = split as i32;
                         unsafe { s.launch_builder(&pf.f.dequant).arg(&w).arg(&k).arg(&sp).arg(&wbuf).launch(cfg((dq_blocks(sl), 1), 128, 0))? };
                         prof.tick(&s, 1)?;
@@ -424,25 +472,8 @@ impl Q4Fast {
             }
             PfStep::Qsa { at } => {
                 let ops = ops0 + at as u64 * osz;
-                // Tokens with nc = (pos + 1) / R <= B attend to every complete group.
-                let (r, b) = (d.ratio, d.budget_g);
-                let j0 = if qsa_on { n.min(((b + 1) * r - 1).saturating_sub(p0)) } else { 0 };
-                let st = 3i32;
-                if j0 > 0 {
-                    let (g0, g1) = (p0 / r, (p0 + j0) / r);
-                    let (j0i, g0i) = (j0 as i32, g0 as i32);
-                    unsafe {
-                        s.launch_builder(&pf.f.qsa_kv).arg(&ops).arg(&st).launch(cfg((d.nkv as u32, j0 as u32), 256, self.smem))?;
-                        if g1 > g0 {
-                            s.launch_builder(&pf.f.qsa_comp).arg(&ops).arg(&st).arg(&g0i).launch(cfg(((g1 - g0) as u32, 1), 256, self.smem))?;
-                        }
-                        s.launch_builder(&pf.f.qsa_tail).arg(&ops).arg(&st).arg(&j0i).launch(cfg((1, 1), 256, 0))?;
-                        s.launch_builder(&pf.f.qsa_attn).arg(&ops).arg(&st).launch(cfg((d.nh as u32, j0 as u32), 256, self.smem))?;
-                    }
-                }
-                if j0 < n {
-                    let ops = ops + (3 * j0) as u64 * osz;
-                    let nops = (3 * (n - j0)) as i32;
+                if !qsa_on {
+                    let nops = (3 * n) as i32;
                     let null = 0u64;
                     unsafe {
                         let mut b = s.launch_builder(&self.func);
@@ -450,7 +481,36 @@ impl Q4Fast {
                         b.launch_cooperative(cfg((self.grid, 1), 256, self.smem))?;
                     }
                     self.bar_base += (nops as u64 - 1) * self.grid as u64;
+                    prof.tick(&s, 4)?;
+                    return Ok(());
                 }
+                let (r, b, st) = (d.ratio, d.budget_g, 3i32);
+                let (g0, g1) = (p0 / r, (p0 + n) / r);
+                let g0i = g0 as i32;
+                unsafe {
+                    s.launch_builder(&pf.f.qsa_kv).arg(&ops).arg(&st).launch(cfg((d.nkv as u32, n as u32), 256, self.smem))?;
+                    if g1 > g0 {
+                        s.launch_builder(&pf.f.qsa_comp).arg(&ops).arg(&st).arg(&g0i).launch(cfg(((g1 - g0) as u32, 1), 256, self.smem))?;
+                    }
+                    s.launch_builder(&pf.f.qsa_tail).arg(&ops).arg(&st).arg(&nt).launch(cfg((1, 1), 256, 0))?;
+                }
+                // Tokens from `j0` have more than B complete groups, (pos + 1) / R, and select: their
+                // scores and groups go to the GEMM buffers, idle here.
+                let j0 = n.min(((b + 1) * r - 1).saturating_sub(p0));
+                let fit = pf.y.len() / g1.max(1);
+                ensure!(j0 == n || fit > 0 && pf.x.len() / 2 >= n * b, "no room for the scores of {g1} groups");
+                let (stride, blocks) = (g1 as i64, g1.div_ceil(256) as u32);
+                for j in (j0..n).step_by(fit.max(1)) {
+                    let m = fit.min(n - j) as u32;
+                    let (o, sel) = (ops + (3 * j) as u64 * osz, x + (j * b * 4) as u64);
+                    unsafe {
+                        s.launch_builder(&pf.f.qsa_score).arg(&o).arg(&st).arg(&y).arg(&stride).launch(cfg((blocks, m), 256, self.smem))?;
+                        s.launch_builder(&pf.f.qsa_sel).arg(&o).arg(&st).arg(&y).arg(&stride).arg(&sel).launch(cfg((m, 1), 256, self.smem))?;
+                    }
+                }
+                let (attn, smem) = &pf.f.qsa_attn;
+                let tiles = (d.nkv * (d.nh / d.nkv).div_ceil(8)) as u32;
+                unsafe { s.launch_builder(attn).arg(&ops).arg(&st).arg(&x).launch(cfg((tiles, n as u32), 256, *smem))? };
                 prof.tick(&s, 4)?;
             }
             PfStep::Par { at } => {
@@ -505,6 +565,8 @@ impl Q4Fast {
         let mut ple = 0;
         for (l, part) in parts.into_iter().enumerate() {
             let has_ple = self.net.layers.get(l).is_some_and(|x| x.ple.is_some());
+            let ready = if n > t { self.pass_dense(pf, &pf.steps[part.clone()])? } else { HashMap::new() };
+            prof.tick(&s, 1)?;
             for i in (0..n).step_by(t) {
                 let m = t.min(n - i);
                 let ps = pf.pass.as_ref().unwrap();
@@ -520,7 +582,9 @@ impl Q4Fast {
                     s.memcpy_htod(&rows[ple][i * st..(i + m) * st], &mut pf.emb[ple].slice_mut(0..m * st))?;
                 }
                 for j in part.clone() {
-                    self.pf_step(pf, pf.steps[j], m, p0 + i, &mut prof)?;
+                    let st = pf.steps[j];
+                    let at = if let PfStep::Gemm { w, .. } = st { ready.get(&w).copied() } else { None };
+                    self.pf_step(pf, st, m, p0 + i, at, &mut prof)?;
                 }
                 if l < nl {
                     let PfStep::Moe { at, .. } = pf.steps[part.end] else { unreachable!() };
@@ -555,6 +619,44 @@ impl Q4Fast {
         self.host_pos += n;
         self.since += n;
         Ok(())
+    }
+
+    /// Decode the matrices of these steps (hz) for all chunks of a pass, as many as the experts'
+    /// buffer holds: it is idle between two layers' experts. Its start stays free for the others,
+    /// which every chunk decodes again. Returns where they are, by the address of the weights.
+    fn pass_dense(&self, pf: &Q4Pf, steps: &[PfStep]) -> Result<HashMap<u64, u64>> {
+        let s = &self.stream;
+        let mut mats: Vec<(u64, i32, HzInfo)> = Vec::new();
+        for st in steps {
+            if let PfStep::Gemm { k, w, hz: Some(i), .. } = *st
+                && mats.iter().all(|m| m.0 != w)
+            {
+                mats.push((w, k, i));
+            }
+        }
+        let size = |m: &(u64, i32, HzInfo)| m.2.1 * m.2.2;
+        mats.sort_by_key(|m| std::cmp::Reverse(size(m)));
+        let (base, mut end) = (pf.w, pf.w_len);
+        // The largest matrix that did not fit: every chunk decodes it at the start of the buffer.
+        let mut left = 0;
+        let mut at = HashMap::new();
+        for (i, m) in mats.iter().enumerate() {
+            // (The next one is the largest of those not placed yet.)
+            if size(m).next_multiple_of(128) + left.max(mats.get(i + 1).map_or(0, size)) > end {
+                left = left.max(size(m));
+                continue;
+            }
+            // (GEMM inputs and the decoder's wide stores are aligned.)
+            let to = (end - size(m)) & !127;
+            let (sl, _, _, split) = m.2;
+            let (to_p, sp) = (base + to as u64 * 2, split as i32);
+            // SAFETY: the matrix's decoded size fits at `to`; the experts of the layer before, which
+            // used the buffer, come earlier in the stream.
+            unsafe { s.launch_builder(&pf.f.dequant).arg(&m.0).arg(&m.1).arg(&sp).arg(&to_p).launch(cfg((dq_blocks(sl), 1), 128, 0))? };
+            at.insert(m.0, to_p);
+            end = to;
+        }
+        Ok(at)
     }
 
     /// Copy buffers `which` of the chunk that starts at token `i` of the pass, `m` tokens, to
@@ -608,7 +710,7 @@ impl Q4Fast {
             (m.sh_down, m.u_up as usize, m.u_down as usize)
         };
         let handle = *pf.blas.handle();
-        let (x, y, a, wbuf) = (pf.x.device_ptr(&s).0, pf.y.device_ptr(&s).0, pf.a.device_ptr(&s).0, pf.w.device_ptr(&s).0);
+        let (x, y, a, wbuf) = (pf.x.device_ptr(&s).0, pf.y.device_ptr(&s).0, pf.a.device_ptr(&s).0, pf.w);
         let (ups, slot) = (ps.ops.device_ptr(&s).0, ps.slot.device_ptr(&s).0);
         let downs = ups + (ps.cap * size_of::<Op>()) as u64;
         let (recs, list) = (ps.recs.device_ptr(&s).0, ps.list.device_ptr(&s).0);

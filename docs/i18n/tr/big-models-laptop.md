@@ -146,7 +146,7 @@ RTX 3050 Laptop 4 GB (PCIe 4.0 x8), Intel Core i5-11400H, 16 GB RAM, Kingston NV
 - 🎯 **Her aşamada aynı metin.** Yerleşim, tahmin ve kopya sırası yalnızca baytların *ne zaman* geldiğini değiştirir.
 - 🏆 **7.07 en iyi çalıştırmadır** (27 tokenlık istemden sonra 127 token). Dizüstünü serinleten boşta uyuklamalarla yaklaşık 6.7 bekle.
 - ⏳ **Açılış:** yükleme 34 s. İlk sürümde 27 tokenlık istem 6.1 s sürüyordu.
-- 📚 **Uzun istemler:** 3878 token 17.6 s'de okunur (220 tok/s), 10,477 token 55 s'de (190 tok/s, bağlam 10752, uzmanlar için
+- 📚 **Uzun istemler:** 3730 token 12.6 s'de okunur (296 tok/s), 10,480 token 28.6 s'de (366 tok/s, bağlam 11264, uzmanlar için
   6000 MiB RAM ve 104 MiB VRAM).
 - 📦 **Disk:** 72 GiB `.amaf` checkpoint'i ve yaklaşık 100 s'de bir kez yazılan 44.8 GB'lık uzman dosyası.
 

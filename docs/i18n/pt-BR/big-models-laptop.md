@@ -147,8 +147,8 @@ Pesos `.amaf` com `--hz`, contexto 1024, 8000 MiB de RAM e 400 MiB de VRAM para 
 - 🏆 **7.07 é a melhor execução** (127 tokens depois de um prompt de 27). Com os cochilos em ociosidade que esfriam o notebook,
   espere cerca de 6.7.
 - ⏳ **Partida:** 34 s para carregar. Um prompt de 27 tokens levava 6.1 s na primeira versão.
-- 📚 **Prompts longos:** 3878 tokens são lidos em 17.6 s (220 tok/s), 10,477 tokens em 55 s (190 tok/s, contexto
-  10752, 6000 MiB de RAM e 104 MiB de VRAM para especialistas).
+- 📚 **Prompts longos:** 3730 tokens são lidos em 12.6 s (296 tok/s), 10,480 tokens em 28.6 s (366 tok/s, contexto
+  11264, 6000 MiB de RAM e 104 MiB de VRAM para especialistas).
 - 📦 **Disco:** 72 GiB de checkpoint `.amaf` mais um arquivo de especialistas de 44.8 GB, gravado uma vez em cerca de 100 s.
 
 <a id="run-it"></a>

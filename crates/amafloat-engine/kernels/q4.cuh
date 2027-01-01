@@ -590,12 +590,8 @@ __device__ __forceinline__ unsigned qsa_key(float f) {
     return (u & 0x80000000u) ? ~u : u | 0x80000000u;
 }
 
-__device__ void qsa_sel_op(const Op& op, float* sm, float* red) {
-    const QsaArgs a = qsa_args(op);
-    const int t = threadIdx.x, pos = __ldcg((const int*)op.p[2]), nc = (pos + 1) / a.R;
-    if (blockIdx.x != 0 || nc <= a.B) return;
-    const float* sc = (const float*)op.s[2];
-    int* sel = (int*)op.p[5];
+__device__ void qsa_select(const QsaArgs& a, int nc, const float* sc, int* sel, float* sm) {
+    const int t = threadIdx.x;
     unsigned* hist = (unsigned*)sm;  // 256
     __shared__ unsigned s_prefix, s_need;
     unsigned prefix = 0, need = a.B;  // keys > prefix-range already counted: need more from the range
@@ -656,6 +652,12 @@ __device__ void qsa_sel_op(const Op& op, float* sm, float* red) {
         }
         __syncthreads();
     }
+}
+
+__device__ void qsa_sel_op(const Op& op, float* sm, float* red) {
+    const QsaArgs a = qsa_args(op);
+    const int nc = (__ldcg((const int*)op.p[2]) + 1) / a.R;
+    if (blockIdx.x == 0 && nc > a.B) qsa_select(a, nc, (const float*)op.s[2], (int*)op.p[5], sm);
 }
 
 // Attention of q head h over the selected tokens (one block per head): x = proj, y = out
@@ -818,13 +820,13 @@ extern "C" __global__ void pf_q4_scatter(const Op* ops, const int* slot, int Tk,
     for (int i = threadIdx.x; i < H; i += blockDim.x) y[i] = f2bf(src[i]);
 }
 
-// Prefill QSA of tokens whose attention takes every complete group (nc <= B): ops[tt * st]
-// = token tt's OP_QSA (+2: its OP_QSA_ATTN). pf_qsa_kv (grid kv heads x tokens): k and v
-// into the caches, as qsa_op. pf_qsa_comp (block = group g0 + blockIdx.x completed by these
-// tokens): its compressed indexer key, from the tokens' raw keys and the tail (earlier
-// positions). pf_qsa_tail: the tail gets the raw keys of the last min(T, R) tokens (all
-// a later group can read). No
-// scores: no token here selects. pf_qsa_attn (grid heads x tokens): qsa_attn_op.
+// Prefill QSA, all tokens at once: ops[tt * st] = token tt's OP_QSA (+2: its OP_QSA_ATTN).
+// pf_qsa_kv (grid kv heads x tokens): k and v into the caches, as qsa_op. pf_qsa_comp (block =
+// group g0 + blockIdx.x completed by these tokens): its compressed indexer key, from the tokens'
+// raw keys and the tail (earlier positions). pf_qsa_tail: the tail gets the raw keys of the last
+// min(T, R) tokens (all a later group can read). Tokens with more than B complete groups:
+// pf_qsa_score (grid blocks x tokens) scores their groups, pf_qsa_sel (block = token) selects.
+// pf_qsa_attn: qsa_attn_op, the same bits.
 extern "C" __global__ void __launch_bounds__(NT) pf_qsa_kv(const Op* ops, int st) {
     extern __shared__ float sm[];
     __shared__ float red[32];
@@ -880,8 +882,137 @@ extern "C" __global__ void pf_qsa_tail(const Op* ops, int st, int T) {
     }
 }
 
-extern "C" __global__ void __launch_bounds__(NT) pf_qsa_attn(const Op* ops, int st) {
+// Token y's group scores into scores + y * stride, one warp per group.
+extern "C" __global__ void __launch_bounds__(NT) pf_qsa_score(const Op* ops, int st, float* scores, long long stride) {
     extern __shared__ float sm[];
     __shared__ float red[32];
-    qsa_attn_op(ops[(size_t)blockIdx.y * st + 2], sm, red);
+    const Op& op = ops[(size_t)blockIdx.y * st];
+    const QsaArgs a = qsa_args(op);
+    const int t = threadIdx.x, pos = __ldcg((const int*)op.p[2]), nc = (pos + 1) / a.R;
+    float* iqs = sm + NT;
+    qsa_iq(op, a, pos, iqs, sm, red);
+    for (int g = blockIdx.x * WPB + (t >> 5); g < nc; g += gridDim.x * WPB) {
+        const float sc = qsa_score(a, (const bf16*)op.p[5] + (size_t)g * a.di, iqs);
+        if ((t & 31) == 0) scores[blockIdx.y * stride + g] = sc;
+    }
+}
+
+// Their top B into sel + y * B.
+extern "C" __global__ void __launch_bounds__(NT) pf_qsa_sel(const Op* ops, int st, const float* scores, long long stride, int* sel) {
+    extern __shared__ float sm[];
+    const Op& op = ops[(size_t)blockIdx.x * st];
+    const QsaArgs a = qsa_args(op);
+    qsa_select(a, (__ldcg((const int*)op.p[2]) + 1) / a.R, scores + blockIdx.x * stride, sel + (size_t)blockIdx.x * a.B, sm);
+}
+
+// Sum of d[q] over the warp for 8 queries, in the order of warp_sum: each halving of the lanes
+// halves the queries a lane carries. Returns the sum of query qsa_lane_q(lane).
+__device__ __forceinline__ int qsa_lane_q(int lane) { return ((lane >> 2) & 1) * 4 + ((lane >> 3) & 1) * 2 + ((lane >> 4) & 1); }
+__device__ __forceinline__ float qsa_sum8(const float* d, int lane) {
+    float e[4], f[2];
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+        e[i] = (lane & 16 ? d[2 * i + 1] : d[2 * i]) + __shfl_xor_sync(0xffffffffu, lane & 16 ? d[2 * i] : d[2 * i + 1], 16);
+#pragma unroll
+    for (int i = 0; i < 2; i++) f[i] = (lane & 8 ? e[2 * i + 1] : e[2 * i]) + __shfl_xor_sync(0xffffffffu, lane & 8 ? e[2 * i] : e[2 * i + 1], 8);
+    float v = (lane & 4 ? f[1] : f[0]) + __shfl_xor_sync(0xffffffffu, lane & 4 ? f[0] : f[1], 4);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    return v;
+}
+
+// qsa_attn_op of token blockIdx.y for up to 8 q heads that share a kv head: its rows are read
+// once for all of them (blockIdx.x = kv head * tiles + tile of 8 heads). sel [tokens][B]: the
+// groups of tokens that select. Shared memory: [T][8] bf16 scores, then the B groups
+// (fast_q4/prefill.rs `qsa_smem`).
+extern "C" __global__ void __launch_bounds__(NT, 2) pf_qsa_attn(const Op* ops, int st, const int* sel) {
+    extern __shared__ uint4 smq[];
+    __shared__ float red[32];
+    const Op& op = ops[(size_t)blockIdx.y * st + 2];
+    const QsaArgs a = qsa_args(op);
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5, pos = __ldcg((const int*)op.p[2]);
+    const int G = a.nh / a.nkv, tiles = (G + 7) / 8, kh = blockIdx.x / tiles, q0 = blockIdx.x % tiles * 8, nq = min(8, G - q0);
+    const int nc = (pos + 1) / a.R, S = a.B * a.R;
+    const bool all = nc <= a.B;
+    const int T = all ? pos + 1 : S + (pos + 1 - nc * a.R);
+    const bf16* proj = (const bf16*)op.x + (size_t)(kh * G + q0) * 2 * a.hd;
+    float qf[8][8];
+    {
+        float* qs = (float*)smq;
+        for (int q = 0; q < nq; q++) {
+            const float v = q4_norm_rope(ldf(proj + (size_t)q * 2 * a.hd + t), (const float*)op.p[0], op.f0, a.hd, a.rd,
+                                         (const float*)op.p[1], pos, qs + 8 * NT, red);
+            qs[q * NT + t] = v;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int q = 0; q < 8; q++)
+#pragma unroll
+            for (int e = 0; e < 8; e++) qf[q][e] = q < nq ? qs[q * NT + lane * 8 + e] : 0.0f;
+        __syncthreads();
+    }
+    bf16* P = (bf16*)smq;
+    int* grp = (int*)(smq + S + a.R);
+    if (!all)
+        for (int g = t; g < a.B; g += NT) grp[g] = __ldcg(sel + (size_t)blockIdx.y * a.B + g) * a.R;
+    __syncthreads();
+    const auto row = [&](int j) { return all ? j : j < S ? grp[j / a.R] + j % a.R : nc * a.R + (j - S); };
+    const size_t base = (size_t)kh * a.maxt;
+    const bf16* K = (const bf16*)op.p[3] + base * a.hd;
+    const bf16* V = (const bf16*)op.p[4] + base * a.hd;
+    const Kvz kz = kvz_at(op.p[3], a.nkv, a.maxt, a.hd), vz = kvz_at(op.p[4], a.nkv, a.maxt, a.hd);
+    const int lq = qsa_lane_q(lane);
+    float m1 = -INFINITY;
+    for (int j0 = w; j0 < T; j0 += 4 * WPB) {
+        uint4 kk[4];
+#pragma unroll
+        for (int u = 0; u < 4; u++) {
+            const int r = row(min(j0 + u * WPB, T - 1));
+            kk[u] = KVZ_ON ? kvz_load8(kz, base + r, lane * 8) : __ldcg(reinterpret_cast<const uint4*>(K + (size_t)r * a.hd) + lane);
+        }
+#pragma unroll
+        for (int u = 0; u < 4; u++) {
+            const int j = j0 + u * WPB;
+            if (j >= T) break;
+            float d[8];
+#pragma unroll
+            for (int q = 0; q < 8; q++) d[q] = dot8(kk[u], qf[q]);
+            const float s = bfr(bfr(qsa_sum8(d, lane)) * op.f1);
+            if ((lane & 3) == 0) P[j * 8 + lq] = f2bf(s);
+            m1 = fmaxf(m1, s);
+        }
+    }
+    __syncthreads();
+    for (int q = 0; q < nq; q++) {
+        const float mx = block_max(lq == q ? m1 : -INFINITY, red);
+        float sum = 0.0f;
+        for (int j = t; j < T; j += NT) sum += expf(bf2f(P[j * 8 + q]) - mx);
+        sum = block_sum(sum, red);
+        for (int j = t; j < T; j += NT) P[j * 8 + q] = f2bf(expf(bf2f(P[j * 8 + q]) - mx) / sum);
+    }
+    __syncthreads();
+    float o[8] = {};
+    for (int j0 = 0; j0 < T; j0 += 8) {
+        float v[8];
+#pragma unroll
+        for (int u = 0; u < 8; u++) {
+            const int r = row(min(j0 + u, T - 1));
+            v[u] = KVZ_ON ? __uint_as_float(kvz_load1(vz, base + r, t) << 16) : ldf(V + (size_t)r * a.hd + t);
+        }
+#pragma unroll
+        for (int u = 0; u < 8; u++) {
+            if (j0 + u >= T) break;
+            const uint4 p = smq[j0 + u];
+            const unsigned pw[4] = {p.x, p.y, p.z, p.w};
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                o[2 * q] += __uint_as_float(pw[q] << 16) * v[u];
+                o[2 * q + 1] += __uint_as_float(pw[q] & 0xffff0000u) * v[u];
+            }
+        }
+    }
+    bf16* y = (bf16*)op.y + (size_t)(kh * G + q0) * a.hd;
+#pragma unroll
+    for (int q = 0; q < 8; q++)
+        if (q < nq) y[(size_t)q * a.hd + t] = f2bf(bfr(bfr(o[q]) * bfr(sigm(ldf(proj + (size_t)q * 2 * a.hd + a.hd + t)))));
 }

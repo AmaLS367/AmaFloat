@@ -26,6 +26,15 @@ Benchmark numbers come from the commits that introduced them; current results li
   6.74 → 7.00 on code, same text
 - The `ssd` line of `amafloat-run` shows how many experts were read on a guess, and how many of them the next layer used
 
+### 📚 Long Qwen4 prompts
+
+- **Twice as fast with experts from the SSD:** Qwen4-35B-A3B on an RTX 3050 4 GB (`--hz`) reads a 10,480-token prompt in 28.6 s instead of
+  56.4 s (186 → 366 tok/s, one run each). Logits are bit-identical to the previous version at the same chunk length
+- **Attention past the QSA budget runs for a whole chunk at once** (it went token by token after about 2050 tokens), and 8 heads that
+  share K / V read them once: 25.8 → 5.9 s of that prompt
+- **The matrices of a layer are decoded once per pass** and not for every chunk: 7.0 → 0.1 s. They, and longer chunks, use VRAM that
+  was idle during a prompt
+
 ### 🧟 OpenGL backend for GPUs without Vulkan
 
 - **`--backend opengl`** in `amafloat-run` and `amafloat-serve` (Linux, feature `opengl`): Llama-like models (Llama, SmolLM2, Mistral,
