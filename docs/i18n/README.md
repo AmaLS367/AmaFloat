@@ -8,7 +8,7 @@ The English pages are the original. Translations can lag behind them: if they di
 
 ## English
 
-[Overview](../../README.md) · [Command line](../../docs/cli.md) · [Server](../../docs/serving.md) · [Text to speech](../../docs/speech.md) · [Diffusion](../../docs/diffusion.md) · [ComfyUI](../../comfyui/README.md) · [Older GPUs](../../docs/older-gpus.md) · [Hidden quantization](../../docs/hidden-quantization.md) · [Any bit width and 8-bit](../../docs/varbit-and-8bit.md) · [Model benchmarks](../../docs/model-benchmarks.md) · [Community benchmarks](../../docs/community-benchmarks.md) · [Qwen4 on 4 GB](../../docs/qwen4-laptop.md)
+[Overview](../../README.md) · [Command line](../../docs/cli.md) · [Server](../../docs/serving.md) · [Text to speech](../../docs/speech.md) · [Diffusion](../../docs/diffusion.md) · [ComfyUI](../../comfyui/README.md) · [Older GPUs](../../docs/older-gpus.md) · [Hidden quantization](../../docs/hidden-quantization.md) · [Any bit width and 8-bit](../../docs/varbit-and-8bit.md) · [Model benchmarks](../../docs/model-benchmarks.md) · [Community benchmarks](../../docs/community-benchmarks.md) · [Big models on 4 GB](../../docs/big-models-laptop.md)
 
 <a id="ru"></a>
 

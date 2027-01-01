@@ -386,6 +386,10 @@ python3 scripts/run_qwen4.py   # wählt die Einstellungen für Ihre GPU und Ihre
 
 Funktionsweise, Messungen und Grenzen: [docs/i18n/de/qwen4-laptop.md](qwen4-laptop.md).
 
+### 🎬 Video mit Ton auf demselben Laptop
+
+**MiniMax H3 pruned** und sein 32B-Textencoder, **91.7 GB in BF16**, erzeugen in ComfyUI einen 5-Sekunden-Clip mit Ton (960×544) in **etwa 11 Minuten**: ohne Quantisierung, mit einer Turbo-LoRA für 4 Schritte, die Gewichte werden von der SSD gelesen. Workflow und Messungen (auf Englisch): [docs/big-models-laptop.md](../../big-models-laptop.md#minimax-h3).
+
 ---
 
 <a id="kvz"></a>

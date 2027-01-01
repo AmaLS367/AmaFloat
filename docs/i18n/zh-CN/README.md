@@ -386,6 +386,10 @@ python3 scripts/run_qwen4.py   # 按你的 GPU 和内存选择设置
 
 原理、实测与限制: [docs/i18n/zh-CN/qwen4-laptop.md](qwen4-laptop.md).
 
+### 🎬 同一台笔记本上生成带声音的视频
+
+**MiniMax H3 pruned** 连同 32B 文本编码器，**BF16 共 91.7 GB**，在 ComfyUI 中**约 11 分钟**生成一段 5 秒带声音的视频（960×544）：无量化，使用 4 步 turbo LoRA，权重从 SSD 读取。工作流与实测（英文）：[docs/big-models-laptop.md](../../big-models-laptop.md#minimax-h3).
+
 ---
 
 <a id="kvz"></a>

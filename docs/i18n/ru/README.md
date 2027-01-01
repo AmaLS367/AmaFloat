@@ -386,6 +386,10 @@ python3 scripts/run_qwen4.py   # подбирает настройки под в
 
 Устройство, замеры и ограничения: [docs/i18n/ru/qwen4-laptop.md](qwen4-laptop.md).
 
+### 🎬 Видео со звуком на том же ноутбуке
+
+**MiniMax H3 pruned** вместе с текстовым энкодером на 32B, **91.7 GB в BF16**, делает 5-секундный ролик со звуком (960×544) **примерно за 11 минут** в ComfyUI: без квантования, с turbo LoRA на 4 шага, веса читаются с SSD. Воркфлоу и замеры (на английском): [docs/big-models-laptop.md](../../big-models-laptop.md#minimax-h3).
+
 ---
 
 <a id="kvz"></a>

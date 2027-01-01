@@ -386,6 +386,10 @@ python3 scripts/run_qwen4.py   # GPU와 RAM에 맞는 설정을 고릅니다
 
 동작 원리, 측정, 제한 사항: [docs/i18n/ko/qwen4-laptop.md](qwen4-laptop.md).
 
+### 🎬 같은 노트북에서 소리가 있는 영상
+
+**MiniMax H3 pruned**와 32B 텍스트 인코더(**BF16 기준 91.7 GB**)가 ComfyUI에서 소리가 있는 5초 영상(960×544)을 **약 11분**에 만듭니다. 양자화 없이 4스텝 turbo LoRA를 쓰고, 가중치는 SSD에서 읽습니다. 워크플로와 측정값(영어): [docs/big-models-laptop.md](../../big-models-laptop.md#minimax-h3).
+
 ---
 
 <a id="kvz"></a>

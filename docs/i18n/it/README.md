@@ -386,6 +386,10 @@ python3 scripts/run_qwen4.py   # sceglie le impostazioni per la tua GPU e RAM
 
 Funzionamento, misure e limiti: [docs/i18n/it/qwen4-laptop.md](qwen4-laptop.md).
 
+### 🎬 Video con audio sullo stesso portatile
+
+**MiniMax H3 pruned** e il suo encoder di testo da 32B, **91.7 GB in BF16**, creano in ComfyUI una clip di 5 secondi con audio (960×544) in **circa 11 minuti**: senza quantizzazione, con una turbo LoRA a 4 passi e i pesi letti dall'SSD. Workflow e misure (in inglese): [docs/big-models-laptop.md](../../big-models-laptop.md#minimax-h3).
+
 ---
 
 <a id="kvz"></a>

@@ -7,6 +7,15 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+- **MiniMax H3 pruned on a 4 GB laptop:** video with sound in ComfyUI on an RTX 3050 with 16 GB of RAM, a 5-second clip in about
+  11 minutes with a turbo LoRA, without quantization ([docs](docs/big-models-laptop.md#minimax-h3), with a ready workflow).
+- **`amafloat-torch` reads weights from the SSD:** on Linux, a model that fits neither in VRAM nor in the free RAM is read from
+  its `.amaf.safetensors` file in every pass, several layers ahead, with the spare RAM as a cache. Automatic with host
+  streaming; `disk_streaming` in `amafloat.load` forces it on or off.
+- **ComfyUI: compressed text encoders** with the new node *AmaFloat Load Compressed CLIP*.
+- Files larger than RAM and swap together can be opened: tensors are mapped one by one.
+- The guide to Qwen4 on a laptop is now a part of [Big models on a 4 GB laptop](docs/big-models-laptop.md).
+
 ## [0.4.0] - 2027-01-01
 
 - **Pascal (`sm_61`) `--hz` defaults to HZ v1:** below `sm_70` the paired-stream HZ2 layout is slower (GTX 1080 8 GB, LFM3-1.7B: 69.7 vs 61.0 tok/s), so `--hz` now selects HZ v1 there; `AMAF_HZ2=1`/`0` overrides. HZ v1 also shares one 512 B LUT per block instead of one per GEMV specialization (3,888 -> 816 B static shared memory). LFM3 configs with `rope_type: "proportional"` (current `LiquidAI/LFM3-1.7B`) now load directly.

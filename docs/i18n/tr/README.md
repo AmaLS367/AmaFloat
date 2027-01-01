@@ -386,6 +386,10 @@ python3 scripts/run_qwen4.py   # GPU ve RAM'inize göre ayarları seçer
 
 Çalışma şekli, ölçümler ve sınırlar: [docs/i18n/tr/qwen4-laptop.md](qwen4-laptop.md).
 
+### 🎬 Aynı dizüstünde sesli video
+
+**MiniMax H3 pruned** ve 32B metin kodlayıcısı, **BF16 olarak 91.7 GB**, ComfyUI'de 5 saniyelik sesli bir klibi (960×544) **yaklaşık 11 dakikada** üretir: niceleme yok, 4 adımlık turbo LoRA ile, ağırlıklar SSD'den okunur. İş akışı ve ölçümler (İngilizce): [docs/big-models-laptop.md](../../big-models-laptop.md#minimax-h3).
+
 ---
 
 <a id="kvz"></a>

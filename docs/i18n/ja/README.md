@@ -386,6 +386,10 @@ python3 scripts/run_qwen4.py   # GPU と RAM に合わせて設定を選びま�
 
 しくみ・測定値・制限: [docs/i18n/ja/qwen4-laptop.md](qwen4-laptop.md).
 
+### 🎬 同じノート PC で音声付き動画
+
+**MiniMax H3 pruned** と 32B テキストエンコーダー（**BF16 で 91.7 GB**）が、ComfyUI で 5 秒の音声付き動画（960×544）を**約 11 分**で生成します。量子化なし、4 ステップの turbo LoRA を使用、重みは SSD から読み込みます。ワークフローと測定値（英語）: [docs/big-models-laptop.md](../../big-models-laptop.md#minimax-h3).
+
 ---
 
 <a id="kvz"></a>

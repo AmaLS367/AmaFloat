@@ -139,6 +139,13 @@ checkpoint must use ComfyUI's key layout, not the diffusers one.
 
 </details>
 
+**Text encoders** have a loader too: **AmaFloat Load Compressed CLIP** (needs `amafloat-torch` 0.4.1) reads an
+`.amaf.safetensors` file from `models/text_encoders`. So far it has been tested with the encoder of MiniMax H3.
+
+> [!TIP]
+> **Video with sound on a 4 GB laptop:** MiniMax H3 with its 32B text encoder, as a
+> [ready workflow](https://github.com/AmaLS367/AmaFloat/blob/master/docs/big-models-laptop.md#minimax-h3).
+
 > [!TIP]
 > **Try a ready-made file:** [Wan2.1 T2V 1.3B](https://huggingface.co/AmaLS367/Wan2.1-T2V-1.3B-AmaFloat), 1.95 GB
 > instead of 2.84 GB. Put it into `models/diffusion_models/`.
@@ -200,7 +207,8 @@ identical with every value.
 
 **Model larger than your VRAM?** Leave `host_streaming` on `auto`. When the compressed model does not fit, its
 layers are streamed from RAM on every step. It is slower, as everything crosses the PCIe bus, but it runs.
-`on` forces this mode and `off` keeps the weights in VRAM. This mode pins the compressed weights in RAM, unless
+`on` forces this mode and `off` keeps the weights in VRAM. On Linux, when they do not fit in the free RAM
+either, they are read from the SSD on every step (`amafloat-torch` 0.4.1). This mode pins the compressed weights in RAM, unless
 ComfyUI runs with `--disable-pinned-memory` (less RAM, slower streaming).
 
 ComfyUI still manages the memory: the compressed weights leave the GPU when it needs room for the

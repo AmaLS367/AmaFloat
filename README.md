@@ -404,7 +404,11 @@ On an **RTX 3050 4 GB with 16 GB of RAM** the experts are streamed from the NVMe
 python3 scripts/run_qwen4.py   # picks the settings for your GPU and RAM
 ```
 
-How it works, measurements and limits: [docs/qwen4-laptop.md](docs/qwen4-laptop.md).
+How it works, measurements and limits: [Big models on a 4 GB laptop](docs/big-models-laptop.md#qwen4).
+
+### 🎬 Video with sound on the same laptop
+
+**MiniMax H3 pruned** and its 32B text encoder, **91.7 GB in BF16**, make a 5-second clip with sound (960×544) in **about 11 minutes** in ComfyUI: no quantization, a 4-step turbo LoRA, the weights read from the SSD. Workflow and measurements: [Big models on a 4 GB laptop](docs/big-models-laptop.md#minimax-h3).
 
 ---
 

@@ -31,7 +31,7 @@ WIDTH = 1440
 DOCS = {"rtx3050": "model-benchmarks.md", "t4": "model-benchmarks.md",
         "qwen4": "model-benchmarks.md", "eightbit": "varbit-and-8bit.md",
         "diffusion": "diffusion.md", "rtx5080": "community-benchmarks.md",
-        "oldgpu": "older-gpus.md", "qwen4laptop": "qwen4-laptop.md",
+        "oldgpu": "older-gpus.md", "qwen4laptop": "big-models-laptop.md",
         "speech": "speech.md"}
 OUTPUT = {}  # file name -> SVG text, filled by Chart.save
 

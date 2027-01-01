@@ -74,7 +74,7 @@ All of them read `.safetensors`, and `.amaf` files too.
 > files in place. `--copy` makes separate copies.
 
 > [!NOTE]
-> **Experts from the SSD** ([Qwen4 on a laptop](qwen4-laptop.md)): the first run with an overlay writes the changed experts to
+> **Experts from the SSD** ([Qwen4 on a laptop](big-models-laptop.md#qwen4)): the first run with an overlay writes the changed experts to
 > `<expert file>.overlay`, once per overlay and scale. The next overlay replaces that file.
 
 An overlay remembers which model it was made for and refuses another one, also of the same shape. Merge an overlay with
