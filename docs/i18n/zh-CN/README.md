@@ -114,7 +114,7 @@ amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
 | :--- | :--- | :--- |
 | **CUDA** (`sm_75+`) | ✅ 支持 | 常驻巨型内核（`amafloat-run` / `amafloat-serve`）、推测解码（`--spec` / `--mtp` / `--dflash`；`--spec` / `--dflash` 也支持 Vulkan）以及 `mistral.rs --isq amaf`。一次构建即可通过 `sm_75` PTX 在 Turing 及以后的任何 NVIDIA GPU 上运行（T4、A10/A10G、A100、L4、H100、B200、RTX 20xx–50xx；`sm_70` 的 V100 尚未用 CUDA 12 测试）。**Pascal**（GTX 10xx、P100）有单独的构建：[`sm_60` 搭配 CUDA 12](older-gpus.md)，🧪 尚未在这类 GPU 上运行过。 |
 | **Vulkan** (`1.2`) | ✅ 支持 | 支撑 `pip install amafloat` 和独立 ZIP（`--backend vulkan`，适用于 AMD、Intel、NVIDIA）：类 Llama 模型、LFM3、Nanbeige、Phi-3/3.5/4-mini、Qwen3.5、SenseNova-Loop、Gemma 4、Muse Glimmer 1.5、专家位于主机可见内存的 Qwen4 MoE；支持 BF16、`--hz`、`--kvz`、批量预填充和快照（[详情](#vulkan-engine)）。 |
-| **Metal** (`Metal 3`) | 🧪 已实现，尚未在硬件上运行 | Apple Silicon（`--backend metal`）：相同的引擎和生成的 MSL 内核（`ops.comp` → SPIR-V → MSL），支持 Vulkan 的全部模型和选项（[详情](#metal-engine)）。已通过 CPU 上的 MSL 模拟和 `aarch64-apple-darwin` 编译验证。 |
+| **Metal** (`Metal 3`) | 🧪 可在 Apple Silicon 上运行，尚未调优 | Apple Silicon（`--backend metal`）：相同的引擎和生成的 MSL 内核（`ops.comp` → SPIR-V → MSL），支持 Vulkan 的全部模型和选项（[详情](#metal-engine)）。在 M3 Max 上，BF16 与 `--hz` 的 logits 完全一致（[#49](https://github.com/AmaLS367/AmaFloat/issues/49), [#50](https://github.com/AmaLS367/AmaFloat/issues/50)）。 |
 | **OpenGL** (`4.3`) | 🧪 新增，面向非常老的 GPU | Linux，`--backend opengl`，源码构建：适用于没有 Vulkan、也没有当前版本 CUDA 的 GPU。支持 BF16 的类 Llama 模型（无 `--hz`）。Fermi 家族的 GT 730 以 18 tok/s 运行 SmolLM2-135M（[指南](older-gpus.md#opengl)）。 |
 | **CPU** | ✅ 支持 | `mistral.rs --cpu --dtype bf16 --isq amaf`（借助共享的 `HgemvLayout`，内存减少 ~46%）、`amafloat-run --engine candle --cpu` 和 `amafloat bench`。 |
 | **PyTorch / ComfyUI** | ✅ 支持 | `amafloat-torch`（`crates/amafloat-torch`，`import amafloat`）以及用于 `diffusers` / Wan2.1 / SANA 的 [`comfyui/`](../../../comfyui) 节点（[详情](#diffusion)）。 |
@@ -591,7 +591,7 @@ target/release/vk-check --model models/qwen3-0.6b --chat --both   # compare agai
 ### Metal 引擎（`amafloat-run --backend metal`）
 
 > [!NOTE]
-> 在没有 Mac 的情况下构建和验证：生成的 MSL 3.0 在 CPU 模拟器中运行，Metal 主机代码可为 `aarch64-apple-darwin` 编译。尚未在 Apple 硬件上运行，欢迎提供 Apple Silicon 的基准测试和调优！
+> 在没有 Mac 的情况下开发：生成的 MSL 3.0 在 CPU 模拟器中测试，Metal 宿主代码针对 `aarch64-apple-darwin` 编译。首批真机运行（M3 Max，Qwen3-0.6B 和 Qwen3-8B）中 BF16 与 `--hz` 的 logits 完全一致；`--hz` 节省 28–30% 的权重内存，但解码速度只有 BF16 的 35–42%（[结果](../../community-benchmarks.md#12-apple-m3-max)）。欢迎提交基准测试与调优！
 
 通过 `amafloat-gpu` 的 `device.rs` API 共用完全相同的 Rust 引擎（`vkfast.rs`、`vkq4.rs`、`vkprefill.rs`），`ops.comp` 在构建时编译（`glslc` → `spirv-cross --force-temporary` → MSL 3.0）。在统一内存的 Apple Silicon 上，所有缓冲区使用共享存储（Qwen4 专家、`--kv-host` 和预填充临时区零拷贝）。支持 Vulkan 的所有模型和选项（`--hz`、`--kvz`、批量预填充、快照、`amafloat-serve`）。
 
@@ -704,46 +704,58 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 
 ## 🗺️ 路线图
 
-### 近期
+### ⚡ 速度
+
+在 BF16 解码已经受限于内存带宽的地方，`--hz` 应当明显快于 BF16。在 CUDA 之外目前还做不到，因为瓶颈是 Huffman 解码器。以下所有工作都保持输出逐位一致。
+
+- [ ] 解码器基准测试：用一条简短命令给几种 GEMV 内核变体计时，供 AMD 和 Apple GPU 用户测试
+- [ ] Metal 上的 `--hz` 解码：在 M3 Max 上只有 BF16 速度的 32–42%（[#49](https://github.com/AmaLS367/AmaFloat/issues/49), [#50](https://github.com/AmaLS367/AmaFloat/issues/50), [#51](https://github.com/AmaLS367/AmaFloat/issues/51)）。先试 64 位流（`AMAF_MTL_U64=1`），再逐内核分析
+- [ ] Muse Glimmer 30B 在 Metal 上的 BF16 解码：M3 Max 上 128 个 token 为 2.0 tok/s，llama.cpp 约 7.1（[#51](https://github.com/AmaLS367/AmaFloat/issues/51)）。先测量从设备内存读取宽 GEMV 输入的开销：用较小的模型分别开启和关闭（`AMAF_VK_XCAP`）
+- [ ] Metal 上大模型长时间运行：同一模型 16 个 token 时为 4.1 tok/s，128 个时为 2.0。查明原因（内存压力、发热还是我们的代码）
+- [ ] AMD 上的 Vulkan `--hz` 解码：RX 9070 上 Qwen3-4B / 8B 只比 BF16 快 3.5% / 4.1%（[#48](https://github.com/AmaLS367/AmaFloat/issues/48)），Strix Halo 上 Qwen4-35B-A3B 为 13.9 tok/s（[#25](https://github.com/AmaLS367/AmaFloat/issues/25)）。`op_gemv_hz` 中的 SGPR 溢出已消除（64 位除法）；需要在真实显卡上重新测量
+- [ ] 使用 `--hz` 的超小模型：RX 9070 上 Qwen3.5-0.8B 慢 20.9%，M3 Max 上 Qwen3-0.6B 慢 57.9%
+- [ ] Metal 上的 prefill：GEMM 使用 SIMD-group 矩阵指令（M3 Max 上 Qwen3-8B BF16 读入 241 tok/s，llama.cpp 在更长的提示词上为 827；Muse Glimmer 30B 在 177 个 token 上为 5–24 tok/s，各次运行差异较大）
+- [ ] Vulkan 上的 prefill：cooperative matrix GEMM 和 prefill attention 内核
+- [ ] 带 `--hz` 的 prefill：目前每个分块都先把每个矩阵解码为 BF16（RX 9070 上 Qwen3-4B 慢 8% 到 30%）
+- [ ] 带 `--hz` 的加载时间：把 GPU 布局存进 `.amaf`，而不是每次启动都重新压缩权重（RX 9070 上 Qwen3-8B：12.4 秒，BF16 为 5.1 秒）
+
+### 下一步
 
 - [ ] 支持 basalt / strata 引擎
-- [ ] `amafloat-serve --parallel`：为 Qwen4 提供批处理，随后支持 `--kvz`
-- [ ] Vulkan：为稠密模型提供 `--offload`
-- [ ] Windows：在真实 PC 上运行 TUI 和 ComfyUI 安装程序
+- [ ] Vulkan：稠密模型的 `--offload`
+- [ ] Windows：在真实 PC 上测试 TUI 和 ComfyUI 安装程序
 
 ### 以后
 
-- [ ] 扩散模型：FLUX.1 / Wan 14B / SD3.5 基准测试，以及宽模型上的 LoRA 速度
-- [ ] Vulkan：cooperative matrix GEMM 与预填充注意力内核
-- [ ] 在 Qwen4 按块读取 `.amaf` 之外的压缩 n-gram 表：面向通用负载的 O(1) 快速条目查找
+- [ ] 扩散模型：FLUX.1 / Wan 14B / SD3.5 基准测试，包括宽模型上的 LoRA 速度
+- [ ] Qwen4 按块读取 `.amaf` 之外的压缩 n-gram 表：为通用负载提供 O(1) 快速查找
 
-### `--bit-split` 的更多方向
+### `--bit-split` 的更多场景
 
-- [ ] 大于内存的 MoE：把很少使用的专家的精确位放到 SSD
-- [ ] 配合 `--offload`：部分网格层也放在主机内存，让 4 GB 显卡运行 7–8B 稠密模型
-- [ ] 配合 `--kvz`，在相同显存中支持更长的上下文
-- [ ] 从 `.amaf` 运行 Gemma 4：逐行读取逐层嵌入
-- [ ] `amafloat-serve --parallel` 与 `--gpus`
+- [ ] 大于内存的 MoE：不常用专家的精确位放在 SSD 上
+- [ ] 配合 `--offload`：grid 的部分层也放在主机内存，使 4 GB 显卡可跑 7–8B 稠密模型
+- [ ] 配合 `--kvz`，在相同显存中支持更长上下文
+- [ ] 从 `.amaf` 加载 Gemma 4：按行读取逐层嵌入
+- [ ] `--gpus`
 - [ ] Vulkan 和 Metal
 
 ### 等待硬件
 
-- [ ] Metal：在 Apple Silicon 上运行和调优，为 `--parallel` 提供多 token GEMV
-- [ ] Vulkan：在 AMD 上调优（Strix Halo，[#25](https://github.com/AmaLS367/AmaFloat/issues/25)）
+- [ ] Metal：用于 `--parallel` 的多 token GEMV
 
 ### 研究
 
-- [ ] 用其他行预测权重，突破逐权重熵的限制
+- [ ] 根据其他行预测权重，超越逐权重熵
 
 ### 实验
 
-这些是值得实现并测量的想法，而非承诺。只有在输出相同且确实更快时才会保留。
+值得实现并测量的想法，而非承诺。只有在输出相同且更快时才会保留。
 
-- 🧪 `--bit-split`：用不带霍夫曼编码的普通 5–6 位权重做草稿。起草占用一半以上的时间，瓶颈是解码而不是内存带宽
-- 🧪 `--bit-split`：每次遍历权重检查 8 个 token 而不是 4 个，这可能让更长的草稿变得划算
+- 🧪 `--bit-split`：用不带 Huffman 编码的普通 5–6 位权重做草稿。草稿占一半以上时间，受限于解码而非内存带宽
+- 🧪 `--bit-split`：每遍权重检查 8 个 token 而不是 4 个，让更长的草稿变得划算
 
 <details>
-<summary><strong>已完成的里程碑（18 项）</strong></summary>
+<summary><strong>已完成的里程碑（19 项）</strong></summary>
 
 - [x] 编解码器与容器：`.safetensors` ↔ `.amaf`（每张量 CRC-32、`1..=64` 任意位宽、8 位 `FP8`/`INT8` GEMV、隐藏的量化 `rowint` / `f32_wide`），CPU 参考实现（`amafloat-core`）
 - [x] PyPI 上的 `amafloat` CLI（`pip install amafloat`）以及 GitHub Release 独立 ZIP，包含 `run`、`serve`、`benchmark`、`pull`、`doctor` 和编解码工具
@@ -751,7 +763,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - [x] `HgemvLayout` 原生支持 `K % 256 ≠ 0`（无零填充）
 - [x] 架构：Llama / Mistral / Qwen2 / Qwen2.5 / Qwen3 / SmolLM2 / K2 Horizon、Qwen3.5（DeltaNet + 门控注意力）、LFM3、Gemma 4（稠密）、Phi-3 / Phi-3.5 / Phi-4-mini、Nanbeige 4.3（循环层）、Dory 2.0（循环层，CUDA）、Qwen4-35B-A3B MoE（`--expert-cache`、`--kv-host`）、Muse Glimmer 1.5 30B
 - [x] 推测解码（`--spec` 提示查找，覆盖除 Dory 2.0 外的所有巨型内核模型）、Qwen3.5 与 SenseNova-Loop 的 MTP 头（`--mtp`）以及 DFlash 2 草稿模型（`--dflash`，Nanbeige4.3-3B 上 ×1.24–×1.90），输出逐字节一致
-- [x] `amafloat-serve` 的并发请求批处理（`--parallel`，每步最多 4 个请求，logits 逐位一致；CUDA 和 Vulkan，除 Qwen4 和 Dory 2.0 外的所有模型）
+- [x] `amafloat-serve` 的并发请求批处理（`--parallel`，每步最多 4 个请求，logits 逐位一致；CUDA 和 Vulkan 上支持所有模型，包括 Qwen4 MoE；也可配合 `--kvz`，CUDA 上还可配合 `--bit-split`）
 - [x] CUDA 巨型内核、`serve` 和 `benchmark` 中的多 GPU 分层（`--gpus 0,1`，用 `--gpu-layers` 不均匀划分）
 - [x] 稠密模型的 CPU/内存层卸载（`--offload`）：经由 PCIe 逐位一致，或在 CPU 上计算；CUDA 巨型内核
 - [x] 位拆分权重（[`--bit-split`](#bit-split)）：显存中保留 BF16 权重大小的 43–44 %（`grid` 为 34 %），其余位在主机内存，贪心输出逐位一致，支持所有稠密模型；CUDA 巨型内核

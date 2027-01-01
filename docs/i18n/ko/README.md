@@ -114,7 +114,7 @@ amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
 | :--- | :--- | :--- |
 | **CUDA** (`sm_75+`) | ✅ 지원 | 상주형 메가커널(`amafloat-run` / `amafloat-serve`), 추측 디코딩(`--spec` / `--mtp` / `--dflash`. `--spec` / `--dflash`는 Vulkan에서도 가능), `mistral.rs --isq amaf`. `sm_75` PTX 덕분에 빌드 하나가 Turing 이후 모든 NVIDIA GPU에서 실행됩니다(T4, A10/A10G, A100, L4, H100, B200, RTX 20xx–50xx). `sm_70` V100은 CUDA 12에서 미검증입니다. **Pascal**(GTX 10xx, P100)에는 전용 빌드가 있습니다: [CUDA 12로 만든 `sm_60`](older-gpus.md), 🧪 아직 해당 GPU에서 실행해 보지 않았습니다. |
 | **Vulkan** (`1.2`) | ✅ 지원 | `pip install amafloat`와 독립 실행형 ZIP의 기반입니다(AMD, Intel, NVIDIA에서 `--backend vulkan`). Llama 계열, LFM3, Nanbeige, Phi-3/3.5/4-mini, Qwen3.5, SenseNova-Loop, Gemma 4, Muse Glimmer 1.5, 전문가를 호스트 가시 메모리에 두는 Qwen4 MoE를 지원하며, BF16, `--hz`, `--kvz`, 배치 프리필, 스냅샷을 쓸 수 있습니다([자세히](#vulkan-engine)). |
-| **Metal** (`Metal 3`) | 🧪 구현됨, 하드웨어에서는 미실행 | Apple Silicon(`--backend metal`): 같은 엔진과 생성된 MSL 커널(`ops.comp` → SPIR-V → MSL), Vulkan의 모든 모델과 옵션([자세히](#metal-engine)). CPU MSL 에뮬레이션과 `aarch64-apple-darwin` 컴파일로 검증했습니다. |
+| **Metal** (`Metal 3`) | 🧪 Apple Silicon에서 동작, 아직 튜닝 전 | Apple Silicon(`--backend metal`): 같은 엔진과 생성된 MSL 커널(`ops.comp` → SPIR-V → MSL), Vulkan의 모든 모델과 옵션([자세히](#metal-engine)). M3 Max에서 BF16과 `--hz`의 logits가 동일합니다([#49](https://github.com/AmaLS367/AmaFloat/issues/49), [#50](https://github.com/AmaLS367/AmaFloat/issues/50)). |
 | **OpenGL** (`4.3`) | 🧪 신규, 아주 오래된 GPU용 | Linux, `--backend opengl`, 소스 빌드: Vulkan도 최신 CUDA도 없는 GPU용. BF16 Llama 계열 모델(`--hz` 없음). Fermi 세대 GT 730이 SmolLM2-135M을 18 tok/s로 실행합니다([가이드](older-gpus.md#opengl)). |
 | **CPU** | ✅ 지원 | `mistral.rs --cpu --dtype bf16 --isq amaf`(공유 `HgemvLayout`으로 RAM ~46% 절감), `amafloat-run --engine candle --cpu`, `amafloat bench`. |
 | **PyTorch / ComfyUI** | ✅ 지원 | `amafloat-torch`(`crates/amafloat-torch`, `import amafloat`)와 `diffusers` / Wan2.1 / SANA용 [`comfyui/`](../../../comfyui) 노드([자세히](#diffusion)). |
@@ -591,7 +591,7 @@ target/release/vk-check --model models/qwen3-0.6b --chat --both   # compare agai
 ### Metal 엔진(`amafloat-run --backend metal`)
 
 > [!NOTE]
-> Mac 없이 빌드하고 검증했습니다. 생성된 MSL 3.0은 CPU 에뮬레이터에서 실행되고 Metal 호스트 코드는 `aarch64-apple-darwin`용으로 컴파일됩니다. 아직 Apple 하드웨어에서는 실행하지 않았습니다. Apple Silicon 벤치마크와 튜닝을 환영합니다!
+> Mac 없이 개발했습니다. 생성된 MSL 3.0은 CPU 에뮬레이터에서 테스트하고, Metal 호스트 코드는 `aarch64-apple-darwin`용으로 컴파일합니다. 실제 하드웨어에서의 첫 실행(M3 Max, Qwen3-0.6B와 Qwen3-8B)에서 BF16과 `--hz`의 logits가 동일했습니다. `--hz`는 가중치 메모리를 28–30% 절약하지만 디코딩 속도는 BF16의 35–42%입니다([결과](../../community-benchmarks.md#12-apple-m3-max)). 벤치마크와 튜닝을 환영합니다!
 
 `amafloat-gpu`의 `device.rs` API 위에서 완전히 같은 Rust 엔진(`vkfast.rs`, `vkq4.rs`, `vkprefill.rs`)을 공유하며, `ops.comp`는 빌드 시 컴파일됩니다(`glslc` → `spirv-cross --force-temporary` → MSL 3.0). 통합 메모리인 Apple Silicon에서는 모든 버퍼가 공유 스토리지를 씁니다(Qwen4 전문가, `--kv-host`, 프리필 작업 공간이 제로 카피). Vulkan의 모든 모델과 플래그를 지원합니다(`--hz`, `--kvz`, 배치 프리필, 스냅샷, `amafloat-serve`).
 
@@ -704,46 +704,58 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 
 ## 🗺️ 로드맵
 
-### 다음 단계
+### ⚡ 속도
+
+BF16 디코딩이 이미 메모리 대역폭에 걸리는 환경에서는 `--hz`가 BF16보다 확실히 빨라야 합니다. CUDA 밖에서는 아직 그렇지 않은데, Huffman 디코더가 한계이기 때문입니다. 아래 작업 모두 출력은 비트 단위로 동일하게 유지합니다.
+
+- [ ] 디코더 벤치마크: 여러 GEMV 커널 변형을 짧은 명령 하나로 측정(AMD·Apple GPU 테스터용)
+- [ ] Metal `--hz` 디코딩: M3 Max에서 BF16 속도의 32–42%([#49](https://github.com/AmaLS367/AmaFloat/issues/49), [#50](https://github.com/AmaLS367/AmaFloat/issues/50), [#51](https://github.com/AmaLS367/AmaFloat/issues/51)). 먼저 64비트 스트림(`AMAF_MTL_U64=1`), 그다음 커널별 프로파일
+- [ ] Muse Glimmer 30B의 Metal BF16 디코딩: M3 Max에서 128토큰 동안 2.0 tok/s, llama.cpp는 약 7.1([#51](https://github.com/AmaLS367/AmaFloat/issues/51)). 먼저 넓은 GEMV 입력을 디바이스 메모리에서 읽는 비용을 측정: 더 작은 모델로 있을 때와 없을 때 비교(`AMAF_VK_XCAP`)
+- [ ] Metal, 대형 모델의 장시간 실행: 같은 모델이 16토큰에서는 4.1 tok/s, 128토큰에서는 2.0. 원인 파악(메모리 압박, 발열 또는 우리 코드)
+- [ ] AMD의 Vulkan `--hz` 디코딩: RX 9070에서 Qwen3-4B / 8B가 BF16 대비 +3.5% / +4.1%에 불과([#48](https://github.com/AmaLS367/AmaFloat/issues/48)), Strix Halo의 Qwen4-35B-A3B는 13.9 tok/s([#25](https://github.com/AmaLS367/AmaFloat/issues/25)). `op_gemv_hz`의 SGPR 스필(64비트 나눗셈)은 제거됨. 실제 카드에서 다시 측정
+- [ ] `--hz`를 쓰는 초소형 모델: RX 9070에서 Qwen3.5-0.8B −20.9%, M3 Max에서 Qwen3-0.6B −57.9%
+- [ ] Metal의 prefill: GEMM에 SIMD-group 행렬 명령 사용(M3 Max의 Qwen3-8B BF16은 241 tok/s, llama.cpp는 더 긴 프롬프트에서 827; Muse Glimmer 30B는 177토큰에서 5–24 tok/s, 실행마다 편차)
+- [ ] Vulkan의 prefill: cooperative matrix GEMM과 prefill attention 커널
+- [ ] `--hz` prefill: 지금은 청크마다 모든 행렬을 먼저 BF16으로 디코딩(RX 9070의 Qwen3-4B에서 −8% ~ −30%)
+- [ ] `--hz` 로딩 시간: 시작할 때마다 가중치를 다시 압축하지 말고 GPU 레이아웃을 `.amaf`에 저장(RX 9070의 Qwen3-8B: 12.4초, BF16 5.1초)
+
+### 다음 작업
 
 - [ ] basalt / strata 엔진 지원
-- [ ] `amafloat-serve --parallel`: Qwen4 배치 처리, 그다음 `--kvz`와 함께
 - [ ] Vulkan: 밀집 모델용 `--offload`
-- [ ] Windows: 실제 PC에서 TUI와 ComfyUI 설치 프로그램 실행
+- [ ] Windows: 실제 PC에서 TUI와 ComfyUI 설치 프로그램 확인
 
 ### 이후
 
-- [ ] 디퓨전: FLUX.1 / Wan 14B / SD3.5 벤치마크와 폭이 넓은 모델의 LoRA 속도
-- [ ] Vulkan: cooperative matrix GEMM과 프리필 어텐션 커널
-- [ ] Qwen4의 블록 단위 `.amaf` 읽기를 넘어서는 압축 N-gram 표: 일반 작업을 위한 빠른 O(1) 항목 조회
+- [ ] 확산 모델: FLUX.1 / Wan 14B / SD3.5 벤치마크(넓은 모델의 LoRA 속도 포함)
+- [ ] Qwen4의 블록 단위 `.amaf` 읽기를 넘어서는 압축 n-gram 테이블: 일반 작업용 빠른 O(1) 조회
 
 ### `--bit-split` 확장
 
-- [ ] RAM보다 큰 MoE: 드물게 쓰는 전문가의 정확한 비트를 SSD에 보관
-- [ ] `--offload`와 함께: 격자의 일부 레이어도 호스트 RAM에 두어 4 GB에서 7–8B 밀집 모델 실행
+- [ ] RAM보다 큰 MoE: 드물게 쓰는 전문가의 정확한 비트를 SSD에 저장
+- [ ] `--offload`와 함께: grid의 일부 레이어도 호스트 RAM에 두어 4 GB에서 7–8B 밀집 모델 실행
 - [ ] `--kvz`와 함께, 같은 VRAM에서 더 긴 컨텍스트
-- [ ] `.amaf`에서 Gemma 4 실행: 레이어별 임베딩을 한 행씩 읽기
-- [ ] `amafloat-serve --parallel`과 `--gpus`
+- [ ] `.amaf`의 Gemma 4: 레이어별 임베딩을 행 단위로 읽기
+- [ ] `--gpus`
 - [ ] Vulkan과 Metal
 
-### 하드웨어 대기 중
+### 하드웨어 대기
 
-- [ ] Metal: Apple Silicon에서 실행과 튜닝, `--parallel`용 다중 토큰 GEMV
-- [ ] Vulkan: AMD 튜닝(Strix Halo, [#25](https://github.com/AmaLS367/AmaFloat/issues/25))
+- [ ] Metal: `--parallel`용 다중 토큰 GEMV
 
 ### 연구
 
-- [ ] 가중치별 엔트로피를 넘어 다른 행에서 가중치 예측하기
+- [ ] 가중치별 엔트로피를 넘어 다른 행으로부터 가중치 예측
 
 ### 실험
 
-만들어 측정해 볼 아이디어이며 약속은 아닙니다. 같은 출력으로 더 빠를 때만 남깁니다.
+약속이 아니라 만들어 측정해 볼 아이디어입니다. 같은 출력에서 더 빠를 때만 남깁니다.
 
-- 🧪 `--bit-split`: 허프만 부호 없는 5–6비트 일반 가중치로 초안 작성. 초안이 시간의 절반 넘게 차지하며, 병목은 메모리 대역폭이 아니라 디코딩입니다
-- 🧪 `--bit-split`: 가중치 한 번 훑을 때 4토큰 대신 8토큰 검사. 더 긴 초안이 이득이 될 수 있습니다
+- 🧪 `--bit-split`: Huffman 코드 없는 일반 5–6비트 가중치로 만든 드래프트. 드래프트가 시간의 절반 이상을 차지하며 메모리 대역폭이 아니라 디코딩이 한계
+- 🧪 `--bit-split`: 가중치 한 번 순회에 4토큰 대신 8토큰을 검증해 긴 드래프트가 이득이 되게 하기
 
 <details>
-<summary><strong>완료된 마일스톤(18개)</strong></summary>
+<summary><strong>완료된 마일스톤(19개)</strong></summary>
 
 - [x] 코덱과 컨테이너: `.safetensors` ↔ `.amaf`(텐서별 CRC-32, `1..=64` 임의 비트 폭, 8비트 `FP8`/`INT8` GEMV, 숨은 양자화 `rowint` / `f32_wide`), CPU 레퍼런스(`amafloat-core`)
 - [x] PyPI의 `amafloat` CLI(`pip install amafloat`)와 GitHub Release 독립 실행형 ZIP. `run`, `serve`, `benchmark`, `pull`, `doctor`, 코덱 도구 포함
@@ -751,7 +763,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - [x] `HgemvLayout`의 `K % 256 ≠ 0` 네이티브 지원(제로 패딩 없음)
 - [x] 아키텍처: Llama / Mistral / Qwen2 / Qwen2.5 / Qwen3 / SmolLM2 / K2 Horizon, Qwen3.5(DeltaNet + 게이트 어텐션), LFM3, Gemma 4(밀집), Phi-3 / Phi-3.5 / Phi-4-mini, Nanbeige 4.3(반복 레이어), Dory 2.0(반복 레이어, CUDA), Qwen4-35B-A3B MoE(`--expert-cache`, `--kv-host`), Muse Glimmer 1.5 30B
 - [x] 추측 디코딩(Dory 2.0을 제외한 모든 메가커널 모델의 `--spec` 프롬프트 룩업), Qwen3.5와 SenseNova-Loop의 MTP 헤드(`--mtp`), DFlash 2 초안 모델(`--dflash`, Nanbeige4.3-3B에서 ×1.24–×1.90), 바이트 단위로 동일한 출력
-- [x] `amafloat-serve`의 동시 요청 배치 처리(`--parallel`, 스텝당 최대 4개 요청, 비트 단위로 동일한 로짓. CUDA와 Vulkan, Qwen4와 Dory 2.0을 제외한 모든 모델)
+- [x] `amafloat-serve`의 동시 요청 배치 처리(`--parallel`, 단계당 최대 4개 요청, logits 비트 단위 동일; CUDA와 Vulkan에서 Qwen4 MoE를 포함한 모든 모델; `--kvz`와도, CUDA에서는 `--bit-split`과도 함께 사용)
 - [x] CUDA 메가커널, `serve`, `benchmark`의 다중 GPU 레이어 분할(`--gpus 0,1`, `--gpu-layers`로 불균등 분할)
 - [x] 밀집 모델의 CPU/RAM 레이어 오프로드(`--offload`): PCIe 경유로 비트 단위로 동일하게, 또는 CPU에서. CUDA 메가커널
 - [x] 비트 분할 가중치([`--bit-split`](#bit-split)): BF16 가중치 크기의 43–44 %를 VRAM에(`grid`는 34 %), 나머지 비트는 호스트 RAM에. 비트 단위로 동일한 탐욕 출력, 모든 밀집 모델. CUDA 메가커널

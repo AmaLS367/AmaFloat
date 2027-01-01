@@ -114,7 +114,7 @@ amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
 | :--- | :--- | :--- |
 | **CUDA** (`sm_75+`) | ✅ 対応 | 常駐メガカーネル（`amafloat-run` / `amafloat-serve`）、投機的デコード（`--spec` / `--mtp` / `--dflash`。`--spec` / `--dflash` は Vulkan でも利用可）、`mistral.rs --isq amaf`。`sm_75` PTX により、1 つのビルドが Turing 以降のすべての NVIDIA GPU で動きます（T4、A10/A10G、A100、L4、H100、B200、RTX 20xx–50xx）。`sm_70` の V100 は CUDA 12 で未検証です。**Pascal**（GTX 10xx、P100）には専用ビルドがあります：[CUDA 12 での `sm_60`](older-gpus.md)、🧪 該当 GPU ではまだ実行していません。 |
 | **Vulkan** (`1.2`) | ✅ 対応 | `pip install amafloat` とスタンドアロン ZIP の基盤です（`--backend vulkan`、AMD・Intel・NVIDIA）。Llama 系、LFM3、Nanbeige、Phi-3/3.5/4-mini、Qwen3.5、SenseNova-Loop、Gemma 4、Muse Glimmer 1.5、エキスパートをホスト可視メモリに置く Qwen4 MoE に対応し、BF16、`--hz`、`--kvz`、バッチプリフィル、スナップショットが使えます（[詳細](#vulkan-engine)）。 |
-| **Metal** (`Metal 3`) | 🧪 実装済み、実機では未実行 | Apple Silicon（`--backend metal`）：同じエンジンと生成された MSL カーネル（`ops.comp` → SPIR-V → MSL）で、Vulkan のすべてのモデルとオプションに対応（[詳細](#metal-engine)）。CPU での MSL エミュレーションと `aarch64-apple-darwin` 向けコンパイルで検証済みです。 |
+| **Metal** (`Metal 3`) | 🧪 Apple Silicon で動作、未チューニング | Apple Silicon（`--backend metal`）：同じエンジンと生成された MSL カーネル（`ops.comp` → SPIR-V → MSL）で、Vulkan のすべてのモデルとオプションに対応（[詳細](#metal-engine)）。M3 Max では BF16 と `--hz` の logits が一致します（[#49](https://github.com/AmaLS367/AmaFloat/issues/49), [#50](https://github.com/AmaLS367/AmaFloat/issues/50)）。 |
 | **OpenGL** (`4.3`) | 🧪 新規、非常に古い GPU 向け | Linux、`--backend opengl`、ソースビルド：Vulkan も現行の CUDA も使えない GPU 向け。BF16 の Llama 系モデル（`--hz` なし）。Fermi 世代の GT 730 が SmolLM2-135M を 18 tok/s で実行します（[ガイド](older-gpus.md#opengl)）。 |
 | **CPU** | ✅ 対応 | `mistral.rs --cpu --dtype bf16 --isq amaf`（共有の `HgemvLayout` により RAM を ~46% 削減）、`amafloat-run --engine candle --cpu`、`amafloat bench`。 |
 | **PyTorch / ComfyUI** | ✅ 対応 | `amafloat-torch`（`crates/amafloat-torch`、`import amafloat`）と、`diffusers` / Wan2.1 / SANA 向けの [`comfyui/`](../../../comfyui) ノード（[詳細](#diffusion)）。 |
@@ -591,7 +591,7 @@ target/release/vk-check --model models/qwen3-0.6b --chat --both   # compare agai
 ### Metal エンジン（`amafloat-run --backend metal`）
 
 > [!NOTE]
-> Mac なしでビルド・検証しました。生成された MSL 3.0 は CPU エミュレーターで動作し、Metal のホストコードは `aarch64-apple-darwin` 向けにコンパイルできます。Apple のハードウェアではまだ実行していません。Apple Silicon でのベンチマークと調整を歓迎します！
+> Mac なしで開発しました。生成した MSL 3.0 は CPU エミュレーターでテストし、Metal のホストコードは `aarch64-apple-darwin` 向けにコンパイルしています。実機での最初の実行（M3 Max、Qwen3-0.6B と Qwen3-8B）では BF16 と `--hz` の logits が一致しました。`--hz` は重みのメモリを 28–30% 節約しますが、デコード速度は BF16 の 35–42% です（[結果](../../community-benchmarks.md#12-apple-m3-max)）。ベンチマークとチューニングを歓迎します！
 
 `amafloat-gpu` の `device.rs` API を介して、まったく同じ Rust エンジン（`vkfast.rs`、`vkq4.rs`、`vkprefill.rs`）を共有し、`ops.comp` はビルド時にコンパイルされます（`glslc` → `spirv-cross --force-temporary` → MSL 3.0）。ユニファイドメモリの Apple Silicon では、すべてのバッファが共有ストレージを使います（Qwen4 のエキスパート、`--kv-host`、プリフィルの作業領域がゼロコピー）。Vulkan のすべてのモデルとフラグに対応します（`--hz`、`--kvz`、バッチプリフィル、スナップショット、`amafloat-serve`）。
 
@@ -704,46 +704,58 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 
 ## 🗺️ ロードマップ
 
+### ⚡ 速度
+
+BF16 のデコードがすでにメモリ帯域で頭打ちになる環境では、`--hz` は BF16 より明確に速いはずです。CUDA 以外ではまだそうなっていません。Huffman デコーダーが律速だからです。以下のすべてで出力はビット単位で同一に保ちます。
+
+- [ ] デコーダーのベンチマーク：複数の GEMV カーネル変種を短いコマンド 1 つで計測（AMD と Apple の GPU を持つテスター向け）
+- [ ] Metal の `--hz` デコード：M3 Max で BF16 の 32–42% の速度（[#49](https://github.com/AmaLS367/AmaFloat/issues/49), [#50](https://github.com/AmaLS367/AmaFloat/issues/50), [#51](https://github.com/AmaLS367/AmaFloat/issues/51)）。まず 64 ビットストリーム（`AMAF_MTL_U64=1`）、次にカーネルごとのプロファイル
+- [ ] Muse Glimmer 30B の Metal での BF16 デコード：M3 Max で 128 トークンにわたり 2.0 tok/s、llama.cpp は約 7.1（[#51](https://github.com/AmaLS367/AmaFloat/issues/51)）。まず幅の広い GEMV 入力をデバイスメモリから読むコストを計測する：小さいモデルで有無を比較（`AMAF_VK_XCAP`）
+- [ ] Metal、大きなモデルの長時間実行：同じモデルが 16 トークンでは 4.1 tok/s、128 トークンでは 2.0。原因を調べる（メモリ圧迫、発熱、あるいは当方のコード）
+- [ ] AMD の Vulkan `--hz` デコード：RX 9070 の Qwen3-4B / 8B で BF16 比わずか +3.5% / +4.1%（[#48](https://github.com/AmaLS367/AmaFloat/issues/48)）、Strix Halo の Qwen4-35B-A3B は 13.9 tok/s（[#25](https://github.com/AmaLS367/AmaFloat/issues/25)）。`op_gemv_hz` の SGPR スピル（64 ビット除算）は解消済み。実機で再計測する
+- [ ] `--hz` を使う極小モデル：RX 9070 の Qwen3.5-0.8B で −20.9%、M3 Max の Qwen3-0.6B で −57.9%
+- [ ] Metal の prefill：GEMM に SIMD-group 行列命令を使う（M3 Max の Qwen3-8B BF16 は 241 tok/s、llama.cpp はより長いプロンプトで 827。Muse Glimmer 30B は 177 トークンで 5–24 tok/s、実行ごとにばらつく）
+- [ ] Vulkan の prefill：cooperative matrix の GEMM と prefill 用 attention カーネル
+- [ ] `--hz` の prefill：現在はチャンクごとに各行列をまず BF16 にデコードしている（RX 9070 の Qwen3-4B で −8% から −30%）
+- [ ] `--hz` の読み込み時間：起動のたびに重みを再圧縮せず、GPU レイアウトを `.amaf` に保存する（RX 9070 の Qwen3-8B：12.4 秒、BF16 は 5.1 秒）
+
 ### 次の予定
 
-- [ ] basalt / strata エンジンへの対応
-- [ ] `amafloat-serve --parallel`：Qwen4 のバッチ処理、続いて `--kvz` との併用
+- [ ] basalt / strata エンジンのサポート
 - [ ] Vulkan：密モデル向けの `--offload`
-- [ ] Windows：実機の PC で TUI と ComfyUI インストーラーを実行
+- [ ] Windows：実機の PC で TUI と ComfyUI インストーラーを確認
 
-### その後
+### 今後
 
-- [ ] 拡散モデル：FLUX.1 / Wan 14B / SD3.5 のベンチマークと、幅の広いモデルでの LoRA の速度
-- [ ] Vulkan：cooperative matrix による GEMM とプリフィル用アテンションカーネル
-- [ ] Qwen4 のブロック単位の `.amaf` 読み取りを超える圧縮 n-gram 表：汎用ワークロード向けの高速な O(1) エントリ参照
+- [ ] 拡散モデル：FLUX.1 / Wan 14B / SD3.5 のベンチマーク（幅の広いモデルでの LoRA 速度を含む）
+- [ ] Qwen4 のブロック単位の `.amaf` 読み出しを超える圧縮 n-gram テーブル：汎用ワークロード向けの高速な O(1) 参照
 
-### `--bit-split` の適用拡大
+### `--bit-split` の展開
 
-- [ ] RAM より大きい MoE：めったに使わないエキスパートの正確なビットを SSD に置く
-- [ ] `--offload` との併用：グリッドの一部の層もホスト RAM に置き、4 GB で 7–8B の密モデルを動かす
-- [ ] `--kvz` との併用で、同じ VRAM でより長いコンテキストを実現
-- [ ] `.amaf` からの Gemma 4：層別埋め込みを 1 行ずつ読み取る
-- [ ] `amafloat-serve --parallel` と `--gpus`
+- [ ] RAM より大きい MoE：使用頻度の低いエキスパートの正確なビットを SSD に置く
+- [ ] `--offload` との併用：grid の一部の層もホスト RAM に置き、4 GB で 7–8B の密モデルを動かす
+- [ ] `--kvz` との併用で、同じ VRAM でより長いコンテキスト
+- [ ] `.amaf` からの Gemma 4：層ごとの埋め込みを行単位で読む
+- [ ] `--gpus`
 - [ ] Vulkan と Metal
 
 ### ハードウェア待ち
 
-- [ ] Metal：Apple Silicon での実行と調整、`--parallel` 用のマルチトークン GEMV
-- [ ] Vulkan：AMD での調整（Strix Halo、[#25](https://github.com/AmaLS367/AmaFloat/issues/25)）
+- [ ] Metal：`--parallel` 向けの複数トークン GEMV
 
 ### 研究
 
-- [ ] 重み単位のエントロピーを超え、他の行から重みを予測する
+- [ ] 重みごとのエントロピーを超えて、他の行から重みを予測する
 
 ### 実験
 
-作って測ってみたいアイデアであり、約束ではありません。同じ出力でより速いと分かったものだけを残します。
+作って計測してみるアイデアであり、約束ではありません。同じ出力でより速くなった場合のみ残します。
 
-- 🧪 `--bit-split`：ハフマン符号を使わない 5–6 ビットの重みによるドラフト。ドラフト作成は時間の半分以上を占め、メモリ帯域ではなくデコードが律速です
-- 🧪 `--bit-split`：重みを 1 回読むごとに 4 ではなく 8 トークンを検査。より長いドラフトが有利になる可能性があります
+- 🧪 `--bit-split`：Huffman 符号を使わない素の 5–6 ビット重みによるドラフト。ドラフトは時間の半分以上を占め、メモリ帯域ではなくデコードで律速される
+- 🧪 `--bit-split`：重み 1 パスで 4 トークンではなく 8 トークンを検証し、長いドラフトが得になるようにする
 
 <details>
-<summary><strong>達成済みのマイルストーン（18 件）</strong></summary>
+<summary><strong>達成済みのマイルストーン（19 件）</strong></summary>
 
 - [x] コーデックとコンテナ：`.safetensors` ↔ `.amaf`（テンソルごとの CRC-32、`1..=64` の任意ビット幅、8 ビットの `FP8`/`INT8` GEMV、隠れた量子化 `rowint` / `f32_wide`）、CPU リファレンス（`amafloat-core`）
 - [x] PyPI の `amafloat` CLI（`pip install amafloat`）と GitHub Release のスタンドアロン ZIP。`run`、`serve`、`benchmark`、`pull`、`doctor` とコーデックツールを収録
@@ -751,7 +763,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - [x] `HgemvLayout` での `K % 256 ≠ 0` のネイティブ対応（ゼロパディングなし）
 - [x] アーキテクチャ：Llama / Mistral / Qwen2 / Qwen2.5 / Qwen3 / SmolLM2 / K2 Horizon、Qwen3.5（DeltaNet + ゲート付きアテンション）、LFM3、Gemma 4（密）、Phi-3 / Phi-3.5 / Phi-4-mini、Nanbeige 4.3（ループ層）、Dory 2.0（ループ層、CUDA）、Qwen4-35B-A3B MoE（`--expert-cache`、`--kv-host`）、Muse Glimmer 1.5 30B
 - [x] 投機的デコード（Dory 2.0 を除く全メガカーネルモデルでの `--spec` プロンプトルックアップ）、Qwen3.5 と SenseNova-Loop の MTP ヘッド（`--mtp`）、DFlash 2 ドラフトモデル（`--dflash`、Nanbeige4.3-3B で ×1.24–×1.90）。出力はバイト単位で同一
-- [x] `amafloat-serve` での同時リクエストのバッチ処理（`--parallel`、1 ステップで最大 4 リクエスト、ロジットはビット単位で同一。CUDA と Vulkan、Qwen4 と Dory 2.0 を除く全モデル）
+- [x] `amafloat-serve` の同時リクエストのバッチ処理（`--parallel`、1 ステップに最大 4 リクエスト、logits はビット単位で一致。CUDA と Vulkan で Qwen4 MoE を含む全モデル。`--kvz` とも併用でき、CUDA では `--bit-split` とも併用可能）
 - [x] CUDA メガカーネル、`serve`、`benchmark` での複数 GPU への層分割（`--gpus 0,1`、`--gpu-layers` で不均等分割）
 - [x] 密モデルの CPU/RAM への層オフロード（`--offload`）：PCIe 経由でビット単位に同一、または CPU で計算。CUDA メガカーネル
 - [x] ビット分割された重み（[`--bit-split`](#bit-split)）：BF16 重みサイズの 43–44 % を VRAM に（`grid` で 34 %）、残りのビットをホスト RAM に配置。貪欲な出力はビット単位で同一、すべての密モデルに対応。CUDA メガカーネル

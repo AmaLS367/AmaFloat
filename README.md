@@ -792,7 +792,7 @@ Ideas to build and measure, not commitments. They stay only if they turn out fas
 - 🧪 `--bit-split`: check 8 tokens per pass over the weights instead of 4, which could make longer drafts pay off
 
 <details>
-<summary><strong>Shipped milestones (18 completed)</strong></summary>
+<summary><strong>Shipped milestones (19 completed)</strong></summary>
 
 - [x] Codec & container: `.safetensors` ↔ `.amaf` (per-tensor CRC-32, `1..=64` arbitrary bit widths, 8-bit `FP8`/`INT8` GEMV, hidden quantization `rowint` / `f32_wide`), CPU reference (`amafloat-core`)
 - [x] `amafloat` CLI on PyPI (`pip install amafloat`) + standalone GitHub Release ZIPs with `run`, `serve`, `benchmark`, `pull`, `doctor`, and codec tools

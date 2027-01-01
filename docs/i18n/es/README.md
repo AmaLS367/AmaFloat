@@ -114,7 +114,7 @@ Apunta cualquier cliente de OpenAI a `http://127.0.0.1:8080/v1` (el mismo servid
 | :--- | :--- | :--- |
 | **CUDA** (`sm_75+`) | ✅ Compatible | Megakernel persistente (`amafloat-run` / `amafloat-serve`), decodificación especulativa (`--spec` / `--mtp` / `--dflash`; `--spec` / `--dflash` también en Vulkan) y `mistral.rs --isq amaf`. Una sola compilación funciona en cualquier GPU NVIDIA desde Turing (T4, A10/A10G, A100, L4, H100, B200, RTX 20xx–50xx) mediante PTX `sm_75` (`sm_70` V100 sin probar con CUDA 12). **Pascal** (GTX 10xx, P100) tiene su propia compilación: [`sm_60` con CUDA 12](older-gpus.md), 🧪 aún sin ejecutar en una GPU así. |
 | **Vulkan** (`1.2`) | ✅ Compatible | Es la base de `pip install amafloat` y de los ZIP independientes (`--backend vulkan` en AMD, Intel, NVIDIA): modelos tipo Llama, LFM3, Nanbeige, Phi-3/3.5/4-mini, Qwen3.5, SenseNova-Loop, Gemma 4, Muse Glimmer 1.5, Qwen4 MoE con expertos en memoria visible por el host; BF16, `--hz`, `--kvz`, prefill por lotes, instantáneas ([detalles](#vulkan-engine)). |
-| **Metal** (`Metal 3`) | 🧪 Implementado, sin ejecutar en hardware | Apple Silicon (`--backend metal`): el mismo motor y kernels MSL generados (`ops.comp` → SPIR-V → MSL), todos los modelos y opciones de Vulkan ([detalles](#metal-engine)). Verificado con emulación de MSL en CPU y compilación para `aarch64-apple-darwin`. |
+| **Metal** (`Metal 3`) | 🧪 Funciona en Apple Silicon, aún sin optimizar | Apple Silicon (`--backend metal`): el mismo motor y kernels MSL generados (`ops.comp` → SPIR-V → MSL), todos los modelos y opciones de Vulkan ([detalles](#metal-engine)). En un M3 Max, BF16 y `--hz` dan logits idénticos ([#49](https://github.com/AmaLS367/AmaFloat/issues/49), [#50](https://github.com/AmaLS367/AmaFloat/issues/50)). |
 | **OpenGL** (`4.3`) | 🧪 Nuevo, para GPU muy antiguas | Linux, `--backend opengl`, compilando desde el código: GPU sin Vulkan y sin CUDA actual. Modelos tipo Llama en BF16 (sin `--hz`). Una GT 730 de la familia Fermi ejecuta SmolLM2-135M a 18 tok/s ([guía](older-gpus.md#opengl)). |
 | **CPU** | ✅ Compatible | `mistral.rs --cpu --dtype bf16 --isq amaf` (~46% menos de RAM gracias al `HgemvLayout` compartido), `amafloat-run --engine candle --cpu` y `amafloat bench`. |
 | **PyTorch / ComfyUI** | ✅ Compatible | `amafloat-torch` (`crates/amafloat-torch`, `import amafloat`) + nodos de [`comfyui/`](../../../comfyui) para `diffusers` / Wan2.1 / SANA ([detalles](#diffusion)). |
@@ -591,7 +591,7 @@ target/release/vk-check --model models/qwen3-0.6b --chat --both   # compare agai
 ### Motor Metal (`amafloat-run --backend metal`)
 
 > [!NOTE]
-> Creado y verificado sin un Mac: el MSL 3.0 generado se ejecuta en un emulador de CPU y el código host de Metal compila para `aarch64-apple-darwin`. Aún no se ha ejecutado en hardware de Apple: ¡las pruebas y ajustes en Apple Silicon son bienvenidos!
+> Desarrollado sin Mac: el MSL 3.0 generado se prueba en un emulador en CPU y el código host de Metal se compila para `aarch64-apple-darwin`. Las primeras ejecuciones en hardware real (M3 Max, Qwen3-0.6B y Qwen3-8B) dan logits idénticos para BF16 y `--hz`; `--hz` ahorra un 28–30% de la memoria de pesos, pero decodifica al 35–42% de la velocidad de BF16 ([resultados](../../community-benchmarks.md#12-apple-m3-max)). ¡Se agradecen benchmarks y ajustes!
 
 Comparte exactamente el mismo motor en Rust (`vkfast.rs`, `vkq4.rs`, `vkprefill.rs`) sobre la API `device.rs` de `amafloat-gpu`, con `ops.comp` compilado durante la compilación (`glslc` → `spirv-cross --force-temporary` → MSL 3.0). En Apple Silicon con memoria unificada, todos los búferes usan almacenamiento compartido (expertos de Qwen4 sin copia, `--kv-host` y espacio temporal de prefill). Admite todos los modelos y opciones de Vulkan (`--hz`, `--kvz`, prefill por lotes, instantáneas, `amafloat-serve`).
 
@@ -704,32 +704,44 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 
 ## 🗺️ Hoja de ruta
 
+### ⚡ Velocidad
+
+Donde la decodificación BF16 ya choca con el ancho de banda de memoria, `--hz` debería ser claramente más rápido que BF16. Fuera de CUDA aún no lo es, porque el límite es el decodificador Huffman. En todo esto la salida sigue siendo idéntica bit a bit.
+
+- [ ] Benchmark del decodificador: varias variantes del kernel GEMV cronometradas con un solo comando corto, para quienes prueben con GPU AMD y Apple
+- [ ] Decodificación `--hz` en Metal: 32–42% de la velocidad de BF16 en un M3 Max ([#49](https://github.com/AmaLS367/AmaFloat/issues/49), [#50](https://github.com/AmaLS367/AmaFloat/issues/50), [#51](https://github.com/AmaLS367/AmaFloat/issues/51)). Primero flujos de 64 bits (`AMAF_MTL_U64=1`), después un perfil por kernel
+- [ ] Decodificación BF16 de Muse Glimmer 30B en Metal: 2.0 tok/s en 128 tokens en un M3 Max, llama.cpp ~7.1 ([#51](https://github.com/AmaLS367/AmaFloat/issues/51)). Primero medir cuánto cuesta leer las entradas anchas de GEMV desde la memoria del dispositivo: un modelo más pequeño con y sin ello (`AMAF_VK_XCAP`)
+- [ ] Metal, ejecuciones largas de modelos grandes: el mismo modelo da 4.1 tok/s en 16 tokens y 2.0 en 128. Averiguar por qué (presión de memoria, calor o nuestro código)
+- [ ] Decodificación `--hz` de Vulkan en AMD: solo +3.5% / +4.1% sobre BF16 para Qwen3-4B / 8B en una RX 9070 ([#48](https://github.com/AmaLS367/AmaFloat/issues/48)), 13.9 tok/s para Qwen4-35B-A3B en Strix Halo ([#25](https://github.com/AmaLS367/AmaFloat/issues/25)). Los spills de SGPR en `op_gemv_hz` ya no existen (divisiones de 64 bits); hay que volver a medir en una tarjeta real
+- [ ] Modelos diminutos con `--hz`: −20.9% en Qwen3.5-0.8B en una RX 9070, −57.9% en Qwen3-0.6B en un M3 Max
+- [ ] Prefill en Metal: instrucciones matriciales SIMD-group para el GEMM (Qwen3-8B BF16 lee 241 tok/s en un M3 Max, llama.cpp 827 con un prompt más largo; Muse Glimmer 30B 5–24 tok/s con 177 tokens, variable entre ejecuciones)
+- [ ] Prefill en Vulkan: GEMM con cooperative matrix y un kernel de atención para prefill
+- [ ] Prefill con `--hz`: cada bloque decodifica antes cada matriz a BF16 (de −8% a −30% en Qwen3-4B en una RX 9070)
+- [ ] Tiempo de carga con `--hz`: guardar la disposición de GPU en `.amaf` en vez de volver a comprimir los pesos en cada arranque (Qwen3-8B en una RX 9070: 12.4 s, BF16 5.1 s)
+
 ### Lo siguiente
 
-- [ ] Compatibilidad con los motores basalt / strata
-- [ ] `amafloat-serve --parallel`: procesamiento por lotes para Qwen4, después con `--kvz`
+- [ ] Soporte para los motores basalt / strata
 - [ ] Vulkan: `--offload` para modelos densos
 - [ ] Windows: probar la TUI y el instalador de ComfyUI en un PC real
 
 ### Más adelante
 
-- [ ] Difusión: pruebas con FLUX.1 / Wan 14B / SD3.5, con velocidad de LoRA en modelos anchos
-- [ ] Vulkan: GEMM con matrices cooperativas y kernel de atención para prefill
-- [ ] Tablas de n-gramas comprimidas más allá de las lecturas `.amaf` por bloques de Qwen4: búsqueda rápida O(1) de entradas para cargas generales
+- [ ] Difusión: benchmarks de FLUX.1 / Wan 14B / SD3.5, con la velocidad de LoRA en modelos anchos
+- [ ] Tablas de n-gramas comprimidas más allá de las lecturas `.amaf` por bloques de Qwen4: búsqueda O(1) rápida para cargas generales
 
 ### `--bit-split` en más frentes
 
-- [ ] MoE mayores que la RAM: los bits exactos de los expertos poco usados en el SSD
-- [ ] Con `--offload`: parte de las capas de la rejilla también en la RAM del host, para modelos densos de 7–8B en 4 GB
+- [ ] MoE mayor que la RAM: los bits exactos de los expertos poco usados en el SSD
+- [ ] Con `--offload`: algunas capas del grid también en la RAM del host, para modelos densos de 7–8B en 4 GB
 - [ ] Con `--kvz`, para contextos más largos en la misma VRAM
 - [ ] Gemma 4 desde `.amaf`: leer filas sueltas del embedding por capa
-- [ ] `amafloat-serve --parallel` y `--gpus`
+- [ ] `--gpus`
 - [ ] Vulkan y Metal
 
 ### A la espera de hardware
 
-- [ ] Metal: ejecutar y ajustar en Apple Silicon, GEMV de varios tokens para `--parallel`
-- [ ] Vulkan: ajustar en AMD (Strix Halo, [#25](https://github.com/AmaLS367/AmaFloat/issues/25))
+- [ ] Metal: GEMV de varios tokens para `--parallel`
 
 ### Investigación
 
@@ -739,11 +751,11 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 
 Ideas para construir y medir, no compromisos. Solo se quedan si resultan más rápidas con la misma salida.
 
-- 🧪 `--bit-split`: un borrador con pesos simples de 5–6 bits sin códigos Huffman. Generar borradores ocupa más de la mitad del tiempo y está limitado por la decodificación, no por el ancho de banda de memoria
-- 🧪 `--bit-split`: comprobar 8 tokens por pasada sobre los pesos en lugar de 4, lo que podría hacer rentables borradores más largos
+- 🧪 `--bit-split`: un borrador con pesos simples de 5–6 bits sin códigos Huffman. El borrador se lleva más de la mitad del tiempo y lo limita la decodificación, no el ancho de banda de memoria
+- 🧪 `--bit-split`: verificar 8 tokens por pasada sobre los pesos en vez de 4, lo que podría rentabilizar borradores más largos
 
 <details>
-<summary><strong>Hitos entregados (18 completados)</strong></summary>
+<summary><strong>Hitos entregados (19 completados)</strong></summary>
 
 - [x] Códec y contenedor: `.safetensors` ↔ `.amaf` (CRC-32 por tensor, anchos de bits arbitrarios `1..=64`, GEMV de 8 bits `FP8`/`INT8`, cuantización oculta `rowint` / `f32_wide`), referencia en CPU (`amafloat-core`)
 - [x] CLI `amafloat` en PyPI (`pip install amafloat`) + ZIP independientes en GitHub Release con `run`, `serve`, `benchmark`, `pull`, `doctor` y herramientas del códec
@@ -751,7 +763,7 @@ Ideas para construir y medir, no compromisos. Solo se quedan si resultan más r�
 - [x] `K % 256 ≠ 0` nativo en `HgemvLayout` (sin relleno de ceros)
 - [x] Arquitecturas: Llama / Mistral / Qwen2 / Qwen2.5 / Qwen3 / SmolLM2 / K2 Horizon, Qwen3.5 (DeltaNet + atención con compuerta), LFM3, Gemma 4 (denso), Phi-3 / Phi-3.5 / Phi-4-mini, Nanbeige 4.3 (capas en bucle), Dory 2.0 (capas en bucle, CUDA), Qwen4-35B-A3B MoE (`--expert-cache`, `--kv-host`), Muse Glimmer 1.5 30B
 - [x] Decodificación especulativa (`--spec` con búsqueda en el prompt en todos los modelos del megakernel menos Dory 2.0), cabezales MTP de Qwen3.5 y SenseNova-Loop (`--mtp`) y modelos de borrador DFlash 2 (`--dflash`, ×1.24–×1.90 en Nanbeige4.3-3B), salida idéntica byte a byte
-- [x] Procesamiento por lotes de peticiones simultáneas en `amafloat-serve` (`--parallel`, hasta 4 peticiones por paso, logits idénticos bit a bit; CUDA y Vulkan, todos los modelos menos Qwen4 y Dory 2.0)
+- [x] Agrupación de peticiones concurrentes en `amafloat-serve` (`--parallel`, hasta 4 peticiones por paso, logits idénticos bit a bit; todos los modelos en CUDA y Vulkan, Qwen4 MoE incluido; también con `--kvz`, y en CUDA con `--bit-split`)
 - [x] Reparto de capas entre varias GPU (`--gpus 0,1`, repartos desiguales con `--gpu-layers`) en el megakernel CUDA, `serve` y `benchmark`
 - [x] Descarga de capas a CPU/RAM para modelos densos (`--offload`): por PCIe, idéntica bit a bit, o en la CPU; megakernel CUDA
 - [x] Pesos divididos por bits ([`--bit-split`](#bit-split)): 43–44 % del tamaño BF16 de los pesos en VRAM (34 % con `grid`), los demás bits en la RAM del host, salida voraz idéntica bit a bit, todos los modelos densos; megakernel CUDA
