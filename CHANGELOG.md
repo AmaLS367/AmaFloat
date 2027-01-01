@@ -7,13 +7,20 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
-- **MiniMax H3 pruned on a 4 GB laptop:** video with sound in ComfyUI on an RTX 3050 with 16 GB of RAM, a 5-second clip in about
-  11 minutes with a turbo LoRA, without quantization ([docs](docs/big-models-laptop.md#minimax-h3), with a ready workflow).
-- **`amafloat-torch` reads weights from the SSD:** on Linux, a model that fits neither in VRAM nor in the free RAM is read from
-  its `.amaf.safetensors` file in every pass, several layers ahead, with the spare RAM as a cache. Automatic with host
-  streaming; `disk_streaming` in `amafloat.load` forces it on or off.
-- **ComfyUI: compressed text encoders** with the new node *AmaFloat Load Compressed CLIP*.
+### 🎬 `amafloat-torch` 0.4.1 — MiniMax H3 on a 4 GB laptop
+
+- **Video with sound on an RTX 3050 4 GB with 16 GB of RAM:** MiniMax H3 pruned and its 32B text encoder, 91.7 GB in BF16, make a
+  5-second clip (960×544) in about 11 minutes in ComfyUI with a 4-step turbo LoRA, without quantization
+  ([guide and ready workflow](https://github.com/AmaLS367/AmaFloat/blob/master/docs/big-models-laptop.md#minimax-h3)).
+- **Weights from the SSD (Linux):** a model that fits neither in VRAM nor in the free RAM is read from its `.amaf.safetensors`
+  file in every pass, several layers ahead, with the spare RAM as a cache. Automatic with host streaming; `disk_streaming` in
+  `amafloat.load` forces it on or off.
+- **ComfyUI: compressed text encoders** with the new node *AmaFloat Load Compressed CLIP* (nodes 0.4.1). Tested with the encoder
+  of MiniMax H3.
 - Files larger than RAM and swap together can be opened: tensors are mapped one by one.
+
+### 📚 Documentation
+
 - The guide to Qwen4 on a laptop is now a part of [Big models on a 4 GB laptop](docs/big-models-laptop.md).
 
 ## [0.4.0] - 2027-01-01
