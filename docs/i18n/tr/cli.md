@@ -221,7 +221,7 @@ RTX 3050 Laptop (PCIe 4.0 x8), i5-11400H ve çift kanallı DDR4-3200 ile ölçü
 **Bilmekte yarar var**
 
 - 📥 Toplu istemler her zaman GPU'da çalışır. Taşınan her matris, parça başına bir kez VRAM'e kopyalanır.
-- 🎯 İstem parçasının uzunluğu `--offload` kullanımına ve boş VRAM'e göre belirlenir ve logitlerin son bitlerini değiştirebilir. Bit bit karşılaştırma için iki çalıştırmada da `AMAF_PREFILL_T`'yi aynı değere ayarla.
+- 🎯 İstem parçası 512 tokendir, VRAM azsa daha kısadır; uzunluğu logitlerin son bitlerini değiştirebilir. Bit bit karşılaştırma için iki çalıştırmada da `AMAF_PREFILL_T`'yi aynı değere ayarla.
 - ⚡ `--spec`, `--mtp`, `--dflash` ve `--parallel` için `pcie` gerekir. Taşınan ağırlıkları birkaç token için bir kez okurlar.
 - 💾 Taşınan katmanlar 1 GiB'den az boş ana makine RAM'i bırakacaksa yükleme hatayla durur (Linux).
 - 🧱 `--gpus`, `--variant`, 8 bit ağırlıklar, SenseNova-Loop ya da Dory 2.0 ile kullanılamaz. Qwen4 MoE bunun yerine uzmanlarını taşır (`--expert-vram`, `--expert-cache`).

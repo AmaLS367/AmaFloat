@@ -221,7 +221,7 @@ Misurato su una RTX 3050 Laptop (PCIe 4.0 x8) con un i5-11400H e DDR4-3200 a dop
 **Buono a sapersi**
 
 - 📥 I prompt a blocchi girano sempre sulla GPU. Ogni matrice spostata viene copiata in VRAM una volta per blocco.
-- 🎯 La lunghezza dei blocchi del prompt dipende da `--offload` e dalla VRAM libera, e può cambiare gli ultimi bit dei logit. Imposta `AMAF_PREFILL_T` allo stesso valore in entrambe le esecuzioni per un confronto bit per bit.
+- 🎯 I blocchi del prompt sono di 512 token, meno se la VRAM scarseggia, e la loro lunghezza può cambiare gli ultimi bit dei logit. Imposta `AMAF_PREFILL_T` allo stesso valore in entrambe le esecuzioni per un confronto bit per bit.
 - ⚡ `--spec`, `--mtp`, `--dflash` e `--parallel` richiedono `pcie`. Leggono i pesi spostati una volta sola per più token.
 - 💾 Il caricamento si ferma con un errore se gli strati spostati lascerebbero meno di 1 GiB di RAM host libera (Linux).
 - 🧱 Non disponibile con `--gpus`, `--variant`, pesi a 8 bit, SenseNova-Loop o Dory 2.0. Qwen4 MoE sposta invece i suoi esperti (`--expert-vram`, `--expert-cache`).

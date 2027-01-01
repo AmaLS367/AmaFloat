@@ -221,7 +221,7 @@ target/release/amafloat run ./models/my-model --offload 12 --offload-mode cpu
 **须知**
 
 - 📥 批量提示始终在 GPU 上运行。每个被卸载的矩阵在每个块中复制到显存一次。
-- 🎯 提示块的长度取决于 `--offload` 和空闲显存，可能改变 logits 的最后几位。做逐位比较时，请在两次运行中把 `AMAF_PREFILL_T` 设为相同的值。
+- 🎯 提示块为 512 个 token，显存紧张时会更短，其长度可能改变 logits 的最后几位。做逐位比较时，请在两次运行中把 `AMAF_PREFILL_T` 设为相同的值。
 - ⚡ `--spec`、`--mtp`、`--dflash` 和 `--parallel` 需要 `pcie`。它们读取一次被卸载的权重即可用于多个 token。
 - 💾 如果卸载的层会使空闲主机内存不足 1 GiB，加载会报错停止（Linux）。
 - 🧱 不能与 `--gpus`、`--variant`、8 位权重、SenseNova-Loop 或 Dory 2.0 同用。Qwen4 MoE 改为卸载专家（`--expert-vram`、`--expert-cache`）。

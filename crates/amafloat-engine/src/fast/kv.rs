@@ -11,11 +11,16 @@ pub(super) fn kv_len(nkv: usize, ctx: usize, hd: usize, kvz: bool) -> usize {
 /// Positions written past `host_pos` at most: drafts under check and the tokens that fill a pass.
 pub(super) const RING_SLACK: usize = 64;
 
-/// Tokens per prefill chunk. `host`: matrices are copied from host RAM once per chunk, so longer
-/// chunks amortize it. BF16 and `--hz` in VRAM take the same chunk: its length picks cuBLAS's
-/// kernels, and with them the last bits of the logits.
-pub(super) fn prefill_len(host: bool) -> usize {
-    std::env::var("AMAF_PREFILL_T").ok().and_then(|v| v.parse().ok()).unwrap_or(if host { 1024 } else { 512 }).max(1)
+/// Tokens per prefill GEMM, whatever the weight format: the length picks cuBLAS's kernels, and
+/// with them the last bits of the logits.
+pub(super) fn prefill_len() -> usize {
+    std::env::var("AMAF_PREFILL_T").ok().and_then(|v| v.parse().ok()).unwrap_or(512).max(1)
+}
+
+/// Tokens per decoded (`--hz`) or copied (`host`) matrix in prefill, in GEMMs of `g`:
+/// AMAF_PREFILL_SPAN. Longer spans take more activation buffers, not other logits.
+pub(super) fn prefill_span(g: usize, host: bool) -> usize {
+    std::env::var("AMAF_PREFILL_SPAN").ok().and_then(|v| v.parse().ok()).unwrap_or(if host { 4 * g } else { 2 * g }).max(g)
 }
 
 /// KV rows per head of a layer with this attention window (0: none). A windowed layer keeps the

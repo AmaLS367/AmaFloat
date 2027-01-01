@@ -707,7 +707,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - **디코딩 루프와 스케줄링**: 64비트 왼쪽 정렬 레지스터 버퍼를 한 워드 앞서 채웁니다. FMA는 `dot8` 계산 순서를 지킵니다. 메가커널 워프는 원자적 작업 큐에서 슬라이스를 가져오고, 그리드 배리어 전에 첫 슬라이스를 L2에 데워 둡니다.
 - **임의 행 접근(임베딩)**: 메가커널에서는 4그룹마다 비트 오프셋(~3.8 MB)을 두고, `mistral.rs`(`amafloat_gather_rows`)에서는 추가 VRAM 없이 O(1) 슬라이스 탐색과 행당 워프 하나로 디코딩합니다.
 - **레지스터 / 전력**: 레지스터 `128`개, SM당 블록 `2`개, 스필 `0`. 40 W RTX 3050 Laptop에서 디코더는 ALU가 병목입니다(BF16의 `~1560 MHz` 대비 `~1360 MHz`).
-- **배치 프리필**: 토큰별 연산 표를 `AMAF_PREFILL_T`(512, `--offload`에서는 1024) 청크로 처리합니다. GEMV는 `pf_stage` → `pf_dequant` → cuBLAS GEMM → `pf_finish`가 되고, `sm_80+`에서는 FlashAttention-2 방식의 텐서 코어 어텐션(`fattn.cu`)을 씁니다.
+- **배치 프리필**: 토큰별 연산 표를 `AMAF_PREFILL_T`(512, `--hz`에서는 한 번 디코딩한 행렬을 청크 2개에, `--offload`에서는 한 번 복사한 행렬을 청크 4개에 사용) 청크로 처리합니다. GEMV는 `pf_stage` → `pf_dequant` → cuBLAS GEMM → `pf_finish`가 되고, `sm_80+`에서는 FlashAttention-2 방식의 텐서 코어 어텐션(`fattn.cu`)을 씁니다.
 - **추측 검증(`SPEC_T = 4`)**: 후보 토큰 4개에 대해 각 가중치를 한 번만 디코딩하며 디코딩 시 합산 순서를 그대로 지킵니다. DeltaNet/합성곱 링은 스냅샷에서 수락된 상태로 복원되어 탐욕 출력이 바이트 단위로 동일합니다.
 - **마이크로벤치마크**: `gemv-bench hg`는 허프만과 BF16을 따로 비교합니다(RTX 3050에서 `x1.17–1.31`). `-DHZ_TRACE`를 쓴 `--profile`은 블록별 타임라인을 보여 줍니다.
 

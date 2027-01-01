@@ -13,7 +13,11 @@ Benchmark numbers come from the commits that introduced them; current results li
   (each matrix shape is checked when prefill is set up), and K / Q norms and RoPE run without barriers or shared memory. Qwen3-0.6B on
   an RTX 3050 4 GB, 618 / 3090 prompt tokens, GPU clocks up, medians of 3 runs: BF16 5991 → 7281 / 5191 → 6226 tok/s,
   `--hz` 5157 → 5780 / 4648 → 5315. Logits are bit-identical to the previous version at the same chunk length
-- **`--hz` prefills in 512-token chunks like BF16** (was 1024), so their logits match bit for bit without setting `AMAF_PREFILL_T`
+- **One decode of a matrix serves several chunks:** 2 with `--hz`, one copy 4 with `--offload` (`AMAF_PREFILL_SPAN` tokens). `--hz`,
+  same setup: 5867 → 6664 / 5228 → 5768 tok/s on top of the above, for 32 MiB of VRAM. With 24 of Qwen3-0.6B's layers offloaded over
+  PCIe, 3090 tokens: 4096 → 4882 tok/s
+- **Every weight format prefills in 512-token chunks** (`--hz` and `--offload` had 1024), so BF16, `--hz` and `--offload` give the
+  same logits bit for bit without setting `AMAF_PREFILL_T`
 
 ### ⚡ Qwen4 experts from the SSD
 

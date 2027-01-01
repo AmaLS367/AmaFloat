@@ -707,7 +707,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - **解码循环与调度**：64 位左对齐的寄存器缓冲区提前一个字补充；FMA 保持 `dot8` 的求值顺序。巨型内核的 warp 从原子工作队列中领取切片，并在网格屏障之前把第一个切片预热到 L2。
 - **随机行访问（嵌入层）**：巨型内核为每第 4 组保存位偏移（~3.8 MB）；`mistral.rs`（`amafloat_gather_rows`）则以 O(1) 定位切片，每个 warp 解码一行，不占额外显存。
 - **寄存器 / 功耗**：`128` 个寄存器，每个 SM `2` 个块，`0` 次溢出。在 40 W 的 RTX 3050 Laptop 上，解码器受限于 ALU（`~1360 MHz`，BF16 为 `~1560 MHz`）。
-- **批量预填充**：逐 token 算子表按 `AMAF_PREFILL_T` 分块（512，使用 `--offload` 时为 1024）；GEMV 变为 `pf_stage` → `pf_dequant` → cuBLAS GEMM → `pf_finish`；`sm_80+` 使用 FlashAttention-2 风格的张量核心注意力（`fattn.cu`）。
+- **批量预填充**：逐 token 算子表按 `AMAF_PREFILL_T` 分块（512；使用 `--hz` 时一次解码的矩阵供 2 个块使用，使用 `--offload` 时一次复制的矩阵供 4 个块使用）；GEMV 变为 `pf_stage` → `pf_dequant` → cuBLAS GEMM → `pf_finish`；`sm_80+` 使用 FlashAttention-2 风格的张量核心注意力（`fattn.cu`）。
 - **推测验证（`SPEC_T = 4`）**：每个权重只为 4 个候选 token 解码一次，求和顺序与解码完全一致；DeltaNet 状态和卷积环会做快照并恢复到已接受的 token，因此贪心输出保持逐字节一致。
 - **微基准测试**：`gemv-bench hg` 单独对比霍夫曼与 BF16（RTX 3050 上 `x1.17–1.31`）；`--profile` 配合 `-DHZ_TRACE` 给出每个块的时间线。
 

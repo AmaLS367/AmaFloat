@@ -2,9 +2,11 @@
 use super::*;
 
 /// Batched prefill (`FastModel::prefill`): per prompt token a copy of the op table on its
-/// own activation buffers; GEMVs of `t` tokens run as stage -> GEMM -> finish.
+/// own activation buffers; GEMVs of `g` tokens run as stage -> GEMM -> finish. Each step takes
+/// up to `t` tokens, `g` at a time: a decoded or copied matrix serves all of them.
 pub(super) struct Prefill {
     pub(super) t: usize,
+    pub(super) g: usize,
     pub(super) blas: cudarc::cublas::CudaBlas,
     pub(super) stage: CudaFunction,
     pub(super) finish: CudaFunction,
@@ -171,7 +173,7 @@ fn check_direct(s: &Arc<CudaStream>, pf: &mut Prefill) -> Result<()> {
     fill_random(s, w)?;
     let w = w.device_ptr(s).0;
     fill_random(s, &mut pf.x)?;
-    let t = pf.t;
+    let t = pf.g;
     for (rows, k, ldc, out) in todo {
         if seen.contains_key(&(rows, k, ldc)) {
             continue;
@@ -276,8 +278,8 @@ impl FastModel {
         Ok(self.stream.clone_dtoh(&self.tok)?[0])
     }
 
-    /// Set up batched prefill: chunks of `AMAF_PREFILL_T` tokens (`prefill_len`; halved while
-    /// its buffers would take more than half the free VRAM). Leaves `prefill` unset when the
+    /// Set up batched prefill: GEMMs of `AMAF_PREFILL_T` tokens (`prefill_len`; halved while
+    /// its buffers would take more than half the free VRAM), several per decoded matrix (`prefill_span`). Leaves `prefill` unset when the
     /// model has matrices it cannot GEMM (8-bit).
     pub(super) fn prefill_setup(&mut self) -> Result<()> {
         let s = self.stream.clone();
@@ -353,18 +355,26 @@ impl FastModel {
             .max()
             .unwrap_or(0);
         let cap_row = self.cap_ids.len() * self.d.hidden;
-        let per_tok = (lens.iter().sum::<usize>() + cap_row) * 2 + kmax * 2 + nmax * 4 + qmax * 4 + one.len() * std::mem::size_of::<Op>() + 8;
+        let keep = (lens.iter().sum::<usize>() + cap_row) * 2 + one.len() * std::mem::size_of::<Op>() + 8;
+        let per_tok = keep + kmax * 2 + nmax * 4 + qmax * 4;
         let free = self._ctx.mem_get_info()?.0;
         // The last bits of a chunk's GEMMs follow its length: with KVZ caches take the chunk the
         // plain ones would leave room for.
         let free_plain = free.saturating_sub(self.kvz_saved_bytes());
-        // Bit-split weights: the BF16 model's chunk. No longer than the KV rings have room for.
-        let mut t = prefill_len(mats.values().any(|m| matches!(m, PfMat::Host(..) | PfMat::Cpu(_)))).min(self.rewind_reach().unwrap_or(usize::MAX));
+        // No longer than the KV rings have room for.
+        let mut g = prefill_len().min(self.rewind_reach().unwrap_or(usize::MAX));
         // + cuBLAS workspace and kernels.
-        while t > 16 && t * per_tok + wmax * 2 + (64 << 20) > free_plain / 2 {
-            t /= 2;
+        while g > 16 && g * per_tok + wmax * 2 + (64 << 20) > free_plain / 2 {
+            g /= 2;
         }
-        ensure!(t * per_tok + wmax * 2 + (64 << 20) <= free, "not enough free VRAM");
+        ensure!(g * per_tok + wmax * 2 + (64 << 20) <= free, "not enough free VRAM");
+        // Tokens per step: whole GEMMs, while they fit the same half.
+        let host = mats.values().any(|m| matches!(m, PfMat::Host(..) | PfMat::Cpu(_) | PfMat::Split(_)));
+        let span = if mats.values().any(|m| m.shape().is_some()) { prefill_span(g, host) } else { g };
+        let mut t = g;
+        while t + g <= span && g * per_tok + t * keep + wmax * 2 + (64 << 20) <= free_plain.min(free) / 2 {
+            t += g;
+        }
         // Per token: activation buffers, tok and pos.
         let mut acts = Vec::new();
         for &n in &lens {
@@ -541,13 +551,14 @@ impl FastModel {
                     |s| if let PfStep::Attn { hd, qw, fa: f, .. } = s { Some(f.map_or(format!("{hd}/{qw}"), |i| fa_names[i].to_string())) } else { None },
                 )
                 .collect();
-            eprintln!("prefill: chunk {t}, attention (head_dim/queries per warp) {a:?}, shared memory limit {smem_max}");
+            eprintln!("prefill: chunk {g}, {t} per decoded matrix, attention (head_dim/queries per warp) {a:?}, shared memory limit {smem_max}");
         }
         stage.set_attribute(cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, m.smem as i32)?;
         // SAFETY: Op is repr(C) plain data.
         let bytes = unsafe { std::slice::from_raw_parts(flat.as_ptr() as *const u8, std::mem::size_of_val(flat.as_slice())) };
         self.prefill = Some(Prefill {
             t,
+            g,
             blas: cudarc::cublas::CudaBlas::new(s.clone())?,
             stage,
             finish,
@@ -558,7 +569,7 @@ impl FastModel {
             conv,
             mhc: m.pf_mhc.clone(),
             fa,
-            q: s.alloc_zeros(t * qmax.max(1))?,
+            q: s.alloc_zeros(g * qmax.max(1))?,
             ops: s.clone_htod(bytes)?,
             host: if self.lanes.is_some() { flat } else { Vec::new() },
             lane: self.lanes.as_ref().map_or(0, |l| l.live()),
@@ -567,8 +578,8 @@ impl FastModel {
             tok,
             pos,
             acts,
-            x: s.alloc_zeros(t * kmax)?,
-            y: s.alloc_zeros(t * nmax)?,
+            x: s.alloc_zeros(g * kmax)?,
+            y: s.alloc_zeros(g * nmax)?,
             // (Bit-split matrices are joined in the exact pass's buffer.)
             w: s.alloc_zeros(if self.split_bits.is_some() { 1 } else { wmax.max(1) })?,
         });
@@ -663,135 +674,142 @@ impl FastModel {
                 }
             };
         }
+        let subs: Vec<(usize, usize)> = (0..n).step_by(pf.g).map(|o| (o, pf.g.min(n - o))).collect();
         for st in &pf.steps {
-            match *st {
-                PfStep::Gemm { at, n: rows, k, w, ref src, direct } => {
-                    let ops = ops0 + at as u64 * osz;
-                    let x = pf.x.device_ptr(&s).0;
-                    let y = pf.y.device_ptr(&s).0;
-                    unsafe {
-                        let cfg = LaunchConfig { grid_dim: (n as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: m.smem };
-                        s.launch_builder(&pf.stage).arg(&ops).arg(&x).launch(cfg)?;
+            // The step's matrix, once for all its tokens.
+            let wd = match *st {
+                PfStep::Gemm { k, w, ref src, .. } => match *src {
+                    PfMat::Vram => w,
+                    PfMat::Host(host, n, k) => {
+                        offload::copy_pinned(&s, host as *const _, &mut pf.w, n * k)?;
+                        tick!(1);
+                        pf.w.device_ptr(&s).0
                     }
-                    tick!(0);
-                    let wd = match *src {
-                        PfMat::Vram => w,
-                        PfMat::Host(host, n, k) => {
-                            offload::copy_pinned(&s, host as *const _, &mut pf.w, n * k)?;
-                            tick!(1);
-                            pf.w.device_ptr(&s).0
+                    PfMat::Cpu(ref c) => {
+                        c.upload(&s, &mut pf.w)?;
+                        tick!(1);
+                        pf.w.device_ptr(&s).0
+                    }
+                    PfMat::Split(ref p) => {
+                        let w = self.split_bits.as_mut().unwrap().dequant(&s, p)?;
+                        tick!(1);
+                        w
+                    }
+                    PfMat::Hz(sl, _, _, split) => {
+                        let wb = pf.w.device_ptr(&s).0;
+                        let sp = split as i32;
+                        let thr = (sl * 32 * HZ_ROWS) as u32;
+                        unsafe {
+                            let cfg = LaunchConfig { grid_dim: (thr.div_ceil(128), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                            s.launch_builder(&pf.dequant).arg(&w).arg(&k).arg(&sp).arg(&wb).launch(cfg)?;
                         }
-                        PfMat::Cpu(ref c) => {
-                            c.upload(&s, &mut pf.w)?;
-                            tick!(1);
-                            pf.w.device_ptr(&s).0
+                        tick!(1);
+                        wb
+                    }
+                },
+                _ => 0,
+            };
+            for &(off, n) in &subs {
+                match *st {
+                    PfStep::Gemm { at, n: rows, k, direct, .. } => {
+                        let ops = ops0 + (at + off) as u64 * osz;
+                        let x = pf.x.device_ptr(&s).0;
+                        let y = pf.y.device_ptr(&s).0;
+                        unsafe {
+                            let cfg = LaunchConfig { grid_dim: (n as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: m.smem };
+                            s.launch_builder(&pf.stage).arg(&ops).arg(&x).launch(cfg)?;
                         }
-                        PfMat::Split(ref p) => {
-                            let w = self.split_bits.as_mut().unwrap().dequant(&s, p)?;
-                            tick!(1);
-                            w
-                        }
-                        PfMat::Hz(sl, _, _, split) => {
-                            let wb = pf.w.device_ptr(&s).0;
-                            let sp = split as i32;
-                            let thr = (sl * 32 * HZ_ROWS) as u32;
-                            unsafe {
-                                let cfg = LaunchConfig { grid_dim: (thr.div_ceil(128), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-                                s.launch_builder(&pf.dequant).arg(&w).arg(&k).arg(&sp).arg(&wb).launch(cfg)?;
+                        tick!(0);
+                        let direct = direct.filter(|_| n == pf.g);
+                        let (out, ldc) = direct.map_or((y, rows), |(a, ldc)| (a + off as u64 * ldc as u64 * 2, ldc));
+                        unsafe {
+                            chunk_gemm(*pf.blas.handle(), (rows, n as i32, k), wd, x, out, direct.is_some(), ldc)?;
+                            tick!(2);
+                            if direct.is_some() {
+                                continue;
                             }
-                            tick!(1);
-                            wb
+                            let cfg = LaunchConfig { grid_dim: ((rows as u32).div_ceil(256), n as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                            s.launch_builder(&pf.finish).arg(&ops).arg(&y).arg(&rows).launch(cfg)?;
                         }
-                    };
-                    let direct = direct.filter(|_| n == pf.t);
-                    let (out, ldc) = direct.unwrap_or((y, rows));
-                    unsafe {
-                        chunk_gemm(*pf.blas.handle(), (rows, n as i32, k), wd, x, out, direct.is_some(), ldc)?;
-                        tick!(2);
-                        if direct.is_some() {
+                        tick!(3);
+                    }
+                    PfStep::Seq { at, m: per } => {
+                        let ops = ops0 + (at + off * per) as u64 * osz;
+                        let nops = (per * n) as i32;
+                        let cfg = LaunchConfig { grid_dim: (m.grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: m.smem };
+                        let null = 0u64;
+                        unsafe {
+                            let mut b = s.launch_builder(&m.func);
+                            b.arg(&ops).arg(&nops).arg(&mut m.bar).arg(&m.bar_base).arg(&null).arg(&mut pf.cnts);
+                            b.launch_cooperative(cfg)?;
+                        }
+                        m.bar_base += (nops as u64 - 1) * m.grid as u64;
+                        tick!(4);
+                    }
+                    PfStep::Attn { at, nh, nkv, hd, qw, fa, kq } => {
+                        let ops = ops0 + (at + off) as u64 * osz;
+                        let (q, nt) = (pf.q.device_ptr(&s).0, n as i32);
+                        if let Some(i) = kq {
+                            let warps = n as u32 * (nkv + nh).div_ceil(KQ_HEADS);
+                            let cfg = LaunchConfig { grid_dim: (warps.div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                            // SAFETY: as pf_attn: q of n tokens, k / v rows of the ops' caches.
+                            unsafe {
+                                s.launch_builder(&pf.fa[i].0).arg(&ops).arg(&q).arg(&nt).launch(cfg)?;
+                            }
+                        } else {
+                            unsafe {
+                                let cfg = LaunchConfig { grid_dim: (nkv + nh, n as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: m.smem };
+                                s.launch_builder(&pf.attn).arg(&ops).arg(&q).launch(cfg)?;
+                            }
+                        }
+                        tick!(6);
+                        if let Some(i) = fa {
+                            let (f, sz) = &pf.fa[i];
+                            let cfg = LaunchConfig { grid_dim: (nkv, (n as u32 * (nh / nkv)).div_ceil(64), 1), block_dim: (128, 1, 1), shared_mem_bytes: *sz };
+                            unsafe {
+                                s.launch_builder(f).arg(&ops).arg(&q).arg(&nt).launch(cfg)?;
+                            }
+                            tick!(7);
                             continue;
                         }
-                        let cfg = LaunchConfig { grid_dim: ((rows as u32).div_ceil(256), n as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-                        s.launch_builder(&pf.finish).arg(&ops).arg(&y).arg(&rows).launch(cfg)?;
-                    }
-                    tick!(3);
-                }
-                PfStep::Seq { at, m: per } => {
-                    let ops = ops0 + at as u64 * osz;
-                    let nops = (per * n) as i32;
-                    let cfg = LaunchConfig { grid_dim: (m.grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: m.smem };
-                    let null = 0u64;
-                    unsafe {
-                        let mut b = s.launch_builder(&m.func);
-                        b.arg(&ops).arg(&nops).arg(&mut m.bar).arg(&m.bar_base).arg(&null).arg(&mut pf.cnts);
-                        b.launch_cooperative(cfg)?;
-                    }
-                    m.bar_base += (nops as u64 - 1) * m.grid as u64;
-                    tick!(4);
-                }
-                PfStep::Attn { at, nh, nkv, hd, qw, fa, kq } => {
-                    let ops = ops0 + at as u64 * osz;
-                    let (q, nt) = (pf.q.device_ptr(&s).0, n as i32);
-                    if let Some(i) = kq {
-                        let warps = n as u32 * (nkv + nh).div_ceil(KQ_HEADS);
-                        let cfg = LaunchConfig { grid_dim: (warps.div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-                        // SAFETY: as pf_attn: q of n tokens, k / v rows of the ops' caches.
                         unsafe {
-                            s.launch_builder(&pf.fa[i].0).arg(&ops).arg(&q).arg(&nt).launch(cfg)?;
-                        }
-                    } else {
-                        unsafe {
-                            let cfg = LaunchConfig { grid_dim: (nkv + nh, n as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: m.smem };
-                            s.launch_builder(&pf.attn).arg(&ops).arg(&q).launch(cfg)?;
-                        }
-                    }
-                    tick!(6);
-                    if let Some(i) = fa {
-                        let (f, sz) = &pf.fa[i];
-                        let cfg = LaunchConfig { grid_dim: (nkv, (n as u32 * (nh / nkv)).div_ceil(64), 1), block_dim: (128, 1, 1), shared_mem_bytes: *sz };
-                        unsafe {
-                            s.launch_builder(f).arg(&ops).arg(&q).arg(&nt).launch(cfg)?;
+                            let tiles = (n as u32 * (nh / nkv)).div_ceil(8 * qw);
+                            let cfg = LaunchConfig { grid_dim: (nkv, tiles, 1), block_dim: (256, 1, 1), shared_mem_bytes: pf_attn_smem(hd, qw) };
+                            let qw = qw as i32;
+                            s.launch_builder(&pf.attn_q).arg(&ops).arg(&q).arg(&nt).arg(&qw).launch(cfg)?;
                         }
                         tick!(7);
-                        continue;
                     }
-                    unsafe {
-                        let tiles = (n as u32 * (nh / nkv)).div_ceil(8 * qw);
-                        let cfg = LaunchConfig { grid_dim: (nkv, tiles, 1), block_dim: (256, 1, 1), shared_mem_bytes: pf_attn_smem(hd, qw) };
-                        let qw = qw as i32;
-                        s.launch_builder(&pf.attn_q).arg(&ops).arg(&q).arg(&nt).arg(&qw).launch(cfg)?;
+                    PfStep::Mhc { at } => {
+                        let ops = ops0 + (at + off) as u64 * osz;
+                        let cfg = LaunchConfig { grid_dim: (n as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                        // SAFETY: pf_mhc reads n ops at `ops`, whose buffers live in self.
+                        unsafe {
+                            s.launch_builder(pf.mhc.as_ref().unwrap()).arg(&ops).launch(cfg)?;
+                        }
+                        tick!(4);
                     }
-                    tick!(7);
-                }
-                PfStep::Mhc { at } => {
-                    let ops = ops0 + at as u64 * osz;
-                    let cfg = LaunchConfig { grid_dim: (n as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-                    // SAFETY: pf_mhc reads n ops at `ops`, whose buffers live in self.
-                    unsafe {
-                        s.launch_builder(pf.mhc.as_ref().unwrap()).arg(&ops).launch(cfg)?;
+                    PfStep::Conv { at, ch } => {
+                        let ops = ops0 + (at + off) as u64 * osz;
+                        let nt = n as i32;
+                        unsafe {
+                            let cfg = LaunchConfig { grid_dim: (ch.div_ceil(128), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                            s.launch_builder(pf.conv.as_ref().unwrap()).arg(&ops).arg(&nt).launch(cfg)?;
+                        }
+                        tick!(4);
                     }
-                    tick!(4);
-                }
-                PfStep::Conv { at, ch } => {
-                    let ops = ops0 + at as u64 * osz;
-                    let nt = n as i32;
-                    unsafe {
-                        let cfg = LaunchConfig { grid_dim: (ch.div_ceil(128), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-                        s.launch_builder(pf.conv.as_ref().unwrap()).arg(&ops).arg(&nt).launch(cfg)?;
+                    PfStep::Delta { at, items, conv } => {
+                        let ops = ops0 + (at + off) as u64 * osz;
+                        let (f, ring) = pf.delta.as_ref().unwrap();
+                        let nt = n as i32;
+                        unsafe {
+                            let cfg = LaunchConfig { grid_dim: (items, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                            s.launch_builder(f).arg(&ops).arg(&nt).launch(cfg)?;
+                            let cfg = LaunchConfig { grid_dim: (conv.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                            s.launch_builder(ring).arg(&ops).arg(&nt).launch(cfg)?;
+                        }
+                        tick!(5);
                     }
-                    tick!(4);
-                }
-                PfStep::Delta { at, items, conv } => {
-                    let ops = ops0 + at as u64 * osz;
-                    let (f, ring) = pf.delta.as_ref().unwrap();
-                    let nt = n as i32;
-                    unsafe {
-                        let cfg = LaunchConfig { grid_dim: (items, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-                        s.launch_builder(f).arg(&ops).arg(&nt).launch(cfg)?;
-                        let cfg = LaunchConfig { grid_dim: (conv.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-                        s.launch_builder(ring).arg(&ops).arg(&nt).launch(cfg)?;
-                    }
-                    tick!(5);
                 }
             }
         }

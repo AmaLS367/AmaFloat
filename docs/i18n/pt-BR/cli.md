@@ -221,7 +221,7 @@ Medido em uma RTX 3050 Laptop (PCIe 4.0 x8) com um i5-11400H e DDR4-3200 em cana
 **Bom saber**
 
 - 📥 Prompts em lote sempre rodam na GPU. Cada matriz descarregada é copiada para a VRAM uma vez por bloco.
-- 🎯 O tamanho do bloco de prompt depende de `--offload` e da VRAM livre, e pode mudar os últimos bits dos logits. Defina `AMAF_PREFILL_T` com o mesmo valor nas duas execuções para uma comparação bit a bit.
+- 🎯 O bloco de prompt tem 512 tokens, menos quando falta VRAM, e o seu tamanho pode mudar os últimos bits dos logits. Defina `AMAF_PREFILL_T` com o mesmo valor nas duas execuções para uma comparação bit a bit.
 - ⚡ `--spec`, `--mtp`, `--dflash` e `--parallel` precisam de `pcie`. Eles leem os pesos descarregados uma vez para vários tokens.
 - 💾 O carregamento para com um erro se as camadas descarregadas deixassem menos de 1 GiB de RAM do host livre (Linux).
 - 🧱 Não disponível com `--gpus`, `--variant`, pesos de 8 bits, SenseNova-Loop ou Dory 2.0. O Qwen4 MoE descarrega seus especialistas no lugar (`--expert-vram`, `--expert-cache`).

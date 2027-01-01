@@ -226,7 +226,7 @@ Measured on an RTX 3050 Laptop (PCIe 4.0 x8) with an i5-11400H and dual-channel 
 **Good to know**
 
 - 📥 Batched prompts always run on the GPU. Each offloaded matrix is copied to VRAM once per chunk.
-- 🎯 The prompt chunk length follows `--offload` and free VRAM, and can change the last bits of the logits. Set `AMAF_PREFILL_T` to the same value in both runs for a bitwise comparison.
+- 🎯 The prompt chunk is 512 tokens, shorter when VRAM is tight, and its length can change the last bits of the logits. Set `AMAF_PREFILL_T` to the same value in both runs for a bitwise comparison.
 - ⚡ `--spec`, `--mtp`, `--dflash` and `--parallel` need `pcie`. They read the offloaded weights once for several tokens.
 - 💾 Loading stops with an error if the offloaded layers would leave less than 1 GiB of host RAM free (Linux).
 - 🧱 Not available with `--gpus`, `--variant`, 8-bit weights, SenseNova-Loop or Dory 2.0. Qwen4 MoE offloads its experts instead (`--expert-vram`, `--expert-cache`).
