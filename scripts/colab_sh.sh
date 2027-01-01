@@ -15,5 +15,8 @@ import subprocess, sys
 r = subprocess.run(["bash", "/content/.colab_sh_cmd.sh"], capture_output=True, text=True, cwd="/content")
 print(r.stdout + r.stderr, end="", flush=True)
 PY
-colab upload -s "$1" "$tmp/cmd.sh" /content/.colab_sh_cmd.sh < /dev/null > /dev/null 2>&1
-colab exec --timeout "${COLAB_SH_TIMEOUT:-1800}" -s "$1" -f "$tmp/run.py" < /dev/null 2>&1 | grep -v '^\[colab\]'
+# One command at a time per session: they share the remote file and the kernel. Nothing here may hang.
+exec 9> "${TMPDIR:-/tmp}/colab_sh.$(id -u).$1.lock"
+flock -w 120 9 || { echo "colab_sh: session $1 is busy" >&2; exit 1; }
+timeout -k 5 60 colab upload -s "$1" "$tmp/cmd.sh" /content/.colab_sh_cmd.sh < /dev/null > /dev/null 2>&1 9>&- || { echo "colab_sh: upload to $1 failed" >&2; exit 1; }
+timeout -k 5 $((${COLAB_SH_TIMEOUT:-1800} + 30)) colab exec --timeout "${COLAB_SH_TIMEOUT:-1800}" -s "$1" -f "$tmp/run.py" < /dev/null 2>&1 9>&- | grep -v '^\[colab\]'
