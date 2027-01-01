@@ -11,10 +11,11 @@ pub(super) fn kv_len(nkv: usize, ctx: usize, hd: usize, kvz: bool) -> usize {
 /// Positions written past `host_pos` at most: drafts under check and the tokens that fill a pass.
 pub(super) const RING_SLACK: usize = 64;
 
-/// Tokens per prefill chunk. `decode`: every matrix is decoded or copied once per chunk, so longer
-/// chunks amortize it (BF16 in VRAM gains nothing).
-pub(super) fn prefill_len(decode: bool) -> usize {
-    std::env::var("AMAF_PREFILL_T").ok().and_then(|v| v.parse().ok()).unwrap_or(if decode { 1024 } else { 512 }).max(1)
+/// Tokens per prefill chunk. `host`: matrices are copied from host RAM once per chunk, so longer
+/// chunks amortize it. BF16 and `--hz` in VRAM take the same chunk: its length picks cuBLAS's
+/// kernels, and with them the last bits of the logits.
+pub(super) fn prefill_len(host: bool) -> usize {
+    std::env::var("AMAF_PREFILL_T").ok().and_then(|v| v.parse().ok()).unwrap_or(if host { 1024 } else { 512 }).max(1)
 }
 
 /// KV rows per head of a layer with this attention window (0: none). A windowed layer keeps the

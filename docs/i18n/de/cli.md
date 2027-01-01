@@ -221,7 +221,7 @@ Gemessen auf einer RTX 3050 Laptop (PCIe 4.0 x8) mit einem i5-11400H und DDR4-32
 **Gut zu wissen**
 
 - 📥 Gebündelte Prompts laufen immer auf der GPU. Jede ausgelagerte Matrix wird einmal pro Block in den VRAM kopiert.
-- 🎯 Die Länge der Prompt-Blöcke richtet sich nach Gewichtsformat und freiem VRAM und kann die letzten Bits der Logits ändern. Setze `AMAF_PREFILL_T` für einen bitweisen Vergleich in beiden Läufen auf denselben Wert.
+- 🎯 Die Länge der Prompt-Blöcke richtet sich nach `--offload` und freiem VRAM und kann die letzten Bits der Logits ändern. Setze `AMAF_PREFILL_T` für einen bitweisen Vergleich in beiden Läufen auf denselben Wert.
 - ⚡ `--spec`, `--mtp`, `--dflash` und `--parallel` brauchen `pcie`. Sie lesen die ausgelagerten Gewichte einmal für mehrere Tokens.
 - 💾 Das Laden bricht mit einem Fehler ab, wenn die ausgelagerten Schichten weniger als 1 GiB Host-RAM frei ließen (Linux).
 - 🧱 Nicht verfügbar mit `--gpus`, `--variant`, 8-Bit-Gewichten, SenseNova-Loop oder Dory 2.0. Qwen4 MoE lagert stattdessen seine Experten aus (`--expert-vram`, `--expert-cache`).

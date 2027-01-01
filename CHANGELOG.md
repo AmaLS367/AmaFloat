@@ -7,6 +7,14 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+### 🚀 Faster prefill on CUDA
+
+- **Less work around the GEMMs** (RTX 30xx and newer): a full chunk's GEMM writes BF16 outputs itself where that gives the same bits
+  (each matrix shape is checked when prefill is set up), and K / Q norms and RoPE run without barriers or shared memory. Qwen3-0.6B on
+  an RTX 3050 4 GB, 618 / 3090 prompt tokens, GPU clocks up, medians of 3 runs: BF16 5991 → 7281 / 5191 → 6226 tok/s,
+  `--hz` 5157 → 5780 / 4648 → 5315. Logits are bit-identical to the previous version at the same chunk length
+- **`--hz` prefills in 512-token chunks like BF16** (was 1024), so their logits match bit for bit without setting `AMAF_PREFILL_T`
+
 ### ⚡ Qwen4 experts from the SSD
 
 - **Guessed experts are read earlier:** reads for the next layer start while the last experts of this one are copied to VRAM, not after

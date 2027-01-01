@@ -67,8 +67,10 @@ impl PfMat {
 }
 
 pub(super) enum PfStep {
-    /// Ops `[at, at + t)` = one GEMV per token; `w`: BF16 data or HMat in VRAM.
-    Gemm { at: usize, n: i32, k: i32, w: u64, src: PfMat },
+    /// Ops `[at, at + t)` = one GEMV per token; `w`: BF16 data or HMat in VRAM. `direct`: the
+    /// GEMM of a full chunk writes the tokens' BF16 outputs itself (address, row stride),
+    /// without pf_finish (`check_direct`).
+    Gemm { at: usize, n: i32, k: i32, w: u64, src: PfMat, direct: Option<(u64, i32)> },
     /// `m` consecutive non-GEMV ops per token, token-major from `at`: one mega_step launch.
     Seq { at: usize, m: usize },
     /// One DeltaNet op per token from `at`: pf_delta over `items` (value heads x 4), then
@@ -76,11 +78,145 @@ pub(super) enum PfStep {
     Delta { at: usize, items: u32, conv: u32 },
     /// One attention op per token from `at`: pf_attn writes k / v of every token, then attends.
     /// `fa`: index into `Prefill::fa` (tensor cores), else pf_attn_q with `qw` queries per warp.
-    Attn { at: usize, nh: u32, nkv: u32, hd: u32, qw: u32, fa: Option<usize> },
+    /// `kq`: index of a kq_std kernel there, which replaces pf_attn.
+    Attn { at: usize, nh: u32, nkv: u32, hd: u32, qw: u32, fa: Option<usize>, kq: Option<usize> },
     /// One mHC op per token from `at`: pf_mhc, a block per token.
     Mhc { at: usize },
     /// One LFM3 conv op per token from `at`: pf_conv, a thread per channel.
     Conv { at: usize, ch: u32 },
+}
+
+/// Heads per warp of the kq_std kernels (fattn.cu KQ_HEADS).
+const KQ_HEADS: u32 = 4;
+
+/// Y [n][rows] = X W^T for BF16 W [rows][k] and X [n][k]; Y is BF16 (`bf`) or f32, `ldc` apart.
+///
+/// # Safety
+/// The addresses are device buffers of those shapes.
+unsafe fn chunk_gemm(h: cudarc::cublas::sys::cublasHandle_t, (rows, n, k): (i32, i32, i32), w: u64, x: u64, y: u64, bf: bool, ldc: i32) -> Result<()> {
+    use cudarc::cublas::sys::{cublasComputeType_t, cublasGemmAlgo_t, cublasOperation_t, cudaDataType};
+    let (one, zero) = (1.0f32, 0.0f32);
+    unsafe {
+        cudarc::cublas::result::gemm_ex(
+            h,
+            cublasOperation_t::CUBLAS_OP_T,
+            cublasOperation_t::CUBLAS_OP_N,
+            rows,
+            n,
+            k,
+            &one as *const f32 as *const _,
+            w as *const _,
+            cudaDataType::CUDA_R_16BF,
+            k,
+            x as *const _,
+            cudaDataType::CUDA_R_16BF,
+            k,
+            &zero as *const f32 as *const _,
+            y as *mut _,
+            if bf { cudaDataType::CUDA_R_16BF } else { cudaDataType::CUDA_R_32F },
+            ldc,
+            cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+        )?;
+    }
+    Ok(())
+}
+
+/// Random BF16 values (magnitude 2^-4 .. 2) over a whole buffer.
+fn fill_random(s: &Arc<CudaStream>, b: &mut CudaSlice<u16>) -> Result<()> {
+    let len = b.len();
+    let mut r = 0x9e37_79b9u32;
+    let v: Vec<u16> = (0..len.min((1 << 18) - 5))
+        .map(|_| {
+            r ^= r << 13;
+            r ^= r >> 17;
+            r ^= r << 5;
+            ((r >> 16) as u16 & 0x8000) | (0x3d80 + (r as u16 & 0x27f))
+        })
+        .collect();
+    for at in (0..len).step_by(v.len().max(1)) {
+        let n = v.len().min(len - at);
+        s.memcpy_htod(&v[..n], &mut b.slice_mut(at..at + n))?;
+    }
+    Ok(())
+}
+
+/// Keep `direct` only where it gives the bits of the f32 output rounded once. For some shapes
+/// cuBLAS rounds sums to BF16 on the way (1.4x the error of pf_finish), and which ones depends
+/// on its version and the GPU: each shape runs both ways on random values.
+fn check_direct(s: &Arc<CudaStream>, pf: &mut Prefill) -> Result<()> {
+    let shape = |st: &PfStep| match *st {
+        PfStep::Gemm { n, k, direct: Some((y, ldc)), .. } => Some((n, k, ldc, y)),
+        _ => None,
+    };
+    let mut seen: HashMap<(i32, i32, i32), bool> = HashMap::new();
+    let todo: Vec<_> = pf.steps.iter().filter_map(shape).collect();
+    if todo.is_empty() {
+        return Ok(());
+    }
+    let wlen = todo.iter().map(|&(n, k, ..)| n as usize * k as usize).max().unwrap_or(0);
+    // pf.w holds the largest decoded matrix (--hz); BF16 weights need a buffer of their own.
+    let mut own = None;
+    if pf.w.len() < wlen {
+        // SAFETY: filled right below.
+        match unsafe { s.alloc::<u16>(wlen) } {
+            Ok(b) => own = Some(b),
+            Err(_) => {
+                drop_direct(&mut pf.steps, |_| false);
+                return Ok(());
+            }
+        }
+    }
+    let w = own.as_mut().unwrap_or(&mut pf.w);
+    fill_random(s, w)?;
+    let w = w.device_ptr(s).0;
+    fill_random(s, &mut pf.x)?;
+    let t = pf.t;
+    for (rows, k, ldc, out) in todo {
+        if seen.contains_key(&(rows, k, ldc)) {
+            continue;
+        }
+        let (x, y) = (pf.x.device_ptr(s).0, pf.y.device_ptr(s).0);
+        // SAFETY: a chunk of t tokens, as the steps run it; `out` is an activation buffer no chunk has used yet.
+        unsafe {
+            chunk_gemm(*pf.blas.handle(), (rows, t as i32, k), w, x, y, false, rows)?;
+            chunk_gemm(*pf.blas.handle(), (rows, t as i32, k), w, x, out, true, ldc)?;
+        }
+        let (m, mut same) = (rows as usize, true);
+        for i in [0, t / 3, t / 2, t - 1] {
+            let want = s.clone_dtoh(&pf.y.slice(i * m..(i + 1) * m))?;
+            let mut got = vec![0u16; m];
+            s.synchronize()?;
+            // SAFETY: row i of the op's output.
+            unsafe { cudarc::driver::result::memcpy_dtoh_sync(&mut got, out + (i * ldc as usize * 2) as u64)? };
+            same &= want.iter().zip(&got).all(|(&a, &b)| amafloat_core::rowint::bf16_rne(a) == b);
+        }
+        seen.insert((rows, k, ldc), same);
+    }
+    if std::env::var("AMAF_PF_PROF").is_ok() {
+        eprintln!("prefill: direct BF16 output (rows, k, stride): {seen:?}");
+    }
+    drop_direct(&mut pf.steps, |key| seen[&key]);
+    Ok(())
+}
+
+fn drop_direct(steps: &mut [PfStep], keep: impl Fn((i32, i32, i32)) -> bool) {
+    for st in steps {
+        if let PfStep::Gemm { n, k, direct, .. } = st
+            && direct.is_some_and(|(_, ldc)| !keep((*n, *k, ldc)))
+        {
+            *direct = None;
+        }
+    }
+}
+
+/// Where a GEMM can write the plain BF16 outputs of one op per token: (address, row stride).
+fn direct_rows<'a>(ops: impl Iterator<Item = &'a Op>) -> Option<(u64, i32)> {
+    let ops: Vec<&Op> = ops.collect();
+    let (a, b) = (ops.first()?, ops.get(1)?);
+    let step = b.y.checked_sub(a.y)?;
+    let even = ops.iter().enumerate().all(|(i, o)| o.out_mode == OUT_BF16 && o.p[6] == 0 && o.y == a.y + i as u64 * step);
+    (even && step % 2 == 0 && step / 2 >= a.n as u64).then_some((a.y, (step / 2) as i32))
 }
 
 impl FastModel {
@@ -223,7 +359,7 @@ impl FastModel {
         // plain ones would leave room for.
         let free_plain = free.saturating_sub(self.kvz_saved_bytes());
         // Bit-split weights: the BF16 model's chunk. No longer than the KV rings have room for.
-        let mut t = prefill_len(self.split_bits.is_none() && mats.values().any(|m| m.shape().is_some())).min(self.rewind_reach().unwrap_or(usize::MAX));
+        let mut t = prefill_len(mats.values().any(|m| matches!(m, PfMat::Host(..) | PfMat::Cpu(_)))).min(self.rewind_reach().unwrap_or(usize::MAX));
         // + cuBLAS workspace and kernels.
         while t > 16 && t * per_tok + wmax * 2 + (64 << 20) > free_plain / 2 {
             t /= 2;
@@ -273,6 +409,8 @@ impl FastModel {
         }
         let head = tables[0].len();
         let (mut flat, mut steps) = (Vec::<Op>::new(), Vec::new());
+        // BF16 GEMM outputs: checked on tensor cores only (sm_80+). AMAF_PF_DIRECT=0: pf_finish (A/B).
+        let direct_out = self._ctx.compute_capability()?.0 >= 8 && std::env::var("AMAF_PF_DIRECT").map_or(true, |v| v != "0");
         let mut seqmax = 0usize;
         let mut i = 0;
         while i < head {
@@ -283,7 +421,8 @@ impl FastModel {
                 if let Some((rows, k)) = src.shape() {
                     ensure!(k == o.k as usize && rows >= o.n as usize, "prefill: op {i} shape");
                 }
-                steps.push(PfStep::Gemm { at: flat.len(), n: o.n, k: o.k, w: o.w, src });
+                let direct = if direct_out { direct_rows(tables.iter().map(|tb| &tb[i])) } else { None };
+                steps.push(PfStep::Gemm { at: flat.len(), n: o.n, k: o.k, w: o.w, src, direct });
                 flat.extend(tables.iter().map(|tb| tb[i]));
                 i += 1;
             } else if o.ty == OP_MHC && dbg != 99 {
@@ -325,6 +464,8 @@ impl FastModel {
         if let (Some(k), Some(f)) = (self.kvz.as_mut(), fmod.as_ref()) {
             k.add_module(&s, f.clone())?;
         }
+        // kq_std_*: BF16 caches only. AMAF_PF_KQ=0: pf_attn_kq (A/B).
+        let kq_on = self.kvz.is_none() && std::env::var("AMAF_PF_KQ").map_or(true, |v| v != "0");
         let kt: u32 = std::env::var("AMAF_FA_KT").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
         let mut fa: Vec<(CudaFunction, u32)> = Vec::new();
         let mut fa_names: Vec<&str> = Vec::new();
@@ -365,7 +506,26 @@ impl FastModel {
                     if fi.is_none() {
                         attn_smem = attn_smem.max(pf_attn_smem(hd, qw));
                     }
-                    *st = PfStep::Attn { at, nh: o.i0 as u32, nkv: o.i1 as u32, hd, qw, fa: fi };
+                    // RoPE pairs must share a lane: rd / 2 a multiple of 32.
+                    let kq_name = match hd {
+                        64 => "kq_std_64",
+                        128 => "kq_std_128",
+                        _ => "kq_std_256",
+                    };
+                    let rd = if o.i3 >> 16 > 0 { o.i3 >> 16 } else { hd as i32 };
+                    let fits = o.ty == OP_ATTN_STD && matches!(hd, 64 | 128 | 256) && rd % 64 == 0;
+                    let ki = match &fmod {
+                        Some(fm) if fits && kq_on => Some(match fa_names.iter().position(|&n| n == kq_name) {
+                            Some(i) => i,
+                            None => {
+                                fa.push((fm.load_function(kq_name)?, 0));
+                                fa_names.push(kq_name);
+                                fa.len() - 1
+                            }
+                        }),
+                        _ => None,
+                    };
+                    *st = PfStep::Attn { at, nh: o.i0 as u32, nkv: o.i1 as u32, hd, qw, fa: fi, kq: ki };
                 } else if o.ty == OP_CONV && conv.is_some() {
                     *st = PfStep::Conv { at, ch: o.i0 as u32 };
                 }
@@ -412,7 +572,7 @@ impl FastModel {
             // (Bit-split matrices are joined in the exact pass's buffer.)
             w: s.alloc_zeros(if self.split_bits.is_some() { 1 } else { wmax.max(1) })?,
         });
-        Ok(())
+        check_direct(&s, self.prefill.as_mut().unwrap())
     }
 
     /// Run up to `prefill.t` prompt tokens batched (no logits): KV caches and states advance.
@@ -470,7 +630,6 @@ impl FastModel {
     }
 
     pub(super) fn prefill_chunk_run(&mut self, ids: &[u32], next: u32) -> Result<()> {
-        use cudarc::cublas::sys::{cublasComputeType_t, cublasGemmAlgo_t, cublasOperation_t, cudaDataType};
         let n = ids.len();
         let p0 = self.host_pos;
         self.prefill_lane()?;
@@ -506,7 +665,7 @@ impl FastModel {
         }
         for st in &pf.steps {
             match *st {
-                PfStep::Gemm { at, n: rows, k, w, ref src } => {
+                PfStep::Gemm { at, n: rows, k, w, ref src, direct } => {
                     let ops = ops0 + at as u64 * osz;
                     let x = pf.x.device_ptr(&s).0;
                     let y = pf.y.device_ptr(&s).0;
@@ -544,30 +703,14 @@ impl FastModel {
                             wb
                         }
                     };
-                    let (one, zero) = (1.0f32, 0.0f32);
+                    let direct = direct.filter(|_| n == pf.t);
+                    let (out, ldc) = direct.unwrap_or((y, rows));
                     unsafe {
-                        cudarc::cublas::result::gemm_ex(
-                            *pf.blas.handle(),
-                            cublasOperation_t::CUBLAS_OP_T,
-                            cublasOperation_t::CUBLAS_OP_N,
-                            rows,
-                            n as i32,
-                            k,
-                            &one as *const f32 as *const _,
-                            wd as *const _,
-                            cudaDataType::CUDA_R_16BF,
-                            k,
-                            x as *const _,
-                            cudaDataType::CUDA_R_16BF,
-                            k,
-                            &zero as *const f32 as *const _,
-                            y as *mut _,
-                            cudaDataType::CUDA_R_32F,
-                            rows,
-                            cublasComputeType_t::CUBLAS_COMPUTE_32F,
-                            cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
-                        )?;
+                        chunk_gemm(*pf.blas.handle(), (rows, n as i32, k), wd, x, out, direct.is_some(), ldc)?;
                         tick!(2);
+                        if direct.is_some() {
+                            continue;
+                        }
                         let cfg = LaunchConfig { grid_dim: ((rows as u32).div_ceil(256), n as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
                         s.launch_builder(&pf.finish).arg(&ops).arg(&y).arg(&rows).launch(cfg)?;
                     }
@@ -586,12 +729,21 @@ impl FastModel {
                     m.bar_base += (nops as u64 - 1) * m.grid as u64;
                     tick!(4);
                 }
-                PfStep::Attn { at, nh, nkv, hd, qw, fa } => {
+                PfStep::Attn { at, nh, nkv, hd, qw, fa, kq } => {
                     let ops = ops0 + at as u64 * osz;
                     let (q, nt) = (pf.q.device_ptr(&s).0, n as i32);
-                    unsafe {
-                        let cfg = LaunchConfig { grid_dim: (nkv + nh, n as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: m.smem };
-                        s.launch_builder(&pf.attn).arg(&ops).arg(&q).launch(cfg)?;
+                    if let Some(i) = kq {
+                        let warps = n as u32 * (nkv + nh).div_ceil(KQ_HEADS);
+                        let cfg = LaunchConfig { grid_dim: (warps.div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                        // SAFETY: as pf_attn: q of n tokens, k / v rows of the ops' caches.
+                        unsafe {
+                            s.launch_builder(&pf.fa[i].0).arg(&ops).arg(&q).arg(&nt).launch(cfg)?;
+                        }
+                    } else {
+                        unsafe {
+                            let cfg = LaunchConfig { grid_dim: (nkv + nh, n as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: m.smem };
+                            s.launch_builder(&pf.attn).arg(&ops).arg(&q).launch(cfg)?;
+                        }
                     }
                     tick!(6);
                     if let Some(i) = fa {

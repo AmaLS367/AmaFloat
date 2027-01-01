@@ -707,7 +707,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - **Laço de decodificação e escalonamento**: buffer de registrador de 64 bits alinhado à esquerda, recarregado com uma palavra de antecedência; as FMAs preservam a ordem de avaliação de `dot8`. Os warps do megakernel pegam fatias de uma fila de trabalho atômica e aquecem a primeira fatia na L2 antes da barreira da grade.
 - **Acesso aleatório a linhas (embeddings)**: deslocamentos de bits a cada 4 grupos (~3.8 MB) no megakernel, ou salto O(1) até a fatia + decodificação com um warp por linha no `mistral.rs` (`amafloat_gather_rows`) sem VRAM extra.
 - **Perfil de registradores / energia**: `128` registradores, `2` blocos/SM, `0` spills. Na RTX 3050 Laptop de 40 W, o decodificador é limitado pela ALU (`~1360 MHz` vs `~1560 MHz` no BF16).
-- **Prefill em lote**: tabelas de operações por token em blocos de `AMAF_PREFILL_T` (512, ou 1024 com `--hz`); os GEMVs viram `pf_stage` → `pf_dequant` → cuBLAS GEMM → `pf_finish`; `sm_80+` usa atenção com tensor cores no estilo FlashAttention-2 (`fattn.cu`).
+- **Prefill em lote**: tabelas de operações por token em blocos de `AMAF_PREFILL_T` (512, ou 1024 com `--offload`); os GEMVs viram `pf_stage` → `pf_dequant` → cuBLAS GEMM → `pf_finish`; `sm_80+` usa atenção com tensor cores no estilo FlashAttention-2 (`fattn.cu`).
 - **Verificação especulativa (`SPEC_T = 4`)**: decodifica cada peso uma vez para 4 tokens candidatos na ordem exata das somas da decodificação; os anéis de DeltaNet/convolução salvam e restauram os estados aceitos, então as saídas gulosas continuam idênticas byte a byte.
 - **Microbenchmarks**: o `gemv-bench hg` isola Huffman vs BF16 (`x1.17–1.31` na RTX 3050); `--profile` com `-DHZ_TRACE` mostra linhas do tempo por bloco.
 

@@ -242,3 +242,82 @@ FA_KERNEL(fa_std_128, 0, 128, 64)
 FA_KERNEL(fa_std_128s, 0, 128, 32)
 FA_KERNEL(fa_std_256, 0, 256, 32)
 FA_KERNEL(fa_gated_256, 1, 256, 32)
+
+// pf_attn_kq for OP_ATTN_STD with BF16 caches, without shared memory or barriers: a warp holds
+// whole heads, each lane the dims lane + 32 i, so RoPE's pairs (rd / 2 apart, a multiple of 32)
+// stay in one thread and cos / sin serve all of the warp's heads. Same additions in the same
+// order as norm_rope (mega.cu): bit-identical.
+#define KQ_HEADS 4
+template <int HD>
+__device__ __forceinline__ void kq_norm_rope(const bf16* src, const float* wt, const Op& op, int rd, const float* c, const float* s, float* r) {
+    constexpr int M = HD / 32;
+    const int lane = threadIdx.x & 31, half = rd / 64;
+    float n[M];
+#pragma unroll
+    for (int i = 0; i < M; i++) n[i] = ldf(src + lane + 32 * i);
+    if (wt) {
+        // block_sum: the warps' sums, then the sum over them.
+        float v[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int i = 0; i < M; i++) v[i] = warp_sum(n[i] * n[i]);
+        const float sum = warp_sum(lane < M ? v[lane] : 0.0f);
+        const float inv = rsqrtf(sum / (float)op.i2 + op.f0);
+#pragma unroll
+        for (int i = 0; i < M; i++) {
+            const float w = wt[lane + 32 * i];
+            n[i] = (op.i3 & 1) ? bfr(n[i] * inv * w) : bfr(bfr(n[i] * inv) * w);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < M; i++) {
+        if (i >= 2 * half) { r[i] = n[i]; continue; }
+        const float other = i < half ? -n[i + half] : n[i - half];
+        r[i] = bfr(bfr(n[i] * c[i % half]) + bfr(other * s[i % half]));
+    }
+}
+
+template <int HD>
+__device__ __forceinline__ void kq(const Op* ops, float* qbuf, int T) {
+    constexpr int M = HD / 32;
+    const int lane = threadIdx.x & 31, nh = ops[0].i0, nkv = ops[0].i1, maxt = ops[0].N, H = nh + nkv;
+    const int per = (H + KQ_HEADS - 1) / KQ_HEADS, id = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
+    const int tt = id / per, h0 = id % per * KQ_HEADS;
+    if (tt >= T) return;
+    const Op& op = ops[tt];
+    const bf16* proj = (const bf16*)op.x;
+    const int pos = __ldcg((const int*)op.p[3]), mode = op.i3, rd = (mode >> 16) ? (mode >> 16) : HD;
+    const float* freq = (const float*)op.p[2];
+    const float ms = (mode >> 16) ? freq[HD / 2] : 1.0f;
+    float c[M / 2], s[M / 2], r[M];
+#pragma unroll
+    for (int i = 0; i < M / 2; i++) {
+        if (i >= rd / 64) { c[i] = 1.0f; s[i] = 0.0f; continue; }
+        const float ang = (float)pos * freq[lane + 32 * i];
+        c[i] = bfr(cosf(ang) * ms);
+        s[i] = bfr(sinf(ang) * ms);
+    }
+    for (int h = h0; h < min(h0 + KQ_HEADS, H); h++) {
+        const bool q = h < nh;
+        kq_norm_rope<HD>(proj + h * HD, (const float*)op.p[q ? 0 : 1], op, rd, c, s, r);
+        if (q) {
+            float* out = qbuf + ((size_t)tt * nh + h) * HD + lane;
+#pragma unroll
+            for (int i = 0; i < M; i++) out[32 * i] = r[i] * op.f1;
+        } else {
+            const size_t o = ((size_t)(h - nh) * maxt + pos % maxt) * HD + lane;
+            const bf16* v = proj + (h + nkv) * HD + lane;
+            bf16 *kc = (bf16*)op.p[4] + o, *vc = (bf16*)op.p[5] + o;
+#pragma unroll
+            for (int i = 0; i < M; i++) {
+                kc[32 * i] = f2bf(r[i]);
+                vc[32 * i] = __ldcg(v + 32 * i);
+            }
+        }
+    }
+}
+// Grid ceil(T * ceil((nh + nkv) / KQ_HEADS) / 8), 256 threads.
+#define KQ_KERNEL(HD) \
+    extern "C" __global__ void __launch_bounds__(256) kq_std_##HD(const Op* ops, float* qbuf, int T) { kq<HD>(ops, qbuf, T); }
+KQ_KERNEL(64)
+KQ_KERNEL(128)
+KQ_KERNEL(256)

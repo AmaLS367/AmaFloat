@@ -711,7 +711,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - **Decode loop & scheduling**: 64-bit left-aligned register buffer refilled one word ahead; FMAs preserve `dot8` evaluation order. Megakernel warps pull slices from an atomic work queue, warming the first slice into L2 before the grid barrier.
 - **Random row access (embeddings)**: bit offsets every 4th group (~3.8 MB) in the megakernel, or O(1) slice seek + warp-per-row decode in `mistral.rs` (`amafloat_gather_rows`) with zero extra VRAM.
 - **Register / power profile**: `128` registers, `2` blocks/SM, `0` spills. On the 40 W RTX 3050 Laptop, the decoder is ALU-bound (`~1360 MHz` vs `~1560 MHz` for BF16).
-- **Batched prefill**: per-token op tables in chunks of `AMAF_PREFILL_T` (512, or 1024 with `--hz`); GEMVs become `pf_stage` → `pf_dequant` → cuBLAS GEMM → `pf_finish`; `sm_80+` uses FlashAttention-2-style tensor-core attention (`fattn.cu`).
+- **Batched prefill**: per-token op tables in chunks of `AMAF_PREFILL_T` (512, or 1024 with `--offload`); GEMVs become `pf_stage` → `pf_dequant` → cuBLAS GEMM → `pf_finish`; `sm_80+` uses FlashAttention-2-style tensor-core attention (`fattn.cu`).
 - **Speculative verify (`SPEC_T = 4`)**: decodes each weight once across 4 candidate tokens in the exact decode summation order; DeltaNet/conv rings snapshot and restore accepted states so greedy outputs stay byte-identical.
 - **Microbenchmarking**: `gemv-bench hg` isolates Huffman vs BF16 (`x1.17–1.31` on RTX 3050); `--profile` with `-DHZ_TRACE` gives per-block timelines.
 

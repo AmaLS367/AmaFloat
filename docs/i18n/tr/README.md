@@ -707,7 +707,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - **Kod çözme döngüsü ve zamanlama**: sola hizalı 64 bitlik yazmaç arabelleği bir sözcük önceden doldurulur; FMA'lar `dot8` değerlendirme sırasını korur. Megakernel warp'ları dilimleri atomik bir iş kuyruğundan çeker ve ilk dilimi ızgara bariyerinden önce L2'ye ısıtır.
 - **Rastgele satır erişimi (embedding'ler)**: megakernel'de her 4. grupta bit konumları (~3.8 MB), `mistral.rs`'te (`amafloat_gather_rows`) ise ek VRAM olmadan O(1) dilim bulma + satır başına bir warp ile kod çözme.
 - **Yazmaç / güç profili**: `128` yazmaç, `2` blok/SM, `0` taşma. 40 W'lık RTX 3050 Laptop'ta kod çözücü ALU ile sınırlıdır (`~1360 MHz`, BF16 için `~1560 MHz`).
-- **Toplu prefill**: `AMAF_PREFILL_T` (512, `--hz` ile 1024) boyutlu parçalarda token başına işlem tabloları; GEMV'ler `pf_stage` → `pf_dequant` → cuBLAS GEMM → `pf_finish` olur; `sm_80+`, FlashAttention-2 tarzı tensör çekirdeği dikkatini kullanır (`fattn.cu`).
+- **Toplu prefill**: `AMAF_PREFILL_T` (512, `--offload` ile 1024) boyutlu parçalarda token başına işlem tabloları; GEMV'ler `pf_stage` → `pf_dequant` → cuBLAS GEMM → `pf_finish` olur; `sm_80+`, FlashAttention-2 tarzı tensör çekirdeği dikkatini kullanır (`fattn.cu`).
 - **Spekülatif doğrulama (`SPEC_T = 4`)**: her ağırlığı 4 aday token için bir kez, kod çözmenin toplama sırasıyla aynen çözer; DeltaNet/conv halkaları kabul edilen durumları kaydedip geri yükler, böylece açgözlü çıktılar bayt düzeyinde aynı kalır.
 - **Mikro ölçüm**: `gemv-bench hg` Huffman'ı BF16'ya karşı yalıtılmış olarak ölçer (RTX 3050'de `x1.17–1.31`); `-DHZ_TRACE` ile `--profile` blok başına zaman çizelgeleri verir.
 
