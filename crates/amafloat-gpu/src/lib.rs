@@ -19,6 +19,9 @@ pub mod emu;
 #[cfg(any(feature = "vulkan", feature = "metal-emu", all(feature = "metal", target_vendor = "apple")))]
 pub mod device;
 
+#[cfg(feature = "opengl")]
+pub mod gl;
+
 /// Threads per workgroup / threadgroup.
 pub const NT: u32 = 256;
 /// Warps (32-lane clusters) per workgroup.
