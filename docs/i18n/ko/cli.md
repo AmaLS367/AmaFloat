@@ -150,6 +150,7 @@ amafloat-serve --model ./models/my-model --weights ./models/my-model --hz --port
 | `amafloat models` | 단축 이름과 해당 Hub 저장소 목록 |
 | `amafloat doctor` | 실행 파일 경로, curl, GPU 확인. 캐시 위치와, 드라이버가 알려 주면 사용 가능한 GPU 메모리도 표시 |
 | `amafloat compress`, `decompress`, `verify`, `check`, `info`, `analyze`, `bench` | 가중치 파일 다루기([코덱 명령](#codec-commands)) |
+| `amafloat mod info`, `merge`, `overlay`, `set`, `list` | `.amaf` 모델에 LoRA, DoRA, IA³, Heretic 등의 수정 적용([가이드](../../modifications.md)) |
 | `amafloat scan` | 모델에서 압축 가능한 패턴 찾기([패턴 스캔](#pattern-scan)) |
 
 모델을 생략하면 `run`, `serve`, `benchmark`는 `qwen3:0.6b`를 씁니다. 공통 옵션은 다음과 같습니다:
@@ -157,10 +158,11 @@ amafloat-serve --model ./models/my-model --weights ./models/my-model --hz --port
 | 옵션 | 의미 |
 | :--- | :--- |
 | `--ctx N` | 컨텍스트 길이. 기본값은 사용 가능한 메모리로 추정 |
-| `--backend NAME` | `cuda`, `vulkan`, `metal`(설치된 엔진에 포함된 경우) |
+| `--backend NAME` | `cuda`, `vulkan`, `metal` 또는 `opengl`(설치된 엔진에 포함된 경우) |
 | `--offload [N]`, `--offload-mode MODE` | 마지막 레이어들을 호스트 RAM에([자세히](#models-larger-than-vram)), CUDA 빌드 |
 | `--bit-split [MODE]` | 각 가중치의 일부를 호스트 RAM에([자세히](#half-the-vram-for-the-weights---bit-split)), CUDA 빌드 |
 | `--gpus 0,1`, `--gpu-layers 10,18` | 레이어를 여러 GPU로 분할([자세히](#several-gpus)), CUDA 빌드 |
+| `--overlay DIR` | 모델을 로드할 때 적용하는 LoRA 및 기타 수정([가이드](../../modifications.md)) |
 
 사용법은 `amafloat help`나 `amafloat run --help`로 볼 수 있습니다.
 
@@ -286,7 +288,7 @@ RTX 3050 Laptop 4 GB(PCIe 4.0 x8)와 i5-11400H에서 측정. 프롬프트 3개�
 - 📄 **Gemma 4:** 레이어별 임베딩(E2B에서 4.4 GiB)은 `.safetensors` 파일에 남아 토큰당 한 행씩 읽습니다. 그래서 `.amaf` 가중치는 거부되고, 디스크가 느리면 디코딩도 느려집니다.
 - 🎲 **API 서버:** `amafloat serve ./models/my-model --bit-split`은 샘플링, 페널티, 구조화된 출력, 도구 호출, logprobs, 대화 캐시와 함께 작동합니다. 답은 같은 시드의 BF16 서버와 같습니다. 초안은 요청의 샘플러와 난수를 복사해 토큰을 고르므로 대부분의 추측이 맞습니다. Qwen3-0.6B는 탐욕에서 80 tok/s, 온도 0.6에서 59–69 tok/s, 1.0에서 45 tok/s였습니다(BF16: 116–123).
 - ⏱️ 토큰은 최대 12개씩 묶여 도착하고, 프롬프트 처리는 BF16의 약 1.4배 걸립니다.
-- 🧱 **적용 범위:** CUDA 메가커널의 GPU 하나, 밀집 모델, 서버에서는 한 번에 요청 하나. 나머지는 모두 오류로 중단됩니다: `--parallel`, `--hz`, `--kvz`, `--offload`, `--gpus`, `--variant`, `--spec`, `--mtp`, `--dflash`, `--profile`, 그리고 Qwen4 MoE(거기서는 `--expert-cache`가 PCIe로 덜 읽습니다).
+- 🧱 **적용 범위:** CUDA 메가커널의 GPU 하나, 밀집 모델, 서버에서는 `--parallel`과도 함께 사용 가능. 나머지는 모두 오류로 중단됩니다: `--hz`, `--kvz`, `--offload`, `--gpus`, `--variant`, `--spec`, `--mtp`, `--dflash`, `--profile`, 그리고 Qwen4 MoE(거기서는 `--expert-cache`가 PCIe로 덜 읽습니다).
 
 <a id="smaller-still---bit-split-grid"></a>
 
@@ -433,7 +435,7 @@ CUDA 파이프라인은 BF16과 `--hz` 가중치, 선택적 `--kvz`를 Llama 계
 target/release/amafloat-run --model /path/to/model --gpus 0,1 --hz --spec
 ```
 
-MTP 가중치가 있는 Qwen3.5와 SenseNova-Loop 모델은 `--mtp`를 쓸 수 있습니다. 호환되는 pre-norm Llama 계열 모델과 Muse Glimmer, Qwen4(GPU 하나)는 `--dflash /path/to/draft`를 쓸 수 있습니다(CUDA 또는 `--backend vulkan`, Metal 불가). 두 초안 방식 모두 첫 GPU를 쓰며 `--kvz`를 꺼야 합니다. 반복 모델과 MTP는 여러 GPU에서 프롬프트를 토큰 단위로 처리합니다.
+MTP 가중치가 있는 Qwen3.5와 SenseNova-Loop 모델은 `--mtp`를 쓸 수 있습니다. 호환되는 pre-norm Llama 계열 모델과 Muse Glimmer, Qwen4(GPU 하나)는 `--dflash /path/to/draft`를 쓸 수 있습니다(CUDA 또는 `--backend vulkan`, Metal 불가). 두 초안 방식 모두 첫 GPU를 쓰며 `--kvz`를 꺼야 합니다. Gemma 4에는 전용 드래프트 모델이 있습니다: `--assistant /path/to/gemma-4-E2B-it-assistant` (CUDA, GPU 한 개; BF16 또는 `--hz`). 반복 모델과 MTP는 여러 GPU에서 프롬프트를 토큰 단위로 처리합니다.
 
 다중 GPU 실행은 8비트 가중치, 연산별 프로파일링, `--no-mega`를 지원하지 않습니다.
 
@@ -498,12 +500,14 @@ cargo run --release -p amafloat-cli --features cuda -- scan model.gguf --gpu   #
 
 `--codecs-only`는 통계 탐색 없이 가중치를 부호화하고 디코딩해 절약량을 셉니다. 일반 `scan`은 같은 일을 하면서 미래의 코덱에 쓸 만한 패턴도 찾습니다.
 
+VRAM 기준값은 옆에 있는 `config.json`의 실제 적용되는 `tie_word_embeddings` 설정을 따르며, 기본값은 엔진과 같습니다. 이 메타데이터가 없으면 저장된 각 텐서를 따로 계산합니다. 임베딩과 출력 헤드의 바이트가 같은 것은 별도의 디스크 중복 제거 기회입니다. 같다는 것만으로 VRAM을 공유하는 것은 아닙니다. JSON 보고서는 이 가정을 `detectorConfig.allocationPolicy`에 기록합니다.
+
 | 상태 | 의미 |
 | :--- | :--- |
 | `encoded` | 모든 텐서를 CPU에서 부호화하고 비트 단위로 디코딩함 |
 | `measured` | `--gpu` 사용 시: GPU에서도 디코딩해 비교했고, 드라이버의 여유 메모리 카운터가 최대 1 GiB 표본에서 계산된 절약량의 90 % 이상을 보여 줌 |
 | `potential` | 절약량 추정은 있지만 아직 코덱이 없는 구조: 따로 표시하며 VRAM 합계에 더하지 않음 |
-| `disk` | 파일 크기만 절약. 예: 토큰 임베딩과 같은 `lm_head`. 런타임은 이미 하나만 로드합니다 |
+| `disk` | 파일 크기만 절약. 예: 동일한 임베딩과 `lm_head` 바이트를 한 번만 저장. 실행 시 공유 여부는 따로 판단 |
 
 > [!NOTE]
 > 이것은 연구 도구입니다. 아직 이 코덱들을 추론에 쓰는 런타임은 없고, 더 작은 표현은 디코딩이 더 오래 걸릴 수 있습니다.

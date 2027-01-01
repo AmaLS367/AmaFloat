@@ -32,7 +32,7 @@ AmaFloat 让图像或视频扩散模型的权重**以霍夫曼编码留在显存
 
 ## 🧨 diffusers
 
-为 Windows 和 Linux x86-64（glibc 2.28+）提供预编译 wheel，需要 NVIDIA 驱动 550 或更新，无需编译。PyTorch 必须是 CUDA 版本：
+为 Windows 和 Linux x86-64（glibc 2.28+）提供预编译 wheel，需要 NVIDIA 驱动 550 或更新，无需编译。PyTorch 必须是 CUDA 版本，AMD GPU 则用 ROCm 版本（实验性，已在 RX 7900 XTX 上测试，并[由一位用户](community-benchmarks.md#comfyui-results)在 RX 9070 XT 上测试，见 [#45](https://github.com/AmaLS367/AmaFloat/issues/45)）：
 
 ```bash
 pip install amafloat-torch torch diffusers transformers accelerate
@@ -164,6 +164,8 @@ SANA 600M，1024 px，RTX 3050，对全部 224 个注意力投影应用秩 32 �
 - 第一个 LoRA 代价最高：所有启用的 LoRA 在对层输出的一次遍历中加入。
 - 更改启用集合约需 20 ms，只更改强度则不需要重建任何东西。
 - 一组 LoRA 作用于整个批次。
+
+要把 LoRA、DoRA 或其他修改永久写入 `.amaf` 文件，见[模型修改](../../modifications.md)。
 
 ---
 
@@ -301,6 +303,14 @@ SANA 600M，transformer 步骤，ms，3 轮交错的平均值。*权重* = 压�
 - 🧪 **仅用于推理**（`torch.no_grad()`）。
 
 接下来：在更大的 GPU 上测试 FLUX.1、Wan2.1 14B 和 SD3.5，以及使用真实文本编码器的 Wan2.1 1.3B。
+
+### 加载器与适配器 API
+
+自定义集成应使用 `amafloat.integration`，而不是导入 `_model` 或检查点的编码常量。`cm.weights()` 返回不可变的 `WeightInfo` 描述：名称、模块、形状、原始/输出 dtype 和绑定权重。`CompressedCheckpoint(path).empty_state()` 提供用于模型识别的 meta 张量；`.state()` 读取普通张量，压缩权重由 `amafloat.load` 持有。
+
+用 `weight_transform` 包装解码权重回调，即可收到 `WeightInfo` 而非调度器条目。`LoraFactor`、`LoraBranch` 和 `add_lora_branches` 支持通过 `cm.set_factors` 随层一起解码的因子。`cm.profile_budget(callback)` 测量一遍并应用其内存预算，`cm.baking` 查看重压缩进度，`cm.reset_weight(name)` 在模型加载器之后恢复卸载占位符。与具体集成相关的钩子和克隆状态应保留在集成内。ComfyUI 节点及其 AmaFloat wheel 都必须包含此 API；只安装节点不会更新旧的 wheel。
+
+如果内存测量器需要在运行前记录基线，使用 `cm.profile_budget(budget_factory=make_meter)`：AmaFloat 在调用 `make_meter` 之前释放常驻权重，并在运行后执行它返回的预算回调。
 
 <a id="reproduce"></a>
 

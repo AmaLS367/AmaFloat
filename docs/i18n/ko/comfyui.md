@@ -43,6 +43,8 @@ ComfyUI를 다시 시작하면 노드가 **AmaFloat** 카테고리에 있습니�
 
 > [!IMPORTANT]
 > 드라이버 550 이상의 NVIDIA GPU, Windows 또는 Linux x86-64(glibc 2.28+)가 필요합니다. GTX 10xx: 아직 Pascal을 지원하는 PyTorch 빌드(CUDA 12.6)로 쓰세요. 해당 카드에서는 아직 테스트하지 않았습니다.
+> AMD GPU: 실험적 지원. ROCm용 PyTorch와 `amafloat-torch` 0.4.0 이상이 필요합니다. 디코더는 처음 사용할 때 카드에 맞게 컴파일됩니다. RX 7900 XTX에서 테스트했고(비트 일치), [한 사용자가](https://github.com/AmaLS367/AmaFloat/blob/master/docs/community-benchmarks.md#comfyui-results) RX 9070 XT에서도 확인했습니다(동일한 이미지). 다른 카드는 [#45](https://github.com/AmaLS367/AmaFloat/issues/45)에 알려 주세요.
+>
 
 <details>
 <summary><b>문제가 생겼을 때</b></summary>
@@ -73,10 +75,10 @@ python3 ../../comfyui/install.py --comfyui /path/to/ComfyUI --wheel dist/amafloa
 재현 가능한 설치나 벤치마크에는 선택한 태그나 커밋의 전체 체크아웃과, 같은 소스(또는 일치하는 릴리스)에서 명시적으로 골라 검증한 wheel을 쓰세요. 체크아웃 커밋과 wheel의 버전, SHA-256을 따로 기록하세요. 체크아웃의 설치 프로그램을 명시적 경로로 실행하세요. 예:
 
 ```bash
-python3 /path/to/AmaFloat/comfyui/install.py --comfyui /path/to/ComfyUI --python /path/to/python --wheel /path/to/amafloat_torch-0.3.0-cp39-abi3-manylinux_2_28_x86_64.whl
+python3 /path/to/AmaFloat/comfyui/install.py --comfyui /path/to/ComfyUI --python /path/to/python --wheel /path/to/amafloat_torch-0.4.1-cp39-abi3-manylinux_2_28_x86_64.whl
 ```
 
-그러면 설치 프로그램이 GitHub에서 받지 않고 옆에 있는 노드 파일을 복사합니다. 파이프로 실행하는 설치 프로그램의 URL만 고정해서는 노드가 고정되지 않습니다. 네트워크 폴백은 여전히 master에서 내려받습니다. `--wheel`이 없으면 요구 사항은 정확한 wheel이 아니라 패키지의 최소 버전만 지정합니다. 벤치마크 결과를 비교하기 전에 설치된 패키지 버전과 노드 파일을 확인하세요.
+그러면 설치 프로그램이 GitHub에서 받지 않고 옆에 있는 노드 파일을 복사합니다. 파이프로 실행하는 설치 프로그램의 URL만 고정해서는 노드가 고정되지 않습니다. 네트워크 폴백은 여전히 master에서 내려받습니다; `--wheel`을 쓰면 네트워크 폴백이 master에서, 그렇지 않으면 배포된 wheel용 노드를 내려받습니다. `--wheel`이 없으면 요구 사항은 정확한 wheel이 아니라 패키지의 최소 버전만 지정합니다. 벤치마크 결과를 비교하기 전에 설치된 패키지 버전과 노드 파일을 확인하세요.
 
 <a id="-first-workflow"></a>
 
@@ -127,6 +129,11 @@ amafloat compress model.safetensors models/diffusion_models/model.amaf
 
 </details>
 
+**텍스트 인코더**용 로더도 있습니다: **AmaFloat Load Compressed CLIP**(`amafloat-torch` 0.4.1 필요)은 `models/text_encoders`의 `.amaf.safetensors` 파일을 읽습니다. 지금까지 MiniMax H3의 인코더로 테스트했습니다.
+
+> [!TIP]
+> **4 GB 노트북에서 소리 있는 영상:** MiniMax H3와 32B 텍스트 인코더, [바로 쓰는 워크플로](https://github.com/AmaLS367/AmaFloat/blob/master/docs/big-models-laptop.md#minimax-h3).
+
 > [!TIP]
 > **준비된 파일 써 보기:** [Wan2.1 T2V 1.3B](https://huggingface.co/AmaLS367/Wan2.1-T2V-1.3B-AmaFloat), 2.84 GB 대신 1.95 GB. `models/diffusion_models/`에 넣으세요.
 
@@ -171,7 +178,7 @@ amafloat compress model.safetensors models/diffusion_models/model.amaf
 | :--- | :--- | :--- |
 | `budget_mb` | `0` | 디코딩된 채 두는 레이어를 위한 추가 VRAM(MiB). 디코딩 시간이 들지 않습니다. |
 | `reserve_mb` | `1024` | `budget_mb = -1`일 때: VAE와 다른 작업을 위해 비워 둘 VRAM. |
-| `host_streaming` | `auto` | 압축된 가중치를 RAM에 두고 GPU로 스트리밍합니다. |
+| `host_streaming` | `auto` | 압축된 가중치를 RAM에 두고 GPU로 스트리밍합니다. `auto`는 가중치 크기만 봅니다. 큰 영상에서 콘솔이 모델이 들어가지 않을 것 같다고 경고하면 `on`으로 설정하세요. |
 | `min_numel` | `65536` | 값이 이보다 적은 가중치는 그대로 둡니다. 바꿀 필요 없습니다. |
 
 **어떤 `budget_mb`?**
@@ -184,9 +191,9 @@ amafloat compress model.safetensors models/diffusion_models/model.amaf
 
 모델이 이미 들어갈 때만 예산을 올리세요. 최대 VRAM도 함께 늘어납니다. 어떤 값에서도 이미지는 동일합니다.
 
-**모델이 VRAM보다 큰가요?** `host_streaming`을 `auto`로 두세요. 압축된 모델이 들어가지 않으면 매 스텝 레이어를 RAM에서 스트리밍합니다. 모든 것이 PCIe 버스를 지나므로 느리지만 실행됩니다. `on`은 이 모드를 강제하고 `off`는 가중치를 VRAM에 둡니다. 이 모드는 ComfyUI를 `--disable-pinned-memory`로 실행하지 않는 한 압축된 가중치를 RAM에 고정합니다(그 옵션을 쓰면 RAM은 줄고 스트리밍은 느려짐).
+**모델이 VRAM보다 큰가요?** `host_streaming`을 `auto`로 두세요. 압축된 모델이 들어가지 않으면 매 스텝 레이어를 RAM에서 스트리밍합니다. 모든 것이 PCIe 버스를 지나므로 느리지만 실행됩니다. `on`은 이 모드를 강제하고 `off`는 가중치를 VRAM에 둡니다. Linux에서 여유 RAM에도 들어가지 않으면 매 단계 SSD에서 읽습니다(`amafloat-torch` 0.4.1). 이 모드는 ComfyUI를 `--disable-pinned-memory`로 실행하지 않는 한 압축된 가중치를 RAM에 고정합니다(그 옵션을 쓰면 RAM은 줄고 스트리밍은 느려짐).
 
-메모리 관리는 여전히 ComfyUI가 합니다. 텍스트 인코더나 VAE 자리가 필요하면 압축된 가중치가 GPU에서 내려갑니다.
+메모리 관리는 여전히 ComfyUI가 합니다. 텍스트 인코더나 VAE 자리가 필요하면 압축된 가중치가 GPU에서 내려갑니다. 사용하지 않는 모델은 자리를 내줍니다. LoRA가 병합된 가중치는 여유 RAM이 충분하면 다음 실행까지 RAM에서 대기합니다.
 
 <a id="-lora"></a>
 
@@ -213,15 +220,18 @@ AmaFloat Compress Model  →  AmaFloat LoRA  →  AmaFloat LoRA  →  KSampler
 
 ComfyUI 자체의 **Load LoRA (Model Only)**도 작동하며 둘을 섞을 수 있습니다:
 
-- 각 레이어를 디코딩할 때 적용됩니다. 압축된 가중치는 바뀌지 않으므로 LoRA를 자유롭게 바꿀 수 있습니다.
+- 각 레이어를 디코딩할 때 병합됩니다. 처음 몇 단계 동안 병합된 가중치가 백그라운드에서 압축된 뒤 VRAM의 원본을 대체합니다. 그 단계들은 느리고 이후에는 디코딩만 합니다. 원본 가중치는 RAM에서 대기하므로 LoRA를 자유롭게 바꿀 수 있습니다. 여유 RAM이 부족하면 매 단계 병합합니다.
 - 압축 모델은 LoRA를 추가하기 **전에** 저장하세요. *AmaFloat Save Compressed Model*은 기본 가중치만 저장하며 LoRA가 적용된 모델은 거부합니다.
 - 실험적인 *Load LoRA (Bypass, Model Only)*는 가중치 행렬 전체를 대상으로 하는 어댑터에서 작동합니다. 합쳐진 QKV 가중치의 일부를 대상으로 하는 것은 표준 로더를 쓰세요.
+
+> [!TIP]
+> **어느 쪽이 빠를까요?** 영상 한두 개라면 **AmaFloat LoRA** 노드, 같은 LoRA로 오래 작업한다면 *Load LoRA*입니다. MiniMax H3 int8 + 8스텝 LoRA, RX 7900 XTX(864x480, 124프레임), [#45](https://github.com/AmaLS367/AmaFloat/issues/45) 측정: AmaFloat LoRA는 모든 실행에서 스텝당 12.1초, *Load LoRA*는 첫 실행 13.1초, 두 번째 11.5초(AmaFloat 없이 11.3초).
 
 <a id="-limitations"></a>
 
 ## ⚠️ 한계
 
-- NVIDIA GPU만, Windows와 Linux에서.
+- Windows와 Linux의 NVIDIA GPU. ROCm을 통한 AMD GPU는 실험적 지원입니다.
 - BF16, FP16, 그런 값을 담은 F32, 또는 ComfyUI의 `int8_tensorwise` 형식 int8 체크포인트. 다른 양자화 파일은 지원하지 않습니다.
 - `--disable-dynamic-vram`을 쓰면 일부 GPU에서 ComfyUI가 BF16 체크포인트를 로드할 때 FP16으로 바꿔 절약 대부분이 사라집니다. 그때는 `--bf16-unet`으로 시작하세요.
 - 가중치의 형태를 바꾸거나 공유 가중치를 따로 고치는 LoRA나 패치는 쓸 수 없습니다.

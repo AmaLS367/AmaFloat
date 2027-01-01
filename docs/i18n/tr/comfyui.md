@@ -43,6 +43,8 @@ Kurucu, ComfyUI'yi ve Python'unu bulur (`.venv`, `venv`, `python_embeded` ya da 
 
 > [!IMPORTANT]
 > Windows ya da Linux x86-64 (glibc 2.28+) üzerinde, sürücüsü 550 ya da daha yeni bir NVIDIA GPU gerekir. GTX 10xx: Pascal'ı hâlâ destekleyen bir PyTorch derlemesiyle (CUDA 12.6); henüz böyle bir kartta denenmedi.
+> AMD GPU'lar: deneysel; ROCm için PyTorch ve `amafloat-torch` 0.4.0 ya da üstü gerekir. Çözücü ilk kullanımda kartınız için derlenir. RX 7900 XTX üzerinde (bit düzeyinde aynı) ve [bir kullanıcı tarafından](https://github.com/AmaLS367/AmaFloat/blob/master/docs/community-benchmarks.md#comfyui-results) RX 9070 XT üzerinde (aynı görüntü) denendi; diğer kartları [#45](https://github.com/AmaLS367/AmaFloat/issues/45) üzerinden bildirin.
+>
 
 <details>
 <summary><b>Bir şey ters giderse</b></summary>
@@ -73,10 +75,10 @@ python3 ../../comfyui/install.py --comfyui /path/to/ComfyUI --wheel dist/amafloa
 Yeniden üretilebilir kurulumlar ya da ölçümler için, seçilen etiket ya da commit'te tam bir checkout ve aynı kaynaktan (ya da eşleşen bir sürümden) açıkça seçilmiş, doğrulanmış bir wheel kullan. Checkout commit'ini ve wheel'in sürümü ile SHA-256'sını ayrı ayrı kaydet. Checkout'un kurucusunu açık yollarla çalıştır, örneğin:
 
 ```bash
-python3 /path/to/AmaFloat/comfyui/install.py --comfyui /path/to/ComfyUI --python /path/to/python --wheel /path/to/amafloat_torch-0.3.0-cp39-abi3-manylinux_2_28_x86_64.whl
+python3 /path/to/AmaFloat/comfyui/install.py --comfyui /path/to/ComfyUI --python /path/to/python --wheel /path/to/amafloat_torch-0.4.1-cp39-abi3-manylinux_2_28_x86_64.whl
 ```
 
-Kurucu o zaman düğüm dosyalarını GitHub'dan almak yerine yanındakileri kopyalar. Yalnızca boruyla aktarılan kurucunun URL'sini sabitlemek düğümleri sabitlemez: ağdan yedek indirme yine master'dan yapılır. `--wheel` olmadan gereksinimler tam bir wheel değil, en düşük paket sürümünü belirtir. Ölçüm sonuçlarını karşılaştırmadan önce kurulu paket sürümünü ve düğüm dosyalarını denetle.
+Kurucu o zaman düğüm dosyalarını GitHub'dan almak yerine yanındakileri kopyalar. Yalnızca boruyla aktarılan kurucunun URL'sini sabitlemek düğümleri sabitlemez: `--wheel` ile ağ yedeği onları master'dan, aksi halde yayımlanan wheel için yapılanları indirir. `--wheel` olmadan gereksinimler tam bir wheel değil, en düşük paket sürümünü belirtir. Ölçüm sonuçlarını karşılaştırmadan önce kurulu paket sürümünü ve düğüm dosyalarını denetle.
 
 <a id="-first-workflow"></a>
 
@@ -127,6 +129,11 @@ Yükleyici böyle bir dosyayı GPU için yeniden kodlar, bu yüzden yüklenmesi 
 
 </details>
 
+**Metin kodlayıcıların** da bir yükleyicisi var: **AmaFloat Load Compressed CLIP** (`amafloat-torch` 0.4.1 gerekir) `models/text_encoders` içinden bir `.amaf.safetensors` dosyası okur. Şimdiye kadar MiniMax H3 kodlayıcısıyla denendi.
+
+> [!TIP]
+> **4 GB'lık dizüstünde sesli video:** 32B metin kodlayıcısıyla MiniMax H3, [hazır iş akışı](https://github.com/AmaLS367/AmaFloat/blob/master/docs/big-models-laptop.md#minimax-h3) olarak.
+
 > [!TIP]
 > **Hazır bir dosya dene:** [Wan2.1 T2V 1.3B](https://huggingface.co/AmaLS367/Wan2.1-T2V-1.3B-AmaFloat), 2.84 GB yerine 1.95 GB. `models/diffusion_models/` içine koy.
 
@@ -171,7 +178,7 @@ Daha çok ölçüm ve nasıl çalıştığı: [difüzyon kılavuzu](https://gith
 | :--- | :--- | :--- |
 | `budget_mb` | `0` | Çözülmüş kalan katmanlar için MiB cinsinden ek VRAM. Çözme süresi gerektirmezler. |
 | `reserve_mb` | `1024` | `budget_mb = -1` ile: VAE ve diğer işler için ne kadar VRAM boş bırakılacağı. |
-| `host_streaming` | `auto` | Sıkıştırılmış ağırlıkları RAM'de tut ve GPU'ya akıt. |
+| `host_streaming` | `auto` | Sıkıştırılmış ağırlıkları RAM'de tut ve GPU'ya akıt. `auto` yalnızca ağırlıkların boyutuna bakar: büyük videolarda konsol modelin büyük olasılıkla sığmayacağı uyarısını verirse `on` yapın. |
 | `min_numel` | `65536` | Daha az değeri olan ağırlıklar olduğu gibi kalır. Değiştirmen gerekmez. |
 
 **Hangi `budget_mb`?**
@@ -184,9 +191,9 @@ Daha çok ölçüm ve nasıl çalıştığı: [difüzyon kılavuzu](https://gith
 
 Bütçeyi yalnızca model zaten sığıyorsa artır: tepe VRAM onunla birlikte büyür. Görüntüler her değerde aynı kalır.
 
-**Model VRAM'inden büyük mü?** `host_streaming`'i `auto`'da bırak. Sıkıştırılmış model sığmadığında katmanları her adımda RAM'den akıtılır. Her şey PCIe veri yolundan geçtiği için daha yavaştır ama çalışır. `on` bu kipi zorlar, `off` ağırlıkları VRAM'de tutar. ComfyUI `--disable-pinned-memory` ile çalışmıyorsa (daha az RAM, daha yavaş akıtma) bu kip sıkıştırılmış ağırlıkları RAM'de sabitler.
+**Model VRAM'inden büyük mü?** `host_streaming`'i `auto`'da bırak. Sıkıştırılmış model sığmadığında katmanları her adımda RAM'den akıtılır. Her şey PCIe veri yolundan geçtiği için daha yavaştır ama çalışır. `on` bu kipi zorlar, `off` ağırlıkları VRAM'de tutar. Linux'ta boş RAM'e de sığmazlarsa her adımda SSD'den okunurlar (`amafloat-torch` 0.4.1). ComfyUI `--disable-pinned-memory` ile çalışmıyorsa (daha az RAM, daha yavaş akıtma) bu kip sıkıştırılmış ağırlıkları RAM'de sabitler.
 
-Belleği yine ComfyUI yönetir: metin kodlayıcısı ya da VAE için yer gerektiğinde sıkıştırılmış ağırlıklar GPU'dan ayrılır.
+Belleği yine ComfyUI yönetir: metin kodlayıcısı ya da VAE için yer gerektiğinde sıkıştırılmış ağırlıklar GPU'dan ayrılır. Kullanılmayan modeller onlara yer açar. LoRA birleştirilmiş ağırlıklar, yeterince boş RAM varsa bir sonraki çalıştırmayı RAM'de bekler.
 
 <a id="-lora"></a>
 
@@ -213,15 +220,18 @@ AmaFloat Compress Model  →  AmaFloat LoRA  →  AmaFloat LoRA  →  KSampler
 
 ComfyUI'nin kendi **Load LoRA (Model Only)** düğümü de çalışır ve ikisi karıştırılabilir:
 
-- Her katmana, çözülürken uygulanır. Sıkıştırılmış ağırlıklar değişmez, bu yüzden LoRA'lar arasında özgürce geçebilirsin.
+- Her katman çözülürken ona birleştirilir. İlk adımlarda birleştirilmiş ağırlıklar arka planda sıkıştırılır ve ardından VRAM'deki özgünlerin yerini alır: o adımlar daha yavaştır, sonrakiler yalnızca çözer. Özgün ağırlıklar RAM'de bekler, böylece LoRA'ları serbestçe değiştirebilirsiniz. Yeterli boş RAM yoksa katmanlar her adımda birleştirilir.
 - Sıkıştırılmış modeli LoRA eklemeden **önce** kaydet: *AmaFloat Save Compressed Model* yalnızca temel ağırlıkları saklar ve üzerinde LoRA olan bir modeli reddeder.
 - Deneysel *Load LoRA (Bypass, Model Only)*, ağırlık matrisinin tamamını hedefleyen adaptörlerle çalışır. Birleşik QKV ağırlıklarının dilimlerini hedefleyenler için standart yükleyiciyi kullan.
+
+> [!TIP]
+> **Hangisi daha hızlı?** Bir iki video için **AmaFloat LoRA** düğümü, aynı LoRA ile uzun bir oturum için *Load LoRA*. RX 7900 XTX'te 8 adımlık LoRA ile MiniMax H3 int8 (864x480, 124 kare), [#45](https://github.com/AmaLS367/AmaFloat/issues/45) içindeki ölçüm: AmaFloat LoRA ile her çalıştırmada adım başına 12.1 sn; *Load LoRA* ile ilkinde 13.1 sn, ikincisinde 11.5 sn (AmaFloat'sız 11.3 sn).
 
 <a id="-limitations"></a>
 
 ## ⚠️ Sınırlamalar
 
-- Yalnızca NVIDIA GPU'lar, Windows ve Linux'ta.
+- Windows ve Linux'ta NVIDIA GPU'lar. ROCm üzerinden AMD GPU'lar deneyseldir.
 - BF16, FP16, bu tür değerler tutan F32 ya da ComfyUI'nin `int8_tensorwise` biçiminde int8 checkpoint'ler. Diğer kuantize dosyalar desteklenmez.
 - `--disable-dynamic-vram` ile ComfyUI bazı GPU'larda BF16 checkpoint'leri yüklerken FP16'ya dönüştürür ve kazancın çoğu kaybolur. O durumda `--bf16-unet` ile başlat.
 - Bir ağırlığın şeklini değiştiren ya da bağlı ağırlıkları ayrı ayrı yamalayan LoRA veya yama yok.

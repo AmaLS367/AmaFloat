@@ -151,7 +151,7 @@ CUDA 巨型内核支持 T token 验证（`SPEC_T = 4`，BF16、`--hz`、`--kvz` 
 > [!NOTE]
 > **数据解读。** “tok/verify”是一次验证步骤产生的 token 数（被接受的草稿加上目标模型自己的下一个 token，最多 4 个）。在 T4 上，一个 DFlash 周期约耗时 **18 ms 起草 + 68 ms 验证**（BF16；使用 `--hz` 时为 82–87 ms），而普通一步为 53 ms，因此每次验证约 1.6 个 token 起就划算。提示查找的起草没有成本，约 1.3 即可持平，只有在代码和数学上才超过这一点。在全部 6 次运行中（以及早期构建的另外 6 次），输出与普通解码**逐字节一致**，草稿与 z-lab 的 PyTorch 参考草稿模型在 95 % 的位置上一致。
 
-- 📏 贪心，`--chat`，400 个 token，`--ctx 2048`，图形时钟锁定在 1590 MHz，每格运行一次（普通和 `--spec` 与早期 2 轮运行的差异在 1 % 以内）。显存：普通 8.4 GB，带草稿模型 12.1 GB（BF16）。
+- 📏 贪心，`--chat`，400 个 token，`--ctx 2048`，图形时钟锁定在 1590 MHz，每格运行一次（普通和 `--spec` 与早期 2 轮运行的差异在 1 % 以内）。显存：普通 8.4 GB，带草稿模型 12.1 GB（BF16）。此后草稿模型不再复制嵌入和 `lm_head`：BF16 为 10.6 GB，`--hz` 为 7.9 GB。
 - 🔩 **两处针对 T4 的修复使其可行：** MLP 下投影的 4 token 验证（4 × 10752 个 BF16 输入，86 KB）超出了 T4 的 64 KB 共享内存，因此放不下的 token 暂存在全局内存中（`_xg` 验证构建，求和顺序相同）；而 `sm_75` 上的 cuBLAS BF16 GEMM（没有 BF16 张量核心）只有 30–55 GB/s，因此草稿模型的 8 行 GEMM 使用自有的 GEMV 内核（一次起草 78 ms → 18 ms）。
 - 🧪 **8 token 验证**（全部 7 个草稿）每次验证产生更多 token（2.44 / 3.84 / 4.16），但在 T4 上需要 108–111 ms，因此在三个提示上都更慢（18.8 / 29.7 / 32.4 tok/s）：保留 4 token 验证。
 
@@ -317,7 +317,7 @@ Tesla T4 16 GB（免费 Colab），驱动 580.82，时钟设为 1590 MHz；批�
 - 🔁 **循环越少越快。** 该模型针对 1 到 4 次循环训练，NVIDIA 建议从两次开始：`AMAF_LOOPS=2`。其[模型卡](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16)对比了质量；我们只测量了速度。
 - 📥 **批量预填充：** 1956 个 token 的提示用 `--hz` 需要 16.1 s（BF16 为 15.8 s），而逐 token 需要 172 s，×10.7。
 - ✅ **已与 llama.cpp 对照**（尚未合并的 Dory pull request，BF16 GGUF，CPU），使用 4B、4 次循环：41 个位置中有 39 个的下一个 token 相同，平均 KL 8.8e-4。引擎以 BF16 保存激活，而 llama.cpp 对其他值舍入，因此最后几位不同。
-- 🧱 仅支持单 GPU 上的 CUDA。尚不支持：`--kvz`、推测解码、`--offload`、`serve --parallel`、Vulkan、Metal。
+- 🧱 仅支持单 GPU 上的 CUDA。尚不支持：`--kvz`、推测解码、`--offload`、Vulkan、Metal。
 
 📥 可直接下载：[AmaLS367/NVIDIA-Nemotron-Labs-Dory2.0-4B-AmaFloat](https://huggingface.co/AmaLS367/NVIDIA-Nemotron-Labs-Dory2.0-4B-AmaFloat)。
 

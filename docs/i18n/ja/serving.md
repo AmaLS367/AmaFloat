@@ -145,10 +145,11 @@ listening on http://127.0.0.1:8080/v1
 | `--weights <path>...` | モデルの `*.safetensors` | `.amaf` ファイル、または `.amaf` シャードのディレクトリ |
 | `--hz` | オフ | 重みを VRAM 内で圧縮したまま保持（推奨）。指定しないと重みは VRAM 内で BF16 になります |
 | `--kvz` | オフ | 可逆圧縮 KV キャッシュ（KV の VRAM が `~0.77–0.81×`）。Llama 系、LFM3、Qwen3.5、SenseNova-Loop、Gemma 4、Muse Glimmer、Qwen4 に対応、Dory 2.0 は不可 |
-| `--spec` | オフ | プロンプトルックアップのドラフトによる、貪欲リクエストの投機的デコード（CUDA メガカーネル。Vulkan ではアテンションのみの Llama 系モデルと `--kvz` なしの Qwen4。出力はバイト単位で同一） |
+| `--spec` | オフ | プロンプト検索のドラフトによる投機的デコード。貪欲法とサンプリングのリクエスト、構造化出力、logprobs に対応（CUDA メガカーネル。Vulkan は attention のみの Llama 系モデルと `--kvz` なしの Qwen4。同じ seed なら未使用時と同じ出力） |
 | `--mtp` | オフ | Qwen3.5 と SenseNova-Loop のみ（CUDA メガカーネル、`--spec` を含む、`--kvz` と併用不可）：`mtp.*` ヘッドでドラフト |
 | `--dflash <dir>` | オフ | DFlash 2 ドラフトモデル（`config.json` + `.amaf` または `.safetensors`）。Nanbeige 4.3 などの Llama 系ターゲットと、単一 GPU の Muse Glimmer / Qwen4 向け（CUDA メガカーネルまたは Vulkan、`--spec` を含む、`--kvz` / `--mtp` と併用不可） |
-| `--backend <api>` | `cuda`（ビルドに含まれる場合）、なければ `metal` / `vulkan` | GPU バックエンド：`cuda`、`vulkan`、`metal` |
+| `--assistant <dir>` | オフ | Google の Gemma 4 アシスタント（`google/gemma-4-E2B-it-assistant` / `-E4B-`）を、対応する Gemma 4 のドラフトモデルとして使用（1 GPU の CUDA メガカーネル、`--spec` を含む、`--kvz` / `--bit-split` / `--parallel` とは併用不可） |
+| `--backend <api>` | `cuda`（ビルドに含まれる場合）、なければ `metal` / `vulkan` | GPU バックエンド：`cuda`、`vulkan`、`metal` または [`opengl`](older-gpus.md#opengl)（Linux、非常に古い GPU） |
 | `--device <n>` | 最初のディスクリート GPU | Vulkan のデバイス番号（`gpu-bench list` の順、または `AMAF_VK_DEVICE`） |
 | `--engine <name>` | `fast` | `fast`、`candle`（`--cpu` での CPU リファレンス）、`mock`（[GPU なしのクライアントテスト](#mock-engine)） |
 | `--ctx <n>` | 4096 | Llama 系と Qwen4 のモデルのコンテキスト長（KV キャッシュ）。Qwen3.5 は常に 8192 |
@@ -171,7 +172,7 @@ listening on http://127.0.0.1:8080/v1
 | `--variant <name=path>` | なし | LFM3、CUDA：モデルの編集済みコピーも並べて提供（[モデルのバリアント](#model-variants)） |
 | `--offload [N]` | オフ | 密モデル、CUDA：最後の N 層をホスト RAM に置く。数字がなければ、VRAM に入らない分だけ（[詳細](cli.md#models-larger-than-vram)） |
 | `--offload-mode <mode>` | `pcie` | `pcie`：GPU が PCIe 経由で読む。`cpu` / `cpu-hz`：CPU が BF16 / 圧縮重みで計算 |
-| `--bit-split [MODE]` | オフ | 密モデル（Qwen4 MoE は不可）、CUDA：BF16 重みの約 44 %（`grid` で 34 %）を VRAM に、残りのビットをホスト RAM に置き、回答は BF16 と同じ。`--hz`、`--parallel`、`--spec` と併用不可（[詳細](cli.md#half-the-vram-for-the-weights---bit-split)） |
+| `--bit-split [MODE]` | オフ | 密モデル（Qwen4 MoE は不可）、CUDA：BF16 重みの約 44 %（`grid` で 34 %）を VRAM に、残りのビットをホスト RAM に置き、回答は BF16 と同じ。`--hz` や `--spec` と併用不可（[詳細](cli.md#half-the-vram-for-the-weights---bit-split)） |
 | `--expert-vram <MiB>` | 空き VRAM | Qwen4 のみ：ルーティングエキスパート用の VRAM。残りはホスト RAM に置かれます |
 | `--expert-cache` | オフ | Qwen4 のみ：最もよく使うエキスパートをエキスパート用 VRAM に移す（24 GB の予算でデコード ×2.6）。CUDA では各エキスパートが VRAM かホスト RAM に 1 つだけ保持され、Vulkan / Metal ではホスト RAM がすべてを保持します |
 | `--reserve <MiB>` | 1024 | Qwen4 のみ：エキスパートを配置するとき空けておく VRAM |
@@ -452,7 +453,7 @@ Continue CLI（`cn -p "..." --config config.yaml`）でテストしました。V
 | `GET` | `/v1/models` | モデルとその `--variant` コピー。`meta.n_ctx` がコンテキスト長 |
 | `POST` | `/v1/chat/completions` | チャット。SSE には `stream` |
 | `POST` | `/v1/completions` | 生テキストの補完。SSE には `stream` |
-| `POST` | `/v1/audio/speech` | [音声合成](speech.md) |
+| `POST` | `/v1/audio/speech` | 音声合成（モデルが音声モデルの場合、[ドキュメント](speech.md)） |
 | `POST` | `/apply-template` | `{"prompt": ...}` を返す：モデルが見るチャットプロンプト |
 | `POST` | `/tokenize` | `{"content": ..., "with_pieces": bool}` → `{"tokens": [...]}` |
 | `POST` | `/detokenize` | `{"tokens": [...]}` → `{"content": ...}` |
@@ -543,7 +544,10 @@ msg = client.messages.create(model="x", max_tokens=512,
 
 ### リクエストの処理方法
 
-- **1 件ずつ、または最大 4 件（`--parallel <n>`）。** 既定では、1 つのモデルがリクエストを順番に処理し、残りはキューで待ちます。`--parallel 4` では最大 4 件を同時に生成します：1 ステップで重みを 1 回だけ読み（`--hz` ではデコードも 1 回）、各リクエストに次のトークンを渡します。ステップのロジットは、そのリクエストを単独で実行した場合とビット単位で同一なので、貪欲な回答は隣のリクエストに左右されません。（プロンプト自体の結果は末尾のビットが異なることがあります。下の*プロンプトの速度*を参照。）プロンプトはステップの合間にチャンクで処理されるため、長いプロンプトは他のリクエストを遅くしますが、止めはしません。単独のリクエストは `--spec` 使用時も含めてフルスピードで動きます。代償は VRAM です：`--ctx` トークン分の KV キャッシュが `n` 個（Qwen3.5 と LFM3 では DeltaNet と畳み込みの状態も）必要です。単一 GPU の CUDA メガカーネルまたは `--backend vulkan` で、Qwen4 と Dory 2.0 を除く全モデルに対応し、`--kvz`、`--mtp`、`--dflash`、`--gpus` とは併用できません。Metal でも動きますが、カーネルがリクエストごとに重みを読むため、まだ速くはなりません。
+- **1 件ずつ、または最大 4 件（`--parallel <n>`）。** 既定では、1 つのモデルがリクエストを順番に処理し、残りはキューで待ちます。`--parallel 4` では最大 4 件を同時に生成します：1 ステップで重みを 1 回だけ読み（`--hz` ではデコードも 1 回）、各リクエストに次のトークンを渡します。ステップのロジットは、そのリクエストを単独で実行した場合とビット単位で同一なので、貪欲な回答は隣のリクエストに左右されません。（プロンプト自体の結果は末尾のビットが異なることがあります。下の*プロンプトの速度*を参照。）プロンプトはステップの合間にチャンクで処理されるため、長いプロンプトは他のリクエストを遅くしますが、止めはしません。単独のリクエストは `--spec` 使用時も含めてフルスピードで動きます。代償は VRAM です：`--ctx` トークン分の KV キャッシュが `n` 個（さらに Qwen3.5、Qwen4、Dory 2.0、LFM3 の DeltaNet と畳み込みの状態）。1 GPU の CUDA メガカーネル：全モデル。または `--backend vulkan`：そのエンジンが動かす全モデル。`--mtp`、`--dflash`、`--assistant`、`--gpus` とは併用できません。Metal でも動作しますが、まだ高速化はありません。カーネルがリクエストごとに重みを読むためです。Metal では Qwen4 と、`--parallel` 併用の `--kvz` は未検証です。
+  - 🗜️ **`--kvz`:** 全リクエストのキャッシュが 1 つのオーバーフロープールを共有します。終了したリクエストが残した内容は、そのスロットの再利用時に破棄されます。
+  - 🪓 **`--bit-split`**（CUDA）: 各リクエストのドラフトをまとめて検証するため、正確な重みは全員分で 1 回だけ PCIe を渡ります。貪欲法の回答は `--bit-split` 単独と同じです。1 リクエストのドラフトはもともと検証を共有するので効果は小さく、Qwen3-0.6B の `grid` で短いリクエスト 6 件が 6.7 秒ではなく 6.4 秒でした（RTX 3050）。
+  - 🧩 **Qwen4 MoE:** 密行列は 1 ステップに 1 回、ルーティングされたエキスパートはリクエストごとに 1 回読みます。`--expert-cache` は全リクエストに効きます。`--kv-host` では全リクエストの KV キャッシュがホスト RAM に置かれます。エキスパートの自動配置は追加キャッシュ分の余裕を残します。
 
   RTX 3050 Laptop で、1 リクエストのステップを 2 件・4 件のステップと比較（中央値 ms。プロンプトは CUDA で 600 トークン、Vulkan で 200）、および合計の高速化：
 
@@ -610,9 +614,9 @@ uv run scripts/test_serve.py            # -k <name> for one test, --model <dir> 
 - ツール呼び出しは[ツール呼び出し](#tool-calls)に挙げた形式のみです。
 - 構造化出力には、バイトレベルまたはバイトフォールバック付きの BPE トークナイザーが必要です（対応モデルはすべて備えています）。
 - テキストのみ：画像と音声は扱えません。
-- 同時に生成できるのは最大 4 リクエスト（`--parallel`）で、Qwen4、Dory 2.0、`--kvz`、`--mtp`、`--dflash`、`--gpus` では使えません。その場合は 1 件ずつ処理します。1 つのリクエストの `n` 個の候補は順番に生成されます。
+- 同時に生成するリクエストは最大 4 件です（`--parallel`）。`--mtp`、`--dflash`、`--assistant`、`--gpus`、および Qwen4 のエキスパートを SSD からストリーミングする場合（`AMAF_Q4_SSD`）は使えず、リクエストは 1 件ずつ処理されます。1 リクエストの `n` 個の候補は順番に生成されます。
 - プロンプトの評価（`echo` と `logprobs`）中は、終わるまで他のリクエストが待たされます。
-- 投機的デコードは貪欲リクエストに対応します：CUDA メガカーネルでは `--spec` / `--mtp` / `--dflash`、Vulkan では `--spec` / `--dflash`（アテンションのみの Llama 系モデル、`--dflash` では Muse Glimmer、および Qwen4。`--kvz` なし。4 トークン検証は RTX 3050 で約 1.4–1.5 ステップ分）。`--dflash` では、巻き戻しができないエンジンで RAM キャッシュから復元した会話は、次の新しい会話までドラフトなしでデコードされます。
+- 投機的デコードは、同時に生成するリクエストが 1 件であれば、貪欲法とサンプリングの両方（temperature、ペナルティ、文法、logit bias、logprobs）に対応します。各トークンは正確な logits からサンプリングされ、ドラフトは引かれたトークンと一致した場合だけ採用されるため、seed が同じなら使っても使わなくても同じ回答になります。temperature が高いほどドラフトは当たりにくくなります。CUDA メガカーネルは `--spec` / `--mtp` / `--dflash`、Vulkan は `--spec` / `--dflash`（attention のみの Llama 系モデル、`--dflash` の Muse Glimmer、Qwen4。`--kvz` なし。RTX 3050 で 4 トークン検証は約 1.4–1.5 ステップ分）。`--dflash` では、RAM キャッシュから復元した会話（巻き戻せないエンジン）は次の新しい会話までドラフトなしでデコードします。
 - Metal（`--backend metal`）は CPU エミュレーションと `aarch64-apple-darwin` ビルドで検証済みですが、Apple Silicon の実機ではまだ調整していません。`--engine candle --cpu` は CPU で動きますが、低速なリファレンス実装です。
 
 <a id="11-troubleshooting"></a>

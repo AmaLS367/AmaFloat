@@ -150,6 +150,7 @@ amafloat-serve --model ./models/my-model --weights ./models/my-model --hz --port
 | `amafloat models` | 列出简称及其 Hub 仓库 |
 | `amafloat doctor` | 检查可执行文件路径、curl 和 GPU；显示缓存位置，并在驱动报告时显示可用 GPU 内存 |
 | `amafloat compress`, `decompress`, `verify`, `check`, `info`, `analyze`, `bench` | 处理权重文件（[编解码命令](#codec-commands)） |
+| `amafloat mod info`, `merge`, `overlay`, `set`, `list` | 对 `.amaf` 模型应用 LoRA、DoRA、IA³、Heretic 等修改（[指南](../../modifications.md)） |
 | `amafloat scan` | 在模型中寻找可压缩的模式（[模式扫描](#pattern-scan)） |
 
 省略模型时，`run`、`serve` 和 `benchmark` 使用 `qwen3:0.6b`，并共享以下选项：
@@ -157,10 +158,11 @@ amafloat-serve --model ./models/my-model --weights ./models/my-model --hz --port
 | 选项 | 含义 |
 | :--- | :--- |
 | `--ctx N` | 上下文长度；默认根据可用内存估算 |
-| `--backend NAME` | `cuda`、`vulkan` 或 `metal`，前提是已编译进所安装的引擎 |
+| `--backend NAME` | `cuda`、`vulkan`、`metal` 或 `opengl`，前提是已编译进所安装的引擎 |
 | `--offload [N]`, `--offload-mode MODE` | 最后若干层放在主机内存（[详情](#models-larger-than-vram)），CUDA 构建 |
 | `--bit-split [MODE]` | 每个权重的一部分放在主机内存（[详情](#half-the-vram-for-the-weights---bit-split)），CUDA 构建 |
 | `--gpus 0,1`, `--gpu-layers 10,18` | 把各层分到多个 GPU（[详情](#several-gpus)），CUDA 构建 |
+| `--overlay DIR` | 加载模型时应用的 LoRA 及其他修改（[指南](../../modifications.md)） |
 
 运行 `amafloat help` 或 `amafloat run --help` 查看用法。
 
@@ -286,7 +288,7 @@ target/release/amafloat-run --model ./models/my-model --bit-split 3 --split-draf
 - 📄 **Gemma 4：** 逐层嵌入（E2B 中为 4.4 GiB）留在 `.safetensors` 文件中，每个 token 读取一行，因此不接受 `.amaf` 权重，磁盘慢也会拖慢解码。
 - 🎲 **API 服务器：** `amafloat serve ./models/my-model --bit-split` 支持采样、惩罚项、结构化输出、工具调用、logprobs 和对话缓存。相同种子下的回答与 BF16 服务器相同。草稿使用请求采样器及其随机数的副本来选择 token，因此大多数猜测仍然命中：Qwen3-0.6B 贪心为 80 tok/s，温度 0.6 时为 59–69 tok/s，1.0 时为 45 tok/s（BF16：116–123）。
 - ⏱️ token 以最多 12 个一批的方式到达，处理提示的时间约为 BF16 的 1.4 倍。
-- 🧱 **适用范围：** 单 GPU 的 CUDA 巨型内核、稠密模型、服务器中一次一个请求。其他组合都会报错停止：`--parallel`、`--hz`、`--kvz`、`--offload`、`--gpus`、`--variant`、`--spec`、`--mtp`、`--dflash`、`--profile`，以及 Qwen4 MoE（在那里 `--expert-cache` 经由 PCIe 读取的数据更少）。
+- 🧱 **适用范围：** 单 GPU 的 CUDA 巨型内核、稠密模型，服务器中也可配合 `--parallel`。其他组合都会报错停止：`--hz`、`--kvz`、`--offload`、`--gpus`、`--variant`、`--spec`、`--mtp`、`--dflash`、`--profile`，以及 Qwen4 MoE（在那里 `--expert-cache` 经由 PCIe 读取的数据更少）。
 
 <a id="smaller-still---bit-split-grid"></a>
 
@@ -433,7 +435,7 @@ CUDA 流水线支持 BF16 和 `--hz` 权重以及可选的 `--kvz`，适用于�
 target/release/amafloat-run --model /path/to/model --gpus 0,1 --hz --spec
 ```
 
-带 MTP 权重的 Qwen3.5 和 SenseNova-Loop 模型可以使用 `--mtp`。兼容的 pre-norm 类 Llama 模型，以及 Muse Glimmer 和 Qwen4（单 GPU），可以使用 `--dflash /path/to/draft`（CUDA 或 `--backend vulkan`；不支持 Metal）。两种起草方式都使用第一个 GPU，并要求关闭 `--kvz`。循环层模型和 MTP 在多 GPU 上逐 token 处理提示。
+带 MTP 权重的 Qwen3.5 和 SenseNova-Loop 模型可以使用 `--mtp`。兼容的 pre-norm 类 Llama 模型，以及 Muse Glimmer 和 Qwen4（单 GPU），可以使用 `--dflash /path/to/draft`（CUDA 或 `--backend vulkan`；不支持 Metal）。两种起草方式都使用第一个 GPU，并要求关闭 `--kvz`。Gemma 4 有自己的草稿模型：`--assistant /path/to/gemma-4-E2B-it-assistant`（CUDA，单 GPU；BF16 或 `--hz`）。循环层模型和 MTP 在多 GPU 上逐 token 处理提示。
 
 多 GPU 执行不支持 8 位权重、逐算子性能分析和 `--no-mega`。
 
@@ -498,12 +500,14 @@ cargo run --release -p amafloat-cli --features cuda -- scan model.gguf --gpu   #
 
 `--codecs-only` 对权重进行编码、解码并统计节省量，不做统计搜索。普通的 `scan` 除此之外还会寻找可能支持未来编解码器的模式。
 
+显存基准遵循模型旁 `config.json` 中实际生效的 `tie_word_embeddings` 设置，默认值与引擎相同。没有该元数据时，每个存储的张量单独计算。嵌入和输出头字节相同是另一项磁盘去重机会；仅凭相等并不意味着共享显存。JSON 报告在 `detectorConfig.allocationPolicy` 中记录这一假设。
+
 | 状态 | 含义 |
 | :--- | :--- |
 | `encoded` | 每个张量都已在 CPU 上编码并逐位解码 |
 | `measured` | 使用 `--gpu` 时：还在 GPU 上解码并比较，且驱动的空闲内存计数器在最多 1 GiB 的样本上显示至少达到计算节省量的 90 % |
 | `potential` | 有估计节省量但尚无编解码器的结构：单独列出，从不计入显存总计 |
-| `disk` | 只节省文件大小，例如与 token 嵌入相同的 `lm_head`：运行时本来就只加载一份 |
+| `disk` | 只节省文件大小，例如相同的嵌入和 `lm_head` 字节只存一次；运行时是否共享另行判断 |
 
 > [!NOTE]
 > 这是一个研究工具：目前还没有运行时在推理中使用这些编解码器，而更小的表示可能需要更长的解码时间。

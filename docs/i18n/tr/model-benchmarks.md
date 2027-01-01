@@ -151,7 +151,7 @@ Katman başına embedding tablosu PCIe üzerinden token başına bir 17.5 KB'lı
 > [!NOTE]
 > **Sayılar nasıl okunur.** "tok/verify", bir doğrulama adımının ürettiği token'lardır (kabul edilen taslaklar ve hedefin kendi sonraki token'ı, en çok 4). T4'te bir DFlash döngüsü, 53 ms'lik normal adıma karşı yaklaşık **18 ms taslak + 68 ms doğrulama** tutar (BF16; `--hz` ile 82–87 ms), yani doğrulama başına yaklaşık 1.6 token'dan sonra kazandırır. Prompt lookup taslağı bedavadır ve yaklaşık 1.3'te başa baş gelir; bunu yalnızca kod ve matematikte aşar. Çıktı, 6 çalıştırmanın hepsinde (ve önceki bir derlemenin 6 çalıştırmasında daha) normal kod çözmeyle **bayt düzeyinde aynıdır**; taslaklar, z-lab'ın PyTorch referans taslak modeliyle konumların 95 %'inde uyuşur.
 
-- 📏 Açgözlü, `--chat`, 400 token, `--ctx 2048`, grafik saati 1590 MHz'e kilitli, hücre başına tek çalıştırma (normal ve `--spec`, önceki 2 turluk çalıştırmayla 1 % içinde eşleşir). VRAM: normal 8.4 GB, taslak modelle 12.1 GB (BF16).
+- 📏 Açgözlü, `--chat`, 400 token, `--ctx 2048`, grafik saati 1590 MHz'e kilitli, hücre başına tek çalıştırma (normal ve `--spec`, önceki 2 turluk çalıştırmayla 1 % içinde eşleşir). VRAM: normal 8.4 GB, taslak modelle 12.1 GB (BF16). O zamandan beri taslak modeli gömme matrisini ve `lm_head`'i kopyalamıyor: BF16 ile 10.6 GB, `--hz` ile 7.9 GB.
 - 🔩 **Bunu iki T4 düzeltmesi mümkün kıldı:** MLP down projeksiyonunun 4 token'lık doğrulaması (4 × 10752 BF16 girdi, 86 KB), T4'ün 64 KB'lık paylaşılan belleğini aşıyordu; sığmayan token'lar artık genel bellekte hazırlanıyor (`_xg` doğrulama derlemeleri, aynı toplama sırası). Ayrıca `sm_75`'te cuBLAS BF16 GEMM'leri (BF16 tensör çekirdeği yok) 30–55 GB/s hızında çalışıyordu; taslak modelin 8 satırlık GEMM'leri artık kendi GEMV çekirdeğini kullanıyor (bir taslak 78 ms → 18 ms).
 - 🧪 **8 token'lık bir doğrulama** (7 taslağın hepsi) doğrulama başına daha çok token üretir (2.44 / 3.84 / 4.16) ama T4'te 108–111 ms sürer; bu yüzden üç istemin hepsinde daha yavaştır (18.8 / 29.7 / 32.4 tok/s): 4 token'lık doğrulama kalıyor.
 
@@ -317,7 +317,7 @@ Tesla T4 16 GB (ücretsiz Colab), sürücü 580.82, saatler 1590 MHz'e ayarlı; 
 - 🔁 **Daha az döngü daha hızlıdır.** Model 1 ile 4 arası döngü için eğitildi ve NVIDIA başlangıç olarak iki döngü öneriyor: `AMAF_LOOPS=2`. [Model kartı](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16) kaliteyi karşılaştırır; biz yalnızca hızı ölçtük.
 - 📥 **Toplu prefill:** 1956 token'lık bir istem, token token 172 s yerine `--hz` ile 16.1 s (BF16'da 15.8 s) sürer, ×10.7.
 - ✅ **llama.cpp ile karşılaştırıldı** (açık Dory pull request'i, BF16 GGUF, CPU), 4 döngülü 4B üzerinde: 41 konumun 39'unda aynı sonraki token, ortalama KL 8.8e-4. Motor aktivasyonları BF16'da tutar, llama.cpp ise başka değerleri yuvarlar; bu yüzden son basamaklar farklıdır.
-- 🧱 Yalnızca tek GPU'da CUDA. Henüz yok: `--kvz`, spekülatif kod çözme, `--offload`, `serve --parallel`, Vulkan, Metal.
+- 🧱 Yalnızca tek GPU'da CUDA. Henüz yok: `--kvz`, spekülatif kod çözme, `--offload`, Vulkan, Metal.
 
 📥 İndirmeye hazır: [AmaLS367/NVIDIA-Nemotron-Labs-Dory2.0-4B-AmaFloat](https://huggingface.co/AmaLS367/NVIDIA-Nemotron-Labs-Dory2.0-4B-AmaFloat).
 

@@ -32,7 +32,7 @@ AmaFloat, bir görüntü ya da video difüzyon modelinin ağırlıklarını **VR
 
 ## 🧨 diffusers
 
-Windows ve Linux x86-64 (glibc 2.28+) için hazır wheel'ler, NVIDIA sürücüsü 550 ya da daha yeni, derlenecek bir şey yok. PyTorch bir CUDA derlemesi olmalıdır:
+Windows ve Linux x86-64 (glibc 2.28+) için hazır wheel'ler, NVIDIA sürücüsü 550 ya da daha yeni, derlenecek bir şey yok. PyTorch bir CUDA derlemesi ya da AMD GPU'lar için ROCm derlemesi olmalıdır (deneysel; RX 7900 XTX üzerinde ve [bir kullanıcı tarafından](community-benchmarks.md#comfyui-results) RX 9070 XT üzerinde denendi, bkz. [#45](https://github.com/AmaLS367/AmaFloat/issues/45)):
 
 ```bash
 pip install amafloat-torch torch diffusers transformers accelerate
@@ -164,6 +164,8 @@ SANA 600M, 1024 px, RTX 3050, 224 dikkat projeksiyonunun hepsinde rank 32 bir Lo
 - En pahalısı ilk LoRA'dır: etkin olanların hepsi katmanın çıktısı üzerinde tek geçişte eklenir.
 - Etkin kümeyi değiştirmek yaklaşık 20 ms sürer, yalnızca güçleri değiştirmek hiçbir şeyi yeniden oluşturmaz.
 - Bir LoRA kümesi tüm batch'e uygulanır.
+
+Bir LoRA, DoRA ya da başka değişiklikleri bir `.amaf` dosyasına kalıcı olarak yazmak için [değişiklikler](../../modifications.md) sayfasına bakın.
 
 ---
 
@@ -301,6 +303,14 @@ Bir gürültü giderici hesaplamayla sınırlıdır (ağırlık başına binlerc
 - 🧪 **Yalnızca çıkarım** (`torch.no_grad()`).
 
 Sırada: daha büyük GPU'larda FLUX.1, Wan2.1 14B ve SD3.5, gerçek metin kodlayıcısıyla Wan2.1 1.3B.
+
+### Yükleyici ve bağdaştırıcı API'si
+
+Özel entegrasyonlar `_model`'i ya da checkpoint'in kodlama sabitlerini içe aktarmak yerine `amafloat.integration` kullanır. `cm.weights()` değiştirilemez `WeightInfo` açıklamaları döndürür: adlar, modüller, şekiller, özgün ve çıkış dtype'ları ve bağlı ağırlıklar. `CompressedCheckpoint(path).empty_state()` model tespiti için meta tensörler sağlar; `.state()` sıradan tensörleri okur, sıkıştırılmış ağırlıkların sahibi ise `amafloat.load`'dur.
+
+Zamanlayıcı girdileri yerine `WeightInfo` almak için çözülmüş ağırlık geri çağrısını `weight_transform` ile sarın. `LoraFactor`, `LoraBranch` ve `add_lora_branches`, `cm.set_factors` üzerinden katmanıyla birlikte çözülen çarpanları destekler. Bir geçişi ölçüp bellek bütçesini uygulamak için `cm.profile_budget(callback)`, yeniden sıkıştırmayı incelemek için `cm.baking`, model yükleyicisinden sonra boşaltılmış yer tutucuyu geri getirmek için `cm.reset_weight(name)` kullanın. Entegrasyona özgü kancaları ve klon durumunu entegrasyonda tutun. Hem ComfyUI düğümleri hem de AmaFloat wheel'i bu API'yi içermelidir; yalnızca düğümleri kurmak eski bir wheel'i güncellemez.
+
+Geçişten önce bir başlangıç değeri alan bellek ölçer için `cm.profile_budget(budget_factory=make_meter)` kullanın: AmaFloat, `make_meter`'ı çağırmadan önce yerleşik ağırlıkları bırakır, sonra döndürülen bütçe geri çağrısını geçişin ardından değerlendirir.
 
 <a id="reproduce"></a>
 

@@ -145,10 +145,11 @@ listening on http://127.0.0.1:8080/v1
 | `--weights <path>...` | 模型的 `*.safetensors` | `.amaf` 文件，或 `.amaf` 分片目录 |
 | `--hz` | 关闭 | 让权重在显存中保持压缩（推荐）。不启用时，权重以 BF16 存放在显存中 |
 | `--kvz` | 关闭 | 无损压缩的 KV 缓存（KV 显存 `~0.77–0.81×`），适用于类 Llama、LFM3、Qwen3.5、SenseNova-Loop、Gemma 4、Muse Glimmer 和 Qwen4；不支持 Dory 2.0 |
-| `--spec` | 关闭 | 对贪心请求进行推测解码，草稿来自提示查找（CUDA 巨型内核；Vulkan 上适用于纯注意力的类 Llama 模型和不带 `--kvz` 的 Qwen4；输出逐字节一致） |
+| `--spec` | 关闭 | 用提示词查找草稿做推测解码，适用于贪心和采样请求、结构化输出和 logprobs（CUDA 巨型内核；Vulkan 支持纯 attention 的类 Llama 模型和不带 `--kvz` 的 Qwen4；相同 seed 下输出与不开启时一致） |
 | `--mtp` | 关闭 | 仅 Qwen3.5 和 SenseNova-Loop（CUDA 巨型内核，隐含 `--spec`，不能与 `--kvz` 同用）：用 `mtp.*` 头起草 |
 | `--dflash <dir>` | 关闭 | DFlash 2 草稿模型（`config.json` + `.amaf` 或 `.safetensors`），用于 Nanbeige 4.3 等类 Llama 目标模型，以及单 GPU 上的 Muse Glimmer / Qwen4（CUDA 巨型内核或 Vulkan，隐含 `--spec`，不能与 `--kvz` / `--mtp` 同用） |
-| `--backend <api>` | `cuda`（若已构建），否则 `metal` / `vulkan` | GPU 后端：`cuda`、`vulkan` 或 `metal` |
+| `--assistant <dir>` | 关闭 | 用 Google 的 Gemma 4 助手模型（`google/gemma-4-E2B-it-assistant` / `-E4B-`）作为对应 Gemma 4 的草稿模型（单 GPU 上的 CUDA 巨型内核，隐含 `--spec`，不可与 `--kvz` / `--bit-split` / `--parallel` 同用） |
+| `--backend <api>` | `cuda`（若已构建），否则 `metal` / `vulkan` | GPU 后端：`cuda`、`vulkan`、`metal` 或 [`opengl`](older-gpus.md#opengl)（Linux，非常老的 GPU） |
 | `--device <n>` | 第一个独立 GPU | Vulkan 设备索引（按 `gpu-bench list` 的顺序，或用 `AMAF_VK_DEVICE`） |
 | `--engine <name>` | `fast` | `fast`、`candle`（配合 `--cpu` 的 CPU 参考实现）或 `mock`（[无 GPU 的客户端测试](#mock-engine)） |
 | `--ctx <n>` | 4096 | 类 Llama 和 Qwen4 模型的上下文长度（KV 缓存）。Qwen3.5 始终为 8192 |
@@ -171,7 +172,7 @@ listening on http://127.0.0.1:8080/v1
 | `--variant <name=path>` | 无 | LFM3，CUDA：与模型一起提供其修改副本（[模型变体](#model-variants)） |
 | `--offload [N]` | 关闭 | 稠密模型，CUDA：最后 N 层放在主机内存；不带数字时，卸载显存放不下的层（[详情](cli.md#models-larger-than-vram)） |
 | `--offload-mode <mode>` | `pcie` | `pcie`：GPU 经由 PCIe 读取；`cpu` / `cpu-hz`：CPU 使用 BF16 / 压缩权重计算 |
-| `--bit-split [MODE]` | 关闭 | 稠密模型（不含 Qwen4 MoE），CUDA：约 44 % 的 BF16 权重在显存中（`grid` 为 34 %），其余位在主机内存，回答与 BF16 相同。不能与 `--hz`、`--parallel` 或 `--spec` 同用（[详情](cli.md#half-the-vram-for-the-weights---bit-split)） |
+| `--bit-split [MODE]` | 关闭 | 稠密模型（不含 Qwen4 MoE），CUDA：约 44 % 的 BF16 权重在显存中（`grid` 为 34 %），其余位在主机内存，回答与 BF16 相同。不能与 `--hz` 或 `--spec` 同用（[详情](cli.md#half-the-vram-for-the-weights---bit-split)） |
 | `--expert-vram <MiB>` | 空闲显存 | 仅 Qwen4：供路由专家使用的显存；其余专家留在主机内存 |
 | `--expert-cache` | 关闭 | 仅 Qwen4：最常用的专家移入专家显存（24 GB 预算下解码 ×2.6）。在 CUDA 上每个专家只保存一份，位于显存或主机内存；在 Vulkan / Metal 上主机内存保留全部专家 |
 | `--reserve <MiB>` | 1024 | 仅 Qwen4：放置专家时要留空的显存 |
@@ -452,7 +453,7 @@ models:
 | `GET` | `/v1/models` | 模型及其 `--variant` 副本；`meta.n_ctx` 为上下文长度 |
 | `POST` | `/v1/chat/completions` | 聊天；`stream` 启用 SSE |
 | `POST` | `/v1/completions` | 原始文本补全；`stream` 启用 SSE |
-| `POST` | `/v1/audio/speech` | [文本转语音](speech.md) |
+| `POST` | `/v1/audio/speech` | 文本转语音（当模型是语音模型时，[文档](speech.md)） |
 | `POST` | `/apply-template` | 返回 `{"prompt": ...}`：模型将看到的聊天提示 |
 | `POST` | `/tokenize` | `{"content": ..., "with_pieces": bool}` → `{"tokens": [...]}` |
 | `POST` | `/detokenize` | `{"tokens": [...]}` → `{"content": ...}` |
@@ -543,7 +544,10 @@ msg = client.messages.create(model="x", max_tokens=512,
 
 ### 请求如何处理
 
-- **一次一个，或最多四个（`--parallel <n>`）。** 默认情况下，一个模型实例依次处理请求，其余请求排队等待。使用 `--parallel 4` 时，最多四个请求一起生成：一步只读取（使用 `--hz` 时还要解码）一次权重，就为每个请求给出下一个 token。一步得到的 logits 与该请求单独运行时逐位一致，因此贪心回答不受相邻请求影响。（提示自身的结果可能在最后几位上不同，见下文*提示速度*。）提示在各步之间分块处理：长提示会拖慢其他请求，但不会让它们停下。单独的请求以全速运行，配合 `--spec` 时也是如此。代价是显存：`n` 个 KV 缓存，每个 `--ctx` 个 token（另加 Qwen3.5 和 LFM3 的 DeltaNet 与卷积状态）。支持单 GPU 的 CUDA 巨型内核或 `--backend vulkan`：除 Qwen4 和 Dory 2.0 外的所有模型；不能与 `--kvz`、`--mtp`、`--dflash` 或 `--gpus` 同用。它在 Metal 上也能工作，但目前没有收益：其内核为每个请求各读取一次权重。
+- **一次一个，或最多四个（`--parallel <n>`）。** 默认情况下，一个模型实例依次处理请求，其余请求排队等待。使用 `--parallel 4` 时，最多四个请求一起生成：一步只读取（使用 `--hz` 时还要解码）一次权重，就为每个请求给出下一个 token。一步得到的 logits 与该请求单独运行时逐位一致，因此贪心回答不受相邻请求影响。（提示自身的结果可能在最后几位上不同，见下文*提示速度*。）提示在各步之间分块处理：长提示会拖慢其他请求，但不会让它们停下。单独的请求以全速运行，配合 `--spec` 时也是如此。代价是显存：`n` 个 KV 缓存，每个 `--ctx` 个 token（另加 Qwen3.5、Qwen4、Dory 2.0 和 LFM3 的 DeltaNet 与卷积状态）。单 GPU 上的 CUDA 巨型内核：支持所有模型；或 `--backend vulkan`：支持该引擎能运行的所有模型。不可与 `--mtp`、`--dflash`、`--assistant` 或 `--gpus` 同用。Metal 上也能工作，但目前没有提速：其内核对每个请求各读一次权重。Metal 上 Qwen4 以及 `--kvz` 配合 `--parallel` 尚未验证。
+  - 🗜️ **`--kvz`：** 所有请求的缓存共享一个溢出池；已结束请求留在其中的内容会在其槽位被复用时丢弃。
+  - 🪓 **`--bit-split`**（CUDA）：各请求的草稿一起检查，因此精确权重只需为所有请求跨 PCIe 传输一次。贪心回答与单独使用 `--bit-split` 相同。单个请求的多个草稿本就共用一次检查，所以收益很小：Qwen3-0.6B 配 `grid` 处理六个短请求用时 6.4 s，而非 6.7 s（RTX 3050）。
+  - 🧩 **Qwen4 MoE：** 稠密矩阵每步读一次，路由专家每个请求读一次。`--expert-cache` 服务所有请求；使用 `--kv-host` 时所有请求的 KV 缓存都放在主机内存。专家的自动放置会为额外的缓存留出空间。
 
   RTX 3050 Laptop，单请求一步与两个、四个请求一步的对比（中位数 ms；CUDA 上提示为 600 个 token，Vulkan 上为 200 个），以及总加速比：
 
@@ -610,9 +614,9 @@ uv run scripts/test_serve.py            # -k <name> for one test, --model <dir> 
 - 工具调用仅支持[工具调用](#tool-calls)中列出的格式。
 - 结构化输出需要字节级或带字节回退的 BPE 分词器（所有支持的模型都具备）。
 - 仅支持文本：不支持图像或音频。
-- 同时最多生成四个请求（`--parallel`），且不支持 Qwen4、Dory 2.0、`--kvz`、`--mtp`、`--dflash` 或 `--gpus`：在这些情况下请求逐个运行。一个请求的 `n` 个候选依次生成。
+- 同时最多生成四个请求（`--parallel`），在 `--mtp`、`--dflash`、`--assistant`、`--gpus` 或 Qwen4 专家从 SSD 流式读取（`AMAF_Q4_SSD`）时不可用：此时请求逐个执行。一个请求的 `n` 个结果依次生成。
 - 提示评分（`echo` 配合 `logprobs`）会让其他请求等到评分完成。
-- 推测解码支持贪心请求：CUDA 巨型内核上的 `--spec` / `--mtp` / `--dflash`；Vulkan 上也支持 `--spec` / `--dflash`（纯注意力的类 Llama 模型、用于 `--dflash` 的 Muse Glimmer，以及 Qwen4；不带 `--kvz`；在 RTX 3050 上一次 4 token 验证约耗时 1.4–1.5 步）。使用 `--dflash` 时，从内存缓存恢复的对话（在无法回退的引擎上）会不带草稿解码，直到下一个新对话。
+- 推测解码适用于贪心和采样请求（temperature、惩罚项、语法、logit bias、logprobs），前提是同一时刻只生成一个请求。每个 token 都从精确的 logits 中采样，草稿只有正是采到的 token 时才算数，因此同一 seed 开与不开得到相同回答。temperature 越高，草稿命中越少。CUDA 巨型内核支持 `--spec` / `--mtp` / `--dflash`；Vulkan 支持 `--spec` / `--dflash`（纯 attention 的类 Llama 模型、`--dflash` 的 Muse Glimmer 和 Qwen4；不带 `--kvz`；在 RTX 3050 上 4 token 验证约耗 1.4–1.5 步）。使用 `--dflash` 时，从内存缓存恢复的对话（无法回退的引擎）在下一个新对话之前不使用草稿解码。
 - Metal（`--backend metal`）已通过 CPU 模拟和 `aarch64-apple-darwin` 构建验证，尚未在 Apple Silicon 硬件上调优。`--engine candle --cpu` 在 CPU 上运行，但它是缓慢的参考实现。
 
 <a id="11-troubleshooting"></a>

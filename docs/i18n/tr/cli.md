@@ -150,6 +150,7 @@ Yalnızca özgün safetensors içeren yerel bir klasör için `--weights`'i yazm
 | `amafloat models` | Kısayolları ve Hub depolarını listeler |
 | `amafloat doctor` | Çalıştırılabilir dosya yollarını, curl'ü ve GPU'yu denetler; önbelleğin yerini ve sürücü bildiriyorsa kullanılabilir GPU belleğini gösterir |
 | `amafloat compress`, `decompress`, `verify`, `check`, `info`, `analyze`, `bench` | Ağırlık dosyalarıyla çalışır ([codec komutları](#codec-commands)) |
+| `amafloat mod info`, `merge`, `overlay`, `set`, `list` | `.amaf` modellerine LoRA, DoRA, IA³, Heretic ve diğer değişiklikleri uygulamak ([rehber](../../modifications.md)) |
 | `amafloat scan` | Bir modelde sıkıştırılabilir örüntüler bulur ([örüntü taraması](#pattern-scan)) |
 
 `run`, `serve` ve `benchmark`, modeli yazmadığında `qwen3:0.6b` kullanır ve şu seçenekleri paylaşır:
@@ -157,10 +158,11 @@ Yalnızca özgün safetensors içeren yerel bir klasör için `--weights`'i yazm
 | Seçenek | Anlamı |
 | :--- | :--- |
 | `--ctx N` | Bağlam uzunluğu; varsayılan olarak kullanılabilir bellekten tahmin edilir |
-| `--backend NAME` | `cuda`, `vulkan` ya da `metal`, kurulu motorda derlenmişse |
+| `--backend NAME` | `cuda`, `vulkan`, `metal` ya da `opengl`, kurulu motorda derlenmişse |
 | `--offload [N]`, `--offload-mode MODE` | Son katmanlar ana makine RAM'inde ([ayrıntılar](#models-larger-than-vram)), CUDA derlemeleri |
 | `--bit-split [MODE]` | Her ağırlığın bir bölümü ana makine RAM'inde ([ayrıntılar](#half-the-vram-for-the-weights---bit-split)), CUDA derlemeleri |
 | `--gpus 0,1`, `--gpu-layers 10,18` | Katmanlar GPU'lara bölünür ([ayrıntılar](#several-gpus)), CUDA derlemeleri |
+| `--overlay DIR` | Model yüklenirken uygulanan LoRA ve diğer değişiklikler ([rehber](../../modifications.md)) |
 
 Kullanım bilgisi için `amafloat help` ya da `amafloat run --help` çalıştır.
 
@@ -286,7 +288,7 @@ RTX 3050 Laptop 4 GB (PCIe 4.0 x8) ve i5-11400H ile ölçüldü. 3 istemin ortal
 - 📄 **Gemma 4:** katman başına embedding (E2B'de 4.4 GiB) `.safetensors` dosyasında kalır ve token başına bir satır okunur; bu yüzden `.amaf` ağırlıkları reddedilir ve yavaş bir disk kod çözmeyi yavaşlatır.
 - 🎲 **API sunucusu:** `amafloat serve ./models/my-model --bit-split`; örnekleme, cezalar, yapılandırılmış çıktı, araç çağrıları, logprob'lar ve konuşma önbelleğiyle çalışır. Yanıtlar aynı seed için BF16 sunucusununkilerdir. Taslak, token'larını isteğin örnekleyicisinin ve rastgele sayılarının bir kopyasıyla seçer, bu yüzden tahminlerin çoğu yine tutar: Qwen3-0.6B açgözlü modda 80 tok/s, 0.6 sıcaklıkta 59–69 tok/s ve 1.0'da 45 tok/s verdi (BF16: 116–123).
 - ⏱️ Token'lar en çok 12'lik öbekler hâlinde gelir, istemler ise BF16'ya göre yaklaşık 1.4 kat sürer.
-- 🧱 **Kapsam:** CUDA megakernel'li tek GPU, yoğun modeller, sunucuda aynı anda tek istek. Geri kalan her şey hatayla durur: `--parallel`, `--hz`, `--kvz`, `--offload`, `--gpus`, `--variant`, `--spec`, `--mtp`, `--dflash`, `--profile` ve Qwen4 MoE (orada `--expert-cache` PCIe üzerinden daha az okur).
+- 🧱 **Kapsam:** CUDA megakernel'li tek GPU, yoğun modeller, sunucuda `--parallel` ile de. Geri kalan her şey hatayla durur: `--hz`, `--kvz`, `--offload`, `--gpus`, `--variant`, `--spec`, `--mtp`, `--dflash`, `--profile` ve Qwen4 MoE (orada `--expert-cache` PCIe üzerinden daha az okur).
 
 <a id="smaller-still---bit-split-grid"></a>
 
@@ -433,7 +435,7 @@ CUDA hattı; Llama benzeri modeller, Qwen3.5, SenseNova-Loop, LFM3, Muse Glimmer
 target/release/amafloat-run --model /path/to/model --gpus 0,1 --hz --spec
 ```
 
-MTP ağırlıklı Qwen3.5 ve SenseNova-Loop modelleri `--mtp` kullanabilir. Uyumlu pre-norm Llama benzeri modeller ile Muse Glimmer ve Qwen4 (tek GPU) `--dflash /path/to/draft` kullanabilir (CUDA ya da `--backend vulkan`; Metal değil). İki taslak yöntemi de ilk GPU'yu kullanır ve `--kvz`'nin kapalı olmasını gerektirir. Birden çok GPU'da döngülü modeller ve MTP istemleri token token işler.
+MTP ağırlıklı Qwen3.5 ve SenseNova-Loop modelleri `--mtp` kullanabilir. Uyumlu pre-norm Llama benzeri modeller ile Muse Glimmer ve Qwen4 (tek GPU) `--dflash /path/to/draft` kullanabilir (CUDA ya da `--backend vulkan`; Metal değil). İki taslak yöntemi de ilk GPU'yu kullanır ve `--kvz`'nin kapalı olmasını gerektirir. Gemma 4'ün kendine ait bir taslak modeli vardır: `--assistant /path/to/gemma-4-E2B-it-assistant` (CUDA, tek GPU; BF16 ya da `--hz`). Birden çok GPU'da döngülü modeller ve MTP istemleri token token işler.
 
 Çoklu GPU çalıştırması 8 bit ağırlıkları, işlem başına profillemeyi ve `--no-mega`'yı kapsamaz.
 
@@ -498,12 +500,14 @@ cargo run --release -p amafloat-cli --features cuda -- scan model.gguf --gpu   #
 
 `--codecs-only`, istatistiksel arama yapmadan ağırlıkları kodlar, çözer ve tasarrufu sayar. Düz `scan` aynısını yapar, ayrıca gelecekteki codec'lere yarayabilecek örüntüleri de arar.
 
+VRAM karşılaştırma tabanı, yandaki `config.json` dosyasındaki geçerli `tie_word_embeddings` ayarını motorla aynı varsayılanlarla izler. Bu üst veri yoksa saklanan her tensör ayrı sayılır. Gömme ile çıkış başlığının baytlarının aynı olması ayrı bir disk tekilleştirme fırsatıdır; eşitlik tek başına ortak VRAM anlamına gelmez. JSON raporu bu varsayımı `detectorConfig.allocationPolicy` içinde kaydeder.
+
 | Durum | Ne anlama gelir |
 | :--- | :--- |
 | `encoded` | Her tensör CPU'da bit bit kodlanıp çözüldü |
 | `measured` | `--gpu` ile: GPU'da da çözülüp karşılaştırıldı ve sürücünün boş bellek sayacı, en çok 1 GiB'lik bir örnekte hesaplanan tasarrufun en az 90 %'ını gösterir |
 | `potential` | Tahmini tasarrufu olan ama henüz codec'i olmayan yapı: ayrı listelenir, VRAM toplamına asla eklenmez |
-| `disk` | Yalnızca dosya boyutunu azaltır, örneğin token embedding'ine eşit bir `lm_head`: çalışma zamanı zaten tek kopya yükler |
+| `disk` | Yalnızca dosya boyutundan tasarruf sağlar; örneğin aynı gömme ve `lm_head` baytlarını bir kez saklamak. Çalışma anında paylaşım ayrıca belirlenir |
 
 > [!NOTE]
 > Bu bir araştırma aracıdır: henüz hiçbir çalışma zamanı bu codec'leri çıkarımda kullanmıyor ve daha küçük bir gösterimin çözülmesi daha uzun sürebilir.

@@ -151,7 +151,7 @@ Mit ~ markierte BF16-GEMV-Größen sind aus den Formen berechnet: Der BF16-Lauf 
 > [!NOTE]
 > **So liest man die Zahlen.** "tok/verify" sind die Tokens, die ein Prüfschritt liefert (die angenommenen Entwürfe plus das eigene nächste Token des Zielmodells, höchstens 4). Ein DFlash-Zyklus kostet auf der T4 etwa **18 ms Entwurf + 68 ms Prüfung** (BF16; 82–87 ms mit `--hz`) gegenüber einem normalen Schritt von 53 ms, lohnt sich also ab etwa 1.6 Tokens pro Prüfung. Die Suche im Prompt entwirft umsonst und rechnet sich ab etwa 1.3, was sie nur bei Code und Mathe übertrifft. Die Ausgabe ist in allen 6 Läufen **byteidentisch** zum normalen Decoding (und in 6 weiteren eines früheren Builds), und die Entwürfe stimmen an 95 % der Positionen mit dem PyTorch-Referenzentwerfer von z-lab überein.
 
-- 📏 Greedy, `--chat`, 400 Tokens, `--ctx 2048`, Grafiktakt auf 1590 MHz fixiert, ein Lauf pro Zelle (normal und `--spec` stimmen auf 1 % mit einem früheren Lauf über 2 Runden überein). VRAM: 8.4 GB normal, 12.1 GB mit dem Entwurfsmodell (BF16).
+- 📏 Greedy, `--chat`, 400 Tokens, `--ctx 2048`, Grafiktakt auf 1590 MHz fixiert, ein Lauf pro Zelle (normal und `--spec` stimmen auf 1 % mit einem früheren Lauf über 2 Runden überein). VRAM: 8.4 GB normal, 12.1 GB mit dem Entwurfsmodell (BF16). Seitdem kopiert der Drafter Embedding und `lm_head` nicht mehr: 10.6 GB mit BF16, 7.9 GB mit `--hz`.
 - 🔩 **Zwei Korrekturen für die T4 haben das ermöglicht:** Die 4-Token-Prüfung der Down-Projektion des MLP (4 × 10752 BF16-Eingaben, 86 KB) sprengte die 64 KB Shared Memory der T4, daher werden die nicht passenden Tokens im globalen Speicher bereitgestellt (die `_xg`-Prüf-Builds, gleiche Summationsreihenfolge); und BF16-GEMMs von cuBLAS liefen auf `sm_75` (ohne BF16-Tensor-Cores) mit 30–55 GB/s, daher nutzen die 8-zeiligen GEMMs des Entwurfsmodells einen eigenen GEMV-Kernel (ein Entwurf 78 ms → 18 ms).
 - 🧪 **Eine 8-Token-Prüfung** (alle 7 Entwürfe) liefert mehr Tokens pro Prüfung (2.44 / 3.84 / 4.16), braucht auf der T4 aber 108–111 ms und ist deshalb bei allen drei Prompts langsamer (18.8 / 29.7 / 32.4 tok/s): Es bleibt bei der 4-Token-Prüfung.
 
@@ -317,7 +317,7 @@ Tesla T4 16 GB (kostenloses Colab), Treiber 580.82, Takte auf 1590 MHz gesetzt; 
 - 🔁 **Weniger Schleifen sind schneller.** Das Modell ist für 1 bis 4 Schleifen trainiert, und NVIDIA empfiehlt zwei als Ausgangspunkt: `AMAF_LOOPS=2`. Die [Modellkarte](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16) vergleicht die Qualität; wir haben nur die Geschwindigkeit gemessen.
 - 📥 **Gebündelter Prefill:** Ein Prompt mit 1956 Tokens dauert 16.1 s mit `--hz` (15.8 s in BF16) statt 172 s Token für Token, ×10.7.
 - ✅ **Geprüft gegen llama.cpp** (der offene Dory-Pull-Request, BF16-GGUF, CPU) am 4B mit 4 Schleifen: dasselbe nächste Token an 39 von 41 Positionen, mittlere KL 8.8e-4. Die Engine hält Aktivierungen in BF16, und llama.cpp rundet andere Werte, daher weichen die letzten Stellen ab.
-- 🧱 CUDA auf nur einer GPU. Noch nicht: `--kvz`, spekulatives Decoding, `--offload`, `serve --parallel`, Vulkan, Metal.
+- 🧱 CUDA auf nur einer GPU. Noch nicht: `--kvz`, spekulatives Decoding, `--offload`, Vulkan, Metal.
 
 📥 Zum Download bereit: [AmaLS367/NVIDIA-Nemotron-Labs-Dory2.0-4B-AmaFloat](https://huggingface.co/AmaLS367/NVIDIA-Nemotron-Labs-Dory2.0-4B-AmaFloat).
 

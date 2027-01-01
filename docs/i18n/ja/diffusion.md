@@ -32,7 +32,7 @@ AmaFloat は画像・動画拡散モデルの重みを**ハフマン符号化の
 
 ## 🧨 diffusers
 
-Windows と Linux x86-64（glibc 2.28+）向けのビルド済み wheel、NVIDIA ドライバー 550 以降、コンパイル不要。PyTorch は CUDA ビルドが必要です：
+Windows と Linux x86-64（glibc 2.28+）向けのビルド済み wheel、NVIDIA ドライバー 550 以降、コンパイル不要。PyTorch は CUDA ビルド、AMD GPU では ROCm ビルドが必要です（実験的。RX 7900 XTX でテスト済み、[ユーザーにより](community-benchmarks.md#comfyui-results) RX 9070 XT でも確認。[#45](https://github.com/AmaLS367/AmaFloat/issues/45) を参照）：
 
 ```bash
 pip install amafloat-torch torch diffusers transformers accelerate
@@ -164,6 +164,8 @@ SANA 600M、1024 px、RTX 3050、224 のアテンション射影すべてに対�
 - 最も高くつくのは最初の LoRA です：有効なものはすべて、層の出力に対する 1 回のパスでまとめて加算されます。
 - 有効な組の変更は約 20 ms、強度だけの変更なら何も再構築しません。
 - 1 組の LoRA がバッチ全体に適用されます。
+
+LoRA や DoRA などの変更を `.amaf` ファイルに恒久的に書き込むには、[変更ガイド](../../modifications.md)を参照してください。
 
 ---
 
@@ -301,6 +303,14 @@ SANA 600M、transformer のステップ、ms、交互 3 ラウンドの平均。
 - 🧪 **推論専用**（`torch.no_grad()`）。
 
 今後：より大きな GPU での FLUX.1、Wan2.1 14B、SD3.5、本来のテキストエンコーダーを使った Wan2.1 1.3B。
+
+### ローダーとアダプターの API
+
+独自の統合では、`_model` やチェックポイントのエンコード定数をインポートせず、`amafloat.integration` を使います。`cm.weights()` は不変の `WeightInfo`（名前、モジュール、形状、元と出力の dtype、共有重み）を返します。`CompressedCheckpoint(path).empty_state()` はモデル判定用の meta テンソルを提供し、`.state()` は通常のテンソルを読みます。圧縮された重みは `amafloat.load` が保持します。
+
+デコード済み重みのコールバックを `weight_transform` で包むと、スケジューラーのエントリではなく `WeightInfo` を受け取れます。`LoraFactor`、`LoraBranch`、`add_lora_branches` は、`cm.set_factors` を通じてレイヤーと一緒にデコードされる因子に対応します。`cm.profile_budget(callback)` は 1 パスを計測してそのメモリ予算を適用し、`cm.baking` は再圧縮の状況を確認し、`cm.reset_weight(name)` はモデルローダーの後でオフロード用プレースホルダーを復元します。統合固有のフックやクローン状態は統合側で保持してください。ComfyUI ノードとその AmaFloat wheel の両方がこの API を含む必要があり、ノードだけを入れても古い wheel は更新されません。
+
+パス前の基準値を取るメモリ計測には `cm.profile_budget(budget_factory=make_meter)` を使います。AmaFloat は `make_meter` を呼ぶ前に常駐重みを解放し、パス後に返された予算コールバックを評価します。
 
 <a id="reproduce"></a>
 

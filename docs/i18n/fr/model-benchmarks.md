@@ -151,7 +151,7 @@ Les tailles GEMV BF16 marquées ~ sont calculées à partir des formes : l'exéc
 > [!NOTE]
 > **Lire les chiffres.** "tok/verify" est le nombre de tokens que produit une étape de vérification (les brouillons acceptés plus le token suivant de la cible elle-même, 4 au plus). Un cycle DFlash sur la T4 coûte environ **18 ms d'ébauche + 68 ms de vérification** (BF16 ; 82–87 ms avec `--hz`) contre une étape ordinaire de 53 ms ; il est donc rentable à partir d'environ 1.6 token par vérification. La recherche dans le prompt ébauche gratuitement et s'équilibre vers 1.3, seuil qu'elle ne dépasse que sur le code et les maths. La sortie est **identique à l'octet près** au décodage ordinaire dans les 6 exécutions (et dans 6 autres d'une compilation antérieure), et les brouillons concordent avec le générateur PyTorch de référence de z-lab sur 95 % des positions.
 
-- 📏 Glouton, `--chat`, 400 tokens, `--ctx 2048`, fréquence graphique verrouillée à 1590 MHz, une exécution par cellule (ordinaire et `--spec` concordent à 1 % près avec une série antérieure de 2 tours). VRAM : 8.4 GB en ordinaire, 12.1 GB avec le modèle de brouillon (BF16).
+- 📏 Glouton, `--chat`, 400 tokens, `--ctx 2048`, fréquence graphique verrouillée à 1590 MHz, une exécution par cellule (ordinaire et `--spec` concordent à 1 % près avec une série antérieure de 2 tours). VRAM : 8.4 GB en ordinaire, 12.1 GB avec le modèle de brouillon (BF16). Depuis, le modèle de brouillon ne copie plus l'embedding ni `lm_head` : 10.6 GB en BF16, 7.9 GB avec `--hz`.
 - 🔩 **Deux corrections pour la T4 ont rendu cela possible :** la vérification à 4 tokens de la projection down du MLP (4 × 10752 entrées BF16, 86 KB) dépassait les 64 KB de mémoire partagée de la T4, donc les tokens qui n'y tiennent pas sont préparés en mémoire globale (les compilations de vérification `_xg`, même ordre de sommation) ; et les GEMM BF16 de cuBLAS sur `sm_75` (sans tensor cores BF16) tournaient à 30–55 GB/s, donc les GEMM à 8 lignes du modèle de brouillon utilisent un noyau GEMV maison (une ébauche 78 ms → 18 ms).
 - 🧪 **Une vérification à 8 tokens** (les 7 brouillons) produit plus de tokens par vérification (2.44 / 3.84 / 4.16) mais prend 108–111 ms sur la T4 ; elle est donc plus lente sur les trois prompts (18.8 / 29.7 / 32.4 tok/s) : la vérification à 4 tokens reste.
 
@@ -317,7 +317,7 @@ Tesla T4 16 GB (Colab gratuit), pilote 580.82, fréquences réglées à 1590 MHz
 - 🔁 **Moins de boucles, c'est plus rapide.** Le modèle est entraîné pour 1 à 4 boucles, et NVIDIA en recommande deux pour commencer : `AMAF_LOOPS=2`. Sa [fiche](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16) compare la qualité ; nous n'avons mesuré que la vitesse.
 - 📥 **Prefill par lots :** un prompt de 1956 tokens prend 16.1 s avec `--hz` (15.8 s en BF16) au lieu de 172 s token par token, ×10.7.
 - ✅ **Vérifié face à llama.cpp** (la pull request Dory ouverte, GGUF BF16, CPU) sur le 4B à 4 boucles : le même token suivant à 39 positions sur 41, KL moyenne 8.8e-4. Le moteur garde les activations en BF16 et llama.cpp arrondit d'autres valeurs, donc les derniers chiffres diffèrent.
-- 🧱 CUDA sur un seul GPU. Pas encore : `--kvz`, décodage spéculatif, `--offload`, `serve --parallel`, Vulkan, Metal.
+- 🧱 CUDA sur un seul GPU. Pas encore : `--kvz`, décodage spéculatif, `--offload`, Vulkan, Metal.
 
 📥 Prêt à télécharger : [AmaLS367/NVIDIA-Nemotron-Labs-Dory2.0-4B-AmaFloat](https://huggingface.co/AmaLS367/NVIDIA-Nemotron-Labs-Dory2.0-4B-AmaFloat).
 

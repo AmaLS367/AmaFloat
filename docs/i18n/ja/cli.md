@@ -150,6 +150,7 @@ amafloat-serve --model ./models/my-model --weights ./models/my-model --hz --port
 | `amafloat models` | ショートカットと対応する Hub リポジトリを一覧表示する |
 | `amafloat doctor` | 実行ファイルのパス、curl、GPU を確認し、キャッシュの場所と、ドライバーが報告する場合は利用可能な GPU メモリを表示する |
 | `amafloat compress`, `decompress`, `verify`, `check`, `info`, `analyze`, `bench` | 重みファイルを扱う（[コーデックのコマンド](#codec-commands)） |
+| `amafloat mod info`, `merge`, `overlay`, `set`, `list` | `.amaf` モデルに LoRA、DoRA、IA³、Heretic などの変更を適用（[ガイド](../../modifications.md)） |
 | `amafloat scan` | モデル内の圧縮可能なパターンを探す（[パターンスキャン](#pattern-scan)） |
 
 モデルを省略すると、`run`、`serve`、`benchmark` は `qwen3:0.6b` を使います。共通のオプションは次のとおりです：
@@ -157,10 +158,11 @@ amafloat-serve --model ./models/my-model --weights ./models/my-model --hz --port
 | オプション | 意味 |
 | :--- | :--- |
 | `--ctx N` | コンテキスト長。既定では利用可能なメモリから見積もり |
-| `--backend NAME` | `cuda`、`vulkan`、`metal`（インストール済みエンジンに組み込まれている場合） |
+| `--backend NAME` | `cuda`、`vulkan`、`metal` または `opengl`（インストール済みエンジンに組み込まれている場合） |
 | `--offload [N]`, `--offload-mode MODE` | 最後の層をホスト RAM に置く（[詳細](#models-larger-than-vram)）、CUDA ビルド |
 | `--bit-split [MODE]` | 各重みの一部をホスト RAM に置く（[詳細](#half-the-vram-for-the-weights---bit-split)）、CUDA ビルド |
 | `--gpus 0,1`, `--gpu-layers 10,18` | 層を複数の GPU に分割（[詳細](#several-gpus)）、CUDA ビルド |
+| `--overlay DIR` | モデル読み込み時に適用する LoRA などの変更（[ガイド](../../modifications.md)） |
 
 使い方は `amafloat help` または `amafloat run --help` で確認できます。
 
@@ -286,7 +288,7 @@ RTX 3050 Laptop 4 GB（PCIe 4.0 x8）と i5-11400H で測定。3 つのプロン
 - 📄 **Gemma 4:** 層別埋め込み（E2B で 4.4 GiB）は `.safetensors` ファイルに置いたまま、トークンごとに 1 行ずつ読みます。そのため `.amaf` の重みは受け付けず、ディスクが遅いとデコードも遅くなります。
 - 🎲 **API サーバー:** `amafloat serve ./models/my-model --bit-split` は、サンプリング、ペナルティ、構造化出力、ツール呼び出し、logprobs、会話キャッシュに対応します。回答は同じシードの BF16 サーバーと同じです。ドラフトはリクエストのサンプラーと乱数のコピーでトークンを選ぶため、ほとんどの推測は当たります：Qwen3-0.6B は貪欲で 80 tok/s、温度 0.6 で 59–69 tok/s、1.0 で 45 tok/s でした（BF16：116–123）。
 - ⏱️ トークンは最大 12 個ずつまとめて届き、プロンプト処理は BF16 の約 1.4 倍の時間がかかります。
-- 🧱 **対象範囲:** CUDA メガカーネルの単一 GPU、密モデル、サーバーでは同時に 1 リクエスト。それ以外はエラーで停止します：`--parallel`、`--hz`、`--kvz`、`--offload`、`--gpus`、`--variant`、`--spec`、`--mtp`、`--dflash`、`--profile`、および Qwen4 MoE（そちらでは `--expert-cache` のほうが PCIe 経由の読み取りが少なくなります）。
+- 🧱 **対象範囲:** CUDA メガカーネルの単一 GPU、密モデル、サーバーでは `--parallel` とも併用可能。それ以外はエラーで停止します：`--hz`、`--kvz`、`--offload`、`--gpus`、`--variant`、`--spec`、`--mtp`、`--dflash`、`--profile`、および Qwen4 MoE（そちらでは `--expert-cache` のほうが PCIe 経由の読み取りが少なくなります）。
 
 <a id="smaller-still---bit-split-grid"></a>
 
@@ -433,7 +435,7 @@ CUDA のパイプラインは、BF16 と `--hz` の重み、任意で `--kvz` �
 target/release/amafloat-run --model /path/to/model --gpus 0,1 --hz --spec
 ```
 
-MTP の重みを持つ Qwen3.5 と SenseNova-Loop のモデルでは `--mtp` が使えます。互換性のある pre-norm の Llama 系モデル、および Muse Glimmer と Qwen4（単一 GPU）では `--dflash /path/to/draft` が使えます（CUDA または `--backend vulkan`、Metal は不可）。どちらのドラフト方式も最初の GPU を使い、`--kvz` をオフにする必要があります。ループ型モデルと MTP は、複数 GPU ではプロンプトをトークンごとに処理します。
+MTP の重みを持つ Qwen3.5 と SenseNova-Loop のモデルでは `--mtp` が使えます。互換性のある pre-norm の Llama 系モデル、および Muse Glimmer と Qwen4（単一 GPU）では `--dflash /path/to/draft` が使えます（CUDA または `--backend vulkan`、Metal は不可）。どちらのドラフト方式も最初の GPU を使い、`--kvz` をオフにする必要があります。Gemma 4 には専用のドラフトモデルがあります：`--assistant /path/to/gemma-4-E2B-it-assistant`（CUDA、1 GPU。BF16 または `--hz`）。ループ型モデルと MTP は、複数 GPU ではプロンプトをトークンごとに処理します。
 
 複数 GPU での実行は、8 ビット重み、演算ごとのプロファイリング、`--no-mega` に対応しません。
 
@@ -498,12 +500,14 @@ cargo run --release -p amafloat-cli --features cuda -- scan model.gguf --gpu   #
 
 `--codecs-only` は、統計的な探索なしで重みを符号化・デコードし、節約量を数えます。通常の `scan` は同じことに加え、将来のコーデックの基礎になりうるパターンも探します。
 
+VRAM の基準値は、隣にある `config.json` のモデルで実際に有効な `tie_word_embeddings` 設定に従い、既定値はエンジンと同じです。このメタデータがなければ、保存された各テンソルを別々に数えます。埋め込みと出力ヘッドのバイトが同一であることは、別のディスク上の重複排除の余地です。一致するだけで VRAM が共有されるわけではありません。JSON レポートはこの前提を `detectorConfig.allocationPolicy` に記録します。
+
 | 状態 | 意味 |
 | :--- | :--- |
 | `encoded` | すべてのテンソルを CPU で符号化し、ビット単位でデコードした |
 | `measured` | `--gpu` では：GPU でもデコードして比較し、最大 1 GiB のサンプルで、ドライバーの空きメモリカウンターが計算上の節約量の 90 % 以上を示した |
 | `potential` | 節約量の見積もりはあるがコーデックがまだない構造：別に表示し、VRAM の合計には加えない |
-| `disk` | ファイルサイズだけの節約。例：トークン埋め込みと等しい `lm_head`。ランタイムはもともと 1 つしか読み込みません |
+| `disk` | ファイルサイズのみを節約。例：同一の埋め込みと `lm_head` のバイトを 1 回だけ保存。実行時に共有されるかは別に判定されます |
 
 > [!NOTE]
 > これは研究用のツールです。これらのコーデックを推論に使うランタイムはまだなく、表現が小さいほどデコードに時間がかかることもあります。

@@ -150,6 +150,7 @@ Per una cartella locale che contiene solo i safetensors originali, ometti `--wei
 | `amafloat models` | Elenca le scorciatoie e i loro repository sull'Hub |
 | `amafloat doctor` | Controlla i percorsi degli eseguibili, curl e la GPU; mostra la posizione della cache e, quando il driver la riporta, la memoria GPU disponibile |
 | `amafloat compress`, `decompress`, `verify`, `check`, `info`, `analyze`, `bench` | Lavora con i file di pesi ([comandi del codec](#codec-commands)) |
+| `amafloat mod info`, `merge`, `overlay`, `set`, `list` | Applicare LoRA, DoRA, IA³, Heretic e altre modifiche ai modelli `.amaf` ([guida](../../modifications.md)) |
 | `amafloat scan` | Trova pattern comprimibili in un modello ([ricerca di pattern](#pattern-scan)) |
 
 `run`, `serve` e `benchmark` usano `qwen3:0.6b` quando ometti il modello, e condividono queste opzioni:
@@ -157,10 +158,11 @@ Per una cartella locale che contiene solo i safetensors originali, ometti `--wei
 | Opzione | Significato |
 | :--- | :--- |
 | `--ctx N` | Lunghezza del contesto; di norma stimata dalla memoria disponibile |
-| `--backend NAME` | `cuda`, `vulkan` o `metal`, se compilato nel motore installato |
+| `--backend NAME` | `cuda`, `vulkan`, `metal` o `opengl`, se compilato nel motore installato |
 | `--offload [N]`, `--offload-mode MODE` | Ultimi strati nella RAM host ([dettagli](#models-larger-than-vram)), build CUDA |
 | `--bit-split [MODE]` | Parte di ogni peso nella RAM host ([dettagli](#half-the-vram-for-the-weights---bit-split)), build CUDA |
 | `--gpus 0,1`, `--gpu-layers 10,18` | Strati divisi tra le GPU ([dettagli](#several-gpus)), build CUDA |
+| `--overlay DIR` | LoRA e altre modifiche, applicate al caricamento del modello ([guida](../../modifications.md)) |
 
 Esegui `amafloat help` o `amafloat run --help` per l'uso.
 
@@ -286,7 +288,7 @@ Misurato su una RTX 3050 Laptop 4 GB (PCIe 4.0 x8) con un i5-11400H. Media di 3 
 - 📄 **Gemma 4:** l'embedding per strato (4.4 GiB in E2B) resta nel file `.safetensors` e viene letto una riga per token, perciò i pesi `.amaf` vengono rifiutati e un disco lento rallenta la decodifica.
 - 🎲 **Server API:** `amafloat serve ./models/my-model --bit-split` funziona con campionamento, penalità, output strutturato, chiamate a strumenti, logprob e la cache delle conversazioni. Le risposte sono quelle del server BF16 per lo stesso seed. La bozza sceglie i token con una copia del campionatore e dei numeri casuali della richiesta, così la maggior parte dei tentativi va comunque a segno: Qwen3-0.6B ha dato 80 tok/s in greedy, 59–69 tok/s a temperatura 0.6 e 45 tok/s a 1.0 (BF16: 116–123).
 - ⏱️ I token arrivano a raffiche fino a 12, e i prompt richiedono circa 1.4 volte il tempo di BF16.
-- 🧱 **Ambito:** una GPU con il megakernel CUDA, modelli densi, una richiesta alla volta nel server. Tutto il resto si ferma con un errore: `--parallel`, `--hz`, `--kvz`, `--offload`, `--gpus`, `--variant`, `--spec`, `--mtp`, `--dflash`, `--profile` e Qwen4 MoE (lì `--expert-cache` legge meno via PCIe).
+- 🧱 **Ambito:** una GPU con il megakernel CUDA, modelli densi, nel server anche con `--parallel`. Tutto il resto si ferma con un errore: `--hz`, `--kvz`, `--offload`, `--gpus`, `--variant`, `--spec`, `--mtp`, `--dflash`, `--profile` e Qwen4 MoE (lì `--expert-cache` legge meno via PCIe).
 
 <a id="smaller-still---bit-split-grid"></a>
 
@@ -433,7 +435,7 @@ La pipeline CUDA supporta pesi BF16 e `--hz` con `--kvz` opzionale per modelli t
 target/release/amafloat-run --model /path/to/model --gpus 0,1 --hz --spec
 ```
 
-I modelli Qwen3.5 e SenseNova-Loop con pesi MTP possono usare `--mtp`. I modelli compatibili tipo Llama con pre-norm, più Muse Glimmer e Qwen4 (una GPU), possono usare `--dflash /path/to/draft` (CUDA o `--backend vulkan`; non Metal). Entrambi i metodi di bozza usano la prima GPU e richiedono `--kvz` disattivato. Su più GPU, i modelli ciclici e MTP elaborano i prompt un token alla volta.
+I modelli Qwen3.5 e SenseNova-Loop con pesi MTP possono usare `--mtp`. I modelli compatibili tipo Llama con pre-norm, più Muse Glimmer e Qwen4 (una GPU), possono usare `--dflash /path/to/draft` (CUDA o `--backend vulkan`; non Metal). Entrambi i metodi di bozza usano la prima GPU e richiedono `--kvz` disattivato. Gemma 4 ha un proprio modello di bozza: `--assistant /path/to/gemma-4-E2B-it-assistant` (CUDA, una GPU; BF16 o `--hz`). Su più GPU, i modelli ciclici e MTP elaborano i prompt un token alla volta.
 
 L'esecuzione su più GPU esclude i pesi a 8 bit, la profilazione per operazione e `--no-mega`.
 
@@ -498,12 +500,14 @@ cargo run --release -p amafloat-cli --features cuda -- scan model.gguf --gpu   #
 
 `--codecs-only` codifica i pesi, li decodifica e conta il risparmio, senza la ricerca statistica. Un semplice `scan` fa lo stesso e cerca anche pattern che potrebbero servire a codec futuri.
 
+Il riferimento di VRAM segue l'impostazione effettiva `tie_word_embeddings` del `config.json` adiacente, con gli stessi valori predefiniti del motore. Senza questi metadati ogni tensore salvato conta separatamente. Byte uguali di embedding e testa di uscita sono un'ulteriore possibilità di deduplicazione su disco; l'uguaglianza da sola non implica VRAM condivisa. Il report JSON registra questa ipotesi in `detectorConfig.allocationPolicy`.
+
 | Stato | Che cosa significa |
 | :--- | :--- |
 | `encoded` | Ogni tensore è stato codificato e decodificato bit per bit sulla CPU |
 | `measured` | Con `--gpu`: anche decodificato e confrontato sulla GPU, e il contatore di memoria libera del driver mostra almeno il 90 % del risparmio calcolato su un campione fino a 1 GiB |
 | `potential` | Struttura con un risparmio stimato e ancora senza codec: elencata a parte, mai sommata al totale della VRAM |
-| `disk` | Riduce solo la dimensione del file, per esempio un `lm_head` uguale all'embedding dei token: il runtime ne carica già una sola copia |
+| `disk` | Risparmia solo dimensione del file, per esempio salvando una sola volta i byte uguali di embedding e `lm_head`; la condivisione a runtime è determinata a parte |
 
 > [!NOTE]
 > È uno strumento di ricerca: nessun runtime usa ancora questi codec per l'inferenza, e una rappresentazione più piccola può richiedere più tempo per la decodifica.

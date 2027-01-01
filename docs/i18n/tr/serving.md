@@ -145,10 +145,11 @@ Sunucu artık `http://127.0.0.1:8080/v1` adresinde. Her istek için prefill ve k
 | `--weights <path>...` | modelin `*.safetensors` dosyaları | `.amaf` dosyaları ya da `.amaf` parçalarından oluşan bir klasör |
 | `--hz` | kapalı | Ağırlıkları VRAM'de sıkıştırılmış tut (önerilir). Bu olmadan ağırlıklar VRAM'de BF16'dır |
 | `--kvz` | kapalı | Llama benzeri modeller, LFM3, Qwen3.5, SenseNova-Loop, Gemma 4, Muse Glimmer ve Qwen4'te kayıpsız sıkıştırılmış KV önbelleği (`~0.77–0.81×` KV VRAM'i); Dory 2.0'da değil |
-| `--spec` | kapalı | Açgözlü isteklerin prompt lookup taslaklarıyla spekülatif kod çözülmesi (CUDA megakernel'i; yalnızca dikkat kullanan Llama benzeri modeller ve Qwen4 için `--kvz` olmadan Vulkan; bayt düzeyinde aynı çıktı) |
+| `--spec` | kapalı | İstemden arama taslaklarıyla spekülatif çözme; açgözlü ve örneklemeli istekler, yapılandırılmış çıktı ve logprobs için (CUDA megakernel; yalnızca attention'lı Llama benzeri modeller ve `--kvz`'siz Qwen4 için Vulkan; aynı seed ile onsuz çıktının aynısı) |
 | `--mtp` | kapalı | Yalnızca Qwen3.5 ve SenseNova-Loop (CUDA megakernel'i, `--spec`'i içerir, `--kvz` ile değil): `mtp.*` başlığıyla taslak |
 | `--dflash <dir>` | kapalı | Nanbeige 4.3 gibi Llama benzeri hedefler ve tek GPU'da Muse Glimmer / Qwen4 için DFlash 2 taslak modeli (`config.json` + `.amaf` ya da `.safetensors`) (CUDA megakernel'i ya da Vulkan, `--spec`'i içerir, `--kvz` / `--mtp` ile değil) |
-| `--backend <api>` | `cuda` (derlendiyse), yoksa `metal` / `vulkan` | GPU arka ucu: `cuda`, `vulkan` ya da `metal` |
+| `--assistant <dir>` | kapalı | İlgili Gemma 4 için taslak modeli olarak Google'ın Gemma 4 asistanı (`google/gemma-4-E2B-it-assistant` / `-E4B-`) (tek GPU'da CUDA megakernel, `--spec` içerir, `--kvz` / `--bit-split` / `--parallel` ile olmaz) |
+| `--backend <api>` | `cuda` (derlendiyse), yoksa `metal` / `vulkan` | GPU arka ucu: `cuda`, `vulkan`, `metal` ya da [`opengl`](older-gpus.md#opengl) (Linux, çok eski GPU'lar) |
 | `--device <n>` | ilk harici GPU | Vulkan aygıt indisi (`gpu-bench list` sırasıyla ya da `AMAF_VK_DEVICE`) |
 | `--engine <name>` | `fast` | `fast`, `candle` (`--cpu` ile CPU referansı) ya da `mock` ([GPU'suz istemci denemesi](#mock-engine)) |
 | `--ctx <n>` | 4096 | Llama benzeri ve Qwen4 modelleri için bağlam uzunluğu (KV önbelleği). Qwen3.5 her zaman 8192 kullanır |
@@ -171,7 +172,7 @@ Sunucu artık `http://127.0.0.1:8080/v1` adresinde. Her istek için prefill ve k
 | `--variant <name=path>` | yok | LFM3, CUDA: modelin düzenlenmiş kopyalarını yanında sun ([Model varyantları](#model-variants)) |
 | `--offload [N]` | kapalı | Yoğun modeller, CUDA: son N katman ana makine RAM'inde; sayı verilmezse VRAM'e sığmayanların hepsi ([ayrıntılar](cli.md#models-larger-than-vram)) |
 | `--offload-mode <mode>` | `pcie` | `pcie`: GPU onları PCIe üzerinden okur; `cpu` / `cpu-hz`: CPU, BF16 / sıkıştırılmış ağırlıklarla hesaplar |
-| `--bit-split [MODE]` | kapalı | Yoğun modeller (Qwen4 MoE değil), CUDA: BF16 ağırlıkların yaklaşık 44 %'ü VRAM'de (`grid` ile 34 %), diğer bitler ana makine RAM'inde, BF16 ile aynı yanıtlar. `--hz`, `--parallel` ya da `--spec` ile değil ([ayrıntılar](cli.md#half-the-vram-for-the-weights---bit-split)) |
+| `--bit-split [MODE]` | kapalı | Yoğun modeller (Qwen4 MoE değil), CUDA: BF16 ağırlıkların yaklaşık 44 %'ü VRAM'de (`grid` ile 34 %), diğer bitler ana makine RAM'inde, BF16 ile aynı yanıtlar. `--hz` ya da `--spec` ile değil ([ayrıntılar](cli.md#half-the-vram-for-the-weights---bit-split)) |
 | `--expert-vram <MiB>` | boş VRAM | Yalnızca Qwen4: yönlendirilen uzmanlar için VRAM; gerisi ana makine RAM'inde kalır |
 | `--expert-cache` | kapalı | Yalnızca Qwen4: en çok kullanılan uzmanlar uzman VRAM'ine geçer (24 GB bütçede ×2.6 kod çözme). CUDA'da her uzman bir kez, VRAM'de ya da ana makine RAM'inde tutulur; Vulkan / Metal'de ana makine RAM'i hepsini tutar |
 | `--reserve <MiB>` | 1024 | Yalnızca Qwen4: uzmanlar yerleştirilirken boş bırakılacak VRAM |
@@ -452,7 +453,7 @@ Sunucu varsayılan olarak yalnızca aynı makineden gelen bağlantıları kabul 
 | `GET` | `/v1/models` | Model ve `--variant` kopyaları; `meta.n_ctx` bağlam uzunluğudur |
 | `POST` | `/v1/chat/completions` | Sohbet; SSE için `stream` |
 | `POST` | `/v1/completions` | Ham metin tamamlama; SSE için `stream` |
-| `POST` | `/v1/audio/speech` | [Metinden sese](speech.md) |
+| `POST` | `/v1/audio/speech` | Model bir konuşma modeliyse metinden sese ([belgeler](speech.md)) |
 | `POST` | `/apply-template` | `{"prompt": ...}` döndürür: modelin göreceği sohbet istemi |
 | `POST` | `/tokenize` | `{"content": ..., "with_pieces": bool}` → `{"tokens": [...]}` |
 | `POST` | `/detokenize` | `{"tokens": [...]}` → `{"content": ...}` |
@@ -543,7 +544,10 @@ msg = client.messages.create(model="x", max_tokens=512,
 
 ### İstekler nasıl işlenir
 
-- **Birer birer ya da en çok dördü birlikte (`--parallel <n>`).** Varsayılan olarak tek bir model örneği istekleri sırayla karşılar, diğerleri kuyrukta bekler. `--parallel 4` ile en çok dördü birlikte üretilir: bir adım ağırlıkları bir kez okur (`--hz` ile çözer) ve her isteğe sonraki token'ını verir. Bir adımın logitleri, isteğin tek başına alacaklarıyla bit düzeyinde aynıdır, bu yüzden açgözlü yanıtlar komşulara bağlı değildir. (İstemin kendi sonuçları son bitlerde farklı olabilir, aşağıdaki *İstem hızı* bölümüne bak.) İstemler adımlar arasında parça parça işlenir: uzun bir istem diğer istekleri yavaşlatır ama durdurmaz. Tek başına olan istek, `--spec` ile de tam hızda çalışır. Bedeli VRAM'dir: her biri `--ctx` token'lık `n` KV önbelleği (ayrıca Qwen3.5 ve LFM3'ün DeltaNet ve evrişim durumları). Tek GPU'da CUDA megakernel'i ya da `--backend vulkan`: Qwen4 ve Dory 2.0 dışındaki her model; `--kvz`, `--mtp`, `--dflash` ya da `--gpus` ile değil. Metal'de de çalışır ama orada henüz kazancı yok: çekirdekleri ağırlıkları istek başına bir kez okur.
+- **Birer birer ya da en çok dördü birlikte (`--parallel <n>`).** Varsayılan olarak tek bir model örneği istekleri sırayla karşılar, diğerleri kuyrukta bekler. `--parallel 4` ile en çok dördü birlikte üretilir: bir adım ağırlıkları bir kez okur (`--hz` ile çözer) ve her isteğe sonraki token'ını verir. Bir adımın logitleri, isteğin tek başına alacaklarıyla bit düzeyinde aynıdır, bu yüzden açgözlü yanıtlar komşulara bağlı değildir. (İstemin kendi sonuçları son bitlerde farklı olabilir, aşağıdaki *İstem hızı* bölümüne bak.) İstemler adımlar arasında parça parça işlenir: uzun bir istem diğer istekleri yavaşlatır ama durdurmaz. Tek başına olan istek, `--spec` ile de tam hızda çalışır. Bedeli VRAM'dir: her biri `--ctx` token'lık `n` KV önbelleği (ayrıca Qwen3.5, Qwen4, Dory 2.0 ve LFM3'ün DeltaNet ve konvolüsyon durumları). Tek GPU'da CUDA megakernel: her model; ya da `--backend vulkan`: o motorun çalıştırdığı her model. `--mtp`, `--dflash`, `--assistant` ya da `--gpus` ile olmaz. Metal'de de çalışır ama henüz kazanç yok: çekirdekleri ağırlıkları istek başına bir kez okuyor. Qwen4 ve `--parallel` ile `--kvz` Metal'de doğrulanmadı.
+  - 🗜️ **`--kvz`:** tüm isteklerin önbellekleri tek bir taşma havuzunu paylaşır; biten bir isteğin orada bıraktıkları, yuvası yeniden kullanıldığında atılır.
+  - 🪓 **`--bit-split`** (CUDA): isteklerin taslakları birlikte denetlenir, böylece kesin ağırlıklar hepsi için PCIe'den bir kez geçer. Açgözlü yanıtlar tek başına `--bit-split` ile aynıdır. Tek isteğin taslakları zaten bir denetimi paylaştığından kazanç küçüktür: Qwen3-0.6B'de `grid` ile altı kısa istek 6.7 yerine 6.4 sn sürdü (RTX 3050).
+  - 🧩 **Qwen4 MoE:** yoğun matrisler adım başına bir kez, yönlendirilen uzmanlar istek başına bir kez okunur. `--expert-cache` tüm isteklere hizmet eder; `--kv-host` ile hepsinin KV önbellekleri host RAM'dedir. Otomatik uzman yerleşimi ek önbellekler için yer bırakır.
 
   RTX 3050 Laptop, tek istek için bir adım ile iki ve dört istek için bir adım (medyan ms; CUDA'da 600, Vulkan'da 200 token'lık istemler) ve toplam hızlanma:
 
@@ -610,9 +614,9 @@ uv run scripts/test_serve.py            # -k <name> for one test, --model <dir> 
 - Araç çağrıları yalnızca [Araç çağrıları](#tool-calls) bölümünde listelenen biçimlerde.
 - Yapılandırılmış çıktı, bayt düzeyinde ya da bayta geri düşen bir BPE tokenizer gerektirir (desteklenen her modelde vardır).
 - Yalnızca metin: görüntü ya da ses yok.
-- Aynı anda en çok dört istek üretilir (`--parallel`); Qwen4, Dory 2.0, `--kvz`, `--mtp`, `--dflash` ya da `--gpus` ile bu olmaz: orada istekler birer birer çalışır. Bir isteğin `n` seçenekleri art arda çalışır.
+- Aynı anda en fazla dört istek üretilir (`--parallel`); `--mtp`, `--dflash`, `--assistant`, `--gpus` ya da Qwen4 uzmanları SSD'den akıtılırken (`AMAF_Q4_SSD`) olmaz: o durumda istekler tek tek çalışır. Bir isteğin `n` seçeneği arka arkaya üretilir.
 - İstem puanlama (`logprobs` ile `echo`), istem puanlanana kadar diğer istekleri bekletir.
-- Spekülatif kod çözme açgözlü isteklerde desteklenir: CUDA megakernel'inde `--spec` / `--mtp` / `--dflash`; `--spec` / `--dflash` Vulkan'da da (yalnızca dikkat kullanan Llama benzeri modeller, `--dflash` için Muse Glimmer ve Qwen4; `--kvz` olmadan; 4 token'lık bir doğrulama RTX 3050'de yaklaşık 1.4–1.5 adıma mal olur). `--dflash` ile, RAM önbelleğinden geri yüklenen bir konuşma (geri saramayan motorlarda) sonraki yeni konuşmaya kadar taslaksız çözülür.
+- Spekülatif çözme, aynı anda tek istek üretildiği sürece açgözlü ve örneklemeli istekleri kapsar (temperature, cezalar, gramerler, logit bias, logprobs). Her token kesin logit'lerden örneklenir ve taslak yalnızca örneklenen token ise sayılır; böylece bir seed onunla da onsuz da aynı yanıtı verir. Temperature yükseldikçe daha az taslak tutar. CUDA megakernel'de `--spec` / `--mtp` / `--dflash`; Vulkan'da da `--spec` / `--dflash` (yalnızca attention'lı Llama benzeri modeller, `--dflash` için Muse Glimmer ve Qwen4; `--kvz` olmadan; RTX 3050'de 4 token'lık doğrulama yaklaşık 1.4–1.5 adıma mal olur). `--dflash` ile, RAM önbelleğinden geri yüklenen bir konuşma (geri saramayan motorlarda) bir sonraki yeni konuşmaya kadar taslaksız çözülür.
 - Metal (`--backend metal`), CPU emülasyonunda ve `aarch64-apple-darwin` derlemelerinde doğrulandı, Apple Silicon donanımında henüz ayarlanmadı. `--engine candle --cpu` CPU'da çalışır ama yavaş bir referans uygulamadır.
 
 <a id="11-troubleshooting"></a>

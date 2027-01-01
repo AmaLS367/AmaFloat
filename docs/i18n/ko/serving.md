@@ -145,10 +145,11 @@ listening on http://127.0.0.1:8080/v1
 | `--weights <path>...` | 모델의 `*.safetensors` | `.amaf` 파일 또는 `.amaf` 샤드 디렉터리 |
 | `--hz` | 꺼짐 | 가중치를 VRAM에 압축해 둠(권장). 없으면 가중치가 VRAM에 BF16으로 있음 |
 | `--kvz` | 꺼짐 | 무손실 압축 KV 캐시(KV VRAM `~0.77–0.81×`). Llama 계열, LFM3, Qwen3.5, SenseNova-Loop, Gemma 4, Muse Glimmer, Qwen4 지원, Dory 2.0 불가 |
-| `--spec` | 꺼짐 | 프롬프트 룩업 초안을 쓰는 탐욕 요청의 추측 디코딩(CUDA 메가커널. Vulkan은 어텐션 전용 Llama 계열과 `--kvz` 없는 Qwen4. 바이트 단위로 동일한 출력) |
+| `--spec` | 끔 | 프롬프트 조회 드래프트를 이용한 추측 디코딩. greedy·샘플링 요청, 구조화 출력, logprobs 지원(CUDA 메가커널; Vulkan은 attention 전용 Llama 계열과 `--kvz` 없는 Qwen4; 같은 seed면 끈 것과 같은 출력) |
 | `--mtp` | 꺼짐 | Qwen3.5와 SenseNova-Loop 전용(CUDA 메가커널, `--spec` 포함, `--kvz`와 함께 쓸 수 없음): `mtp.*` 헤드로 초안 작성 |
 | `--dflash <dir>` | 꺼짐 | DFlash 2 초안 모델(`config.json` + `.amaf` 또는 `.safetensors`). Nanbeige 4.3 같은 Llama 계열 타깃과 GPU 하나의 Muse Glimmer / Qwen4용(CUDA 메가커널 또는 Vulkan, `--spec` 포함, `--kvz` / `--mtp`와 함께 쓸 수 없음) |
-| `--backend <api>` | `cuda`(빌드에 있으면), 없으면 `metal` / `vulkan` | GPU 백엔드: `cuda`, `vulkan`, `metal` |
+| `--assistant <dir>` | 끔 | Google의 Gemma 4 어시스턴트(`google/gemma-4-E2B-it-assistant` / `-E4B-`)를 해당 Gemma 4의 드래프트 모델로 사용(GPU 한 개의 CUDA 메가커널, `--spec` 포함, `--kvz` / `--bit-split` / `--parallel`과 함께 쓸 수 없음) |
+| `--backend <api>` | `cuda`(빌드에 있으면), 없으면 `metal` / `vulkan` | GPU 백엔드: `cuda`, `vulkan`, `metal` 또는 [`opengl`](older-gpus.md#opengl)(Linux, 아주 오래된 GPU) |
 | `--device <n>` | 첫 번째 외장 GPU | Vulkan 장치 번호(`gpu-bench list` 순서, 또는 `AMAF_VK_DEVICE`) |
 | `--engine <name>` | `fast` | `fast`, `candle`(`--cpu`로 CPU 레퍼런스), `mock`([GPU 없는 클라이언트 테스트](#mock-engine)) |
 | `--ctx <n>` | 4096 | Llama 계열과 Qwen4 모델의 컨텍스트 길이(KV 캐시). Qwen3.5는 항상 8192 |
@@ -171,7 +172,7 @@ listening on http://127.0.0.1:8080/v1
 | `--variant <name=path>` | 없음 | LFM3, CUDA: 모델의 편집본을 함께 제공([모델 변형](#model-variants)) |
 | `--offload [N]` | 꺼짐 | 밀집 모델, CUDA: 마지막 N개 레이어를 호스트 RAM에. 숫자가 없으면 VRAM에 들어가지 않는 만큼([자세히](cli.md#models-larger-than-vram)) |
 | `--offload-mode <mode>` | `pcie` | `pcie`: GPU가 PCIe로 읽음. `cpu` / `cpu-hz`: CPU가 BF16 / 압축 가중치로 계산 |
-| `--bit-split [MODE]` | 꺼짐 | 밀집 모델(Qwen4 MoE 불가), CUDA: BF16 가중치의 약 44 %를 VRAM에(`grid`는 34 %), 나머지 비트는 호스트 RAM에 두고 BF16과 같은 답. `--hz`, `--parallel`, `--spec`과 함께 쓸 수 없음([자세히](cli.md#half-the-vram-for-the-weights---bit-split)) |
+| `--bit-split [MODE]` | 꺼짐 | 밀집 모델(Qwen4 MoE 불가), CUDA: BF16 가중치의 약 44 %를 VRAM에(`grid`는 34 %), 나머지 비트는 호스트 RAM에 두고 BF16과 같은 답. `--hz`나 `--spec`과 함께 쓸 수 없음([자세히](cli.md#half-the-vram-for-the-weights---bit-split)) |
 | `--expert-vram <MiB>` | 여유 VRAM | Qwen4 전용: 라우팅 전문가용 VRAM. 나머지는 호스트 RAM에 남음 |
 | `--expert-cache` | 꺼짐 | Qwen4 전용: 가장 많이 쓰는 전문가를 전문가용 VRAM으로 옮김(24 GB 예산에서 디코딩 ×2.6). CUDA에서는 각 전문가를 VRAM이나 호스트 RAM에 한 번만 보관하고, Vulkan / Metal에서는 호스트 RAM이 모두 보관 |
 | `--reserve <MiB>` | 1024 | Qwen4 전용: 전문가를 배치할 때 비워 둘 VRAM |
@@ -452,7 +453,7 @@ Continue CLI(`cn -p "..." --config config.yaml`)로 테스트했습니다. VS Co
 | `GET` | `/v1/models` | 모델과 `--variant` 사본. `meta.n_ctx`가 컨텍스트 길이 |
 | `POST` | `/v1/chat/completions` | 채팅. SSE는 `stream` |
 | `POST` | `/v1/completions` | 원시 텍스트 완성. SSE는 `stream` |
-| `POST` | `/v1/audio/speech` | [음성 합성](speech.md) |
+| `POST` | `/v1/audio/speech` | 음성 합성(음성 모델일 때, [문서](speech.md)) |
 | `POST` | `/apply-template` | `{"prompt": ...}` 반환: 모델이 보게 될 채팅 프롬프트 |
 | `POST` | `/tokenize` | `{"content": ..., "with_pieces": bool}` → `{"tokens": [...]}` |
 | `POST` | `/detokenize` | `{"tokens": [...]}` → `{"content": ...}` |
@@ -543,7 +544,10 @@ msg = client.messages.create(model="x", max_tokens=512,
 
 ### 요청 처리 방식
 
-- **한 번에 하나, 또는 최대 네 개(`--parallel <n>`).** 기본적으로 모델 하나가 요청을 차례로 처리하고 나머지는 대기열에서 기다립니다. `--parallel 4`면 최대 네 개를 함께 생성합니다. 한 스텝이 가중치를 한 번 읽고(`--hz`면 디코딩도 한 번) 모든 요청에 다음 토큰을 줍니다. 스텝의 로짓은 그 요청을 혼자 실행했을 때와 비트 단위로 동일하므로 탐욕 답변은 이웃 요청에 좌우되지 않습니다. (프롬프트 자체의 결과는 마지막 비트가 다를 수 있습니다. 아래 *프롬프트 속도* 참고.) 프롬프트는 스텝 사이에 청크로 처리되므로, 긴 프롬프트는 다른 요청을 늦추지만 멈추지는 않습니다. 혼자인 요청은 `--spec`을 써도 최고 속도로 실행됩니다. 대가는 VRAM입니다. `--ctx` 토큰의 KV 캐시가 `n`개 필요합니다(Qwen3.5와 LFM3는 DeltaNet과 합성곱 상태도). GPU 하나의 CUDA 메가커널이나 `--backend vulkan`에서 Qwen4와 Dory 2.0을 제외한 모든 모델을 지원하며, `--kvz`, `--mtp`, `--dflash`, `--gpus`와 함께 쓸 수 없습니다. Metal에서도 작동하지만 커널이 요청마다 가중치를 읽어서 아직 이득은 없습니다.
+- **한 번에 하나, 또는 최대 네 개(`--parallel <n>`).** 기본적으로 모델 하나가 요청을 차례로 처리하고 나머지는 대기열에서 기다립니다. `--parallel 4`면 최대 네 개를 함께 생성합니다. 한 스텝이 가중치를 한 번 읽고(`--hz`면 디코딩도 한 번) 모든 요청에 다음 토큰을 줍니다. 스텝의 로짓은 그 요청을 혼자 실행했을 때와 비트 단위로 동일하므로 탐욕 답변은 이웃 요청에 좌우되지 않습니다. (프롬프트 자체의 결과는 마지막 비트가 다를 수 있습니다. 아래 *프롬프트 속도* 참고.) 프롬프트는 스텝 사이에 청크로 처리되므로, 긴 프롬프트는 다른 요청을 늦추지만 멈추지는 않습니다. 혼자인 요청은 `--spec`을 써도 최고 속도로 실행됩니다. 대가는 VRAM입니다. `--ctx` 토큰의 KV 캐시가 `n`개 필요합니다(Qwen3.5, Qwen4, Dory 2.0, LFM3의 DeltaNet·컨볼루션 상태 포함). GPU 한 개의 CUDA 메가커널: 모든 모델; 또는 `--backend vulkan`: 그 엔진이 실행하는 모든 모델. `--mtp`, `--dflash`, `--assistant`, `--gpus`와는 함께 쓸 수 없습니다. Metal에서도 동작하지만 아직 이득은 없습니다. 커널이 요청마다 가중치를 한 번씩 읽기 때문입니다. Metal에서 Qwen4와 `--parallel`의 `--kvz`는 검증되지 않았습니다.
+  - 🗜️ **`--kvz`:** 모든 요청의 캐시가 하나의 오버플로 풀을 공유합니다. 끝난 요청이 남긴 내용은 그 슬롯이 다시 쓰일 때 버려집니다.
+  - 🪓 **`--bit-split`**(CUDA): 요청들의 드래프트를 함께 검사하므로 정확한 가중치가 모두를 위해 PCIe를 한 번만 건넙니다. greedy 답변은 `--bit-split`만 쓴 것과 같습니다. 한 요청의 드래프트들은 이미 검사를 공유하므로 이득은 작습니다: Qwen3-0.6B `grid`에서 짧은 요청 6개가 6.7초 대신 6.4초(RTX 3050).
+  - 🧩 **Qwen4 MoE:** 밀집 행렬은 단계마다 한 번, 라우팅된 전문가는 요청마다 한 번 읽습니다. `--expert-cache`는 모든 요청에 적용되고, `--kv-host`면 모든 요청의 KV 캐시가 호스트 RAM에 있습니다. 전문가 자동 배치는 추가 캐시 공간을 남겨 둡니다.
 
   RTX 3050 Laptop에서 요청 하나의 스텝과 둘, 넷의 스텝 비교(중앙값 ms. 프롬프트는 CUDA 600토큰, Vulkan 200토큰), 그리고 전체 가속:
 
@@ -610,9 +614,9 @@ uv run scripts/test_serve.py            # -k <name> for one test, --model <dir> 
 - 도구 호출은 [도구 호출](#tool-calls)에 나온 형식만 지원합니다.
 - 구조화된 출력에는 바이트 수준 또는 바이트 폴백 BPE 토크나이저가 필요합니다(지원 모델은 모두 갖추고 있음).
 - 텍스트 전용: 이미지와 오디오는 지원하지 않습니다.
-- 동시에 생성하는 요청은 최대 네 개(`--parallel`)이며 Qwen4, Dory 2.0, `--kvz`, `--mtp`, `--dflash`, `--gpus`에서는 쓸 수 없어 하나씩 처리합니다. 한 요청의 `n`개 후보는 차례로 실행됩니다.
+- 동시에 생성하는 요청은 최대 4개입니다(`--parallel`). `--mtp`, `--dflash`, `--assistant`, `--gpus` 또는 Qwen4 전문가를 SSD에서 스트리밍할 때(`AMAF_Q4_SSD`)는 사용할 수 없으며 요청이 하나씩 실행됩니다. 한 요청의 `n`개 선택지는 차례로 생성됩니다.
 - 프롬프트 평가(`echo`와 `logprobs`)는 끝날 때까지 다른 요청을 기다리게 합니다.
-- 추측 디코딩은 탐욕 요청에서 지원합니다: CUDA 메가커널에서 `--spec` / `--mtp` / `--dflash`, Vulkan에서도 `--spec` / `--dflash`(어텐션 전용 Llama 계열, `--dflash`는 Muse Glimmer, 그리고 Qwen4. `--kvz` 없이. 4토큰 검증은 RTX 3050에서 약 1.4–1.5스텝 비용). `--dflash`를 쓰면 되감을 수 없는 엔진에서 RAM 캐시로 복원한 대화는 다음 새 대화까지 초안 없이 디코딩합니다.
+- 추측 디코딩은 한 번에 요청 하나만 생성하는 한 greedy와 샘플링 요청(temperature, 페널티, 문법, logit bias, logprobs)을 모두 지원합니다. 모든 토큰은 정확한 logits에서 샘플링되고 드래프트는 뽑힌 토큰일 때만 인정되므로, 같은 seed는 켜든 끄든 같은 답을 냅니다. temperature가 높을수록 드래프트가 덜 맞습니다. CUDA 메가커널은 `--spec` / `--mtp` / `--dflash`, Vulkan은 `--spec` / `--dflash`(attention 전용 Llama 계열, `--dflash`의 Muse Glimmer, Qwen4; `--kvz` 없이; RTX 3050에서 4토큰 검증은 약 1.4–1.5단계 비용). `--dflash`에서는 RAM 캐시에서 복원한 대화(되감을 수 없는 엔진)는 다음 새 대화까지 드래프트 없이 디코딩합니다.
 - Metal(`--backend metal`)은 CPU 에뮬레이션과 `aarch64-apple-darwin` 빌드로 검증했으며 Apple Silicon 하드웨어에서는 아직 튜닝하지 않았습니다. `--engine candle --cpu`는 CPU에서 돌지만 느린 레퍼런스 구현입니다.
 
 <a id="11-troubleshooting"></a>

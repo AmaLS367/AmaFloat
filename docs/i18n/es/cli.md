@@ -150,6 +150,7 @@ Si el directorio local contiene solo los safetensors originales, omite `--weight
 | `amafloat models` | Listar los atajos y sus repositorios del Hub |
 | `amafloat doctor` | Comprobar las rutas de los ejecutables, curl y la GPU; mostrar la ubicación de la caché y, si el controlador lo informa, la memoria de GPU disponible |
 | `amafloat compress`, `decompress`, `verify`, `check`, `info`, `analyze`, `bench` | Trabajar con archivos de pesos ([comandos del códec](#codec-commands)) |
+| `amafloat mod info`, `merge`, `overlay`, `set`, `list` | Aplicar LoRA, DoRA, IA³, Heretic y otras modificaciones a modelos `.amaf` ([guía](../../modifications.md)) |
 | `amafloat scan` | Encontrar patrones comprimibles en un modelo ([búsqueda de patrones](#pattern-scan)) |
 
 `run`, `serve` y `benchmark` usan `qwen3:0.6b` si omites el modelo, y comparten estas opciones:
@@ -157,10 +158,11 @@ Si el directorio local contiene solo los safetensors originales, omite `--weight
 | Opción | Significado |
 | :--- | :--- |
 | `--ctx N` | Longitud del contexto; por defecto se estima a partir de la memoria disponible |
-| `--backend NAME` | `cuda`, `vulkan` o `metal`, si está compilado en el motor instalado |
+| `--backend NAME` | `cuda`, `vulkan`, `metal` o `opengl`, si está compilado en el motor instalado |
 | `--offload [N]`, `--offload-mode MODE` | Últimas capas en la RAM del host ([detalles](#models-larger-than-vram)), compilaciones CUDA |
 | `--bit-split [MODE]` | Parte de cada peso en la RAM del host ([detalles](#half-the-vram-for-the-weights---bit-split)), compilaciones CUDA |
 | `--gpus 0,1`, `--gpu-layers 10,18` | Capas repartidas entre varias GPU ([detalles](#several-gpus)), compilaciones CUDA |
+| `--overlay DIR` | LoRA y otras modificaciones, aplicadas al cargar el modelo ([guía](../../modifications.md)) |
 
 Ejecuta `amafloat help` o `amafloat run --help` para ver el uso.
 
@@ -286,7 +288,7 @@ Medido en una RTX 3050 Laptop 4 GB (PCIe 4.0 x8) con un i5-11400H. Media de 3 pr
 - 📄 **Gemma 4:** el embedding por capa (4.4 GiB en E2B) se queda en el archivo `.safetensors` y se lee una fila por token, así que se rechazan los pesos `.amaf` y un disco lento ralentiza la decodificación.
 - 🎲 **Servidor de API:** `amafloat serve ./models/my-model --bit-split` funciona con muestreo, penalizaciones, salida estructurada, llamadas a herramientas, logprobs y la caché de conversaciones. Las respuestas son las del servidor BF16 para la misma semilla. El borrador elige sus tokens con una copia del muestreador y de los números aleatorios de la petición, así que la mayoría de las apuestas aciertan: Qwen3-0.6B dio 80 tok/s en modo voraz, 59–69 tok/s a temperatura 0.6 y 45 tok/s a 1.0 (BF16: 116–123).
 - ⏱️ Los tokens llegan en ráfagas de hasta 12, y los prompts tardan alrededor de 1.4 veces lo que en BF16.
-- 🧱 **Alcance:** una GPU con el megakernel CUDA, modelos densos, una petición a la vez en el servidor. Todo lo demás se detiene con un error: `--parallel`, `--hz`, `--kvz`, `--offload`, `--gpus`, `--variant`, `--spec`, `--mtp`, `--dflash`, `--profile` y Qwen4 MoE (ahí `--expert-cache` lee menos por PCIe).
+- 🧱 **Alcance:** una GPU con el megakernel CUDA, modelos densos, en el servidor también con `--parallel`. Todo lo demás se detiene con un error: `--hz`, `--kvz`, `--offload`, `--gpus`, `--variant`, `--spec`, `--mtp`, `--dflash`, `--profile` y Qwen4 MoE (ahí `--expert-cache` lee menos por PCIe).
 
 <a id="smaller-still---bit-split-grid"></a>
 
@@ -433,7 +435,7 @@ El pipeline CUDA admite pesos BF16 y `--hz` con `--kvz` opcional para modelos ti
 target/release/amafloat-run --model /path/to/model --gpus 0,1 --hz --spec
 ```
 
-Los modelos Qwen3.5 y SenseNova-Loop con pesos MTP pueden usar `--mtp`. Los modelos pre-norm tipo Llama compatibles, además de Muse Glimmer y Qwen4 (una GPU), pueden usar `--dflash /path/to/draft` (CUDA o `--backend vulkan`; no Metal). Ambos métodos de borrador usan la primera GPU y requieren que `--kvz` esté desactivado. Con varias GPU, los modelos en bucle y MTP procesan los prompts token a token.
+Los modelos Qwen3.5 y SenseNova-Loop con pesos MTP pueden usar `--mtp`. Los modelos pre-norm tipo Llama compatibles, además de Muse Glimmer y Qwen4 (una GPU), pueden usar `--dflash /path/to/draft` (CUDA o `--backend vulkan`; no Metal). Ambos métodos de borrador usan la primera GPU y requieren que `--kvz` esté desactivado. Gemma 4 tiene su propio modelo borrador: `--assistant /path/to/gemma-4-E2B-it-assistant` (CUDA, una GPU; BF16 o `--hz`). Con varias GPU, los modelos en bucle y MTP procesan los prompts token a token.
 
 La ejecución en varias GPU excluye los pesos de 8 bits, el perfilado por operación y `--no-mega`.
 
@@ -498,12 +500,14 @@ cargo run --release -p amafloat-cli --features cuda -- scan model.gguf --gpu   #
 
 `--codecs-only` codifica los pesos, los decodifica y cuenta el ahorro, sin la búsqueda estadística. Un `scan` normal hace lo mismo y además busca patrones que podrían servir para futuros códecs.
 
+La referencia de VRAM sigue el valor efectivo de `tie_word_embeddings` del `config.json` adyacente, con los mismos valores por defecto que el motor. Sin esos metadatos, cada tensor almacenado cuenta por separado. Que los bytes del embedding y de la cabeza de salida sean iguales es otra oportunidad de deduplicación en disco; la igualdad por sí sola no implica VRAM compartida. El informe JSON registra esta suposición en `detectorConfig.allocationPolicy`.
+
 | Estado | Qué significa |
 | :--- | :--- |
 | `encoded` | Cada tensor se codificó y decodificó bit a bit en la CPU |
 | `measured` | Con `--gpu`: también se decodificó y comparó en la GPU, y el contador de memoria libre del controlador muestra al menos el 90 % del ahorro calculado en una muestra de hasta 1 GiB |
 | `potential` | Estructura con un ahorro estimado y todavía sin códec: se lista aparte y nunca se suma al total de VRAM |
-| `disk` | Solo ahorra tamaño de archivo, por ejemplo un `lm_head` igual al embedding de tokens: el motor ya carga una sola copia |
+| `disk` | Solo ahorra tamaño de archivo, por ejemplo guardando una vez los bytes iguales del embedding y `lm_head`; si se comparten en ejecución se determina aparte |
 
 > [!NOTE]
 > Es una herramienta de investigación: ningún motor usa todavía estos códecs para inferencia, y una representación más pequeña puede tardar más en decodificarse.

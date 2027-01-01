@@ -43,6 +43,8 @@ El instalador encuentra ComfyUI y su Python (`.venv`, `venv`, `python_embeded` o
 
 > [!IMPORTANT]
 > Necesita una GPU NVIDIA con controlador 550 o posterior, en Windows o Linux x86-64 (glibc 2.28+). GTX 10xx: con una compilación de PyTorch que aún sea compatible con Pascal (CUDA 12.6); todavía sin probar en una.
+> GPU AMD: experimental, con PyTorch para ROCm y `amafloat-torch` 0.4.0 o posterior. El decodificador se compila para tu tarjeta en el primer uso. Probado en una RX 7900 XTX (idéntico bit a bit) y, [por un usuario](https://github.com/AmaLS367/AmaFloat/blob/master/docs/community-benchmarks.md#comfyui-results), en una RX 9070 XT (imagen idéntica); informa de otras tarjetas en [#45](https://github.com/AmaLS367/AmaFloat/issues/45).
+>
 
 <details>
 <summary><b>Si algo sale mal</b></summary>
@@ -73,10 +75,10 @@ python3 ../../comfyui/install.py --comfyui /path/to/ComfyUI --wheel dist/amafloa
 Para instalaciones o pruebas reproducibles, usa una copia completa del repositorio en la etiqueta o el commit elegido y un wheel seleccionado de forma explícita y verificado del mismo código (o una versión publicada que coincida). Anota por separado el commit de la copia y la versión y el SHA-256 del wheel. Ejecuta el instalador de la copia con rutas explícitas, por ejemplo:
 
 ```bash
-python3 /path/to/AmaFloat/comfyui/install.py --comfyui /path/to/ComfyUI --python /path/to/python --wheel /path/to/amafloat_torch-0.3.0-cp39-abi3-manylinux_2_28_x86_64.whl
+python3 /path/to/AmaFloat/comfyui/install.py --comfyui /path/to/ComfyUI --python /path/to/python --wheel /path/to/amafloat_torch-0.4.1-cp39-abi3-manylinux_2_28_x86_64.whl
 ```
 
-El instalador copia entonces los archivos de los nodos que tiene al lado, en vez de descargarlos de GitHub. Fijar solo la URL del instalador canalizado no fija los nodos: la alternativa de red sigue descargando de master. Sin `--wheel`, los requisitos indican una versión mínima del paquete y no un wheel exacto. Comprueba la versión del paquete instalado y los archivos de los nodos antes de comparar resultados.
+El instalador copia entonces los archivos de los nodos que tiene al lado, en vez de descargarlos de GitHub. Fijar solo la URL del instalador canalizado no fija los nodos: con `--wheel` el respaldo por red los descarga de master; si no, los hechos para el wheel publicado. Sin `--wheel`, los requisitos indican una versión mínima del paquete y no un wheel exacto. Comprueba la versión del paquete instalado y los archivos de los nodos antes de comparar resultados.
 
 <a id="-first-workflow"></a>
 
@@ -127,6 +129,11 @@ El cargador recodifica un archivo así para la GPU, por lo que tarda más en car
 
 </details>
 
+**Los codificadores de texto** también tienen cargador: **AmaFloat Load Compressed CLIP** (requiere `amafloat-torch` 0.4.1) lee un archivo `.amaf.safetensors` de `models/text_encoders`. Hasta ahora se ha probado con el codificador de MiniMax H3.
+
+> [!TIP]
+> **Vídeo con sonido en un portátil de 4 GB:** MiniMax H3 con su codificador de texto de 32B, como [flujo de trabajo listo](https://github.com/AmaLS367/AmaFloat/blob/master/docs/big-models-laptop.md#minimax-h3).
+
 > [!TIP]
 > **Prueba un archivo ya preparado:** [Wan2.1 T2V 1.3B](https://huggingface.co/AmaLS367/Wan2.1-T2V-1.3B-AmaFloat), 1.95 GB en vez de 2.84 GB. Ponlo en `models/diffusion_models/`.
 
@@ -171,7 +178,7 @@ Más pruebas y cómo funciona: [guía de difusión](https://github.com/AmaLS367/
 | :--- | :--- | :--- |
 | `budget_mb` | `0` | VRAM adicional, en MiB, para capas que permanecen decodificadas. No cuestan tiempo de decodificación. |
 | `reserve_mb` | `1024` | Con `budget_mb = -1`: cuánta VRAM dejar libre para el VAE y otros trabajos. |
-| `host_streaming` | `auto` | Mantener los pesos comprimidos en RAM y transmitirlos a la GPU. |
+| `host_streaming` | `auto` | Mantener los pesos comprimidos en RAM y transmitirlos a la GPU. `auto` solo mira el tamaño de los pesos: para vídeos grandes pon `on` si la consola avisa de que el modelo probablemente no cabrá. |
 | `min_numel` | `65536` | Los pesos con menos valores se quedan como están. No hace falta cambiarlo. |
 
 **¿Qué `budget_mb`?**
@@ -184,9 +191,9 @@ Más pruebas y cómo funciona: [guía de difusión](https://github.com/AmaLS367/
 
 Sube el presupuesto solo cuando el modelo ya quepa: la VRAM máxima crece con él. Las imágenes son idénticas con cualquier valor.
 
-**¿El modelo es mayor que tu VRAM?** Deja `host_streaming` en `auto`. Cuando el modelo comprimido no cabe, sus capas se transmiten desde la RAM en cada paso. Es más lento, porque todo cruza el bus PCIe, pero funciona. `on` fuerza este modo y `off` mantiene los pesos en VRAM. Este modo fija los pesos comprimidos en RAM, salvo que ComfyUI funcione con `--disable-pinned-memory` (menos RAM, transmisión más lenta).
+**¿El modelo es mayor que tu VRAM?** Deja `host_streaming` en `auto`. Cuando el modelo comprimido no cabe, sus capas se transmiten desde la RAM en cada paso. Es más lento, porque todo cruza el bus PCIe, pero funciona. `on` fuerza este modo y `off` mantiene los pesos en VRAM. En Linux, cuando tampoco caben en la RAM libre, se leen del SSD en cada paso (`amafloat-torch` 0.4.1). Este modo fija los pesos comprimidos en RAM, salvo que ComfyUI funcione con `--disable-pinned-memory` (menos RAM, transmisión más lenta).
 
-ComfyUI sigue gestionando la memoria: los pesos comprimidos salen de la GPU cuando necesita sitio para el codificador de texto o el VAE.
+ComfyUI sigue gestionando la memoria: los pesos comprimidos salen de la GPU cuando necesita sitio para el codificador de texto o el VAE. Los modelos que no están en uso les hacen sitio. Los pesos con una LoRA fusionada esperan en RAM la siguiente ejecución, si hay suficiente libre.
 
 <a id="-lora"></a>
 
@@ -213,15 +220,18 @@ AmaFloat Compress Model  →  AmaFloat LoRA  →  AmaFloat LoRA  →  KSampler
 
 El **Load LoRA (Model Only)** propio de ComfyUI también funciona, y ambos se pueden mezclar:
 
-- Se aplica a cada capa a medida que se decodifica. Los pesos comprimidos no cambian, así que puedes cambiar de LoRA con libertad.
+- Se fusiona en cada capa al decodificarla. Durante los primeros pasos los pesos fusionados se comprimen en segundo plano y luego sustituyen a los originales en VRAM: esos pasos son más lentos, los siguientes solo decodifican. Los pesos originales esperan en RAM, así que puedes cambiar de LoRA libremente. Sin suficiente RAM libre, las capas se fusionan en cada paso.
 - Guarda el modelo comprimido **antes** de añadir un LoRA: *AmaFloat Save Compressed Model* guarda solo los pesos base y rechaza un modelo que lleve un LoRA.
 - El experimental *Load LoRA (Bypass, Model Only)* funciona con adaptadores dirigidos a matrices de pesos completas. Usa el cargador estándar para los que se dirigen a porciones de pesos QKV fusionados.
+
+> [!TIP]
+> **¿Cuál es más rápido?** Para uno o dos vídeos el nodo **AmaFloat LoRA**, para una sesión larga con la misma LoRA *Load LoRA*. MiniMax H3 int8 con una LoRA de 8 pasos en una RX 7900 XTX (864x480, 124 fotogramas), medido en [#45](https://github.com/AmaLS367/AmaFloat/issues/45): 12.1 s por paso en cada ejecución con AmaFloat LoRA; con *Load LoRA* 13.1 s en la primera y 11.5 s en la segunda (11.3 s sin AmaFloat).
 
 <a id="-limitations"></a>
 
 ## ⚠️ Limitaciones
 
-- Solo GPU NVIDIA, en Windows y Linux.
+- GPU NVIDIA en Windows y Linux. Las GPU AMD mediante ROCm son experimentales.
 - Checkpoints en BF16, FP16, F32 que contenga esos valores, o int8 en el formato `int8_tensorwise` de ComfyUI. Los demás archivos cuantizados no son compatibles.
 - Con `--disable-dynamic-vram`, ComfyUI convierte los checkpoints BF16 a FP16 al cargar en algunas GPU, y se pierde la mayor parte del ahorro. En ese caso inícialo con `--bf16-unet`.
 - Ningún LoRA ni parche que cambie la forma de un peso o que modifique por separado pesos compartidos.

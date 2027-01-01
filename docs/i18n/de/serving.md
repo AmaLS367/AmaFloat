@@ -145,10 +145,11 @@ Der Server läuft jetzt unter `http://127.0.0.1:8080/v1`. Er gibt pro Anfrage ei
 | `--weights <path>...` | die `*.safetensors` des Modells | `.amaf`-Dateien oder ein Verzeichnis mit `.amaf`-Shards |
 | `--hz` | aus | Die Gewichte komprimiert im VRAM halten (empfohlen). Ohne diese Option liegen sie als BF16 im VRAM |
 | `--kvz` | aus | Verlustfrei komprimierter KV-Cache (`~0.77–0.81×` KV-VRAM) bei Llama-artigen Modellen, LFM3, Qwen3.5, SenseNova-Loop, Gemma 4, Muse Glimmer und Qwen4; nicht Dory 2.0 |
-| `--spec` | aus | Spekulatives Decoding von Greedy-Anfragen mit Entwürfen per Suche im Prompt (CUDA-Megakernel; Vulkan für Llama-artige reine Attention-Modelle und Qwen4 ohne `--kvz`; byteidentische Ausgabe) |
+| `--spec` | aus | Spekulatives Decoding mit Entwürfen aus dem Prompt, für Greedy- und Sampling-Anfragen, strukturierte Ausgabe und Logprobs (CUDA-Megakernel; Vulkan für reine Attention-Modelle der Llama-Art und Qwen4 ohne `--kvz`; bei gleichem Seed dieselbe Ausgabe wie ohne) |
 | `--mtp` | aus | Nur Qwen3.5 und SenseNova-Loop (CUDA-Megakernel, schließt `--spec` ein, nicht mit `--kvz`): Entwurf mit dem `mtp.*`-Kopf |
 | `--dflash <dir>` | aus | DFlash-2-Entwurfsmodell (`config.json` + `.amaf` oder `.safetensors`) für Llama-artige Ziele wie Nanbeige 4.3 sowie Muse Glimmer / Qwen4 auf einer GPU (CUDA-Megakernel oder Vulkan, schließt `--spec` ein, nicht mit `--kvz` / `--mtp`) |
-| `--backend <api>` | `cuda` (wenn gebaut), sonst `metal` / `vulkan` | GPU-Backend: `cuda`, `vulkan` oder `metal` |
+| `--assistant <dir>` | aus | Googles Gemma-4-Assistent (`google/gemma-4-E2B-it-assistant` / `-E4B-`) als Entwurfsmodell für das zugehörige Gemma 4 (CUDA-Megakernel auf einer GPU, schließt `--spec` ein, nicht mit `--kvz` / `--bit-split` / `--parallel`) |
+| `--backend <api>` | `cuda` (wenn gebaut), sonst `metal` / `vulkan` | GPU-Backend: `cuda`, `vulkan`, `metal` oder [`opengl`](older-gpus.md#opengl) (Linux, sehr alte GPUs) |
 | `--device <n>` | erste dedizierte GPU | Index des Vulkan-Geräts (in der Reihenfolge von `gpu-bench list` oder `AMAF_VK_DEVICE`) |
 | `--engine <name>` | `fast` | `fast`, `candle` (CPU-Referenz mit `--cpu`) oder `mock` ([Client-Tests ohne GPU](#mock-engine)) |
 | `--ctx <n>` | 4096 | Kontextlänge (KV-Cache) für Llama-artige Modelle und Qwen4. Qwen3.5 hat immer 8192 |
@@ -171,7 +172,7 @@ Der Server läuft jetzt unter `http://127.0.0.1:8080/v1`. Er gibt pro Anfrage ei
 | `--variant <name=path>` | keine | LFM3, CUDA: bearbeitete Kopien des Modells neben ihm bereitstellen ([Modellvarianten](#model-variants)) |
 | `--offload [N]` | aus | Dichte Modelle, CUDA: die letzten N Schichten im Host-RAM; ohne Zahl so viele, wie nicht in den VRAM passen ([Details](cli.md#models-larger-than-vram)) |
 | `--offload-mode <mode>` | `pcie` | `pcie`: Die GPU liest sie über PCIe; `cpu` / `cpu-hz`: Die CPU rechnet auf BF16- / komprimierten Gewichten |
-| `--bit-split [MODE]` | aus | Dichte Modelle (nicht Qwen4 MoE), CUDA: etwa 44 % der BF16-Gewichte im VRAM (34 % mit `grid`), die übrigen Bits im Host-RAM, dieselben Antworten wie BF16. Nicht mit `--hz`, `--parallel` oder `--spec` ([Details](cli.md#half-the-vram-for-the-weights---bit-split)) |
+| `--bit-split [MODE]` | aus | Dichte Modelle (nicht Qwen4 MoE), CUDA: etwa 44 % der BF16-Gewichte im VRAM (34 % mit `grid`), die übrigen Bits im Host-RAM, dieselben Antworten wie BF16. Nicht mit `--hz` oder `--spec` ([Details](cli.md#half-the-vram-for-the-weights---bit-split)) |
 | `--expert-vram <MiB>` | freier VRAM | Nur Qwen4: VRAM für die gerouteten Experten; der Rest bleibt im Host-RAM |
 | `--expert-cache` | aus | Nur Qwen4: Die meistgenutzten Experten wandern in den Experten-VRAM (×2.6 beim Decoding mit 24 GB Budget). Auf CUDA liegt jeder Experte nur einmal vor, im VRAM oder Host-RAM; auf Vulkan / Metal behält der Host-RAM alle |
 | `--reserve <MiB>` | 1024 | Nur Qwen4: VRAM, der beim Platzieren der Experten frei bleibt |
@@ -452,7 +453,7 @@ Standardmäßig nimmt der Server nur Verbindungen vom selben Rechner an. Du hast
 | `GET` | `/v1/models` | Das Modell und seine `--variant`-Kopien; `meta.n_ctx` ist die Kontextlänge |
 | `POST` | `/v1/chat/completions` | Chat; `stream` für SSE |
 | `POST` | `/v1/completions` | Vervollständigung von Rohtext; `stream` für SSE |
-| `POST` | `/v1/audio/speech` | [Sprachausgabe](speech.md) |
+| `POST` | `/v1/audio/speech` | Sprachsynthese, wenn das Modell ein Sprachmodell ist ([Doku](speech.md)) |
 | `POST` | `/apply-template` | Gibt `{"prompt": ...}` zurück: den Chat-Prompt, den das Modell sähe |
 | `POST` | `/tokenize` | `{"content": ..., "with_pieces": bool}` → `{"tokens": [...]}` |
 | `POST` | `/detokenize` | `{"tokens": [...]}` → `{"content": ...}` |
@@ -543,7 +544,10 @@ msg = client.messages.create(model="x", max_tokens=512,
 
 ### Wie Anfragen verarbeitet werden
 
-- **Eine nach der anderen oder bis zu vier (`--parallel <n>`).** Standardmäßig bedient eine Modellinstanz die Anfragen der Reihe nach, die übrigen warten in einer Warteschlange. Mit `--parallel 4` werden bis zu vier gemeinsam generiert: Ein Schritt liest (und dekodiert mit `--hz`) die Gewichte einmal und gibt jeder Anfrage ihr nächstes Token. Die Logits eines Schritts sind bitidentisch zu denen, die die Anfrage allein bekäme, Greedy-Antworten hängen also nicht von den Nachbarn ab. (Die Ergebnisse des Prompts selbst können in den letzten Bits abweichen, siehe *Prompt-Geschwindigkeit* unten.) Prompts werden blockweise zwischen den Schritten verarbeitet: Ein langer Prompt bremst die anderen Anfragen, hält sie aber nicht an. Eine einzelne Anfrage läuft mit voller Geschwindigkeit, auch mit `--spec`. Der Preis ist VRAM: `n` KV-Caches mit je `--ctx` Tokens (plus die DeltaNet- und Faltungszustände von Qwen3.5 und LFM3). CUDA-Megakernel auf einer GPU oder `--backend vulkan`: jedes Modell außer Qwen4 und Dory 2.0; nicht mit `--kvz`, `--mtp`, `--dflash` oder `--gpus`. Es geht auch auf Metal, dort aber noch ohne Gewinn: Die Kernel lesen die Gewichte einmal pro Anfrage.
+- **Eine nach der anderen oder bis zu vier (`--parallel <n>`).** Standardmäßig bedient eine Modellinstanz die Anfragen der Reihe nach, die übrigen warten in einer Warteschlange. Mit `--parallel 4` werden bis zu vier gemeinsam generiert: Ein Schritt liest (und dekodiert mit `--hz`) die Gewichte einmal und gibt jeder Anfrage ihr nächstes Token. Die Logits eines Schritts sind bitidentisch zu denen, die die Anfrage allein bekäme, Greedy-Antworten hängen also nicht von den Nachbarn ab. (Die Ergebnisse des Prompts selbst können in den letzten Bits abweichen, siehe *Prompt-Geschwindigkeit* unten.) Prompts werden blockweise zwischen den Schritten verarbeitet: Ein langer Prompt bremst die anderen Anfragen, hält sie aber nicht an. Eine einzelne Anfrage läuft mit voller Geschwindigkeit, auch mit `--spec`. Der Preis ist VRAM: `n` KV-Caches mit je `--ctx` Tokens (dazu die DeltaNet- und Faltungszustände von Qwen3.5, Qwen4, Dory 2.0 und LFM3). CUDA-Megakernel auf einer GPU: jedes Modell; oder `--backend vulkan`: jedes Modell, das diese Engine ausführt. Nicht mit `--mtp`, `--dflash`, `--assistant` oder `--gpus`. Es läuft auch auf Metal, dort aber noch ohne Gewinn: Die Kernel lesen die Gewichte einmal pro Anfrage. Qwen4 und `--kvz` mit `--parallel` sind auf Metal nicht geprüft.
+  - 🗜️ **`--kvz`:** Die Caches aller Anfragen teilen sich einen Überlaufpool; was eine beendete Anfrage dort hinterlassen hat, wird verworfen, wenn ihr Slot wieder benutzt wird.
+  - 🪓 **`--bit-split`** (CUDA): Die Entwürfe der Anfragen werden gemeinsam geprüft, sodass die exakten Gewichte nur einmal für alle über PCIe gehen. Greedy-Antworten sind die von `--bit-split` allein. Die Entwürfe einer Anfrage teilen sich ohnehin eine Prüfung, der Gewinn ist also klein: Sechs kurze Anfragen auf Qwen3-0.6B mit `grid` brauchten 6.4 s statt 6.7 (RTX 3050).
+  - 🧩 **Qwen4 MoE:** Die dichten Matrizen werden einmal pro Schritt gelesen, die gerouteten Experten einmal pro Anfrage. `--expert-cache` bedient alle Anfragen; mit `--kv-host` liegen die KV-Caches aller im Host-RAM. Die automatische Expertenplatzierung lässt Platz für die zusätzlichen Caches.
 
   RTX 3050 Laptop, ein Schritt für eine Anfrage gegen einen Schritt für zwei und für vier (Median in ms; Prompts mit 600 Tokens auf CUDA, 200 auf Vulkan), und die gesamte Beschleunigung:
 
@@ -610,9 +614,9 @@ uv run scripts/test_serve.py            # -k <name> for one test, --model <dir> 
 - Tool-Aufrufe nur in den unter [Tool-Aufrufe](#tool-calls) genannten Formaten.
 - Strukturierte Ausgabe braucht einen BPE-Tokenizer auf Byte-Ebene oder mit Byte-Rückfall (jedes unterstützte Modell hat einen).
 - Nur Text: keine Bilder und kein Audio.
-- Höchstens vier Anfragen werden gleichzeitig generiert (`--parallel`), und nicht mit Qwen4, Dory 2.0, `--kvz`, `--mtp`, `--dflash` oder `--gpus`: Dort laufen Anfragen einzeln. Die `n` Antworten einer Anfrage laufen nacheinander.
+- Höchstens vier Anfragen werden gleichzeitig erzeugt (`--parallel`), und nicht mit `--mtp`, `--dflash`, `--assistant`, `--gpus` oder wenn Qwen4s Experten von der SSD gestreamt werden (`AMAF_Q4_SSD`): Dann laufen die Anfragen einzeln. Die `n` Varianten einer Anfrage laufen nacheinander.
 - Die Bewertung des Prompts (`echo` mit `logprobs`) lässt die anderen Anfragen warten, bis sie fertig ist.
-- Spekulatives Decoding wird für Greedy-Anfragen unterstützt: `--spec` / `--mtp` / `--dflash` auf dem CUDA-Megakernel; `--spec` / `--dflash` auch auf Vulkan (Llama-artige reine Attention-Modelle, Muse Glimmer für `--dflash` und Qwen4; ohne `--kvz`; eine 4-Token-Prüfung kostet auf einer RTX 3050 etwa 1.4–1.5 Schritte). Mit `--dflash` dekodiert ein aus dem RAM-Cache wiederhergestelltes Gespräch (Engines, die nicht zurückspulen können) bis zum nächsten neuen Gespräch ohne Entwürfe.
+- Spekulatives Decoding deckt Greedy- und Sampling-Anfragen ab (temperature, Strafen, Grammatiken, logit bias, logprobs), solange jeweils nur eine Anfrage erzeugt wird. Jedes Token wird aus den exakten Logits gezogen, und ein Entwurf zählt nur, wenn er das gezogene Token ist; ein Seed ergibt also mit und ohne dieselbe Antwort. Je höher die temperature, desto weniger Entwürfe treffen. `--spec` / `--mtp` / `--dflash` auf dem CUDA-Megakernel; `--spec` / `--dflash` auch auf Vulkan (reine Attention-Modelle der Llama-Art, Muse Glimmer für `--dflash` und Qwen4; ohne `--kvz`; eine 4-Token-Prüfung kostet etwa 1.4–1.5 Schritte auf einer RTX 3050). Mit `--dflash` wird eine aus dem RAM-Cache wiederhergestellte Unterhaltung (Engines, die nicht zurückspulen können) bis zur nächsten neuen Unterhaltung ohne Entwürfe dekodiert.
 - Metal (`--backend metal`) ist in CPU-Emulation und mit `aarch64-apple-darwin`-Builds geprüft, aber noch nicht auf Apple-Silicon-Hardware abgestimmt. `--engine candle --cpu` läuft auf der CPU, ist aber eine langsame Referenzimplementierung.
 
 <a id="11-troubleshooting"></a>

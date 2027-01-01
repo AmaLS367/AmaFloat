@@ -43,6 +43,8 @@ ComfyUI を再起動すると、ノードが **AmaFloat** カテゴリに現れ�
 
 > [!IMPORTANT]
 > NVIDIA GPU とドライバー 550 以降、Windows または Linux x86-64（glibc 2.28+）が必要です。GTX 10xx：Pascal にまだ対応している PyTorch のビルド（CUDA 12.6）を使ってください。該当カードではまだテストしていません。
+> AMD GPU：実験的対応。ROCm 版の PyTorch と `amafloat-torch` 0.4.0 以降が必要です。デコーダーは初回使用時にお使いのカード向けにコンパイルされます。RX 7900 XTX でテスト済み（ビット一致）、[ユーザーにより](https://github.com/AmaLS367/AmaFloat/blob/master/docs/community-benchmarks.md#comfyui-results) RX 9070 XT でも確認（画像が同一）。他のカードは [#45](https://github.com/AmaLS367/AmaFloat/issues/45) で報告してください。
+>
 
 <details>
 <summary><b>うまくいかないとき</b></summary>
@@ -73,10 +75,10 @@ python3 ../../comfyui/install.py --comfyui /path/to/ComfyUI --wheel dist/amafloa
 再現可能なインストールやベンチマークには、選んだタグまたはコミットの完全なチェックアウトと、同じソース（または対応するリリース）から明示的に選んで検証した wheel を使います。チェックアウトのコミットと、wheel のバージョンおよび SHA-256 を別々に記録してください。チェックアウト内のインストーラーを明示的なパスで実行します。例：
 
 ```bash
-python3 /path/to/AmaFloat/comfyui/install.py --comfyui /path/to/ComfyUI --python /path/to/python --wheel /path/to/amafloat_torch-0.3.0-cp39-abi3-manylinux_2_28_x86_64.whl
+python3 /path/to/AmaFloat/comfyui/install.py --comfyui /path/to/ComfyUI --python /path/to/python --wheel /path/to/amafloat_torch-0.4.1-cp39-abi3-manylinux_2_28_x86_64.whl
 ```
 
-こうするとインストーラーは、GitHub から取得せずに、隣にあるノードのファイルをコピーします。パイプで実行するインストーラーの URL だけを固定しても、ノードは固定されません。ネットワークからの取得では master をダウンロードするためです。`--wheel` なしでは、requirements が指定するのはパッケージの最低バージョンであり、特定の wheel ではありません。ベンチマーク結果を比較する前に、インストールされたパッケージのバージョンとノードのファイルを確認してください。
+こうするとインストーラーは、GitHub から取得せずに、隣にあるノードのファイルをコピーします。パイプで実行するインストーラーの URL だけを固定しても、ノードは固定されません。ネットワークからの取得では master をダウンロードするためです；`--wheel` 指定時のネットワークフォールバックは master から、それ以外は公開済み wheel 向けのノードをダウンロードします。`--wheel` なしでは、requirements が指定するのはパッケージの最低バージョンであり、特定の wheel ではありません。ベンチマーク結果を比較する前に、インストールされたパッケージのバージョンとノードのファイルを確認してください。
 
 <a id="-first-workflow"></a>
 
@@ -127,6 +129,11 @@ amafloat compress model.safetensors models/diffusion_models/model.amaf
 
 </details>
 
+**テキストエンコーダー**にもローダーがあります。**AmaFloat Load Compressed CLIP**（`amafloat-torch` 0.4.1 が必要）は `models/text_encoders` の `.amaf.safetensors` ファイルを読みます。これまで MiniMax H3 のエンコーダーでテストしています。
+
+> [!TIP]
+> **4 GB のノート PC で音声付き動画:** MiniMax H3 と 32B テキストエンコーダー、[すぐ使えるワークフロー](https://github.com/AmaLS367/AmaFloat/blob/master/docs/big-models-laptop.md#minimax-h3)。
+
 > [!TIP]
 > **既製のファイルを試す:** [Wan2.1 T2V 1.3B](https://huggingface.co/AmaLS367/Wan2.1-T2V-1.3B-AmaFloat)、2.84 GB ではなく 1.95 GB。`models/diffusion_models/` に置いてください。
 
@@ -171,7 +178,7 @@ amafloat compress model.safetensors models/diffusion_models/model.amaf
 | :--- | :--- | :--- |
 | `budget_mb` | `0` | デコード済みのまま保持する層のための追加 VRAM（MiB）。それらの層にデコード時間はかかりません。 |
 | `reserve_mb` | `1024` | `budget_mb = -1` のとき：VAE などの作業のために空けておく VRAM の量。 |
-| `host_streaming` | `auto` | 圧縮された重みを RAM に置き、GPU へストリーミングする。 |
+| `host_streaming` | `auto` | 圧縮された重みを RAM に置き、GPU へストリーミングする。`auto` は重みのサイズしか見ません。大きな動画でコンソールがモデルが収まらない可能性を警告する場合は `on` にしてください。 |
 | `min_numel` | `65536` | 値の数がこれより少ない重みはそのままにする。変更する必要はありません。 |
 
 **`budget_mb` はどれにする？**
@@ -184,9 +191,9 @@ amafloat compress model.safetensors models/diffusion_models/model.amaf
 
 予算を上げるのは、モデルがすでに収まっているときだけにしてください。ピーク VRAM も一緒に増えます。どの値でも画像は同一です。
 
-**モデルが VRAM より大きいですか？** `host_streaming` を `auto` のままにしてください。圧縮したモデルが収まらない場合、ステップごとに層を RAM からストリーミングします。すべてが PCIe バスを通るため遅くなりますが、動きます。`on` はこのモードを強制し、`off` は重みを VRAM に置きます。このモードでは、ComfyUI を `--disable-pinned-memory` で動かしていない限り、圧縮された重みが RAM にピン留めされます（指定すると RAM は減り、ストリーミングは遅くなります）。
+**モデルが VRAM より大きいですか？** `host_streaming` を `auto` のままにしてください。圧縮したモデルが収まらない場合、ステップごとに層を RAM からストリーミングします。すべてが PCIe バスを通るため遅くなりますが、動きます。`on` はこのモードを強制し、`off` は重みを VRAM に置きます。Linux では、空き RAM にも収まらない場合はステップごとに SSD から読みます（`amafloat-torch` 0.4.1）。このモードでは、ComfyUI を `--disable-pinned-memory` で動かしていない限り、圧縮された重みが RAM にピン留めされます（指定すると RAM は減り、ストリーミングは遅くなります）。
 
-メモリの管理は引き続き ComfyUI が行います：テキストエンコーダーや VAE の場所が必要になると、圧縮された重みは GPU から外れます。
+メモリの管理は引き続き ComfyUI が行います：テキストエンコーダーや VAE の場所が必要になると、圧縮された重みは GPU から外れます。使用していないモデルはそのために場所を空けます。LoRA をマージした重みは、空き RAM が十分なら次の実行まで RAM で待機します。
 
 <a id="-lora"></a>
 
@@ -213,15 +220,18 @@ AmaFloat Compress Model  →  AmaFloat LoRA  →  AmaFloat LoRA  →  KSampler
 
 ComfyUI 自身の **Load LoRA (Model Only)** も使え、両方を混ぜられます：
 
-- 各層のデコード時に適用されます。圧縮された重みは変わらないので、LoRA を自由に切り替えられます。
+- 各レイヤーのデコード時にマージされます。最初の数ステップでマージ済みの重みがバックグラウンドで圧縮され、VRAM の元の重みと置き換わります。そのステップは遅くなり、以降はデコードだけです。元の重みは RAM で待機するので、LoRA は自由に切り替えられます。空き RAM が足りない場合は毎ステップマージします。
 - 圧縮モデルの保存は LoRA を加える**前**に行ってください：*AmaFloat Save Compressed Model* はベースの重みだけを格納し、LoRA が適用されたモデルは受け付けません。
 - 実験的な *Load LoRA (Bypass, Model Only)* は、重み行列全体を対象とするアダプターで動きます。統合された QKV の重みの一部を対象とするものには、標準のローダーを使ってください。
+
+> [!TIP]
+> **どちらが速い？** 動画 1～2 本なら **AmaFloat LoRA** ノード、同じ LoRA で長く使うなら *Load LoRA* です。MiniMax H3 int8 と 8 ステップ LoRA、RX 7900 XTX（864x480、124 フレーム）、[#45](https://github.com/AmaLS367/AmaFloat/issues/45) の計測：AmaFloat LoRA はどの実行でも 1 ステップ 12.1 秒。*Load LoRA* は 1 回目 13.1 秒、2 回目 11.5 秒（AmaFloat なしで 11.3 秒）。
 
 <a id="-limitations"></a>
 
 ## ⚠️ 制限事項
 
-- NVIDIA GPU のみ、Windows と Linux。
+- Windows と Linux の NVIDIA GPU。ROCm 経由の AMD GPU は実験的対応です。
 - BF16、FP16、それらの値を格納した F32、または ComfyUI の `int8_tensorwise` 形式の int8 のチェックポイント。その他の量子化ファイルには対応しません。
 - `--disable-dynamic-vram` では、ComfyUI が一部の GPU で BF16 のチェックポイントをロード時に FP16 に変換するため、節約の大半が失われます。その場合は `--bf16-unet` を付けて起動してください。
 - 重みの形状を変えるもの、または共有重みを別々に変更する LoRA やパッチは使えません。

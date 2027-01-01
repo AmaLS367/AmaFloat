@@ -32,7 +32,7 @@ AmaFloat tiene i pesi di un modello di diffusione per immagini o video **codific
 
 ## 🧨 diffusers
 
-Wheel precompilate per Windows e Linux x86-64 (glibc 2.28+), driver NVIDIA 550 o più recente, niente da compilare. PyTorch deve essere una build CUDA:
+Wheel precompilate per Windows e Linux x86-64 (glibc 2.28+), driver NVIDIA 550 o più recente, niente da compilare. PyTorch deve essere una build CUDA, o ROCm per le GPU AMD (sperimentale, provato su una RX 7900 XTX e, [da un utente](community-benchmarks.md#comfyui-results), su una RX 9070 XT, vedi [#45](https://github.com/AmaLS367/AmaFloat/issues/45)):
 
 ```bash
 pip install amafloat-torch torch diffusers transformers accelerate
@@ -164,6 +164,8 @@ SANA 600M, 1024 px, RTX 3050, una LoRA di rango 32 su tutte le 224 proiezioni di
 - La prima LoRA costa più di tutte: quelle attive vengono sommate in una sola passata sull'output dello strato.
 - Cambiare l'insieme attivo richiede circa 20 ms, cambiare solo le intensità non ricostruisce nulla.
 - Un solo insieme di LoRA vale per tutto il batch.
+
+Per scrivere in modo definitivo una LoRA, una DoRA o altre modifiche in un file `.amaf`, vedi le [modifiche](../../modifications.md).
 
 ---
 
@@ -301,6 +303,14 @@ Che cosa è stato provato sulla 3050:
 - 🧪 **Solo inferenza** (`torch.no_grad()`).
 
 Prossimamente: FLUX.1, Wan2.1 14B e SD3.5 su GPU più grandi, Wan2.1 1.3B con il suo vero text encoder.
+
+### API di caricamento e adattamento
+
+Le integrazioni personalizzate usano `amafloat.integration` invece di importare `_model` o le costanti di codifica del checkpoint. `cm.weights()` restituisce descrizioni `WeightInfo` immutabili: nomi, moduli, forme, dtype originale e di uscita e pesi condivisi. `CompressedCheckpoint(path).empty_state()` fornisce tensori meta per il riconoscimento del modello; `.state()` legge i tensori ordinari mentre `amafloat.load` possiede i pesi compressi.
+
+Avvolgi un callback dei pesi decodificati con `weight_transform` per ricevere `WeightInfo` invece delle voci dello scheduler. `LoraFactor`, `LoraBranch` e `add_lora_branches` supportano fattori decodificati insieme al loro strato tramite `cm.set_factors`. Usa `cm.profile_budget(callback)` per misurare una passata e poi applicare il suo budget di memoria, `cm.baking` per ispezionare la ricompressione e `cm.reset_weight(name)` per ripristinare un segnaposto scaricato dopo un loader di modelli. Tieni nell'integrazione gli hook e lo stato dei cloni specifici. Sia i nodi ComfyUI sia il loro wheel AmaFloat devono includere questa API; installare solo i nodi non aggiorna un wheel vecchio.
+
+Per un misuratore di memoria che acquisisce un riferimento prima della passata, usa `cm.profile_budget(budget_factory=make_meter)`: AmaFloat libera i pesi residenti prima di chiamare `make_meter`, poi valuta il callback di budget restituito dopo la passata.
 
 <a id="reproduce"></a>
 

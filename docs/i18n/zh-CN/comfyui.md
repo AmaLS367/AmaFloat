@@ -43,6 +43,8 @@ curl.exe -fsSL https://raw.githubusercontent.com/AmaLS367/AmaFloat/master/comfyu
 
 > [!IMPORTANT]
 > 需要 NVIDIA GPU 和 550 或更新的驱动，Windows 或 Linux x86-64（glibc 2.28+）。GTX 10xx：需使用仍支持 Pascal 的 PyTorch 版本（CUDA 12.6）；尚未在这类显卡上测试。
+> AMD GPU：实验性支持，需要 ROCm 版 PyTorch 和 `amafloat-torch` 0.4.0 或更新版本。解码器在首次使用时为你的显卡编译。已在 RX 7900 XTX 上测试（逐位一致），并[由一位用户](https://github.com/AmaLS367/AmaFloat/blob/master/docs/community-benchmarks.md#comfyui-results)在 RX 9070 XT 上测试（图像完全相同）；其他显卡请在 [#45](https://github.com/AmaLS367/AmaFloat/issues/45) 反馈。
+>
 
 <details>
 <summary><b>如果出了问题</b></summary>
@@ -73,10 +75,10 @@ python3 ../../comfyui/install.py --comfyui /path/to/ComfyUI --wheel dist/amafloa
 为了可复现的安装或基准测试，请使用所选标签或提交的完整检出，以及明确选定、经过验证、来自同一源码（或对应发布）的 wheel。请分别记录检出的提交以及 wheel 的版本和 SHA-256。用明确的路径运行检出中的安装程序，例如：
 
 ```bash
-python3 /path/to/AmaFloat/comfyui/install.py --comfyui /path/to/ComfyUI --python /path/to/python --wheel /path/to/amafloat_torch-0.3.0-cp39-abi3-manylinux_2_28_x86_64.whl
+python3 /path/to/AmaFloat/comfyui/install.py --comfyui /path/to/ComfyUI --python /path/to/python --wheel /path/to/amafloat_torch-0.4.1-cp39-abi3-manylinux_2_28_x86_64.whl
 ```
 
-这样安装程序会复制其旁边的节点文件，而不是从 GitHub 获取。只固定通过管道运行的安装程序的 URL 并不能固定节点：网络回退仍会从 master 下载。不带 `--wheel` 时，依赖只指定包的最低版本，而不是确切的 wheel。比较基准测试结果前，请检查已安装的包版本和节点文件。
+这样安装程序会复制其旁边的节点文件，而不是从 GitHub 获取。只固定通过管道运行的安装程序的 URL 并不能固定节点：使用 `--wheel` 时网络回退从 master 下载节点，否则下载为已发布 wheel 制作的节点。不带 `--wheel` 时，依赖只指定包的最低版本，而不是确切的 wheel。比较基准测试结果前，请检查已安装的包版本和节点文件。
 
 <a id="-first-workflow"></a>
 
@@ -127,6 +129,11 @@ amafloat compress model.safetensors models/diffusion_models/model.amaf
 
 </details>
 
+**文本编码器**也有加载器：**AmaFloat Load Compressed CLIP**（需要 `amafloat-torch` 0.4.1）从 `models/text_encoders` 读取 `.amaf.safetensors` 文件。目前用 MiniMax H3 的编码器测试过。
+
+> [!TIP]
+> **4 GB 笔记本生成带声音的视频：** MiniMax H3 及其 32B 文本编码器，[现成的工作流](https://github.com/AmaLS367/AmaFloat/blob/master/docs/big-models-laptop.md#minimax-h3)。
+
 > [!TIP]
 > **试试现成的文件：** [Wan2.1 T2V 1.3B](https://huggingface.co/AmaLS367/Wan2.1-T2V-1.3B-AmaFloat)，1.95 GB 而不是 2.84 GB。把它放进 `models/diffusion_models/`。
 
@@ -171,7 +178,7 @@ amafloat compress model.safetensors models/diffusion_models/model.amaf
 | :--- | :--- | :--- |
 | `budget_mb` | `0` | 供保持解码状态的层使用的额外显存，单位 MiB。它们没有解码耗时。 |
 | `reserve_mb` | `1024` | `budget_mb = -1` 时：为 VAE 和其他工作留出的显存。 |
-| `host_streaming` | `auto` | 把压缩权重保存在内存中，并流式传输到 GPU。 |
+| `host_streaming` | `auto` | 把压缩权重保存在内存中，并流式传输到 GPU。`auto` 只看权重大小：生成大视频时，如果控制台警告模型很可能放不下，请设为 `on`。 |
 | `min_numel` | `65536` | 值数量更少的权重保持原样。无需更改。 |
 
 **选哪个 `budget_mb`？**
@@ -184,9 +191,9 @@ amafloat compress model.safetensors models/diffusion_models/model.amaf
 
 只有在模型已经放得下时才提高预算：峰值显存会随之增长。无论取何值，图像都保持一致。
 
-**模型大于显存？** 让 `host_streaming` 保持 `auto`。压缩模型放不下时，其各层在每一步都从内存流式传输。由于一切都要经过 PCIe 总线，速度较慢，但能运行。`on` 强制使用此模式，`off` 让权重留在显存中。此模式会把压缩权重锁定在内存中，除非 ComfyUI 以 `--disable-pinned-memory` 运行（占用内存更少，流式传输更慢）。
+**模型大于显存？** 让 `host_streaming` 保持 `auto`。压缩模型放不下时，其各层在每一步都从内存流式传输。由于一切都要经过 PCIe 总线，速度较慢，但能运行。`on` 强制使用此模式，`off` 让权重留在显存中。在 Linux 上，如果空闲内存也放不下，则每一步都从 SSD 读取（`amafloat-torch` 0.4.1）。此模式会把压缩权重锁定在内存中，除非 ComfyUI 以 `--disable-pinned-memory` 运行（占用内存更少，流式传输更慢）。
 
-内存仍由 ComfyUI 管理：需要为文本编码器或 VAE 腾出空间时，压缩权重会离开 GPU。
+内存仍由 ComfyUI 管理：需要为文本编码器或 VAE 腾出空间时，压缩权重会离开 GPU。未在使用的模型会为它们腾出空间。合并了 LoRA 的权重在空闲内存足够时留在内存中等待下次运行。
 
 <a id="-lora"></a>
 
@@ -213,15 +220,18 @@ AmaFloat Compress Model  →  AmaFloat LoRA  →  AmaFloat LoRA  →  KSampler
 
 ComfyUI 自带的 **Load LoRA (Model Only)** 也可以使用，两者可以混用：
 
-- 它在每层解码时应用。压缩权重不变，因此可以自由切换 LoRA。
+- 它在每层解码时合并进去。最初几步中，合并后的权重在后台压缩，随后替换显存中的原权重：这些步较慢，之后只需解码。原权重留在内存中，因此可以随意切换 LoRA。空闲内存不足时，每一步都重新合并。
 - 请在添加 LoRA **之前**保存压缩模型：*AmaFloat Save Compressed Model* 只存储基础权重，并拒绝带有 LoRA 的模型。
 - 实验性的 *Load LoRA (Bypass, Model Only)* 适用于针对完整权重矩阵的适配器。针对合并 QKV 权重切片的适配器请使用标准加载器。
+
+> [!TIP]
+> **哪个更快？** 只做一两个视频用 **AmaFloat LoRA** 节点，长时间使用同一个 LoRA 用 *Load LoRA*。MiniMax H3 int8 配 8 步 LoRA，RX 7900 XTX（864x480，124 帧），数据来自 [#45](https://github.com/AmaLS367/AmaFloat/issues/45)：用 AmaFloat LoRA 每次运行都是每步 12.1 s；用 *Load LoRA* 首次 13.1 s，第二次 11.5 s（不用 AmaFloat 为 11.3 s）。
 
 <a id="-limitations"></a>
 
 ## ⚠️ 限制
 
-- 仅支持 NVIDIA GPU，Windows 和 Linux。
+- 支持 Windows 和 Linux 上的 NVIDIA GPU。通过 ROCm 支持 AMD GPU 属实验性功能。
 - 检查点须为 BF16、FP16、内含此类值的 F32，或 ComfyUI `int8_tensorwise` 格式的 int8。不支持其他量化文件。
 - 使用 `--disable-dynamic-vram` 时，ComfyUI 在某些 GPU 上会于加载时把 BF16 检查点转换为 FP16，大部分节省随之丧失。此时请用 `--bf16-unet` 启动。
 - 不支持改变权重形状或单独修改共享权重的 LoRA 或补丁。

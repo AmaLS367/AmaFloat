@@ -150,6 +150,7 @@ Para um diretório local que contém só os safetensors originais, omita `--weig
 | `amafloat models` | Listar os atalhos e seus repositórios no Hub |
 | `amafloat doctor` | Conferir os caminhos dos executáveis, o curl e a GPU; mostrar o local do cache e, quando o driver informa, a memória de GPU disponível |
 | `amafloat compress`, `decompress`, `verify`, `check`, `info`, `analyze`, `bench` | Trabalhar com arquivos de pesos ([comandos do codec](#codec-commands)) |
+| `amafloat mod info`, `merge`, `overlay`, `set`, `list` | Aplicar LoRA, DoRA, IA³, Heretic e outras modificações a modelos `.amaf` ([guia](../../modifications.md)) |
 | `amafloat scan` | Encontrar padrões compressíveis em um modelo ([busca de padrões](#pattern-scan)) |
 
 `run`, `serve` e `benchmark` usam `qwen3:0.6b` quando você omite o modelo e compartilham estas opções:
@@ -157,10 +158,11 @@ Para um diretório local que contém só os safetensors originais, omita `--weig
 | Opção | Significado |
 | :--- | :--- |
 | `--ctx N` | Tamanho do contexto; por padrão, estimado a partir da memória disponível |
-| `--backend NAME` | `cuda`, `vulkan` ou `metal`, se compilado no motor instalado |
+| `--backend NAME` | `cuda`, `vulkan`, `metal` ou `opengl`, se compilado no motor instalado |
 | `--offload [N]`, `--offload-mode MODE` | Últimas camadas na RAM do host ([detalhes](#models-larger-than-vram)), builds CUDA |
 | `--bit-split [MODE]` | Parte de cada peso na RAM do host ([detalhes](#half-the-vram-for-the-weights---bit-split)), builds CUDA |
 | `--gpus 0,1`, `--gpu-layers 10,18` | Camadas divididas entre GPUs ([detalhes](#several-gpus)), builds CUDA |
+| `--overlay DIR` | LoRA e outras modificações, aplicadas ao carregar o modelo ([guia](../../modifications.md)) |
 
 Rode `amafloat help` ou `amafloat run --help` para ver o uso.
 
@@ -286,7 +288,7 @@ Medido em uma RTX 3050 Laptop 4 GB (PCIe 4.0 x8) com um i5-11400H. Média de 3 p
 - 📄 **Gemma 4:** o embedding por camada (4.4 GiB no E2B) fica no arquivo `.safetensors` e é lido uma linha por token, então pesos `.amaf` são recusados e um disco lento atrasa a decodificação.
 - 🎲 **Servidor de API:** `amafloat serve ./models/my-model --bit-split` funciona com amostragem, penalidades, saída estruturada, chamadas de ferramentas, logprobs e o cache de conversas. As respostas são as do servidor BF16 para a mesma semente. O rascunho escolhe seus tokens com uma cópia do amostrador e dos números aleatórios da requisição, então a maioria dos palpites ainda acerta: o Qwen3-0.6B deu 80 tok/s no modo guloso, 59–69 tok/s com temperatura 0.6 e 45 tok/s com 1.0 (BF16: 116–123).
 - ⏱️ Os tokens chegam em rajadas de até 12, e os prompts levam cerca de 1.4 vezes o tempo do BF16.
-- 🧱 **Escopo:** uma GPU com o megakernel CUDA, modelos densos, uma requisição por vez no servidor. Todo o resto para com um erro: `--parallel`, `--hz`, `--kvz`, `--offload`, `--gpus`, `--variant`, `--spec`, `--mtp`, `--dflash`, `--profile` e Qwen4 MoE (nele, `--expert-cache` lê menos via PCIe).
+- 🧱 **Escopo:** uma GPU com o megakernel CUDA, modelos densos, no servidor também com `--parallel`. Todo o resto para com um erro: `--hz`, `--kvz`, `--offload`, `--gpus`, `--variant`, `--spec`, `--mtp`, `--dflash`, `--profile` e Qwen4 MoE (nele, `--expert-cache` lê menos via PCIe).
 
 <a id="smaller-still---bit-split-grid"></a>
 
@@ -433,7 +435,7 @@ O pipeline CUDA aceita pesos BF16 e `--hz` com `--kvz` opcional para modelos tip
 target/release/amafloat-run --model /path/to/model --gpus 0,1 --hz --spec
 ```
 
-Modelos Qwen3.5 e SenseNova-Loop com pesos MTP podem usar `--mtp`. Modelos pre-norm tipo Llama compatíveis, além de Muse Glimmer e Qwen4 (uma GPU), podem usar `--dflash /path/to/draft` (CUDA ou `--backend vulkan`; não Metal). Os dois métodos de rascunho usam a primeira GPU e exigem `--kvz` desligado. Em várias GPUs, modelos em loop e MTP processam os prompts token a token.
+Modelos Qwen3.5 e SenseNova-Loop com pesos MTP podem usar `--mtp`. Modelos pre-norm tipo Llama compatíveis, além de Muse Glimmer e Qwen4 (uma GPU), podem usar `--dflash /path/to/draft` (CUDA ou `--backend vulkan`; não Metal). Os dois métodos de rascunho usam a primeira GPU e exigem `--kvz` desligado. O Gemma 4 tem um modelo de rascunho próprio: `--assistant /path/to/gemma-4-E2B-it-assistant` (CUDA, uma GPU; BF16 ou `--hz`). Em várias GPUs, modelos em loop e MTP processam os prompts token a token.
 
 A execução em várias GPUs não inclui pesos de 8 bits, perfil por operação nem `--no-mega`.
 
@@ -498,12 +500,14 @@ cargo run --release -p amafloat-cli --features cuda -- scan model.gguf --gpu   #
 
 `--codecs-only` codifica os pesos, decodifica e conta a economia, sem a busca estatística. Um `scan` comum faz o mesmo e ainda procura padrões que possam servir a codecs futuros.
 
+A referência de VRAM segue o valor efetivo de `tie_word_embeddings` do `config.json` ao lado, com os mesmos padrões do motor. Sem esses metadados, cada tensor armazenado conta separadamente. Bytes iguais de embedding e cabeça de saída são outra oportunidade de deduplicação em disco; a igualdade por si só não implica VRAM compartilhada. O relatório JSON registra essa suposição em `detectorConfig.allocationPolicy`.
+
 | Status | O que significa |
 | :--- | :--- |
 | `encoded` | Cada tensor foi codificado e decodificado bit a bit na CPU |
 | `measured` | Com `--gpu`: também decodificado e comparado na GPU, e o contador de memória livre do driver mostra pelo menos 90 % da economia calculada em uma amostra de até 1 GiB |
 | `potential` | Estrutura com economia estimada e ainda sem codec: listada à parte, nunca somada ao total de VRAM |
-| `disk` | Economiza só tamanho de arquivo, por exemplo um `lm_head` igual ao embedding de tokens: o runtime já carrega uma única cópia |
+| `disk` | Economiza só tamanho de arquivo, por exemplo guardando uma vez os bytes iguais de embedding e `lm_head`; o compartilhamento em execução é determinado à parte |
 
 > [!NOTE]
 > Esta é uma ferramenta de pesquisa: nenhum runtime usa esses codecs para inferência ainda, e uma representação menor pode demorar mais para decodificar.

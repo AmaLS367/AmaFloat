@@ -151,7 +151,7 @@ Los tamaños GEMV BF16 marcados con ~ se calculan a partir de las formas: la eje
 > [!NOTE]
 > **Cómo leer las cifras.** "tok/verify" son los tokens que produce un paso de verificación (los borradores aceptados más el siguiente token propio del objetivo, 4 como máximo). Un ciclo DFlash en la T4 cuesta unos **18 ms de borrador + 68 ms de verificación** (BF16; 82–87 ms con `--hz`) frente a un paso normal de 53 ms, así que compensa a partir de unos 1.6 tokens por verificación. La búsqueda en el prompt propone gratis y se equilibra en torno a 1.3, valor que solo supera en código y matemáticas. La salida es **idéntica byte a byte** a la decodificación normal en las 6 ejecuciones (y en otras 6 de una compilación anterior), y los borradores coinciden con el generador de referencia en PyTorch de z-lab en el 95 % de las posiciones.
 
-- 📏 Voraz, `--chat`, 400 tokens, `--ctx 2048`, reloj gráfico fijado a 1590 MHz, una ejecución por celda (normal y `--spec` coinciden con una serie anterior de 2 rondas dentro del 1 %). VRAM: 8.4 GB normal, 12.1 GB con el modelo de borrador (BF16).
+- 📏 Voraz, `--chat`, 400 tokens, `--ctx 2048`, reloj gráfico fijado a 1590 MHz, una ejecución por celda (normal y `--spec` coinciden con una serie anterior de 2 rondas dentro del 1 %). VRAM: 8.4 GB normal, 12.1 GB con el modelo de borrador (BF16). Desde entonces el borrador ya no copia el embedding ni `lm_head`: 10.6 GB con BF16, 7.9 GB con `--hz`.
 - 🔩 **Dos arreglos para la T4 lo hicieron posible:** la verificación de 4 tokens de la proyección down del MLP (4 × 10752 entradas BF16, 86 KB) superaba los 64 KB de memoria compartida de la T4, así que los tokens que no caben se preparan en memoria global (las compilaciones de verificación `_xg`, con el mismo orden de suma); y los GEMM BF16 de cuBLAS en `sm_75` (sin tensor cores BF16) iban a 30–55 GB/s, así que los GEMM de 8 filas del modelo de borrador usan un kernel GEMV propio (un borrador 78 ms → 18 ms).
 - 🧪 **Una verificación de 8 tokens** (los 7 borradores) produce más tokens por verificación (2.44 / 3.84 / 4.16) pero tarda 108–111 ms en la T4, así que es más lenta en los tres prompts (18.8 / 29.7 / 32.4 tok/s): se mantiene la verificación de 4 tokens.
 
@@ -317,7 +317,7 @@ Tesla T4 16 GB (Colab gratuito), controlador 580.82, relojes fijados a 1590 MHz;
 - 🔁 **Con menos bucles va más rápido.** El modelo está entrenado para entre 1 y 4 bucles, y NVIDIA recomienda dos como punto de partida: `AMAF_LOOPS=2`. Su [ficha](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16) compara la calidad; nosotros solo medimos la velocidad.
 - 📥 **Prefill por lotes:** un prompt de 1956 tokens tarda 16.1 s con `--hz` (15.8 s en BF16) en lugar de 172 s token a token, ×10.7.
 - ✅ **Comprobado frente a llama.cpp** (el pull request abierto de Dory, GGUF BF16, CPU) con el 4B a 4 bucles: el mismo token siguiente en 39 de 41 posiciones, KL media 8.8e-4. El motor mantiene las activaciones en BF16 y llama.cpp redondea otros valores, así que difieren las últimas cifras.
-- 🧱 Solo CUDA en una GPU. Todavía no: `--kvz`, decodificación especulativa, `--offload`, `serve --parallel`, Vulkan, Metal.
+- 🧱 Solo CUDA en una GPU. Todavía no: `--kvz`, decodificación especulativa, `--offload`, Vulkan, Metal.
 
 📥 Listo para descargar: [AmaLS367/NVIDIA-Nemotron-Labs-Dory2.0-4B-AmaFloat](https://huggingface.co/AmaLS367/NVIDIA-Nemotron-Labs-Dory2.0-4B-AmaFloat).
 
