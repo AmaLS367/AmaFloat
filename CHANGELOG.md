@@ -7,6 +7,13 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+### ⚡ Qwen4 experts from the SSD
+
+- **Guessed experts are read earlier:** reads for the next layer start while the last experts of this one are copied to VRAM, not after
+  the layer's answer. Qwen4-35B-A3B on an RTX 3050 4 GB (`--hz`, 127 tokens, two runs each): 7.08 → 7.27 tok/s on prose,
+  6.74 → 7.00 on code, same text
+- The `ssd` line of `amafloat-run` shows how many experts were read on a guess, and how many of them the next layer used
+
 ### 🧟 OpenGL backend for GPUs without Vulkan
 
 - **`--backend opengl`** in `amafloat-run` and `amafloat-serve` (Linux, feature `opengl`): Llama-like models (Llama, SmolLM2, Mistral,

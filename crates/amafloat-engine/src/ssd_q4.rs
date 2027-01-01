@@ -142,6 +142,8 @@ pub(crate) struct SsdExperts {
     /// How many, the likeliest first; the first `topk` go to VRAM.
     width: usize,
     guess: Vec<usize>,
+    /// Experts read for the next layer on a guess.
+    fetched: Vec<usize>,
     /// Reads not known to have landed: expert, ticket, whether it is a guess.
     flying: Vec<(usize, Ticket, bool)>,
     mail: Pinned,
@@ -164,6 +166,9 @@ pub struct SsdStats {
     /// Experts guessed a layer ahead, and those the layer then used.
     pub guesses: u64,
     pub right: u64,
+    /// Experts read from the SSD on a guess, and those the next layer then used.
+    pub fetched: u64,
+    pub useful: u64,
     /// Time the kernel waited for the SSD.
     pub wait: Duration,
     /// Experts copied to VRAM, and the time the kernel waited for such copies.
@@ -221,6 +226,7 @@ impl SsdExperts {
             guesses,
             width: crate::fast_q4::guess_width(topk),
             guess: Vec::new(),
+            fetched: Vec::new(),
             flying: Vec::new(),
             mail: Pinned::zeroed(WORDS * 8)?,
             seq: 0,
@@ -296,7 +302,7 @@ impl SsdExperts {
             self.wait_bell(s)?;
             // Read before the answer: the kernel's next bell overwrites it.
             let next = if self.guesses && l + 1 < layers { self.routing(NEXT, l + 1, self.width) } else { Ok(Vec::new()) };
-            if let Err(e) = self.layer(l) {
+            if let Err(e) = self.layer(l, next.as_deref().unwrap_or(&[])) {
                 // The kernel stops with a trap: without an answer it would wait forever. Wait for
                 // the stream so the kernel has stopped touching `mail` and `slots` before `self`
                 // can be dropped.
@@ -370,6 +376,7 @@ impl SsdExperts {
     pub(crate) fn start_layer(&mut self, l: usize, used: &[(usize, usize)], n: usize) -> Result<()> {
         self.now += 1;
         self.guess.clear();
+        self.fetched.clear();
         // As `n` single tokens, evenly spread, would score.
         let all = if self.decay < 1.0 { (1.0 - self.decay.powi(n as i32)) / (1.0 - self.decay) } else { n as f64 };
         let sel: Vec<_> = used.iter().map(|&(e, c)| (l * self.ne + e, all * c as f64 / n as f64)).collect();
@@ -433,16 +440,19 @@ impl SsdExperts {
         Ok(v.into_iter().map(|e| l * self.ne + e).collect())
     }
 
-    fn layer(&mut self, l: usize) -> Result<()> {
+    fn layer(&mut self, l: usize, next: &[usize]) -> Result<()> {
         let sel = self.routing(SEL, l, self.topk)?;
         let first = &self.guess[..self.guess.len().min(self.topk)];
         self.stats.guesses += first.len() as u64;
         self.stats.right += first.iter().filter(|i| sel.contains(i)).count() as u64;
+        self.stats.fetched += self.fetched.len() as u64;
+        self.stats.useful += self.fetched.iter().filter(|i| sel.contains(i)).count() as u64;
+        self.fetched.clear();
         self.guess.clear();
         self.ahead.clear();
         self.guard = self.seq;
         if self.vram.is_some() {
-            return self.layer_in_vram(&sel);
+            return self.layer_in_vram(&sel, next);
         }
         self.want(&sel.iter().map(|&i| (i, 1.0)).collect::<Vec<_>>())?;
         for &i in &sel {
@@ -458,7 +468,7 @@ impl SsdExperts {
     }
 
     /// `layer` with the experts in VRAM.
-    fn layer_in_vram(&mut self, sel: &[usize]) -> Result<()> {
+    fn layer_in_vram(&mut self, sel: &[usize], next: &[usize]) -> Result<()> {
         let v = self.vram.as_mut().unwrap();
         v.poll()?;
         let mut left = Vec::with_capacity(sel.len());
@@ -487,6 +497,9 @@ impl SsdExperts {
             let v = self.vram.as_mut().unwrap();
             v.used[v.slot[i] as usize] = self.seq;
         }
+        // The SSD is free while the last copies land. Not earlier: guessed reads would share its
+        // bandwidth with those this layer waits for (Qwen4-35B, RTX 3050: 4 % slower, not 3 % faster).
+        self.read_guessed(next);
         let v = self.vram.as_mut().unwrap();
         let t0 = Instant::now();
         let mut idle = Idle::new(self.nap);
@@ -778,10 +791,9 @@ impl SsdExperts {
     fn guess(&mut self, sel: Vec<usize>) {
         match &self.vram {
             Some(v) => {
-                let miss: Vec<_> = sel.iter().copied().filter(|&i| !v.holds(i)).collect();
                 self.ahead.clear();
                 self.ahead.extend(sel.iter().take(self.topk).copied().filter(|&i| !v.holds(i)));
-                self.read_ahead(&miss);
+                self.read_guessed(&sel);
                 self.guess = sel;
                 self.copy_ahead();
             }
@@ -790,6 +802,13 @@ impl SsdExperts {
                 self.guess = sel;
             }
         }
+    }
+
+    /// Read the guessed experts that are not in VRAM.
+    fn read_guessed(&mut self, sel: &[usize]) {
+        let v = self.vram.as_ref().unwrap();
+        let miss: Vec<_> = sel.iter().copied().filter(|&i| !v.holds(i)).collect();
+        self.read_ahead(&miss);
     }
 
     /// Read these experts when nothing needed is left to read.
@@ -801,8 +820,11 @@ impl SsdExperts {
         }
         for &i in sel {
             // Without a free slot the layer reads the expert itself.
-            if self.slot[i] == NONE && self.load(i, true).is_none() {
-                break;
+            if self.slot[i] == NONE {
+                if self.load(i, true).is_none() {
+                    break;
+                }
+                self.fetched.push(i);
             }
         }
     }
