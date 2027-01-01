@@ -102,6 +102,8 @@ Herhangi bir OpenAI istemcisini `http://127.0.0.1:8080/v1` adresine yönlendir (
 >
 > 🕰️ **GTX 1060 ya da başka bir eski kartın mı var?** Neyin sığdığını ve nasıl çalıştırılacağını gör: [Eski GPU, tam hassasiyetli ağırlıklar](older-gpus.md).
 >
+> 🧟 **Fermi bile çalışıyor.** 2010'dan kalma, ne Vulkan'ı ne CUDA'sı olan bir GT 730, tam hassasiyetli BF16 ağırlıklarla 18 tok/s hızında sohbet ediyor: [OpenGL arka ucu](older-gpus.md#opengl).
+>
 > **[CLI paketi kılavuzu](cli.md)** · [Bağımsız ZIP indirmeleri](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Sunucu ve istemci kılavuzu](serving.md) · [Metinden sese](speech.md) · [Difüzyon ve ComfyUI](diffusion.md) · [Gizli kuantizasyon](hidden-quantization.md)
 
 ---
@@ -113,6 +115,7 @@ Herhangi bir OpenAI istemcisini `http://127.0.0.1:8080/v1` adresine yönlendir (
 | **CUDA** (`sm_75+`) | ✅ Destekleniyor | Kalıcı megakernel (`amafloat-run` / `amafloat-serve`), spekülatif kod çözme (`--spec` / `--mtp` / `--dflash`; `--spec` / `--dflash` Vulkan'da da) ve `mistral.rs --isq amaf`. Tek bir derleme, `sm_75` PTX sayesinde Turing ve sonrası her NVIDIA GPU'da çalışır (T4, A10/A10G, A100, L4, H100, B200, RTX 20xx–50xx) (`sm_70` V100, CUDA 12 ile denenmedi). **Pascal**'ın (GTX 10xx, P100) kendi derlemesi var: [CUDA 12 ile `sm_60`](older-gpus.md), 🧪 henüz böyle bir GPU'da çalıştırılmadı. |
 | **Vulkan** (`1.2`) | ✅ Destekleniyor | `pip install amafloat` ve bağımsız ZIP'lerin motoru (AMD, Intel, NVIDIA'da `--backend vulkan`): Llama benzeri modeller, LFM3, Nanbeige, Phi-3/3.5/4-mini, Qwen3.5, SenseNova-Loop, Gemma 4, Muse Glimmer 1.5, ana makineden görünen uzmanlarla Qwen4 MoE; BF16, `--hz`, `--kvz`, toplu prefill, anlık görüntüler ([ayrıntılar](#vulkan-engine)). |
 | **Metal** (`Metal 3`) | 🧪 Yazıldı, donanımda çalıştırılmadı | Apple Silicon (`--backend metal`): aynı motor ve üretilmiş MSL çekirdekleri (`ops.comp` → SPIR-V → MSL), Vulkan'ın tüm modelleri ve seçenekleri ([ayrıntılar](#metal-engine)). CPU'da MSL emülasyonu ve `aarch64-apple-darwin` derlemesiyle doğrulandı. |
+| **OpenGL** (`4.3`) | 🧪 Yeni, çok eski GPU'lar için | Linux, `--backend opengl`, kaynaktan derleme: Vulkan'ı ve güncel CUDA'sı olmayan GPU'lar. BF16 Llama benzeri modeller (`--hz` yok). Fermi ailesinden bir GT 730, SmolLM2-135M'i 18 tok/s hızında çalıştırıyor ([rehber](older-gpus.md#opengl)). |
 | **CPU** | ✅ Destekleniyor | `mistral.rs --cpu --dtype bf16 --isq amaf` (paylaşılan `HgemvLayout` ile ~46% daha az RAM), `amafloat-run --engine candle --cpu` ve `amafloat bench`. |
 | **PyTorch / ComfyUI** | ✅ Destekleniyor | `diffusers` / Wan2.1 / SANA için `amafloat-torch` (`crates/amafloat-torch`, `import amafloat`) + [`comfyui/`](../../../comfyui) düğümleri ([ayrıntılar](#diffusion)). |
 
@@ -758,6 +761,7 @@ Söz değil, yapılıp ölçülecek fikirler. Yalnızca aynı çıktıyla daha h
 - [x] `mistral.rs` entegrasyonu (CUDA ve CPU'da `--isq amaf`)
 - [x] Vulkan arka ucu (`amafloat-run` / `amafloat-serve --backend vulkan` + `amafloat-gpu` çekirdekleri): toplu prefill (×4.7–×8.9), `--kvz`, anlık görüntüler, Qwen4 MoE
 - [x] Metal arka ucu (`--backend metal`): MSL 3.0 çekirdekleri ve motor, CPU emülasyonunda ve `aarch64-apple-darwin` derlemesiyle doğrulandı
+- [x] OpenGL arka ucu (`--backend opengl`, Linux): Vulkan'sız GPU'larda BF16 Llama benzeri modeller, Fermi GT 730 üzerinde test edildi
 - [x] Difüzyon (`amafloat-torch` + ComfyUI düğümleri): SANA 600M (`−280 MiB`), Wan2.1 1.3B (`−896 MiB`), `set_budget` VRAM melezi
 - [x] GPU'suz CI: rustfmt, clippy `-D warnings`, testler, `--engine mock` ile SDK doğrulaması, konteynerde CUDA PTX derlemeleri
 

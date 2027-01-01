@@ -102,6 +102,8 @@ amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
 >
 > 🕰️ **GTX 1060 или другая старая карта?** Что поместится и как запустить: [Старый GPU, веса полной точности](older-gpus.md).
 >
+> 🧟 **Даже Fermi работает.** GT 730 из 2010 года, без Vulkan и CUDA, отвечает на 18 tok/s с весами BF16 полной точности: [бэкенд OpenGL](older-gpus.md#opengl).
+>
 > **[Руководство по CLI](cli.md)** · [Готовые ZIP-архивы](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Сервер и клиенты](serving.md) · [Синтез речи](speech.md) · [Диффузия и ComfyUI](diffusion.md) · [Скрытое квантование](hidden-quantization.md)
 
 ---
@@ -113,6 +115,7 @@ amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
 | **CUDA** (`sm_75+`) | ✅ Поддерживается | Постоянное мегаядро (`amafloat-run` / `amafloat-serve`), спекулятивное декодирование (`--spec` / `--mtp` / `--dflash`; `--spec` / `--dflash` также на Vulkan) и `mistral.rs --isq amaf`. Одна сборка работает на любом GPU NVIDIA начиная с Turing (T4, A10/A10G, A100, L4, H100, B200, RTX 20xx–50xx) через PTX `sm_75` (V100 с `sm_70` не проверена с CUDA 12). Для **Pascal** (GTX 10xx, P100) есть отдельная сборка: [`sm_60` с CUDA 12](older-gpus.md), 🧪 на таком GPU ещё не запускалась. |
 | **Vulkan** (`1.2`) | ✅ Поддерживается | Основа `pip install amafloat` и готовых ZIP (`--backend vulkan` на AMD, Intel, NVIDIA): Llama-подобные модели, LFM3, Nanbeige, Phi-3/3.5/4-mini, Qwen3.5, SenseNova-Loop, Gemma 4, Muse Glimmer 1.5, Qwen4 MoE с экспертами в памяти хоста; BF16, `--hz`, `--kvz`, пакетный prefill, снимки состояния ([подробнее](#vulkan-engine)). |
 | **Metal** (`Metal 3`) | 🧪 Реализовано, на железе не запускалось | Apple Silicon (`--backend metal`): тот же движок и сгенерированные ядра MSL (`ops.comp` → SPIR-V → MSL), все модели и опции Vulkan ([подробнее](#metal-engine)). Проверено эмуляцией MSL на CPU и компиляцией под `aarch64-apple-darwin`. |
+| **OpenGL** (`4.3`) | 🧪 Новый, для очень старых GPU | Linux, `--backend opengl`, сборка из исходников: GPU без Vulkan и без актуальной CUDA. Llama-подобные модели в BF16 (без `--hz`). GT 730 из семейства Fermi запускает SmolLM2-135M на 18 tok/s ([гайд](older-gpus.md#opengl)). |
 | **CPU** | ✅ Поддерживается | `mistral.rs --cpu --dtype bf16 --isq amaf` (RAM меньше на ~46% благодаря общему `HgemvLayout`), `amafloat-run --engine candle --cpu` и `amafloat bench`. |
 | **PyTorch / ComfyUI** | ✅ Поддерживается | `amafloat-torch` (`crates/amafloat-torch`, `import amafloat`) и ноды [`comfyui/`](../../../comfyui) для `diffusers` / Wan2.1 / SANA ([подробнее](#diffusion)). |
 
@@ -758,6 +761,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - [x] Интеграция с `mistral.rs` (`--isq amaf` на CUDA и CPU)
 - [x] Бэкенд Vulkan (`amafloat-run` / `amafloat-serve --backend vulkan` + ядра `amafloat-gpu`): пакетный prefill (×4.7–×8.9), `--kvz`, снимки, Qwen4 MoE
 - [x] Бэкенд Metal (`--backend metal`): ядра MSL 3.0 и движок проверены эмуляцией на CPU и сборкой под `aarch64-apple-darwin`
+- [x] Бэкенд OpenGL (`--backend opengl`, Linux): Llama-подобные модели в BF16 на GPU без Vulkan, проверен на Fermi GT 730
 - [x] Диффузия (`amafloat-torch` + ноды ComfyUI): SANA 600M (`−280 MiB`), Wan2.1 1.3B (`−896 MiB`), гибридный бюджет VRAM `set_budget`
 - [x] CI без GPU: rustfmt, clippy `-D warnings`, тесты, проверка SDK с `--engine mock`, сборка PTX для CUDA в контейнере
 

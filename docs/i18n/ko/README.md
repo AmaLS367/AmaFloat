@@ -102,6 +102,8 @@ amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
 >
 > 🕰️ **GTX 1060 같은 오래된 카드인가요?** 무엇이 들어가고 어떻게 실행하는지 보세요: [오래된 GPU, 전체 정밀도 가중치](older-gpus.md).
 >
+> 🧟 **Fermi에서도 돌아갑니다.** 2010년의 GT 730(Vulkan도 CUDA도 없음)이 전체 정밀도 BF16 가중치로 18 tok/s로 대화합니다: [OpenGL 백엔드](older-gpus.md#opengl).
+>
 > **[CLI 패키지 가이드](cli.md)** · [독립 실행형 ZIP 다운로드](https://github.com/AmaLS367/AmaFloat/releases/latest) · [서버와 클라이언트 가이드](serving.md) · [음성 합성](speech.md) · [디퓨전과 ComfyUI](diffusion.md) · [숨은 양자화](hidden-quantization.md)
 
 ---
@@ -113,6 +115,7 @@ amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
 | **CUDA** (`sm_75+`) | ✅ 지원 | 상주형 메가커널(`amafloat-run` / `amafloat-serve`), 추측 디코딩(`--spec` / `--mtp` / `--dflash`. `--spec` / `--dflash`는 Vulkan에서도 가능), `mistral.rs --isq amaf`. `sm_75` PTX 덕분에 빌드 하나가 Turing 이후 모든 NVIDIA GPU에서 실행됩니다(T4, A10/A10G, A100, L4, H100, B200, RTX 20xx–50xx). `sm_70` V100은 CUDA 12에서 미검증입니다. **Pascal**(GTX 10xx, P100)에는 전용 빌드가 있습니다: [CUDA 12로 만든 `sm_60`](older-gpus.md), 🧪 아직 해당 GPU에서 실행해 보지 않았습니다. |
 | **Vulkan** (`1.2`) | ✅ 지원 | `pip install amafloat`와 독립 실행형 ZIP의 기반입니다(AMD, Intel, NVIDIA에서 `--backend vulkan`). Llama 계열, LFM3, Nanbeige, Phi-3/3.5/4-mini, Qwen3.5, SenseNova-Loop, Gemma 4, Muse Glimmer 1.5, 전문가를 호스트 가시 메모리에 두는 Qwen4 MoE를 지원하며, BF16, `--hz`, `--kvz`, 배치 프리필, 스냅샷을 쓸 수 있습니다([자세히](#vulkan-engine)). |
 | **Metal** (`Metal 3`) | 🧪 구현됨, 하드웨어에서는 미실행 | Apple Silicon(`--backend metal`): 같은 엔진과 생성된 MSL 커널(`ops.comp` → SPIR-V → MSL), Vulkan의 모든 모델과 옵션([자세히](#metal-engine)). CPU MSL 에뮬레이션과 `aarch64-apple-darwin` 컴파일로 검증했습니다. |
+| **OpenGL** (`4.3`) | 🧪 신규, 아주 오래된 GPU용 | Linux, `--backend opengl`, 소스 빌드: Vulkan도 최신 CUDA도 없는 GPU용. BF16 Llama 계열 모델(`--hz` 없음). Fermi 세대 GT 730이 SmolLM2-135M을 18 tok/s로 실행합니다([가이드](older-gpus.md#opengl)). |
 | **CPU** | ✅ 지원 | `mistral.rs --cpu --dtype bf16 --isq amaf`(공유 `HgemvLayout`으로 RAM ~46% 절감), `amafloat-run --engine candle --cpu`, `amafloat bench`. |
 | **PyTorch / ComfyUI** | ✅ 지원 | `amafloat-torch`(`crates/amafloat-torch`, `import amafloat`)와 `diffusers` / Wan2.1 / SANA용 [`comfyui/`](../../../comfyui) 노드([자세히](#diffusion)). |
 
@@ -758,6 +761,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - [x] `mistral.rs` 통합(CUDA와 CPU에서 `--isq amaf`)
 - [x] Vulkan 백엔드(`amafloat-run` / `amafloat-serve --backend vulkan` + `amafloat-gpu` 커널): 배치 프리필(×4.7–×8.9), `--kvz`, 스냅샷, Qwen4 MoE
 - [x] Metal 백엔드(`--backend metal`): CPU 에뮬레이션과 `aarch64-apple-darwin` 빌드로 검증한 MSL 3.0 커널과 엔진
+- [x] OpenGL 백엔드(`--backend opengl`, Linux): Vulkan 없는 GPU에서 BF16 Llama 계열 모델, Fermi GT 730에서 테스트
 - [x] 디퓨전(`amafloat-torch` + ComfyUI 노드): SANA 600M(`−280 MiB`), Wan2.1 1.3B(`−896 MiB`), `set_budget` VRAM 하이브리드
 - [x] GPU 없는 CI: rustfmt, clippy `-D warnings`, 테스트, `--engine mock`으로 SDK 검증, 컨테이너에서 CUDA PTX 빌드
 

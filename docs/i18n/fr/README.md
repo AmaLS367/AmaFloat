@@ -102,6 +102,8 @@ Pointez n'importe quel client OpenAI vers `http://127.0.0.1:8080/v1` (le même s
 >
 > 🕰️ **Une GTX 1060 ou une autre carte plus ancienne ?** Voyez ce qui tient et comment le lancer : [Vieux GPU, poids en pleine précision](older-gpus.md).
 >
+> 🧟 **Même Fermi tourne.** Une GT 730 de 2010, sans Vulkan ni CUDA, discute à 18 tok/s avec des poids BF16 en pleine précision : [backend OpenGL](older-gpus.md#opengl).
+>
 > **[Guide du paquet CLI](cli.md)** · [Téléchargements ZIP autonomes](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Guide du serveur et des clients](serving.md) · [Synthèse vocale](speech.md) · [Diffusion et ComfyUI](diffusion.md) · [Quantification cachée](hidden-quantization.md)
 
 ---
@@ -113,6 +115,7 @@ Pointez n'importe quel client OpenAI vers `http://127.0.0.1:8080/v1` (le même s
 | **CUDA** (`sm_75+`) | ✅ Pris en charge | Mégakernel persistant (`amafloat-run` / `amafloat-serve`), décodage spéculatif (`--spec` / `--mtp` / `--dflash` ; `--spec` / `--dflash` aussi sur Vulkan) et `mistral.rs --isq amaf`. Une seule compilation tourne sur tout GPU NVIDIA à partir de Turing (T4, A10/A10G, A100, L4, H100, B200, RTX 20xx–50xx) grâce au PTX `sm_75` (`sm_70` V100 non testée avec CUDA 12). **Pascal** (GTX 10xx, P100) a sa propre compilation : [`sm_60` avec CUDA 12](older-gpus.md), 🧪 pas encore lancée sur un tel GPU. |
 | **Vulkan** (`1.2`) | ✅ Pris en charge | Sert de base à `pip install amafloat` et aux ZIP autonomes (`--backend vulkan` sur AMD, Intel, NVIDIA) : modèles de type Llama, LFM3, Nanbeige, Phi-3/3.5/4-mini, Qwen3.5, SenseNova-Loop, Gemma 4, Muse Glimmer 1.5, Qwen4 MoE avec experts en mémoire visible par l'hôte ; BF16, `--hz`, `--kvz`, prefill par lots, instantanés ([détails](#vulkan-engine)). |
 | **Metal** (`Metal 3`) | 🧪 Implémenté, pas lancé sur du matériel | Apple Silicon (`--backend metal`) : même moteur et noyaux MSL générés (`ops.comp` → SPIR-V → MSL), tous les modèles et options de Vulkan ([détails](#metal-engine)). Vérifié par émulation MSL sur CPU et compilation pour `aarch64-apple-darwin`. |
+| **OpenGL** (`4.3`) | 🧪 Nouveau, pour les très vieux GPU | Linux, `--backend opengl`, compilation depuis les sources : GPU sans Vulkan ni CUDA actuel. Modèles de type Llama en BF16 (sans `--hz`). Une GT 730 de la famille Fermi exécute SmolLM2-135M à 18 tok/s ([guide](older-gpus.md#opengl)). |
 | **CPU** | ✅ Pris en charge | `mistral.rs --cpu --dtype bf16 --isq amaf` (~46% de RAM en moins grâce au `HgemvLayout` partagé), `amafloat-run --engine candle --cpu` et `amafloat bench`. |
 | **PyTorch / ComfyUI** | ✅ Pris en charge | `amafloat-torch` (`crates/amafloat-torch`, `import amafloat`) + nœuds [`comfyui/`](../../../comfyui) pour `diffusers` / Wan2.1 / SANA ([détails](#diffusion)). |
 
@@ -758,6 +761,7 @@ Des idées à construire et à mesurer, pas des engagements. Elles ne restent qu
 - [x] Intégration à `mistral.rs` (`--isq amaf` sur CUDA et CPU)
 - [x] Backend Vulkan (`amafloat-run` / `amafloat-serve --backend vulkan` + noyaux d'`amafloat-gpu`) : prefill par lots (×4.7–×8.9), `--kvz`, instantanés, Qwen4 MoE
 - [x] Backend Metal (`--backend metal`) : noyaux et moteur MSL 3.0 vérifiés en émulation CPU et compilation `aarch64-apple-darwin`
+- [x] Backend OpenGL (`--backend opengl`, Linux) : modèles de type Llama en BF16 sur des GPU sans Vulkan, testé sur une GT 730 Fermi
 - [x] Diffusion (`amafloat-torch` + nœuds ComfyUI) : SANA 600M (`−280 MiB`), Wan2.1 1.3B (`−896 MiB`), hybride de VRAM avec `set_budget`
 - [x] CI sans GPU : rustfmt, clippy `-D warnings`, tests, vérification des SDK avec `--engine mock`, compilation du PTX CUDA en conteneur
 

@@ -102,6 +102,8 @@ amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
 >
 > 🕰️ **手头是 GTX 1060 或其他旧卡？** 看看放得下什么、怎么运行：[旧 GPU，全精度权重](older-gpus.md)。
 >
+> 🧟 **连 Fermi 都能跑。** 一张 2010 年的 GT 730（没有 Vulkan，也没有 CUDA）用全精度 BF16 权重以 18 tok/s 对话：[OpenGL 后端](older-gpus.md#opengl)。
+>
 > **[CLI 使用指南](cli.md)** · [独立 ZIP 下载](https://github.com/AmaLS367/AmaFloat/releases/latest) · [服务器与客户端指南](serving.md) · [文本转语音](speech.md) · [扩散模型与 ComfyUI](diffusion.md) · [隐藏的量化](hidden-quantization.md)
 
 ---
@@ -113,6 +115,7 @@ amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
 | **CUDA** (`sm_75+`) | ✅ 支持 | 常驻巨型内核（`amafloat-run` / `amafloat-serve`）、推测解码（`--spec` / `--mtp` / `--dflash`；`--spec` / `--dflash` 也支持 Vulkan）以及 `mistral.rs --isq amaf`。一次构建即可通过 `sm_75` PTX 在 Turing 及以后的任何 NVIDIA GPU 上运行（T4、A10/A10G、A100、L4、H100、B200、RTX 20xx–50xx；`sm_70` 的 V100 尚未用 CUDA 12 测试）。**Pascal**（GTX 10xx、P100）有单独的构建：[`sm_60` 搭配 CUDA 12](older-gpus.md)，🧪 尚未在这类 GPU 上运行过。 |
 | **Vulkan** (`1.2`) | ✅ 支持 | 支撑 `pip install amafloat` 和独立 ZIP（`--backend vulkan`，适用于 AMD、Intel、NVIDIA）：类 Llama 模型、LFM3、Nanbeige、Phi-3/3.5/4-mini、Qwen3.5、SenseNova-Loop、Gemma 4、Muse Glimmer 1.5、专家位于主机可见内存的 Qwen4 MoE；支持 BF16、`--hz`、`--kvz`、批量预填充和快照（[详情](#vulkan-engine)）。 |
 | **Metal** (`Metal 3`) | 🧪 已实现，尚未在硬件上运行 | Apple Silicon（`--backend metal`）：相同的引擎和生成的 MSL 内核（`ops.comp` → SPIR-V → MSL），支持 Vulkan 的全部模型和选项（[详情](#metal-engine)）。已通过 CPU 上的 MSL 模拟和 `aarch64-apple-darwin` 编译验证。 |
+| **OpenGL** (`4.3`) | 🧪 新增，面向非常老的 GPU | Linux，`--backend opengl`，源码构建：适用于没有 Vulkan、也没有当前版本 CUDA 的 GPU。支持 BF16 的类 Llama 模型（无 `--hz`）。Fermi 家族的 GT 730 以 18 tok/s 运行 SmolLM2-135M（[指南](older-gpus.md#opengl)）。 |
 | **CPU** | ✅ 支持 | `mistral.rs --cpu --dtype bf16 --isq amaf`（借助共享的 `HgemvLayout`，内存减少 ~46%）、`amafloat-run --engine candle --cpu` 和 `amafloat bench`。 |
 | **PyTorch / ComfyUI** | ✅ 支持 | `amafloat-torch`（`crates/amafloat-torch`，`import amafloat`）以及用于 `diffusers` / Wan2.1 / SANA 的 [`comfyui/`](../../../comfyui) 节点（[详情](#diffusion)）。 |
 
@@ -758,6 +761,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - [x] `mistral.rs` 集成（CUDA 和 CPU 上的 `--isq amaf`）
 - [x] Vulkan 后端（`amafloat-run` / `amafloat-serve --backend vulkan` + `amafloat-gpu` 内核）：批量预填充（×4.7–×8.9）、`--kvz`、快照、Qwen4 MoE
 - [x] Metal 后端（`--backend metal`）：MSL 3.0 内核与引擎已通过 CPU 模拟和 `aarch64-apple-darwin` 构建验证
+- [x] OpenGL 后端（`--backend opengl`，Linux）：在没有 Vulkan 的 GPU 上运行 BF16 类 Llama 模型，已在 Fermi GT 730 上测试
 - [x] 扩散模型（`amafloat-torch` + ComfyUI 节点）：SANA 600M（`−280 MiB`）、Wan2.1 1.3B（`−896 MiB`）、`set_budget` 混合显存预算
 - [x] 无 GPU 的 CI：rustfmt、clippy `-D warnings`、测试、用 `--engine mock` 验证 SDK、在容器中构建 CUDA PTX
 

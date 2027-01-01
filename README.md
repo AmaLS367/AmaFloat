@@ -106,6 +106,8 @@ Point any OpenAI client to `http://127.0.0.1:8080/v1` (the same server also hand
 >
 > 🕰️ **GTX 1060 or another older card?** See what fits and how to run it: [Old GPU, full-precision weights](docs/older-gpus.md).
 >
+> 🧟 **Even Fermi runs.** A GT 730 from 2010, with no Vulkan and no CUDA, chats at 18 tok/s on full-precision BF16 weights: [OpenGL backend](docs/older-gpus.md#opengl).
+>
 > **[CLI package guide](docs/cli.md)** · [Standalone ZIP downloads](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Server & clients guide](docs/serving.md) · [vLLM plugin](docs/vllm.md) · [Text to speech](docs/speech.md) · [Diffusion & ComfyUI](docs/diffusion.md) · [Hidden quantization](docs/hidden-quantization.md)
 
 ---

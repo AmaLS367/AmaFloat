@@ -102,6 +102,8 @@ amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
 >
 > 🕰️ **GTX 1060 などの古いカードをお持ちですか？** 何が入り、どう動かすかはこちら：[古い GPU、フル精度の重み](older-gpus.md)。
 >
+> 🧟 **Fermi でも動きます。** 2010 年の GT 730（Vulkan も CUDA もなし）が、フル精度の BF16 重みのまま 18 tok/s で会話します：[OpenGL バックエンド](older-gpus.md#opengl)。
+>
 > **[CLI パッケージガイド](cli.md)** · [スタンドアロン ZIP のダウンロード](https://github.com/AmaLS367/AmaFloat/releases/latest) · [サーバーとクライアントのガイド](serving.md) · [音声合成](speech.md) · [拡散モデルと ComfyUI](diffusion.md) · [隠れた量子化](hidden-quantization.md)
 
 ---
@@ -113,6 +115,7 @@ amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
 | **CUDA** (`sm_75+`) | ✅ 対応 | 常駐メガカーネル（`amafloat-run` / `amafloat-serve`）、投機的デコード（`--spec` / `--mtp` / `--dflash`。`--spec` / `--dflash` は Vulkan でも利用可）、`mistral.rs --isq amaf`。`sm_75` PTX により、1 つのビルドが Turing 以降のすべての NVIDIA GPU で動きます（T4、A10/A10G、A100、L4、H100、B200、RTX 20xx–50xx）。`sm_70` の V100 は CUDA 12 で未検証です。**Pascal**（GTX 10xx、P100）には専用ビルドがあります：[CUDA 12 での `sm_60`](older-gpus.md)、🧪 該当 GPU ではまだ実行していません。 |
 | **Vulkan** (`1.2`) | ✅ 対応 | `pip install amafloat` とスタンドアロン ZIP の基盤です（`--backend vulkan`、AMD・Intel・NVIDIA）。Llama 系、LFM3、Nanbeige、Phi-3/3.5/4-mini、Qwen3.5、SenseNova-Loop、Gemma 4、Muse Glimmer 1.5、エキスパートをホスト可視メモリに置く Qwen4 MoE に対応し、BF16、`--hz`、`--kvz`、バッチプリフィル、スナップショットが使えます（[詳細](#vulkan-engine)）。 |
 | **Metal** (`Metal 3`) | 🧪 実装済み、実機では未実行 | Apple Silicon（`--backend metal`）：同じエンジンと生成された MSL カーネル（`ops.comp` → SPIR-V → MSL）で、Vulkan のすべてのモデルとオプションに対応（[詳細](#metal-engine)）。CPU での MSL エミュレーションと `aarch64-apple-darwin` 向けコンパイルで検証済みです。 |
+| **OpenGL** (`4.3`) | 🧪 新規、非常に古い GPU 向け | Linux、`--backend opengl`、ソースビルド：Vulkan も現行の CUDA も使えない GPU 向け。BF16 の Llama 系モデル（`--hz` なし）。Fermi 世代の GT 730 が SmolLM2-135M を 18 tok/s で実行します（[ガイド](older-gpus.md#opengl)）。 |
 | **CPU** | ✅ 対応 | `mistral.rs --cpu --dtype bf16 --isq amaf`（共有の `HgemvLayout` により RAM を ~46% 削減）、`amafloat-run --engine candle --cpu`、`amafloat bench`。 |
 | **PyTorch / ComfyUI** | ✅ 対応 | `amafloat-torch`（`crates/amafloat-torch`、`import amafloat`）と、`diffusers` / Wan2.1 / SANA 向けの [`comfyui/`](../../../comfyui) ノード（[詳細](#diffusion)）。 |
 
@@ -758,6 +761,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - [x] `mistral.rs` への統合（CUDA と CPU での `--isq amaf`）
 - [x] Vulkan バックエンド（`amafloat-run` / `amafloat-serve --backend vulkan` + `amafloat-gpu` カーネル）：バッチプリフィル（×4.7–×8.9）、`--kvz`、スナップショット、Qwen4 MoE
 - [x] Metal バックエンド（`--backend metal`）：MSL 3.0 のカーネルとエンジンを CPU エミュレーションと `aarch64-apple-darwin` ビルドで検証済み
+- [x] OpenGL バックエンド（`--backend opengl`、Linux）：Vulkan のない GPU で BF16 の Llama 系モデル、Fermi の GT 730 でテスト済み
 - [x] 拡散モデル（`amafloat-torch` + ComfyUI ノード）：SANA 600M（`−280 MiB`）、Wan2.1 1.3B（`−896 MiB`）、`set_budget` による VRAM ハイブリッド
 - [x] GPU 不要の CI：rustfmt、clippy `-D warnings`、テスト、`--engine mock` による SDK 検証、コンテナでの CUDA PTX ビルド
 

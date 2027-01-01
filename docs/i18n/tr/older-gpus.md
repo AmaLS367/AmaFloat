@@ -15,7 +15,7 @@
   <img src="../../assets/older-gpus-vram-light.svg" alt="Kart boyutuna karşı BF16 ve AmaFloat --hz toplam VRAM'i: LFM3-1.7B 3 GB'lık, Phi-3.5-mini 8 GB'lık karta yalnızca --hz ile sığar" width="900">
 </picture>
 
-**Başla:** [Kartını bul](#find-your-card) · [Ne sığar](#what-fits) · [İki dakikada başlangıç](#vulkan) · [Pascal'da CUDA](#cuda)
+**Başla:** [Kartını bul](#find-your-card) · [Ne sığar](#what-fits) · [İki dakikada başlangıç](#vulkan) · [Pascal'da CUDA](#cuda) · [OpenGL ile Fermi](#opengl)
 
 **Sonra:** [Kartını bildir](#report) · [Sorun giderme](#troubleshooting) · [ComfyUI](#comfyui) · [Kaputun altında](#under-the-hood)
 
@@ -35,7 +35,7 @@
 | **GTX 1050 – 1080 Ti**, Titan Xp, P4, P40, P100 | Pascal · `sm_60` / `sm_61` | ✅ [**Pascal derlemesi**](#cuda) | 🧪 dene |
 | **GTX 750 Ti, 9xx** | Maxwell · `sm_5x` | — | 🧪 dene |
 | **GTX 6xx / 7xx**, GT 730 (GK208) | Kepler · `sm_3x` | — | 🎲 [sürücü izin verirse](#vulkan) |
-| **GTX 4xx / 5xx**, GT 730 (GF108) | Fermi · `sm_2x` | — | — Vulkan sürücüsü yok, ama ✅ [**OpenGL**](../../older-gpus.md#opengl) var |
+| **GTX 4xx / 5xx**, GT 730 (GF108) | Fermi · `sm_2x` | — | — Vulkan sürücüsü yok, ama ✅ [**OpenGL**](#opengl) var |
 
 ✅ ölçüldü · 🧪 çalışmalı, henüz kimse bir çalıştırma bildirmedi · 🎲 zayıf bir ihtimal
 
@@ -155,6 +155,39 @@ scripts/build_colab.sh --pascal      # → target/colab-pascal/amafloat-<commit>
 Arşivi kopyala ve aç. Eski bilgisayara yalnızca sürücüsü ve CUDA 12 kitaplıkları gerekir, derleyici gerekmez.
 
 </details>
+
+<a id="opengl"></a>
+
+## 🧟 Vulkan da CUDA da yok mu? OpenGL
+
+Eskiden burada Fermi için «dinlenme vakti» yazıyordu. Sonra bir **GT 730 2 GB** (GF108, 2010 yapımı bir yonga),
+SmolLM2-135M'i tam BF16 hassasiyetinde, Linux ile gelen açık kaynak sürücüyle **18 tok/s** hızında çalıştırdı.
+
+OpenGL motoru yalnızca **Linux ve OpenGL 4.3** ister. Araç takımı, kapalı sürücü ya da shader derleyicisi gerekmez:
+
+```bash
+cargo build --release -p amafloat-engine --no-default-features --features opengl --bin amafloat-run --bin amafloat-serve
+
+hf download HuggingFaceTB/SmolLM2-135M-Instruct --local-dir models/smollm2-135m
+target/release/amafloat-run --backend opengl --model models/smollm2-135m --chat --prompt "Why is the sky blue?"
+```
+
+| GT 730 (GF108, 2 GB DDR3, nouveau), SmolLM2-135M-Instruct | İstem | Üretim |
+| :--- | ---: | ---: |
+| Kısa sohbet (16 token girdi) | 46 tok/s | **17.8 tok/s** |
+| Uzun istem (713 token girdi) | 45 tok/s | **13.4 tok/s** |
+
+**Sayılar nasıl okunur**
+
+- 🐌 **Kart tam hızda bile değildi.** nouveau onu 700 MHz yerine 405 MHz'de bırakıyor ve bunu değiştirmedik.
+- 🧩 **Neler çalışır:** BF16 ağırlıklı Llama benzeri modeller (Llama, SmolLM2, Mistral, Qwen2, Qwen3), `.safetensors` ya da
+  `.amaf` dosyasından, `amafloat-run` ve `amafloat-serve` ile.
+- ⚖️ ***Dürüst sınır:*** ağırlıklar VRAM'de **sıkıştırılmadan** durur. Burada `--hz`, `--kvz` ve spekülatif çözme yok:
+  `.amaf` yalnızca diskten tasarruf sağlar. Vulkan'ı olan her şeyde [Vulkan](#vulkan) kullanın.
+- 🎯 **CPU ile karşılaştırıldı:** gerçek modelde 32 adımda logit'ler en fazla 0.38 farklı çıkıyor ve en olası token yalnızca
+  ikisi neredeyse eşitken değişiyor. Aynı testler bir RTX 3050 ve bir Intel UHD üzerinde de geçiyor.
+
+Birden çok GPU mu var? `--device N` ile birini seçin. `AMAF_GL_PROFILE=1` zamanın nereye gittiğini gösterir.
 
 <a id="report"></a>
 

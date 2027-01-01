@@ -15,7 +15,7 @@
   <img src="../../assets/older-gpus-vram-light.svg" alt="카드 용량 대비 BF16과 AmaFloat --hz의 총 VRAM: LFM3-1.7B는 3 GB 카드에, Phi-3.5-mini는 8 GB 카드에 --hz로만 들어감" width="900">
 </picture>
 
-**시작:** [내 카드 찾기](#find-your-card) · [들어가는 모델](#what-fits) · [2분 만에 시작](#vulkan) · [Pascal의 CUDA](#cuda)
+**시작:** [내 카드 찾기](#find-your-card) · [들어가는 모델](#what-fits) · [2분 만에 시작](#vulkan) · [Pascal의 CUDA](#cuda) · [OpenGL로 Fermi](#opengl)
 
 **다음:** [내 카드 결과 알리기](#report) · [문제 해결](#troubleshooting) · [ComfyUI](#comfyui) · [내부 구조](#under-the-hood)
 
@@ -35,7 +35,7 @@
 | **GTX 1050 – 1080 Ti**, Titan Xp, P4, P40, P100 | Pascal · `sm_60` / `sm_61` | ✅ [**Pascal 빌드**](#cuda) | 🧪 시도해 보세요 |
 | **GTX 750 Ti, 9xx** | Maxwell · `sm_5x` | — | 🧪 시도해 보세요 |
 | **GTX 6xx / 7xx**, GT 730 (GK208) | Kepler · `sm_3x` | — | 🎲 [드라이버가 허락하면](#vulkan) |
-| **GTX 4xx / 5xx**, GT 730 (GF108) | Fermi · `sm_2x` | — | — Vulkan 드라이버 없음, 대신 ✅ [**OpenGL**](../../older-gpus.md#opengl) |
+| **GTX 4xx / 5xx**, GT 730 (GF108) | Fermi · `sm_2x` | — | — Vulkan 드라이버 없음, 대신 ✅ [**OpenGL**](#opengl) |
 
 ✅ 측정함 · 🧪 될 것 같지만 아직 보고 없음 · 🎲 가능성 낮음
 
@@ -155,6 +155,39 @@ scripts/build_colab.sh --pascal      # → target/colab-pascal/amafloat-<commit>
 아카이브를 옮겨 압축을 푸세요. 오래된 PC에는 드라이버와 CUDA 12 라이브러리만 있으면 되고 컴파일러는 필요 없습니다.
 
 </details>
+
+<a id="opengl"></a>
+
+## 🧟 Vulkan도 CUDA도 없나요? OpenGL
+
+예전에는 여기 Fermi 옆에 “이제 쉴 때”라고 적었습니다. 그런데 **GT 730 2 GB**(GF108, 2010년 칩)가 Linux에 포함된
+오픈 소스 드라이버로 SmolLM2-135M을 전체 BF16 정밀도에서 **18 tok/s**로 실행했습니다.
+
+OpenGL 엔진에는 **Linux와 OpenGL 4.3**만 있으면 됩니다. 툴킷도, 독점 드라이버도, 셰이더 컴파일러도 필요 없습니다:
+
+```bash
+cargo build --release -p amafloat-engine --no-default-features --features opengl --bin amafloat-run --bin amafloat-serve
+
+hf download HuggingFaceTB/SmolLM2-135M-Instruct --local-dir models/smollm2-135m
+target/release/amafloat-run --backend opengl --model models/smollm2-135m --chat --prompt "Why is the sky blue?"
+```
+
+| GT 730 (GF108, 2 GB DDR3, nouveau), SmolLM2-135M-Instruct | 프롬프트 | 생성 |
+| :--- | ---: | ---: |
+| 짧은 대화(입력 16토큰) | 46 tok/s | **17.8 tok/s** |
+| 긴 프롬프트(입력 713토큰) | 45 tok/s | **13.4 tok/s** |
+
+**수치 읽는 법**
+
+- 🐌 **카드는 최고 속도도 아니었습니다.** nouveau는 700 MHz 대신 405 MHz에 두며, 저희는 바꾸지 않았습니다.
+- 🧩 **실행되는 것:** BF16 가중치의 Llama 계열 모델(Llama, SmolLM2, Mistral, Qwen2, Qwen3). `.safetensors` 또는
+  `.amaf`에서, `amafloat-run`과 `amafloat-serve`로.
+- ⚖️ ***솔직한 한계:*** 가중치는 VRAM에 **압축 없이** 올라갑니다. `--hz`, `--kvz`, 추측 디코딩은 없습니다:
+  `.amaf`는 디스크 공간만 절약합니다. Vulkan이 있다면 [Vulkan](#vulkan)을 쓰세요.
+- 🎯 **CPU와 대조 확인:** 실제 모델에서 32단계 동안 logits 차이는 최대 0.38이며, 가장 유력한 토큰은
+  두 토큰이 거의 동점일 때만 바뀝니다. 같은 테스트가 RTX 3050과 Intel UHD에서도 통과합니다.
+
+GPU가 여러 개라면 `--device N`으로 고르세요. `AMAF_GL_PROFILE=1`은 시간이 어디에 쓰이는지 보여 줍니다.
 
 <a id="report"></a>
 

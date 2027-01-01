@@ -15,7 +15,7 @@
   <img src="../../assets/older-gpus-vram-light.svg" alt="BF16 と AmaFloat --hz の合計 VRAM とカードの容量の比較：LFM3-1.7B が 3 GB カードに、Phi-3.5-mini が 8 GB カードに入るのは --hz だけ" width="900">
 </picture>
 
-**はじめに:** [カードを探す](#find-your-card) · [何が入るか](#what-fits) · [2 分で開始](#vulkan) · [Pascal での CUDA](#cuda)
+**はじめに:** [カードを探す](#find-your-card) · [何が入るか](#what-fits) · [2 分で開始](#vulkan) · [Pascal での CUDA](#cuda) · [Fermi を OpenGL で](#opengl)
 
 **次に:** [カードの結果を報告する](#report) · [トラブルシューティング](#troubleshooting) · [ComfyUI](#comfyui) · [内部の仕組み](#under-the-hood)
 
@@ -35,7 +35,7 @@
 | **GTX 1050 – 1080 Ti**, Titan Xp, P4, P40, P100 | Pascal · `sm_60` / `sm_61` | ✅ [**Pascal ビルド**](#cuda) | 🧪 お試しを |
 | **GTX 750 Ti, 9xx** | Maxwell · `sm_5x` | — | 🧪 お試しを |
 | **GTX 6xx / 7xx**, GT 730 (GK208) | Kepler · `sm_3x` | — | 🎲 [ドライバー次第](#vulkan) |
-| **GTX 4xx / 5xx**, GT 730 (GF108) | Fermi · `sm_2x` | — | — Vulkan ドライバーなし、ただし ✅ [**OpenGL**](../../older-gpus.md#opengl) |
+| **GTX 4xx / 5xx**, GT 730 (GF108) | Fermi · `sm_2x` | — | — Vulkan ドライバーなし、ただし ✅ [**OpenGL**](#opengl) |
 
 ✅ 測定済み · 🧪 動くはずだが、まだ報告なし · 🎲 望み薄
 
@@ -155,6 +155,39 @@ scripts/build_colab.sh --pascal      # → target/colab-pascal/amafloat-<commit>
 アーカイブをコピーして展開します。古い PC に必要なのはドライバーと CUDA 12 のライブラリだけで、コンパイラは不要です。
 
 </details>
+
+<a id="opengl"></a>
+
+## 🧟 Vulkan も CUDA もない？ OpenGL があります
+
+以前ここには Fermi について「そろそろ引退」と書いていました。ところが **GT 730 2 GB**（GF108、2010 年のチップ）が、
+Linux に付属するオープンソースドライバーで、SmolLM2-135M をフル BF16 精度の **18 tok/s** で動かしました。
+
+OpenGL エンジンに必要なのは **Linux と OpenGL 4.3** だけです。ツールキットも、プロプライエタリドライバーも、シェーダーコンパイラーも不要です：
+
+```bash
+cargo build --release -p amafloat-engine --no-default-features --features opengl --bin amafloat-run --bin amafloat-serve
+
+hf download HuggingFaceTB/SmolLM2-135M-Instruct --local-dir models/smollm2-135m
+target/release/amafloat-run --backend opengl --model models/smollm2-135m --chat --prompt "Why is the sky blue?"
+```
+
+| GT 730 (GF108, 2 GB DDR3, nouveau), SmolLM2-135M-Instruct | プロンプト | 生成 |
+| :--- | ---: | ---: |
+| 短いチャット（入力 16 トークン） | 46 tok/s | **17.8 tok/s** |
+| 長いプロンプト（入力 713 トークン） | 45 tok/s | **13.4 tok/s** |
+
+**数字の読み方**
+
+- 🐌 **カードは全速ですらありませんでした。** nouveau は 700 MHz のところを 405 MHz のままにしていて、私たちも変えていません。
+- 🧩 **動くもの:** BF16 重みの Llama 系モデル（Llama、SmolLM2、Mistral、Qwen2、Qwen3）。`.safetensors` または
+  `.amaf` から、`amafloat-run` と `amafloat-serve` で。
+- ⚖️ ***正直な限界:*** 重みは VRAM に**非圧縮**で置かれます。`--hz`、`--kvz`、投機的デコードはありません：
+  `.amaf` が節約するのはディスク容量だけです。Vulkan があるなら [Vulkan](#vulkan) を使ってください。
+- 🎯 **CPU と照合済み:** 実モデルで 32 ステップ実行したとき、logits の差は最大 0.38 で、最有力トークンが変わるのは
+  2 つがほぼ同点の場合だけです。同じテストは RTX 3050 と Intel UHD でも通ります。
+
+GPU が複数ある場合は `--device N` で選びます。`AMAF_GL_PROFILE=1` で時間の内訳が分かります。
 
 <a id="report"></a>
 

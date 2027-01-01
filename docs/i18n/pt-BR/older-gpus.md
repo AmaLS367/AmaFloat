@@ -15,7 +15,7 @@
   <img src="../../assets/older-gpus-vram-light.svg" alt="VRAM total do BF16 e do AmaFloat --hz em relação ao tamanho da placa: o LFM3-1.7B cabe em uma placa de 3 GB e o Phi-3.5-mini em uma de 8 GB só com --hz" width="900">
 </picture>
 
-**Comece:** [Encontre sua placa](#find-your-card) · [O que cabe](#what-fits) · [Início em dois minutos](#vulkan) · [CUDA em Pascal](#cuda)
+**Comece:** [Encontre sua placa](#find-your-card) · [O que cabe](#what-fits) · [Início em dois minutos](#vulkan) · [CUDA em Pascal](#cuda) · [Fermi, com OpenGL](#opengl)
 
 **Depois:** [Relate sua placa](#report) · [Solução de problemas](#troubleshooting) · [ComfyUI](#comfyui) · [Por dentro](#under-the-hood)
 
@@ -35,7 +35,7 @@
 | **GTX 1050 – 1080 Ti**, Titan Xp, P4, P40, P100 | Pascal · `sm_60` / `sm_61` | ✅ [**build para Pascal**](#cuda) | 🧪 experimente |
 | **GTX 750 Ti, 9xx** | Maxwell · `sm_5x` | — | 🧪 experimente |
 | **GTX 6xx / 7xx**, GT 730 (GK208) | Kepler · `sm_3x` | — | 🎲 [se o driver permitir](#vulkan) |
-| **GTX 4xx / 5xx**, GT 730 (GF108) | Fermi · `sm_2x` | — | — sem driver Vulkan, mas ✅ [**OpenGL**](../../older-gpus.md#opengl) |
+| **GTX 4xx / 5xx**, GT 730 (GF108) | Fermi · `sm_2x` | — | — sem driver Vulkan, mas ✅ [**OpenGL**](#opengl) |
 
 ✅ medido · 🧪 deve funcionar, ninguém relatou uma execução ainda · 🎲 chance remota
 
@@ -155,6 +155,39 @@ scripts/build_colab.sh --pascal      # → target/colab-pascal/amafloat-<commit>
 Copie o arquivo e descompacte-o. O PC antigo só precisa do driver e das bibliotecas do CUDA 12, sem compilador.
 
 </details>
+
+<a id="opengl"></a>
+
+## 🧟 Sem Vulkan nem CUDA? OpenGL
+
+Antes escrevíamos aqui que era «hora de descansar» para as Fermi. Então uma **GT 730 de 2 GB** (GF108, um chip de 2010) rodou o
+SmolLM2-135M em precisão BF16 completa a **18 tok/s**, com o driver aberto que vem no Linux.
+
+O motor OpenGL precisa de **Linux e OpenGL 4.3**. Sem toolkit, sem driver proprietário, sem compilador de shaders:
+
+```bash
+cargo build --release -p amafloat-engine --no-default-features --features opengl --bin amafloat-run --bin amafloat-serve
+
+hf download HuggingFaceTB/SmolLM2-135M-Instruct --local-dir models/smollm2-135m
+target/release/amafloat-run --backend opengl --model models/smollm2-135m --chat --prompt "Why is the sky blue?"
+```
+
+| GT 730 (GF108, 2 GB DDR3, nouveau), SmolLM2-135M-Instruct | Prompt | Geração |
+| :--- | ---: | ---: |
+| Chat curto (16 tokens de entrada) | 46 tok/s | **17.8 tok/s** |
+| Prompt longo (713 tokens de entrada) | 45 tok/s | **13.4 tok/s** |
+
+**Como ler os números**
+
+- 🐌 **A placa nem estava na velocidade máxima.** O nouveau a deixa em 405 MHz dos seus 700, e não mudamos isso.
+- 🧩 **O que roda:** modelos tipo Llama com pesos BF16 (Llama, SmolLM2, Mistral, Qwen2, Qwen3), de `.safetensors` ou
+  `.amaf`, no `amafloat-run` e no `amafloat-serve`.
+- ⚖️ ***Limite honesto:*** os pesos ficam **sem compressão** na VRAM. Aqui não há `--hz`, `--kvz` nem decodificação especulativa:
+  `.amaf` só economiza disco. Em qualquer coisa que tenha Vulkan, use [Vulkan](#vulkan).
+- 🎯 **Conferido contra a CPU:** em 32 passos no modelo real os logits diferem no máximo 0.38, e o token mais provável só muda
+  onde dois estavam quase empatados. Os mesmos testes passam em uma RTX 3050 e em uma Intel UHD.
+
+Várias GPUs? Escolha uma com `--device N`. `AMAF_GL_PROFILE=1` mostra para onde vai o tempo.
 
 <a id="report"></a>
 

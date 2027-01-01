@@ -15,7 +15,7 @@
   <img src="../../assets/older-gpus-vram-light.svg" alt="BF16 与 AmaFloat --hz 的总显存对比显卡容量：LFM3-1.7B 只有用 --hz 才能放进 3 GB 显卡，Phi-3.5-mini 只有用 --hz 才能放进 8 GB 显卡" width="900">
 </picture>
 
-**开始：** [找到你的显卡](#find-your-card) · [放得下什么](#what-fits) · [两分钟上手](#vulkan) · [Pascal 上的 CUDA](#cuda)
+**开始：** [找到你的显卡](#find-your-card) · [放得下什么](#what-fits) · [两分钟上手](#vulkan) · [Pascal 上的 CUDA](#cuda) · [用 OpenGL 跑 Fermi](#opengl)
 
 **然后：** [报告你的显卡](#report) · [故障排除](#troubleshooting) · [ComfyUI](#comfyui) · [技术细节](#under-the-hood)
 
@@ -35,7 +35,7 @@
 | **GTX 1050 – 1080 Ti**, Titan Xp, P4, P40, P100 | Pascal · `sm_60` / `sm_61` | ✅ [**Pascal 构建**](#cuda) | 🧪 试一试 |
 | **GTX 750 Ti, 9xx** | Maxwell · `sm_5x` | — | 🧪 试一试 |
 | **GTX 6xx / 7xx**, GT 730 (GK208) | Kepler · `sm_3x` | — | 🎲 [看驱动是否支持](#vulkan) |
-| **GTX 4xx / 5xx**, GT 730 (GF108) | Fermi · `sm_2x` | — | — 没有 Vulkan 驱动，但 ✅ 可用 [**OpenGL**](../../older-gpus.md#opengl) |
+| **GTX 4xx / 5xx**, GT 730 (GF108) | Fermi · `sm_2x` | — | — 没有 Vulkan 驱动，但 ✅ 可用 [**OpenGL**](#opengl) |
 
 ✅ 已测量 · 🧪 应该可行，但还没有人报告过 · 🎲 希望渺茫
 
@@ -155,6 +155,39 @@ scripts/build_colab.sh --pascal      # → target/colab-pascal/amafloat-<commit>
 把归档复制过去并解包。旧电脑只需要驱动和 CUDA 12 库，不需要编译器。
 
 </details>
+
+<a id="opengl"></a>
+
+## 🧟 没有 Vulkan，也没有 CUDA？用 OpenGL
+
+我们曾经在这里给 Fermi 写的是“该退休了”。后来一张 **GT 730 2 GB**（GF108，2010 年的芯片）用 Linux 自带的
+开源驱动，以完整的 BF16 精度运行 SmolLM2-135M，速度 **18 tok/s**。
+
+OpenGL 引擎只需要 **Linux 和 OpenGL 4.3**。不需要工具包、专有驱动或着色器编译器：
+
+```bash
+cargo build --release -p amafloat-engine --no-default-features --features opengl --bin amafloat-run --bin amafloat-serve
+
+hf download HuggingFaceTB/SmolLM2-135M-Instruct --local-dir models/smollm2-135m
+target/release/amafloat-run --backend opengl --model models/smollm2-135m --chat --prompt "Why is the sky blue?"
+```
+
+| GT 730 (GF108, 2 GB DDR3, nouveau), SmolLM2-135M-Instruct | 提示词 | 生成 |
+| :--- | ---: | ---: |
+| 短对话（输入 16 个 token） | 46 tok/s | **17.8 tok/s** |
+| 长提示词（输入 713 个 token） | 45 tok/s | **13.4 tok/s** |
+
+**如何看这些数字**
+
+- 🐌 **这张卡甚至没有跑满。** nouveau 让它停在 405 MHz（标称 700），我们没有改动。
+- 🧩 **能运行什么：** BF16 权重的类 Llama 模型（Llama、SmolLM2、Mistral、Qwen2、Qwen3），从 `.safetensors` 或
+  `.amaf` 加载，用 `amafloat-run` 和 `amafloat-serve`。
+- ⚖️ ***如实说明的限制：*** 权重在显存中是**未压缩**的。这里没有 `--hz`、`--kvz`，也没有推测解码：
+  `.amaf` 只节省磁盘空间。只要有 Vulkan，就请用 [Vulkan](#vulkan)。
+- 🎯 **与 CPU 核对过：** 在真实模型上跑 32 步，logits 最多相差 0.38，只有当两个 token 几乎打平时，
+  最可能的 token 才会改变。同样的测试在 RTX 3050 和 Intel UHD 上也通过。
+
+有多张 GPU？用 `--device N` 选择。`AMAF_GL_PROFILE=1` 可以看时间花在哪里。
 
 <a id="report"></a>
 
