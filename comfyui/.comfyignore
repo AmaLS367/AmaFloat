@@ -1,2 +1,4 @@
 # ComfyUI Manager would run it after installing requirements.txt.
 install.py
+# The registry flags the package for the exec() in them.
+tests/
