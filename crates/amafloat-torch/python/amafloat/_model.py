@@ -11,6 +11,7 @@ from torch import nn
 from . import _amafloat as _C
 from . import _hip
 from ._bake import Baker, _unregister, pinned, restore
+from ._disk import AHEAD as DISK_AHEAD, RESERVE, DiskReader, TensorFile, available_ram, tensor_offsets
 
 # Elements of one decode unit (a run of consecutive layers decoded in one launch, and the
 # size of a scratch slot) unless a single weight is larger.
@@ -34,9 +35,10 @@ EXC_VAL_PREFIX = "amaf_exc_val::"
 
 
 class _Entry:
-    __slots__ = ("name", "module", "shape", "stride", "n", "rows", "slices", "offsets", "blob", "unit", "idx", "pos", "dense", "keep", "dtype", "src", "exc_idx", "exc_val", "tied", "pin", "grid", "host", "wrap", "base")
+    __slots__ = ("name", "module", "shape", "stride", "n", "rows", "slices", "offsets", "blob", "unit", "idx", "pos", "dense", "keep", "dtype", "src", "exc_idx", "exc_val", "tied", "pin", "grid", "host", "wrap", "base", "file")
 
     def __init__(self):
+        self.file = None  # (offset, bytes) of the blob in the file it was loaded from
         self.host = None  # CPU tensor mapped from the file, kept while `blob` is on the GPU
         self.base = None  # the original weight while a patched one is in `blob`, see `_bake.py`
         self.wrap = None  # optional: makes the module's `weight` from the decoded tensor (`set_wrap`)
@@ -258,7 +260,7 @@ class CompressedModel:
     cost no decode time. Weights with the least compute per weight byte (measured on the
     first forward pass) become resident first, since their decode is the hardest to hide."""
 
-    def __init__(self, root, entries, device, slots=2, prefetch=True, unit_elems=UNIT_ELEMS, block=64, side_grid=None, budget=None, offloaded=False, pin_large=True, host_streaming=False, pin_memory=True):
+    def __init__(self, root, entries, device, slots=2, prefetch=True, unit_elems=UNIT_ELEMS, block=64, side_grid=None, budget=None, offloaded=False, pin_large=True, host_streaming=False, pin_memory=True, disk_streaming=False, disk_cache=None, path=None):
         assert slots >= 2
         self.block, self.nslots, self.unit_elems = block, slots, unit_elems
         properties = torch.cuda.get_device_properties(device)
@@ -277,6 +279,15 @@ class CompressedModel:
         self.host_streaming = bool(host_streaming)
         self.pin_memory = pin_memory  # only used by host streaming
         self.host_buf = None
+        # Host streaming of a file larger than the free host memory: read it again in every pass.
+        self.disk = self.late = None
+        if disk_streaming == "auto":
+            ram = available_ram()
+            disk_streaming = ram is not None and sum(e.blob.numel() for e in entries) + RESERVE > ram
+        if disk_streaming and self.host_streaming:
+            if path is None:
+                raise ValueError("disk_streaming needs weights loaded from a file")
+            self.disk = DiskReader(path, disk_cache, pin_memory)
         self.side = torch.cuda.Stream(self.device, priority=int(os.environ.get("AMAF_SIDE_PRIO", "0")))
         for e in entries:
             e.dense, e.keep, e.pin = None, False, False
@@ -420,6 +431,9 @@ class CompressedModel:
         for ev in self.free + self.ready:
             ev.record(cur_stream)
         self.active, self.active_slot, self.next_of = None, None, {}
+        self.late = None
+        if self.disk is not None:
+            self.disk.build([[e.file for e in u if e.file is not None] for u in self.units])
         for e in self.entries:
             if e.dense is not None:
                 e.set_weight(e.dense.as_strided(e.shape, e.stride, 0))
@@ -654,6 +668,8 @@ class CompressedModel:
         for h in self.hooks:
             h.remove()
         self.hooks, self.units, self.scratch, self.staging, self.views, self.fixups, self.table = [], [], [], [], [], [], None
+        if self.disk is not None:
+            self.disk.reset()
         for e in self.entries:  # drop the views, so the memory behind them can be freed
             e.set_weight(torch.empty(e.shape, dtype=e.dtype, device="meta"))
         for f in self._all_factors():
@@ -681,9 +697,16 @@ class CompressedModel:
             e.set_weight(torch.empty(e.shape, dtype=e.dtype, device="meta"))
         for f in self._all_factors():
             f.deactivate()
-        if self.host_streaming and self.pin_memory and self.host_buf is None:
+        if self.host_streaming and self.pin_memory and self.host_buf is None and self.disk is None:
             self._pin_host()
         self.on_gpu = False
+
+    def release_cache(self):
+        """With disk streaming: give back the host memory that keeps weights between passes. The
+        next pass reads them again. Call it when no pass follows soon."""
+        if self.disk is not None and self.on_gpu:
+            torch.cuda.synchronize(self.device)
+            self.disk.sleep()
 
     def _pin_host(self):
         """Move the blobs into one page-locked buffer, for fast copies while streaming.
@@ -796,9 +819,15 @@ class CompressedModel:
         compute = torch.cuda.current_stream(self.device)
         start = None if self.timing is None else self._mark(stream)
         if self.host_streaming:
+            read = iter(()) if self.disk is None else iter(self.disk.take(u))
             with torch.cuda.stream(stream):
                 for e, offset in zip(self.units[u], self.staging_offsets[u]):
-                    _hip.upload_into(self.staging[slot][offset : offset + e.blob.numel()], e.blob)
+                    blob = e.blob if self.disk is None or e.file is None else next(read)
+                    _hip.upload_into(self.staging[slot][offset : offset + e.blob.numel()], blob)
+            if self.disk is not None:
+                copied = torch.cuda.Event()
+                copied.record(stream)
+                self.disk.release(u, copied)
         if nd:
             _C.launch(p, nd, blocks, self.block, grid, stream.cuda_stream)
         if byte_nd:
@@ -834,6 +863,8 @@ class CompressedModel:
             if not self.waited[self.active_slot]:
                 torch.cuda.current_stream(self.device).wait_event(self.ready[self.active_slot])
                 self.waited[self.active_slot] = True
+            if self.late is not None:
+                self._prefetch(u)
             return
         cs = torch.cuda.current_stream(self.device)
         nslots = len(self.scratch)
@@ -855,12 +886,27 @@ class CompressedModel:
             self.resident[s], self.waited[s] = u, True
         self._set_views(u, s)
         self.active, self.active_slot = u, s
-        if not self.prefetch:
-            return
+        if self.disk is not None:
+            self._read_ahead(u)
+        if self.prefetch:
+            self._prefetch(u)
+
+    def _read_ahead(self, u):
+        for _ in range(DISK_AHEAD):
+            u = self.next_of.get(u, (u + 1) % len(self.units))  # first pass: a guess
+            if u not in self.resident:
+                self.disk.request(u)
+
+    def _prefetch(self, u):
+        """Decode the unit after the active unit `u` into the next slot."""
+        self.late = None
         j = self.next_of.get(u)
         if j is None or j == u or j in self.resident:
             return
-        s2 = (s + 1) % nslots
+        if self.disk is not None and not self.disk.ready(j):
+            self.late = j  # waiting here would hold up the active unit: try again at its next layer
+            return
+        s2 = (self.active_slot + 1) % len(self.scratch)
         self.side.wait_event(self.free[s2])
         self._launch(j, s2, self.side, self.side_grid)
         self.ready[s2].record(self.side)
@@ -905,6 +951,9 @@ class CompressedModel:
             "scratch_bytes": sum(t.numel() for t in self.scratch),
             "staging_bytes": sum(t.numel() for t in self.staging),
             "host_streaming": self.host_streaming,
+            "disk_streaming": self.disk is not None,
+            "disk_cache_bytes": 0 if self.disk is None else self.disk.cached_bytes(),
+            "disk_read_bytes": 0 if self.disk is None else self.disk.read_bytes,
             "resident_layers": len(res),
             "pinned_layers": sum(e.pin for e in self.entries),
             "resident_bytes": sum(e.nbytes() for e in res),
@@ -1052,20 +1101,39 @@ def save(module, path):
             os.remove(tmp)
 
 
-def load(module, path, device="cuda", offloaded=False, state=True, **kw):
+def decode_host(path, name):
+    """One compressed BF16 weight of a file written by `save`, decoded into host memory."""
+    with TensorFile(path) as f:
+        md = json.loads(f.metadata()[META_KEY])[name]
+        if md.get("src", "bf16") != "bf16" or md.get("grid") or EXC_IDX_PREFIX + name in f.keys():
+            raise ValueError(f"{name}: only plain BF16 weights can be decoded on the CPU")
+        data = _C.decode_cpu(f.get_tensor(BLOB_PREFIX + name).numpy().tobytes(), md["n"], md["rows"], md["slices"], tuple(md["offsets"]))
+    shape = tuple(md["shape"])
+    stride = tuple(md.get("stride") or torch.empty(shape, device="meta").stride())
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # read-only memory: not copied, the table may take gigabytes
+        return torch.frombuffer(data, dtype=torch.bfloat16).as_strided(shape, stride)
+
+
+def load(module, path, device="cuda", offloaded=False, state=True, disk_streaming="auto", exclude=(), **kw):
     """Load a file written by `save` into `module` (e.g. built on the meta device with
     `accelerate.init_empty_weights()`): uncompressed tensors are assigned, compressed weights
     go to `device`. `state=False`: only the compressed weights (load the rest yourself, after
-    this call). Returns the CompressedModel."""
-    from safetensors import safe_open
-
+    this call). `disk_streaming`: with host streaming, read the weights from the file in every
+    pass instead of keeping them in host memory ("auto": if they do not fit there); `disk_cache`
+    = bytes of them to keep in memory anyway (default: what is free). Compressed weights named in
+    `exclude` are left alone, see `decode_host`. Returns the CompressedModel."""
     torch.cuda.init()
-    with safe_open(str(path), framework="pt", device="cpu") as f:
+    with TensorFile(path) as f:
         meta = json.loads(f.metadata()[META_KEY])
         ours = (BLOB_PREFIX, EXC_IDX_PREFIX, EXC_VAL_PREFIX)
         rest = {k: f.get_tensor(k) for k in f.keys() if state and not k.startswith(ours)}
         blobs = {k[len(BLOB_PREFIX) :]: f.get_tensor(k) for k in f.keys() if k.startswith(BLOB_PREFIX)}
         exc = {k[len(EXC_IDX_PREFIX) :]: (f.get_tensor(k), f.get_tensor(EXC_VAL_PREFIX + k[len(EXC_IDX_PREFIX) :])) for k in f.keys() if k.startswith(EXC_IDX_PREFIX)}
+    where = tensor_offsets(path)
+    if missing := set(exclude) - meta.keys():
+        raise ValueError(f"not in the file: {sorted(missing)}")
+    meta = {name: md for name, md in meta.items() if name not in exclude}
     mods = dict(module.named_modules(remove_duplicate=False))
     entries = []
     for name, md in meta.items():
@@ -1080,6 +1148,7 @@ def load(module, path, device="cuda", offloaded=False, state=True, **kw):
         e.blob = blobs[name] if offloaded or kw.get("host_streaming") else _hip.upload(blobs[name], device)
         if e.blob is blobs[name] and e.blob.device.type == "cpu":
             e.host = e.blob
+        e.file = where[BLOB_PREFIX + name]
         e.exc_idx = e.exc_val = None
         if name in exc:
             idx, val = exc[name]
@@ -1095,4 +1164,4 @@ def load(module, path, device="cuda", offloaded=False, state=True, **kw):
         missing = [k for k in missing if k not in compressed]
         if missing or unexpected:
             raise RuntimeError(f"state mismatch: missing {missing[:8]}, unexpected {unexpected[:8]}")
-    return _attach(module, entries, device, offloaded=offloaded, **kw)
+    return _attach(module, entries, device, offloaded=offloaded, disk_streaming=disk_streaming, path=str(path), **kw)

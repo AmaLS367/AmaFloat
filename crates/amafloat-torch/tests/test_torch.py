@@ -448,6 +448,130 @@ def test_host_streaming_pins_one_buffer(tmp_path, pin):
     assert not blob.is_pinned()  # unregistered with the model
 
 
+@pytest.mark.parametrize("prefetch", [True, False])
+@pytest.mark.parametrize("cache", [0, 100_000, None])
+def test_disk_streaming(tmp_path, cache, prefetch):
+    """Weights read from the file in every pass, with none, some or all of them kept in RAM."""
+    ref = quantized_model().cuda()
+    x = torch.randn(2, 8, 256, device="cuda", dtype=torch.bfloat16)
+    want = run(ref, x)
+    m = copy.deepcopy(ref).cpu()
+    amafloat.compress(m, min_numel=1024)
+    path = tmp_path / "m.amaf.safetensors"
+    amafloat.save(m, path)
+    m = copy.deepcopy(ref).cpu()
+    cm = amafloat.load(m, path, host_streaming=True, disk_streaming=True, disk_cache=cache, unit_elems=1 << 16, prefetch=prefetch)
+    m.cuda()
+    assert cm.stats()["disk_streaming"] and len(cm.units) > 2
+    for _ in range(3):
+        for a, b in zip(want, run(m, x)):
+            assert torch.equal(a, b)
+    before = cm.disk.read_bytes
+    run(m, x)
+    assert (cm.disk.read_bytes == before) == (cache is None)
+    for budget in [10**9, 0]:
+        cm.set_budget(budget)
+        for a, b in zip(want, run(m, x)):
+            assert torch.equal(a, b)
+    cm.release_cache()
+    assert not cm.disk.jobs and not cm.disk.pins
+    for a, b in zip(want, run(m, x)):
+        assert torch.equal(a, b)
+    cm.offload()
+    assert cm.stats()["vram_bytes"] == 0 and not cm.disk.jobs
+    cm.onload()
+    for a, b in zip(want, run(m, x)):
+        assert torch.equal(a, b)
+    cm.remove()
+    for a, b in zip(want, run(m, x)):
+        assert torch.equal(a, b)
+
+
+def test_drive_buffers_are_given_back(tmp_path):
+    """`offload` and `release_cache` free the host memory; the next pass fills it again."""
+    from amafloat._disk import DiskReader
+
+    path = tmp_path / "data"
+    path.write_bytes(os.urandom(1 << 20) * 48)
+    units = [[(i * (8 << 20) + 100, (8 << 20) - 200)] for i in range(6)]
+
+    def anon():
+        with open("/proc/self/status") as f:
+            return next(int(line.split()[1]) << 10 for line in f if line.startswith("RssAnon"))
+
+    torch.cuda.init()
+    torch.empty(1, device="cuda")
+    d = DiskReader(path, 1 << 30)
+    want = path.read_bytes()
+    before = anon()
+    for give_back in (d.sleep, d.reset, d.sleep):
+        if not d.asleep:
+            d.build(units)
+        for u, [(offset, n)] in enumerate(units):
+            assert bytes(d.take(u)[0].numpy()) == want[offset : offset + n]
+            ev = torch.cuda.Event()
+            ev.record()
+            d.release(u, ev)
+        assert anon() - before > 40 << 20
+        torch.cuda.synchronize()
+        give_back()
+        assert anon() - before < 16 << 20
+
+
+def test_cgroup_room(tmp_path):
+    from amafloat._disk import _cgroup_room
+
+    own = tmp_path / "own"
+    own.write_text("0::/a/b\n")
+    for d, limit, current, cache in (("a", "1000", 700, 100), ("a/b", "max", 500, 0)):
+        (tmp_path / d).mkdir()
+        (tmp_path / d / "memory.max").write_text(limit + "\n")
+        (tmp_path / d / "memory.current").write_text(f"{current}\n")
+        (tmp_path / d / "memory.stat").write_text(f"anon 5\ninactive_file {cache}\nactive_file 0\n")
+    assert _cgroup_room(str(tmp_path), str(own)) == 400
+    (tmp_path / "a" / "memory.max").write_text("max\n")
+    assert _cgroup_room(str(tmp_path), str(own)) is None
+    assert _cgroup_room(str(tmp_path), str(tmp_path / "none")) is None
+
+
+def test_tensor_file(tmp_path):
+    """Same tensors as `safe_open`; writing to one leaves the file alone."""
+    from amafloat._disk import TensorFile
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    path = tmp_path / "t.safetensors"
+    save_file({"big": torch.randn(300, 301), "odd": torch.arange(70001, dtype=torch.uint8), "half": torch.randn(200, 333).bfloat16(),
+               "small": torch.ones(3), "scalar": torch.tensor(2.5), "empty": torch.empty(0, 4)}, path, metadata={"a": "b"})
+    with TensorFile(path) as f, safe_open(path, framework="pt") as ref:
+        assert f.metadata() == ref.metadata() and set(f.keys()) == set(ref.keys())
+        got = {k: f.get_tensor(k) for k in f.keys()}
+        for k, t in got.items():
+            assert t.dtype == ref.get_tensor(k).dtype and t.shape == ref.get_tensor(k).shape and torch.equal(t, ref.get_tensor(k))
+    before = path.read_bytes()
+    got["big"].zero_()
+    assert path.read_bytes() == before
+    path.write_bytes(before[:-1000])
+    with TensorFile(path) as f, pytest.raises(ValueError, match="truncated"):
+        [f.get_tensor(k) for k in f.keys()]
+
+
+def test_load_without_a_weight(tmp_path):
+    """`exclude` leaves a weight to the caller, `decode_host` gives its values."""
+    ref = model(3)
+    m = copy.deepcopy(ref)
+    names = [e.name for e in amafloat.compress(m, min_numel=1024).entries]
+    path = tmp_path / "m.amaf.safetensors"
+    amafloat.save(m, path)
+    for name in names:
+        assert torch.equal(amafloat.decode_host(path, name), ref.get_submodule(name).weight)
+    m = copy.deepcopy(ref)
+    cm = amafloat.load(m, path, state=False, exclude=names[:1])
+    assert [e.name for e in cm.entries] == names[1:]
+    with pytest.raises(ValueError, match="not in the file"):
+        amafloat.load(copy.deepcopy(ref), path, exclude=["nope"])
+
+
 @pytest.mark.parametrize("streaming", [False, True])
 def test_staged_uploads(tmp_path, monkeypatch, streaming):
     """The uploads of AMD GPUs, through small pinned buffers, on any GPU."""

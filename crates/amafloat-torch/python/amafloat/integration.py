@@ -10,7 +10,7 @@ from functools import wraps
 
 import torch
 
-from ._amaf import DTYPES
+from ._disk import TensorFile
 from ._lora import Branch as LoraBranch, add_branches as add_lora_branches
 from ._model import (
     BLOB_PREFIX, EXC_IDX_PREFIX, EXC_VAL_PREFIX, META_KEY, SRC_DTYPE,
@@ -66,11 +66,10 @@ class CompressedCheckpoint:
     def empty_state(self):
         """Original state dict as meta tensors, including tied compressed weights."""
         import json
-        from safetensors import safe_open
 
-        with safe_open(self.path, framework="pt", device="cpu") as f:
+        with TensorFile(self.path) as f:
             metadata = json.loads(f.metadata()[META_KEY])
-            result = {k: torch.empty(f.get_slice(k).get_shape(), dtype=DTYPES[f.get_slice(k).get_dtype()], device="meta")
+            result = {k: torch.empty(f.shape(k), dtype=f.dtype(k), device="meta")
                       for k in f.keys() if not k.startswith((BLOB_PREFIX, EXC_IDX_PREFIX, EXC_VAL_PREFIX))}
         for name, md in metadata.items():
             for tied in (name, *md.get("tied", ())):
@@ -80,9 +79,7 @@ class CompressedCheckpoint:
 
     def state(self):
         """Only ordinary tensors; compressed weights are loaded by ``amafloat.load``."""
-        from safetensors import safe_open
-
-        with safe_open(self.path, framework="pt", device="cpu") as f:
+        with TensorFile(self.path) as f:
             return {k: f.get_tensor(k) for k in f.keys()
                     if not k.startswith((BLOB_PREFIX, EXC_IDX_PREFIX, EXC_VAL_PREFIX))}
 

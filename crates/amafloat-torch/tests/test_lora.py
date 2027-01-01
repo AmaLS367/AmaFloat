@@ -194,6 +194,26 @@ def test_two_loras_equal_the_merged_weights(mode):
     assert torch.equal(run(m, x)[0], plain)
 
 
+@pytest.mark.parametrize("cache", [0, None])
+def test_lora_with_weights_from_the_drive(tmp_path, cache):
+    """The layers are read from the file in every pass, their LoRA tensors come from RAM."""
+    ref, m, cm, x = compressed(host_streaming=True)
+    path = tmp_path / "m.amaf.safetensors"
+    amafloat.save(m, path)
+    d = copy.deepcopy(ref).cpu()
+    disk = amafloat.load(d, path, host_streaming=True, disk_streaming=True, disk_cache=cache)
+    d.cuda()
+    assert disk.disk is not None
+    for net in (m, d):
+        amafloat.load_lora(net, lora_file(1), "a")
+        amafloat.set_loras(net, {"a": 0.8})
+    want, got = run(m, x), run(d, x)
+    assert all(torch.equal(a, b) for a, b in zip(want, got))
+    amafloat.set_loras(d, {})
+    amafloat.set_loras(m, {})
+    assert torch.equal(run(d, x)[0], run(m, x)[0]) and not torch.equal(run(d, x)[0], want[0])
+
+
 def test_key_formats_and_header_alpha(tmp_path):
     _, m, _, x = compressed()
     outs = []

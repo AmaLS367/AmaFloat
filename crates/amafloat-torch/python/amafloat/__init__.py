@@ -18,6 +18,6 @@ Inference only: decoded weights are overwritten as soon as later layers need the
 
 from ._amaf import AmafFile, create_overlay, merge
 from ._lora import load_lora, loras, set_loras, unload_lora
-from ._model import CompressedModel, compress, compress_from, load, save, set_budget, stats
+from ._model import CompressedModel, compress, compress_from, decode_host, load, save, set_budget, stats
 
-__all__ = ["AmafFile", "CompressedModel", "compress", "compress_from", "create_overlay", "load", "load_lora", "loras", "merge", "save", "set_budget", "set_loras", "stats", "unload_lora"]
+__all__ = ["AmafFile", "CompressedModel", "compress", "compress_from", "create_overlay", "decode_host", "load", "load_lora", "loras", "merge", "save", "set_budget", "set_loras", "stats", "unload_lora"]
