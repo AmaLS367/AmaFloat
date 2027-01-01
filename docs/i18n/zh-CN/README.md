@@ -114,8 +114,8 @@ amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
 | :--- | :--- | :--- |
 | **CUDA** (`sm_75+`) | ✅ 支持 | 常驻巨型内核（`amafloat-run` / `amafloat-serve`）、推测解码（`--spec` / `--mtp` / `--dflash`；`--spec` / `--dflash` 也支持 Vulkan）以及 `mistral.rs --isq amaf`。一次构建即可通过 `sm_75` PTX 在 Turing 及以后的任何 NVIDIA GPU 上运行（T4、A10/A10G、A100、L4、H100、B200、RTX 20xx–50xx；`sm_70` 的 V100 尚未用 CUDA 12 测试）。**Pascal**（GTX 10xx、P100）有单独的构建：[`sm_60` 搭配 CUDA 12](older-gpus.md)，🧪 尚未在这类 GPU 上运行过。 |
 | **Vulkan** (`1.2`) | ✅ 支持 | 支撑 `pip install amafloat` 和独立 ZIP（`--backend vulkan`，适用于 AMD、Intel、NVIDIA）：类 Llama 模型、LFM3、Nanbeige、Phi-3/3.5/4-mini、Qwen3.5、SenseNova-Loop、Gemma 4、Muse Glimmer 1.5、专家位于主机可见内存的 Qwen4 MoE；支持 BF16、`--hz`、`--kvz`、批量预填充和快照（[详情](#vulkan-engine)）。 |
-| **Metal** (`Metal 3`) | 🧪 可在 Apple Silicon 上运行，尚未调优 | Apple Silicon（`--backend metal`）：相同的引擎和生成的 MSL 内核（`ops.comp` → SPIR-V → MSL），支持 Vulkan 的全部模型和选项（[详情](#metal-engine)）。在 M3 Max 上，BF16 与 `--hz` 的 logits 完全一致（[#49](https://github.com/AmaLS367/AmaFloat/issues/49), [#50](https://github.com/AmaLS367/AmaFloat/issues/50)）。 |
-| **OpenGL** (`4.3`) | 🧪 新增，面向非常老的 GPU | Linux，`--backend opengl`，源码构建：适用于没有 Vulkan、也没有当前版本 CUDA 的 GPU。支持 BF16 的类 Llama 模型（无 `--hz`）。Fermi 家族的 GT 730 以 18 tok/s 运行 SmolLM2-135M（[指南](older-gpus.md#opengl)）。 |
+| **Metal** (`Metal 3`) | ✅ 支持 | Apple Silicon（`--backend metal`）：相同的引擎和生成的 MSL 内核（`ops.comp` → SPIR-V → MSL），支持 Vulkan 的全部模型和选项（[详情](#metal-engine)）。在 M3 Max 上，BF16 与 `--hz` 的 logits 完全一致（[#49](https://github.com/AmaLS367/AmaFloat/issues/49), [#50](https://github.com/AmaLS367/AmaFloat/issues/50)）。速度尚未调优。 |
+| **OpenGL** (`4.3`) | ✅ 支持 | Linux，`--backend opengl`，源码构建：适用于没有 Vulkan、也没有当前版本 CUDA 的 GPU。支持 BF16 的类 Llama 模型（无 `--hz`）。Fermi 家族的 GT 730 以 18 tok/s 运行 SmolLM2-135M（[指南](older-gpus.md#opengl)）。新增，面向非常老的 GPU。 |
 | **CPU** | ✅ 支持 | `mistral.rs --cpu --dtype bf16 --isq amaf`（借助共享的 `HgemvLayout`，内存减少 ~46%）、`amafloat-run --engine candle --cpu` 和 `amafloat bench`。 |
 | **PyTorch / ComfyUI** | ✅ 支持 | `amafloat-torch`（`crates/amafloat-torch`，`import amafloat`）以及用于 `diffusers` / Wan2.1 / SANA 的 [`comfyui/`](../../../comfyui) 节点（[详情](#diffusion)）。 |
 
