@@ -1,5 +1,7 @@
 # ⚡ AmaFloat models in vLLM
 
+🌐 **English** · [Русский](i18n/ru/vllm.md) · [简体中文](i18n/zh-CN/vllm.md) · [日本語](i18n/ja/vllm.md) · [한국어](i18n/ko/vllm.md) · [Español](i18n/es/vllm.md) · [Português (Brasil)](i18n/pt-BR/vllm.md) · [Français](i18n/fr/vllm.md) · [Deutsch](i18n/de/vllm.md) · [Italiano](i18n/it/vllm.md) · [Türkçe](i18n/tr/vllm.md)
+
 `amafloat-torch` is a [vLLM](https://github.com/vllm-project/vllm) plugin: vLLM reads `.amaf` models as they are. The output
 is that of the BF16 model, bit for bit.
 

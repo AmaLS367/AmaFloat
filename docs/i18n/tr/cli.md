@@ -150,7 +150,7 @@ Yalnızca özgün safetensors içeren yerel bir klasör için `--weights`'i yazm
 | `amafloat models` | Kısayolları ve Hub depolarını listeler |
 | `amafloat doctor` | Çalıştırılabilir dosya yollarını, curl'ü ve GPU'yu denetler; önbelleğin yerini ve sürücü bildiriyorsa kullanılabilir GPU belleğini gösterir |
 | `amafloat compress`, `decompress`, `verify`, `check`, `info`, `analyze`, `bench` | Ağırlık dosyalarıyla çalışır ([codec komutları](#codec-commands)) |
-| `amafloat mod info`, `merge`, `overlay`, `set`, `list` | `.amaf` modellerine LoRA, DoRA, IA³, Heretic ve diğer değişiklikleri uygulamak ([rehber](../../modifications.md)) |
+| `amafloat mod info`, `merge`, `overlay`, `set`, `list` | `.amaf` modellerine LoRA, DoRA, IA³, Heretic ve diğer değişiklikleri uygulamak ([rehber](modifications.md)) |
 | `amafloat scan` | Bir modelde sıkıştırılabilir örüntüler bulur ([örüntü taraması](#pattern-scan)) |
 
 `run`, `serve` ve `benchmark`, modeli yazmadığında `qwen3:0.6b` kullanır ve şu seçenekleri paylaşır:
@@ -162,7 +162,7 @@ Yalnızca özgün safetensors içeren yerel bir klasör için `--weights`'i yazm
 | `--offload [N]`, `--offload-mode MODE` | Son katmanlar ana makine RAM'inde ([ayrıntılar](#models-larger-than-vram)), CUDA derlemeleri |
 | `--bit-split [MODE]` | Her ağırlığın bir bölümü ana makine RAM'inde ([ayrıntılar](#half-the-vram-for-the-weights---bit-split)), CUDA derlemeleri |
 | `--gpus 0,1`, `--gpu-layers 10,18` | Katmanlar GPU'lara bölünür ([ayrıntılar](#several-gpus)), CUDA derlemeleri |
-| `--overlay DIR` | Model yüklenirken uygulanan LoRA ve diğer değişiklikler ([rehber](../../modifications.md)) |
+| `--overlay DIR` | Model yüklenirken uygulanan LoRA ve diğer değişiklikler ([rehber](modifications.md)) |
 
 Kullanım bilgisi için `amafloat help` ya da `amafloat run --help` çalıştır.
 

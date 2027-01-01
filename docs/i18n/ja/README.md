@@ -104,7 +104,7 @@ amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
 >
 > 🧟 **Fermi でも動きます。** 2010 年の GT 730（Vulkan も CUDA もなし）が、フル精度の BF16 重みのまま 18 tok/s で会話します：[OpenGL バックエンド](older-gpus.md#opengl)。
 >
-> **[CLI パッケージガイド](cli.md)** · [スタンドアロン ZIP のダウンロード](https://github.com/AmaLS367/AmaFloat/releases/latest) · [サーバーとクライアントのガイド](serving.md) · [vLLM](../../vllm.md) · [音声合成](speech.md) · [拡散モデルと ComfyUI](diffusion.md) · [隠れた量子化](hidden-quantization.md)
+> **[CLI パッケージガイド](cli.md)** · [スタンドアロン ZIP のダウンロード](https://github.com/AmaLS367/AmaFloat/releases/latest) · [サーバーとクライアントのガイド](serving.md) · [vLLM](vllm.md) · [音声合成](speech.md) · [拡散モデルと ComfyUI](diffusion.md) · [隠れた量子化](hidden-quantization.md)
 
 ---
 
@@ -407,7 +407,7 @@ python3 scripts/run_qwen4.py   # GPU と RAM に合わせて設定を選びま�
 
 ### 🎬 同じノート PC で音声付き動画
 
-**MiniMax H3 pruned** と 32B テキストエンコーダー（**BF16 で 91.7 GB**）が、ComfyUI で 5 秒の音声付き動画（960×544）を**約 11 分**で生成します。量子化なし、4 ステップの turbo LoRA を使用、重みは SSD から読み込みます。ワークフローと測定値（英語）: [docs/big-models-laptop.md](../../big-models-laptop.md#minimax-h3).
+**MiniMax H3 pruned** と 32B テキストエンコーダー（**BF16 で 91.7 GB**）が、ComfyUI で 5 秒の音声付き動画（960×544）を**約 11 分**で生成します。量子化なし、4 ステップの turbo LoRA を使用、重みは SSD から読み込みます。ワークフローと測定値（英語）: [docs/big-models-laptop.md](big-models-laptop.md#minimax-h3).
 
 ---
 
@@ -508,7 +508,7 @@ amafloat mod overlay ./model ./styled -m ./my-lora@0.8 && amafloat run ./model -
 ```
 
 変更が触れない重みはビットがそのまま保たれ、オーバーレイはマージと同じビットになります。
-ガイドと測定値：[docs/modifications.md](../../modifications.md)。
+ガイドと測定値：[docs/modifications.md](modifications.md)。
 
 ---
 
@@ -723,7 +723,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 | :--- | :--- |
 | [`crates/amafloat-core`](../../../crates/amafloat-core) | 純粋な Rust（ML/GPU 依存なし）のハフマン、varbit（`1..=64` ビット）、隠れた量子化グリッドのコーデック（`rowint.rs`）、`.amaf` コンテナ（v3–v6、v1 と v2 も読み取り可。テンソルごとに CRC-32）、safetensors リーダー、エントロピー統計、GPU レイアウト（`hgemv.rs`、`hgemv2.rs`）、rayon による CPU の GEMV / 逆量子化 / 行の収集（`cpu.rs`） |
 | [`crates/amafloat-cli`](../../../crates/amafloat-cli) | `amafloat` CLI：`run`、`serve`、`benchmark`、`pull`、`models`、`list`、`doctor`、`analyze`、`compress`、`decompress`、`verify`、`check`、`info`、`bench`、`scan`、`mod`（[ガイド](cli.md)） |
-| [`crates/amafloat-mods`](../../../crates/amafloat-mods) | `.amaf` モデルの重み変更（LoRA、DoRA、IA³、Heretic、差分、置換）：CPU と CUDA でのマージとオーバーレイ（[docs](../../modifications.md)） |
+| [`crates/amafloat-mods`](../../../crates/amafloat-mods) | `.amaf` モデルの重み変更（LoRA、DoRA、IA³、Heretic、差分、置換）：CPU と CUDA でのマージとオーバーレイ（[docs](modifications.md)） |
 | [`crates/amafloat-scan`](../../../crates/amafloat-scan) | `amafloat scan` の背後にあるパターンスキャナー：`.gguf`、`.safetensors`、`.amaf` モデルから圧縮可能な構造を見つけ、バイト単位で見積もります（[ドキュメント](cli.md#pattern-scan)） |
 | [`crates/amafloat-engine`](../../../crates/amafloat-engine) | CUDA の常駐メガカーネル（`fast.rs`、`fast_q4.rs`、`mega.cu`、`--spec`/`--mtp`、`--kvz`、バッチプリフィル）、Vulkan と Metal のエンジン（`vkfast.rs`、`vkq4.rs`、`vkprefill.rs`）、candle のリファレンス（`qwen35.rs`、`llama.rs`、`qwen4.rs`）、`amafloat-run`、OpenAI/Ollama/Anthropic 対応の `amafloat-serve`、`gemv-bench`、`vk-check` |
 | [`crates/amafloat-gpu`](../../../crates/amafloat-gpu) | Vulkan（`amafloat.comp`、`vulkan.rs`）と Metal（`amafloat.metal`、`metal.rs`）のカーネル（BF16 / 8 ビット GEMV、逆量子化、収集）、`device.rs` の背後にある統一エンジンカーネル（`ops.comp` → SPIR-V / MSL）、CPU レプリカ（`reference.rs`）、`gpu-bench`、MSL の CPU エミュレーター（`tools/metal-emu`、`emu.rs`） |

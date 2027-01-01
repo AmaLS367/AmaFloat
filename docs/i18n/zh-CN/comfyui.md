@@ -132,7 +132,7 @@ amafloat compress model.safetensors models/diffusion_models/model.amaf
 **文本编码器**也有加载器：**AmaFloat Load Compressed CLIP**（需要 `amafloat-torch` 0.4.1）从 `models/text_encoders` 读取 `.amaf.safetensors` 文件。目前用 MiniMax H3 的编码器测试过。
 
 > [!TIP]
-> **4 GB 笔记本生成带声音的视频：** MiniMax H3 及其 32B 文本编码器，[现成的工作流](https://github.com/AmaLS367/AmaFloat/blob/master/docs/big-models-laptop.md#minimax-h3)。
+> **4 GB 笔记本生成带声音的视频：** MiniMax H3 及其 32B 文本编码器，[现成的工作流](big-models-laptop.md#minimax-h3)。
 
 > [!TIP]
 > **试试现成的文件：** [Wan2.1 T2V 1.3B](https://huggingface.co/AmaLS367/Wan2.1-T2V-1.3B-AmaFloat)，1.95 GB 而不是 2.84 GB。把它放进 `models/diffusion_models/`。

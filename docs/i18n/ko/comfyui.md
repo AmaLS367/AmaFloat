@@ -132,7 +132,7 @@ amafloat compress model.safetensors models/diffusion_models/model.amaf
 **텍스트 인코더**용 로더도 있습니다: **AmaFloat Load Compressed CLIP**(`amafloat-torch` 0.4.1 필요)은 `models/text_encoders`의 `.amaf.safetensors` 파일을 읽습니다. 지금까지 MiniMax H3의 인코더로 테스트했습니다.
 
 > [!TIP]
-> **4 GB 노트북에서 소리 있는 영상:** MiniMax H3와 32B 텍스트 인코더, [바로 쓰는 워크플로](https://github.com/AmaLS367/AmaFloat/blob/master/docs/big-models-laptop.md#minimax-h3).
+> **4 GB 노트북에서 소리 있는 영상:** MiniMax H3와 32B 텍스트 인코더, [바로 쓰는 워크플로](big-models-laptop.md#minimax-h3).
 
 > [!TIP]
 > **준비된 파일 써 보기:** [Wan2.1 T2V 1.3B](https://huggingface.co/AmaLS367/Wan2.1-T2V-1.3B-AmaFloat), 2.84 GB 대신 1.95 GB. `models/diffusion_models/`에 넣으세요.

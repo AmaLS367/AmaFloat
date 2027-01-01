@@ -150,7 +150,7 @@ amafloat-serve --model ./models/my-model --weights ./models/my-model --hz --port
 | `amafloat models` | 단축 이름과 해당 Hub 저장소 목록 |
 | `amafloat doctor` | 실행 파일 경로, curl, GPU 확인. 캐시 위치와, 드라이버가 알려 주면 사용 가능한 GPU 메모리도 표시 |
 | `amafloat compress`, `decompress`, `verify`, `check`, `info`, `analyze`, `bench` | 가중치 파일 다루기([코덱 명령](#codec-commands)) |
-| `amafloat mod info`, `merge`, `overlay`, `set`, `list` | `.amaf` 모델에 LoRA, DoRA, IA³, Heretic 등의 수정 적용([가이드](../../modifications.md)) |
+| `amafloat mod info`, `merge`, `overlay`, `set`, `list` | `.amaf` 모델에 LoRA, DoRA, IA³, Heretic 등의 수정 적용([가이드](modifications.md)) |
 | `amafloat scan` | 모델에서 압축 가능한 패턴 찾기([패턴 스캔](#pattern-scan)) |
 
 모델을 생략하면 `run`, `serve`, `benchmark`는 `qwen3:0.6b`를 씁니다. 공통 옵션은 다음과 같습니다:
@@ -162,7 +162,7 @@ amafloat-serve --model ./models/my-model --weights ./models/my-model --hz --port
 | `--offload [N]`, `--offload-mode MODE` | 마지막 레이어들을 호스트 RAM에([자세히](#models-larger-than-vram)), CUDA 빌드 |
 | `--bit-split [MODE]` | 각 가중치의 일부를 호스트 RAM에([자세히](#half-the-vram-for-the-weights---bit-split)), CUDA 빌드 |
 | `--gpus 0,1`, `--gpu-layers 10,18` | 레이어를 여러 GPU로 분할([자세히](#several-gpus)), CUDA 빌드 |
-| `--overlay DIR` | 모델을 로드할 때 적용하는 LoRA 및 기타 수정([가이드](../../modifications.md)) |
+| `--overlay DIR` | 모델을 로드할 때 적용하는 LoRA 및 기타 수정([가이드](modifications.md)) |
 
 사용법은 `amafloat help`나 `amafloat run --help`로 볼 수 있습니다.
 

@@ -104,7 +104,7 @@ amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
 >
 > 🧟 **Даже Fermi работает.** GT 730 из 2010 года, без Vulkan и CUDA, отвечает на 18 tok/s с весами BF16 полной точности: [бэкенд OpenGL](older-gpus.md#opengl).
 >
-> **[Руководство по CLI](cli.md)** · [Готовые ZIP-архивы](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Сервер и клиенты](serving.md) · [vLLM](../../vllm.md) · [Синтез речи](speech.md) · [Диффузия и ComfyUI](diffusion.md) · [Скрытое квантование](hidden-quantization.md)
+> **[Руководство по CLI](cli.md)** · [Готовые ZIP-архивы](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Сервер и клиенты](serving.md) · [vLLM](vllm.md) · [Синтез речи](speech.md) · [Диффузия и ComfyUI](diffusion.md) · [Скрытое квантование](hidden-quantization.md)
 
 ---
 
@@ -407,7 +407,7 @@ python3 scripts/run_qwen4.py   # подбирает настройки под в
 
 ### 🎬 Видео со звуком на том же ноутбуке
 
-**MiniMax H3 pruned** вместе с текстовым энкодером на 32B, **91.7 GB в BF16**, делает 5-секундный ролик со звуком (960×544) **примерно за 11 минут** в ComfyUI: без квантования, с turbo LoRA на 4 шага, веса читаются с SSD. Воркфлоу и замеры (на английском): [docs/big-models-laptop.md](../../big-models-laptop.md#minimax-h3).
+**MiniMax H3 pruned** вместе с текстовым энкодером на 32B, **91.7 GB в BF16**, делает 5-секундный ролик со звуком (960×544) **примерно за 11 минут** в ComfyUI: без квантования, с turbo LoRA на 4 шага, веса читаются с SSD. Воркфлоу и замеры (на английском): [docs/big-models-laptop.md](big-models-laptop.md#minimax-h3).
 
 ---
 
@@ -508,7 +508,7 @@ amafloat mod overlay ./model ./styled -m ./my-lora@0.8 && amafloat run ./model -
 ```
 
 Веса, которые модификация не трогает, сохраняют свои биты точно, а накладка даёт те же биты, что и слияние.
-Руководство и замеры: [docs/modifications.md](../../modifications.md).
+Руководство и замеры: [docs/modifications.md](modifications.md).
 
 ---
 
@@ -723,7 +723,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 | :--- | :--- |
 | [`crates/amafloat-core`](../../../crates/amafloat-core) | Кодек Хаффмана на чистом Rust (без зависимостей от ML/GPU), varbit (`1..=64` бит) и сетки скрытого квантования (`rowint.rs`), контейнер `.amaf` (v3–v6, читает v1 и v2; CRC-32 на каждый тензор), чтение safetensors, статистика энтропии, раскладки для GPU (`hgemv.rs`, `hgemv2.rs`) и GEMV / деквантование / выборка строк на CPU через rayon (`cpu.rs`) |
 | [`crates/amafloat-cli`](../../../crates/amafloat-cli) | CLI `amafloat`: `run`, `serve`, `benchmark`, `pull`, `models`, `list`, `doctor`, `analyze`, `compress`, `decompress`, `verify`, `check`, `info`, `bench`, `scan`, `mod` ([руководство](cli.md)) |
-| [`crates/amafloat-mods`](../../../crates/amafloat-mods) | Модификации весов (LoRA, DoRA, IA³, Heretic, дельта, замена) для моделей `.amaf`: слияние и накладка, на CPU и CUDA ([docs](../../modifications.md)) |
+| [`crates/amafloat-mods`](../../../crates/amafloat-mods) | Модификации весов (LoRA, DoRA, IA³, Heretic, дельта, замена) для моделей `.amaf`: слияние и накладка, на CPU и CUDA ([docs](modifications.md)) |
 | [`crates/amafloat-scan`](../../../crates/amafloat-scan) | Сканер закономерностей для `amafloat scan`: находит сжимаемую структуру в моделях `.gguf`, `.safetensors` и `.amaf` и оценивает её в байтах ([документация](cli.md#pattern-scan)) |
 | [`crates/amafloat-engine`](../../../crates/amafloat-engine) | Постоянное мегаядро CUDA (`fast.rs`, `fast_q4.rs`, `mega.cu`, `--spec`/`--mtp`, `--kvz`, пакетный prefill), движки Vulkan и Metal (`vkfast.rs`, `vkq4.rs`, `vkprefill.rs`), эталоны на candle (`qwen35.rs`, `llama.rs`, `qwen4.rs`), `amafloat-run`, `amafloat-serve` с API OpenAI/Ollama/Anthropic, `gemv-bench`, `vk-check` |
 | [`crates/amafloat-gpu`](../../../crates/amafloat-gpu) | Ядра Vulkan (`amafloat.comp`, `vulkan.rs`) и Metal (`amafloat.metal`, `metal.rs`) (GEMV BF16 / 8 бит, деквантование, выборка строк); общие ядра движка (`ops.comp` → SPIR-V / MSL) за `device.rs`; реплика на CPU (`reference.rs`), `gpu-bench`, эмуляторы MSL на CPU (`tools/metal-emu`, `emu.rs`) |

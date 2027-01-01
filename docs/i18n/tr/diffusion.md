@@ -165,7 +165,7 @@ SANA 600M, 1024 px, RTX 3050, 224 dikkat projeksiyonunun hepsinde rank 32 bir Lo
 - Etkin kümeyi değiştirmek yaklaşık 20 ms sürer, yalnızca güçleri değiştirmek hiçbir şeyi yeniden oluşturmaz.
 - Bir LoRA kümesi tüm batch'e uygulanır.
 
-Bir LoRA, DoRA ya da başka değişiklikleri bir `.amaf` dosyasına kalıcı olarak yazmak için [değişiklikler](../../modifications.md) sayfasına bakın.
+Bir LoRA, DoRA ya da başka değişiklikleri bir `.amaf` dosyasına kalıcı olarak yazmak için [değişiklikler](modifications.md) sayfasına bakın.
 
 ---
 

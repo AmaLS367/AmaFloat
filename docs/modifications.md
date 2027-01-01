@@ -1,5 +1,7 @@
 # 🧩 LoRA and other modifications of compressed models
 
+🌐 **English** · [Русский](i18n/ru/modifications.md) · [简体中文](i18n/zh-CN/modifications.md) · [日本語](i18n/ja/modifications.md) · [한국어](i18n/ko/modifications.md) · [Español](i18n/es/modifications.md) · [Português (Brasil)](i18n/pt-BR/modifications.md) · [Français](i18n/fr/modifications.md) · [Deutsch](i18n/de/modifications.md) · [Italiano](i18n/it/modifications.md) · [Türkçe](i18n/tr/modifications.md)
+
 [Quick start](#quick-start) · [What is supported](#what-is-supported) · [Merge or overlay?](#merge-or-overlay) · [Combining](#combining) · [Results](#results) · [Python and Rust](#python-and-rust) · [What is refused](#what-is-refused) · [Under the hood](#under-the-hood)
 
 Apply a LoRA, a DoRA or a Heretic edit **directly to an `.amaf` model**. AmaFloat decodes one tensor at a time, changes it in

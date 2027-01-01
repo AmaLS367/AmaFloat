@@ -150,7 +150,7 @@ Si el directorio local contiene solo los safetensors originales, omite `--weight
 | `amafloat models` | Listar los atajos y sus repositorios del Hub |
 | `amafloat doctor` | Comprobar las rutas de los ejecutables, curl y la GPU; mostrar la ubicación de la caché y, si el controlador lo informa, la memoria de GPU disponible |
 | `amafloat compress`, `decompress`, `verify`, `check`, `info`, `analyze`, `bench` | Trabajar con archivos de pesos ([comandos del códec](#codec-commands)) |
-| `amafloat mod info`, `merge`, `overlay`, `set`, `list` | Aplicar LoRA, DoRA, IA³, Heretic y otras modificaciones a modelos `.amaf` ([guía](../../modifications.md)) |
+| `amafloat mod info`, `merge`, `overlay`, `set`, `list` | Aplicar LoRA, DoRA, IA³, Heretic y otras modificaciones a modelos `.amaf` ([guía](modifications.md)) |
 | `amafloat scan` | Encontrar patrones comprimibles en un modelo ([búsqueda de patrones](#pattern-scan)) |
 
 `run`, `serve` y `benchmark` usan `qwen3:0.6b` si omites el modelo, y comparten estas opciones:
@@ -162,7 +162,7 @@ Si el directorio local contiene solo los safetensors originales, omite `--weight
 | `--offload [N]`, `--offload-mode MODE` | Últimas capas en la RAM del host ([detalles](#models-larger-than-vram)), compilaciones CUDA |
 | `--bit-split [MODE]` | Parte de cada peso en la RAM del host ([detalles](#half-the-vram-for-the-weights---bit-split)), compilaciones CUDA |
 | `--gpus 0,1`, `--gpu-layers 10,18` | Capas repartidas entre varias GPU ([detalles](#several-gpus)), compilaciones CUDA |
-| `--overlay DIR` | LoRA y otras modificaciones, aplicadas al cargar el modelo ([guía](../../modifications.md)) |
+| `--overlay DIR` | LoRA y otras modificaciones, aplicadas al cargar el modelo ([guía](modifications.md)) |
 
 Ejecuta `amafloat help` o `amafloat run --help` para ver el uso.
 

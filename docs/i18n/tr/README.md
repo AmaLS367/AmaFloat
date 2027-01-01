@@ -104,7 +104,7 @@ Herhangi bir OpenAI istemcisini `http://127.0.0.1:8080/v1` adresine yönlendir (
 >
 > 🧟 **Fermi bile çalışıyor.** 2010'dan kalma, ne Vulkan'ı ne CUDA'sı olan bir GT 730, tam hassasiyetli BF16 ağırlıklarla 18 tok/s hızında sohbet ediyor: [OpenGL arka ucu](older-gpus.md#opengl).
 >
-> **[CLI paketi kılavuzu](cli.md)** · [Bağımsız ZIP indirmeleri](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Sunucu ve istemci kılavuzu](serving.md) · [vLLM](../../vllm.md) · [Metinden sese](speech.md) · [Difüzyon ve ComfyUI](diffusion.md) · [Gizli kuantizasyon](hidden-quantization.md)
+> **[CLI paketi kılavuzu](cli.md)** · [Bağımsız ZIP indirmeleri](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Sunucu ve istemci kılavuzu](serving.md) · [vLLM](vllm.md) · [Metinden sese](speech.md) · [Difüzyon ve ComfyUI](diffusion.md) · [Gizli kuantizasyon](hidden-quantization.md)
 
 ---
 
@@ -407,7 +407,7 @@ python3 scripts/run_qwen4.py   # GPU ve RAM'inize göre ayarları seçer
 
 ### 🎬 Aynı dizüstünde sesli video
 
-**MiniMax H3 pruned** ve 32B metin kodlayıcısı, **BF16 olarak 91.7 GB**, ComfyUI'de 5 saniyelik sesli bir klibi (960×544) **yaklaşık 11 dakikada** üretir: niceleme yok, 4 adımlık turbo LoRA ile, ağırlıklar SSD'den okunur. İş akışı ve ölçümler (İngilizce): [docs/big-models-laptop.md](../../big-models-laptop.md#minimax-h3).
+**MiniMax H3 pruned** ve 32B metin kodlayıcısı, **BF16 olarak 91.7 GB**, ComfyUI'de 5 saniyelik sesli bir klibi (960×544) **yaklaşık 11 dakikada** üretir: niceleme yok, 4 adımlık turbo LoRA ile, ağırlıklar SSD'den okunur. İş akışı ve ölçümler (İngilizce): [docs/big-models-laptop.md](big-models-laptop.md#minimax-h3).
 
 ---
 
@@ -508,7 +508,7 @@ amafloat mod overlay ./model ./styled -m ./my-lora@0.8 && amafloat run ./model -
 ```
 
 Değişikliğin dokunmadığı ağırlıklar bitlerini aynen korur; overlay ile birleştirme aynı bitleri verir.
-Rehber ve ölçümler: [docs/modifications.md](../../modifications.md).
+Rehber ve ölçümler: [docs/modifications.md](modifications.md).
 
 ---
 
@@ -723,7 +723,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 | :--- | :--- |
 | [`crates/amafloat-core`](../../../crates/amafloat-core) | Saf Rust (sıfır ML/GPU bağımlılığı) Huffman, varbit (`1..=64` bit) ve gizli kuantizasyon ızgarası codec'i (`rowint.rs`), `.amaf` kabı (v3–v6, v1 ve v2'yi okur; tensör başına CRC-32), safetensors okuyucu, entropi istatistikleri, GPU düzenleri (`hgemv.rs`, `hgemv2.rs`) ve rayon ile CPU GEMV / geri açma / satır toplama (`cpu.rs`) |
 | [`crates/amafloat-cli`](../../../crates/amafloat-cli) | `amafloat` CLI'si: `run`, `serve`, `benchmark`, `pull`, `models`, `list`, `doctor`, `analyze`, `compress`, `decompress`, `verify`, `check`, `info`, `bench`, `scan`, `mod` ([kılavuz](cli.md)) |
-| [`crates/amafloat-mods`](../../../crates/amafloat-mods) | `.amaf` modelleri için ağırlık değişiklikleri (LoRA, DoRA, IA³, Heretic, delta, değiştirme): CPU ve CUDA'da birleştirme ve overlay ([belgeler](../../modifications.md)) |
+| [`crates/amafloat-mods`](../../../crates/amafloat-mods) | `.amaf` modelleri için ağırlık değişiklikleri (LoRA, DoRA, IA³, Heretic, delta, değiştirme): CPU ve CUDA'da birleştirme ve overlay ([belgeler](modifications.md)) |
 | [`crates/amafloat-scan`](../../../crates/amafloat-scan) | `amafloat scan`'in arkasındaki örüntü tarayıcı: `.gguf`, `.safetensors` ve `.amaf` modellerinde sıkıştırılabilir yapı bulur ve değerini bayt olarak hesaplar ([belgeler](cli.md#pattern-scan)) |
 | [`crates/amafloat-engine`](../../../crates/amafloat-engine) | Kalıcı CUDA megakernel'i (`fast.rs`, `fast_q4.rs`, `mega.cu`, `--spec`/`--mtp`, `--kvz`, toplu prefill), Vulkan ve Metal motorları (`vkfast.rs`, `vkq4.rs`, `vkprefill.rs`), candle referansları (`qwen35.rs`, `llama.rs`, `qwen4.rs`), `amafloat-run`, OpenAI/Ollama/Anthropic `amafloat-serve`, `gemv-bench`, `vk-check` |
 | [`crates/amafloat-gpu`](../../../crates/amafloat-gpu) | Vulkan (`amafloat.comp`, `vulkan.rs`) ve Metal (`amafloat.metal`, `metal.rs`) çekirdekleri (BF16 / 8 bit GEMV, geri açma, toplama); `device.rs` arkasında birleşik motor çekirdekleri (`ops.comp` → SPIR-V / MSL); CPU kopyası (`reference.rs`), `gpu-bench`, CPU'da MSL emülatörleri (`tools/metal-emu`, `emu.rs`) |

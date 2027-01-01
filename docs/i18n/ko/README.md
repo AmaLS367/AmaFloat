@@ -104,7 +104,7 @@ amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
 >
 > 🧟 **Fermi에서도 돌아갑니다.** 2010년의 GT 730(Vulkan도 CUDA도 없음)이 전체 정밀도 BF16 가중치로 18 tok/s로 대화합니다: [OpenGL 백엔드](older-gpus.md#opengl).
 >
-> **[CLI 패키지 가이드](cli.md)** · [독립 실행형 ZIP 다운로드](https://github.com/AmaLS367/AmaFloat/releases/latest) · [서버와 클라이언트 가이드](serving.md) · [vLLM](../../vllm.md) · [음성 합성](speech.md) · [디퓨전과 ComfyUI](diffusion.md) · [숨은 양자화](hidden-quantization.md)
+> **[CLI 패키지 가이드](cli.md)** · [독립 실행형 ZIP 다운로드](https://github.com/AmaLS367/AmaFloat/releases/latest) · [서버와 클라이언트 가이드](serving.md) · [vLLM](vllm.md) · [음성 합성](speech.md) · [디퓨전과 ComfyUI](diffusion.md) · [숨은 양자화](hidden-quantization.md)
 
 ---
 
@@ -407,7 +407,7 @@ python3 scripts/run_qwen4.py   # GPU와 RAM에 맞는 설정을 고릅니다
 
 ### 🎬 같은 노트북에서 소리가 있는 영상
 
-**MiniMax H3 pruned**와 32B 텍스트 인코더(**BF16 기준 91.7 GB**)가 ComfyUI에서 소리가 있는 5초 영상(960×544)을 **약 11분**에 만듭니다. 양자화 없이 4스텝 turbo LoRA를 쓰고, 가중치는 SSD에서 읽습니다. 워크플로와 측정값(영어): [docs/big-models-laptop.md](../../big-models-laptop.md#minimax-h3).
+**MiniMax H3 pruned**와 32B 텍스트 인코더(**BF16 기준 91.7 GB**)가 ComfyUI에서 소리가 있는 5초 영상(960×544)을 **약 11분**에 만듭니다. 양자화 없이 4스텝 turbo LoRA를 쓰고, 가중치는 SSD에서 읽습니다. 워크플로와 측정값(영어): [docs/big-models-laptop.md](big-models-laptop.md#minimax-h3).
 
 ---
 
@@ -508,7 +508,7 @@ amafloat mod overlay ./model ./styled -m ./my-lora@0.8 && amafloat run ./model -
 ```
 
 수정이 건드리지 않는 가중치는 비트가 그대로 유지되며, 오버레이는 병합과 같은 비트를 냅니다.
-가이드와 측정값: [docs/modifications.md](../../modifications.md).
+가이드와 측정값: [docs/modifications.md](modifications.md).
 
 ---
 
@@ -723,7 +723,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 | :--- | :--- |
 | [`crates/amafloat-core`](../../../crates/amafloat-core) | 순수 Rust(ML/GPU 의존성 없음) 허프만, varbit(`1..=64`비트), 숨은 양자화 격자 코덱(`rowint.rs`), `.amaf` 컨테이너(v3–v6, v1과 v2도 읽음. 텐서별 CRC-32), safetensors 리더, 엔트로피 통계, GPU 레이아웃(`hgemv.rs`, `hgemv2.rs`), rayon CPU GEMV / 역양자화 / 행 수집(`cpu.rs`) |
 | [`crates/amafloat-cli`](../../../crates/amafloat-cli) | `amafloat` CLI: `run`, `serve`, `benchmark`, `pull`, `models`, `list`, `doctor`, `analyze`, `compress`, `decompress`, `verify`, `check`, `info`, `bench`, `scan`([가이드](cli.md)) |
-| [`crates/amafloat-mods`](../../../crates/amafloat-mods) | `.amaf` 모델의 가중치 수정(LoRA, DoRA, IA³, Heretic, 델타, 교체): CPU와 CUDA에서 병합과 오버레이([문서](../../modifications.md)) |
+| [`crates/amafloat-mods`](../../../crates/amafloat-mods) | `.amaf` 모델의 가중치 수정(LoRA, DoRA, IA³, Heretic, 델타, 교체): CPU와 CUDA에서 병합과 오버레이([문서](modifications.md)) |
 | [`crates/amafloat-scan`](../../../crates/amafloat-scan) | `amafloat scan`의 패턴 스캐너: `.gguf`, `.safetensors`, `.amaf` 모델에서 압축 가능한 구조를 찾아 바이트로 환산합니다([문서](cli.md#pattern-scan)) |
 | [`crates/amafloat-engine`](../../../crates/amafloat-engine) | CUDA 상주형 메가커널(`fast.rs`, `fast_q4.rs`, `mega.cu`, `--spec`/`--mtp`, `--kvz`, 배치 프리필), Vulkan과 Metal 엔진(`vkfast.rs`, `vkq4.rs`, `vkprefill.rs`), candle 레퍼런스(`qwen35.rs`, `llama.rs`, `qwen4.rs`), `amafloat-run`, OpenAI/Ollama/Anthropic용 `amafloat-serve`, `gemv-bench`, `vk-check` |
 | [`crates/amafloat-gpu`](../../../crates/amafloat-gpu) | Vulkan(`amafloat.comp`, `vulkan.rs`)과 Metal(`amafloat.metal`, `metal.rs`) 커널(BF16 / 8비트 GEMV, 역양자화, 수집), `device.rs` 뒤의 통합 엔진 커널(`ops.comp` → SPIR-V / MSL), CPU 복제본(`reference.rs`), `gpu-bench`, MSL CPU 에뮬레이터(`tools/metal-emu`, `emu.rs`) |

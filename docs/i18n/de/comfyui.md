@@ -132,7 +132,7 @@ Der Lader kodiert eine solche Datei für die GPU um, sie lädt also langsamer al
 **Text-Encoder** haben ebenfalls einen Loader: **AmaFloat Load Compressed CLIP** (braucht `amafloat-torch` 0.4.1) liest eine `.amaf.safetensors`-Datei aus `models/text_encoders`. Bisher wurde er mit dem Encoder von MiniMax H3 getestet.
 
 > [!TIP]
-> **Video mit Ton auf einem 4-GB-Laptop:** MiniMax H3 mit seinem 32B-Text-Encoder, als [fertiger Workflow](https://github.com/AmaLS367/AmaFloat/blob/master/docs/big-models-laptop.md#minimax-h3).
+> **Video mit Ton auf einem 4-GB-Laptop:** MiniMax H3 mit seinem 32B-Text-Encoder, als [fertiger Workflow](big-models-laptop.md#minimax-h3).
 
 > [!TIP]
 > **Probiere eine fertige Datei:** [Wan2.1 T2V 1.3B](https://huggingface.co/AmaLS367/Wan2.1-T2V-1.3B-AmaFloat), 1.95 GB statt 2.84 GB. Lege sie in `models/diffusion_models/` ab.

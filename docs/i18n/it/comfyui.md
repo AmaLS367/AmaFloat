@@ -132,7 +132,7 @@ Il caricatore ricodifica un file del genere per la GPU, quindi il caricamento è
 **Anche gli encoder di testo** hanno un loader: **AmaFloat Load Compressed CLIP** (richiede `amafloat-torch` 0.4.1) legge un file `.amaf.safetensors` da `models/text_encoders`. Finora è stato provato con l'encoder di MiniMax H3.
 
 > [!TIP]
-> **Video con audio su un portatile da 4 GB:** MiniMax H3 con il suo encoder di testo da 32B, come [workflow pronto](https://github.com/AmaLS367/AmaFloat/blob/master/docs/big-models-laptop.md#minimax-h3).
+> **Video con audio su un portatile da 4 GB:** MiniMax H3 con il suo encoder di testo da 32B, come [workflow pronto](big-models-laptop.md#minimax-h3).
 
 > [!TIP]
 > **Prova un file già pronto:** [Wan2.1 T2V 1.3B](https://huggingface.co/AmaLS367/Wan2.1-T2V-1.3B-AmaFloat), 1.95 GB invece di 2.84 GB. Mettilo in `models/diffusion_models/`.

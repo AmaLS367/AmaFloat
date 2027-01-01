@@ -165,7 +165,7 @@ SANA 600M, 1024 px, RTX 3050, una LoRA di rango 32 su tutte le 224 proiezioni di
 - Cambiare l'insieme attivo richiede circa 20 ms, cambiare solo le intensità non ricostruisce nulla.
 - Un solo insieme di LoRA vale per tutto il batch.
 
-Per scrivere in modo definitivo una LoRA, una DoRA o altre modifiche in un file `.amaf`, vedi le [modifiche](../../modifications.md).
+Per scrivere in modo definitivo una LoRA, una DoRA o altre modifiche in un file `.amaf`, vedi le [modifiche](modifications.md).
 
 ---
 

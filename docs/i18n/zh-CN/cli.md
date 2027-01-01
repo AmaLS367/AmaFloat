@@ -150,7 +150,7 @@ amafloat-serve --model ./models/my-model --weights ./models/my-model --hz --port
 | `amafloat models` | 列出简称及其 Hub 仓库 |
 | `amafloat doctor` | 检查可执行文件路径、curl 和 GPU；显示缓存位置，并在驱动报告时显示可用 GPU 内存 |
 | `amafloat compress`, `decompress`, `verify`, `check`, `info`, `analyze`, `bench` | 处理权重文件（[编解码命令](#codec-commands)） |
-| `amafloat mod info`, `merge`, `overlay`, `set`, `list` | 对 `.amaf` 模型应用 LoRA、DoRA、IA³、Heretic 等修改（[指南](../../modifications.md)） |
+| `amafloat mod info`, `merge`, `overlay`, `set`, `list` | 对 `.amaf` 模型应用 LoRA、DoRA、IA³、Heretic 等修改（[指南](modifications.md)） |
 | `amafloat scan` | 在模型中寻找可压缩的模式（[模式扫描](#pattern-scan)） |
 
 省略模型时，`run`、`serve` 和 `benchmark` 使用 `qwen3:0.6b`，并共享以下选项：
@@ -162,7 +162,7 @@ amafloat-serve --model ./models/my-model --weights ./models/my-model --hz --port
 | `--offload [N]`, `--offload-mode MODE` | 最后若干层放在主机内存（[详情](#models-larger-than-vram)），CUDA 构建 |
 | `--bit-split [MODE]` | 每个权重的一部分放在主机内存（[详情](#half-the-vram-for-the-weights---bit-split)），CUDA 构建 |
 | `--gpus 0,1`, `--gpu-layers 10,18` | 把各层分到多个 GPU（[详情](#several-gpus)），CUDA 构建 |
-| `--overlay DIR` | 加载模型时应用的 LoRA 及其他修改（[指南](../../modifications.md)） |
+| `--overlay DIR` | 加载模型时应用的 LoRA 及其他修改（[指南](modifications.md)） |
 
 运行 `amafloat help` 或 `amafloat run --help` 查看用法。
 

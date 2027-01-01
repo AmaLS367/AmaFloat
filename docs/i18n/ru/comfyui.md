@@ -132,7 +132,7 @@ amafloat compress model.safetensors models/diffusion_models/model.amaf
 **Для текстовых энкодеров** тоже есть загрузчик: **AmaFloat Load Compressed CLIP** (нужен `amafloat-torch` 0.4.1) читает файл `.amaf.safetensors` из `models/text_encoders`. Пока проверен с энкодером MiniMax H3.
 
 > [!TIP]
-> **Видео со звуком на ноутбуке с 4 GB:** MiniMax H3 с текстовым энкодером на 32B — [готовый workflow](https://github.com/AmaLS367/AmaFloat/blob/master/docs/big-models-laptop.md#minimax-h3).
+> **Видео со звуком на ноутбуке с 4 GB:** MiniMax H3 с текстовым энкодером на 32B — [готовый workflow](big-models-laptop.md#minimax-h3).
 
 > [!TIP]
 > **Попробуйте готовый файл:** [Wan2.1 T2V 1.3B](https://huggingface.co/AmaLS367/Wan2.1-T2V-1.3B-AmaFloat), 1.95 GB вместо 2.84 GB. Положите его в `models/diffusion_models/`.

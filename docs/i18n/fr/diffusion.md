@@ -165,7 +165,7 @@ SANA 600M, 1024 px, RTX 3050, un LoRA de rang 32 sur les 224 projections d'atten
 - Changer l'ensemble actif prend environ 20 ms ; ne changer que les intensités ne reconstruit rien.
 - Un ensemble de LoRA s'applique à tout le lot.
 
-Pour inscrire définitivement une LoRA, une DoRA ou d'autres changements dans un fichier `.amaf`, voir les [modifications](../../modifications.md).
+Pour inscrire définitivement une LoRA, une DoRA ou d'autres changements dans un fichier `.amaf`, voir les [modifications](modifications.md).
 
 ---
 

@@ -132,7 +132,7 @@ amafloat compress model.safetensors models/diffusion_models/model.amaf
 **テキストエンコーダー**にもローダーがあります。**AmaFloat Load Compressed CLIP**（`amafloat-torch` 0.4.1 が必要）は `models/text_encoders` の `.amaf.safetensors` ファイルを読みます。これまで MiniMax H3 のエンコーダーでテストしています。
 
 > [!TIP]
-> **4 GB のノート PC で音声付き動画:** MiniMax H3 と 32B テキストエンコーダー、[すぐ使えるワークフロー](https://github.com/AmaLS367/AmaFloat/blob/master/docs/big-models-laptop.md#minimax-h3)。
+> **4 GB のノート PC で音声付き動画:** MiniMax H3 と 32B テキストエンコーダー、[すぐ使えるワークフロー](big-models-laptop.md#minimax-h3)。
 
 > [!TIP]
 > **既製のファイルを試す:** [Wan2.1 T2V 1.3B](https://huggingface.co/AmaLS367/Wan2.1-T2V-1.3B-AmaFloat)、2.84 GB ではなく 1.95 GB。`models/diffusion_models/` に置いてください。

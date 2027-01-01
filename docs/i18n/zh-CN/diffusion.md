@@ -165,7 +165,7 @@ SANA 600M，1024 px，RTX 3050，对全部 224 个注意力投影应用秩 32 �
 - 更改启用集合约需 20 ms，只更改强度则不需要重建任何东西。
 - 一组 LoRA 作用于整个批次。
 
-要把 LoRA、DoRA 或其他修改永久写入 `.amaf` 文件，见[模型修改](../../modifications.md)。
+要把 LoRA、DoRA 或其他修改永久写入 `.amaf` 文件，见[模型修改](modifications.md)。
 
 ---
 

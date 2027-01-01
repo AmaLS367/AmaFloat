@@ -104,7 +104,7 @@ Apunta cualquier cliente de OpenAI a `http://127.0.0.1:8080/v1` (el mismo servid
 >
 > 🧟 **Hasta Fermi funciona.** Una GT 730 de 2010, sin Vulkan ni CUDA, conversa a 18 tok/s con pesos BF16 de precisión completa: [backend OpenGL](older-gpus.md#opengl).
 >
-> **[Guía del paquete CLI](cli.md)** · [Descargas ZIP independientes](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Guía de servidor y clientes](serving.md) · [vLLM](../../vllm.md) · [Texto a voz](speech.md) · [Difusión y ComfyUI](diffusion.md) · [Cuantización oculta](hidden-quantization.md)
+> **[Guía del paquete CLI](cli.md)** · [Descargas ZIP independientes](https://github.com/AmaLS367/AmaFloat/releases/latest) · [Guía de servidor y clientes](serving.md) · [vLLM](vllm.md) · [Texto a voz](speech.md) · [Difusión y ComfyUI](diffusion.md) · [Cuantización oculta](hidden-quantization.md)
 
 ---
 
@@ -407,7 +407,7 @@ Funcionamiento, mediciones y límites: [docs/i18n/es/qwen4-laptop.md](qwen4-lapt
 
 ### 🎬 Vídeo con sonido en el mismo portátil
 
-**MiniMax H3 pruned** y su codificador de texto de 32B, **91.7 GB en BF16**, crean un clip de 5 segundos con sonido (960×544) en **unos 11 minutos** en ComfyUI: sin cuantización, con una turbo LoRA de 4 pasos y los pesos leídos del SSD. Flujo de trabajo y mediciones (en inglés): [docs/big-models-laptop.md](../../big-models-laptop.md#minimax-h3).
+**MiniMax H3 pruned** y su codificador de texto de 32B, **91.7 GB en BF16**, crean un clip de 5 segundos con sonido (960×544) en **unos 11 minutos** en ComfyUI: sin cuantización, con una turbo LoRA de 4 pasos y los pesos leídos del SSD. Flujo de trabajo y mediciones (en inglés): [docs/big-models-laptop.md](big-models-laptop.md#minimax-h3).
 
 ---
 
@@ -508,7 +508,7 @@ amafloat mod overlay ./model ./styled -m ./my-lora@0.8 && amafloat run ./model -
 ```
 
 Los pesos que la modificación no toca conservan sus bits exactos, y una capa superpuesta da los mismos bits que una fusión.
-Guía y mediciones: [docs/modifications.md](../../modifications.md).
+Guía y mediciones: [docs/modifications.md](modifications.md).
 
 ---
 
@@ -723,7 +723,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 | :--- | :--- |
 | [`crates/amafloat-core`](../../../crates/amafloat-core) | Códec en Rust puro (sin dependencias de ML/GPU): Huffman, varbit (`1..=64` bits) y rejilla de cuantización oculta (`rowint.rs`), contenedor `.amaf` (v3–v6, lee v1 y v2; CRC-32 por tensor), lector de safetensors, estadísticas de entropía, disposiciones para GPU (`hgemv.rs`, `hgemv2.rs`) y GEMV / dequant / lectura de filas en CPU con rayon (`cpu.rs`) |
 | [`crates/amafloat-cli`](../../../crates/amafloat-cli) | CLI `amafloat`: `run`, `serve`, `benchmark`, `pull`, `models`, `list`, `doctor`, `analyze`, `compress`, `decompress`, `verify`, `check`, `info`, `bench`, `scan`, `mod` ([guía](cli.md)) |
-| [`crates/amafloat-mods`](../../../crates/amafloat-mods) | Modificaciones de pesos (LoRA, DoRA, IA³, Heretic, delta, reemplazo) para modelos `.amaf`: fusión y superposición, en CPU y CUDA ([docs](../../modifications.md)) |
+| [`crates/amafloat-mods`](../../../crates/amafloat-mods) | Modificaciones de pesos (LoRA, DoRA, IA³, Heretic, delta, reemplazo) para modelos `.amaf`: fusión y superposición, en CPU y CUDA ([docs](modifications.md)) |
 | [`crates/amafloat-scan`](../../../crates/amafloat-scan) | Buscador de patrones detrás de `amafloat scan`: encuentra estructura comprimible en modelos `.gguf`, `.safetensors` y `.amaf` y la valora en bytes ([documentación](cli.md#pattern-scan)) |
 | [`crates/amafloat-engine`](../../../crates/amafloat-engine) | Megakernel CUDA persistente (`fast.rs`, `fast_q4.rs`, `mega.cu`, `--spec`/`--mtp`, `--kvz`, prefill por lotes), motores Vulkan y Metal (`vkfast.rs`, `vkq4.rs`, `vkprefill.rs`), referencias candle (`qwen35.rs`, `llama.rs`, `qwen4.rs`), `amafloat-run`, `amafloat-serve` para OpenAI/Ollama/Anthropic, `gemv-bench`, `vk-check` |
 | [`crates/amafloat-gpu`](../../../crates/amafloat-gpu) | Kernels Vulkan (`amafloat.comp`, `vulkan.rs`) y Metal (`amafloat.metal`, `metal.rs`) (GEMV BF16 / 8 bits, dequant, gather); kernels unificados del motor (`ops.comp` → SPIR-V / MSL) tras `device.rs`; réplica en CPU (`reference.rs`), `gpu-bench`, emuladores de MSL en CPU (`tools/metal-emu`, `emu.rs`) |

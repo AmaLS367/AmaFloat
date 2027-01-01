@@ -150,7 +150,7 @@ amafloat-serve --model ./models/my-model --weights ./models/my-model --hz --port
 | `amafloat models` | Показать короткие имена и их репозитории на Hub |
 | `amafloat doctor` | Проверить пути к исполняемым файлам, curl и GPU; показать расположение кэша и, если драйвер сообщает, доступную память GPU |
 | `amafloat compress`, `decompress`, `verify`, `check`, `info`, `analyze`, `bench` | Работать с файлами весов ([команды кодека](#codec-commands)) |
-| `amafloat mod info`, `merge`, `overlay`, `set`, `list` | Применить LoRA, DoRA, IA³, Heretic и другие модификации к моделям `.amaf` ([гайд](../../modifications.md)) |
+| `amafloat mod info`, `merge`, `overlay`, `set`, `list` | Применить LoRA, DoRA, IA³, Heretic и другие модификации к моделям `.amaf` ([гайд](modifications.md)) |
 | `amafloat scan` | Искать сжимаемые закономерности в модели ([поиск закономерностей](#pattern-scan)) |
 
 `run`, `serve` и `benchmark` берут `qwen3:0.6b`, если модель не указана, и имеют общие опции:
@@ -162,7 +162,7 @@ amafloat-serve --model ./models/my-model --weights ./models/my-model --hz --port
 | `--offload [N]`, `--offload-mode MODE` | Последние слои в RAM хоста ([подробнее](#models-larger-than-vram)), сборки CUDA |
 | `--bit-split [MODE]` | Часть каждого веса в RAM хоста ([подробнее](#half-the-vram-for-the-weights---bit-split)), сборки CUDA |
 | `--gpus 0,1`, `--gpu-layers 10,18` | Слои делятся между GPU ([подробнее](#several-gpus)), сборки CUDA |
-| `--overlay DIR` | LoRA и другие модификации, применяемые при загрузке модели ([гайд](../../modifications.md)) |
+| `--overlay DIR` | LoRA и другие модификации, применяемые при загрузке модели ([гайд](modifications.md)) |
 
 Справка: `amafloat help` или `amafloat run --help`.
 

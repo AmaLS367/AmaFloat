@@ -165,7 +165,7 @@ SANA 600M, 1024 px, RTX 3050, um LoRA de posto 32 em todas as 224 projeções de
 - Trocar o conjunto ativo leva cerca de 20 ms; mudar só as intensidades não reconstrói nada.
 - Um conjunto de LoRAs vale para o lote inteiro.
 
-Para gravar uma LoRA, uma DoRA ou outras mudanças num arquivo `.amaf` em definitivo, veja as [modificações](../../modifications.md).
+Para gravar uma LoRA, uma DoRA ou outras mudanças num arquivo `.amaf` em definitivo, veja as [modificações](modifications.md).
 
 ---
 

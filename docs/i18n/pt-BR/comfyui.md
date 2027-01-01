@@ -132,7 +132,7 @@ O carregador recodifica um arquivo desses para a GPU, então ele demora mais par
 **Codificadores de texto** também têm um carregador: o **AmaFloat Load Compressed CLIP** (precisa do `amafloat-torch` 0.4.1) lê um arquivo `.amaf.safetensors` de `models/text_encoders`. Até agora foi testado com o codificador do MiniMax H3.
 
 > [!TIP]
-> **Vídeo com som num notebook de 4 GB:** MiniMax H3 com seu codificador de texto de 32B, como um [workflow pronto](https://github.com/AmaLS367/AmaFloat/blob/master/docs/big-models-laptop.md#minimax-h3).
+> **Vídeo com som num notebook de 4 GB:** MiniMax H3 com seu codificador de texto de 32B, como um [workflow pronto](big-models-laptop.md#minimax-h3).
 
 > [!TIP]
 > **Experimente um arquivo pronto:** [Wan2.1 T2V 1.3B](https://huggingface.co/AmaLS367/Wan2.1-T2V-1.3B-AmaFloat), 1.95 GB em vez de 2.84 GB. Coloque-o em `models/diffusion_models/`.

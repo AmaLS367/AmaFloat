@@ -150,7 +150,7 @@ amafloat-serve --model ./models/my-model --weights ./models/my-model --hz --port
 | `amafloat models` | ショートカットと対応する Hub リポジトリを一覧表示する |
 | `amafloat doctor` | 実行ファイルのパス、curl、GPU を確認し、キャッシュの場所と、ドライバーが報告する場合は利用可能な GPU メモリを表示する |
 | `amafloat compress`, `decompress`, `verify`, `check`, `info`, `analyze`, `bench` | 重みファイルを扱う（[コーデックのコマンド](#codec-commands)） |
-| `amafloat mod info`, `merge`, `overlay`, `set`, `list` | `.amaf` モデルに LoRA、DoRA、IA³、Heretic などの変更を適用（[ガイド](../../modifications.md)） |
+| `amafloat mod info`, `merge`, `overlay`, `set`, `list` | `.amaf` モデルに LoRA、DoRA、IA³、Heretic などの変更を適用（[ガイド](modifications.md)） |
 | `amafloat scan` | モデル内の圧縮可能なパターンを探す（[パターンスキャン](#pattern-scan)） |
 
 モデルを省略すると、`run`、`serve`、`benchmark` は `qwen3:0.6b` を使います。共通のオプションは次のとおりです：
@@ -162,7 +162,7 @@ amafloat-serve --model ./models/my-model --weights ./models/my-model --hz --port
 | `--offload [N]`, `--offload-mode MODE` | 最後の層をホスト RAM に置く（[詳細](#models-larger-than-vram)）、CUDA ビルド |
 | `--bit-split [MODE]` | 各重みの一部をホスト RAM に置く（[詳細](#half-the-vram-for-the-weights---bit-split)）、CUDA ビルド |
 | `--gpus 0,1`, `--gpu-layers 10,18` | 層を複数の GPU に分割（[詳細](#several-gpus)）、CUDA ビルド |
-| `--overlay DIR` | モデル読み込み時に適用する LoRA などの変更（[ガイド](../../modifications.md)） |
+| `--overlay DIR` | モデル読み込み時に適用する LoRA などの変更（[ガイド](modifications.md)） |
 
 使い方は `amafloat help` または `amafloat run --help` で確認できます。
 

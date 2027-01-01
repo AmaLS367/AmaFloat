@@ -132,7 +132,7 @@ Le chargeur réencode un tel fichier pour le GPU, donc il se charge plus lenteme
 **Les encodeurs de texte** ont aussi un chargeur : **AmaFloat Load Compressed CLIP** (nécessite `amafloat-torch` 0.4.1) lit un fichier `.amaf.safetensors` dans `models/text_encoders`. Pour l'instant il a été testé avec l'encodeur de MiniMax H3.
 
 > [!TIP]
-> **Vidéo avec son sur un portable de 4 GB :** MiniMax H3 avec son encodeur de texte de 32B, en [workflow prêt à l'emploi](https://github.com/AmaLS367/AmaFloat/blob/master/docs/big-models-laptop.md#minimax-h3).
+> **Vidéo avec son sur un portable de 4 GB :** MiniMax H3 avec son encodeur de texte de 32B, en [workflow prêt à l'emploi](big-models-laptop.md#minimax-h3).
 
 > [!TIP]
 > **Essayez un fichier tout prêt :** [Wan2.1 T2V 1.3B](https://huggingface.co/AmaLS367/Wan2.1-T2V-1.3B-AmaFloat), 1.95 GB au lieu de 2.84 GB. Placez-le dans `models/diffusion_models/`.

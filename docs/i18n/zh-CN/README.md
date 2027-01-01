@@ -104,7 +104,7 @@ amafloat serve HuggingFaceTB/SmolLM2-135M-Instruct
 >
 > 🧟 **连 Fermi 都能跑。** 一张 2010 年的 GT 730（没有 Vulkan，也没有 CUDA）用全精度 BF16 权重以 18 tok/s 对话：[OpenGL 后端](older-gpus.md#opengl)。
 >
-> **[CLI 使用指南](cli.md)** · [独立 ZIP 下载](https://github.com/AmaLS367/AmaFloat/releases/latest) · [服务器与客户端指南](serving.md) · [vLLM](../../vllm.md) · [文本转语音](speech.md) · [扩散模型与 ComfyUI](diffusion.md) · [隐藏的量化](hidden-quantization.md)
+> **[CLI 使用指南](cli.md)** · [独立 ZIP 下载](https://github.com/AmaLS367/AmaFloat/releases/latest) · [服务器与客户端指南](serving.md) · [vLLM](vllm.md) · [文本转语音](speech.md) · [扩散模型与 ComfyUI](diffusion.md) · [隐藏的量化](hidden-quantization.md)
 
 ---
 
@@ -407,7 +407,7 @@ python3 scripts/run_qwen4.py   # 按你的 GPU 和内存选择设置
 
 ### 🎬 同一台笔记本上生成带声音的视频
 
-**MiniMax H3 pruned** 连同 32B 文本编码器，**BF16 共 91.7 GB**，在 ComfyUI 中**约 11 分钟**生成一段 5 秒带声音的视频（960×544）：无量化，使用 4 步 turbo LoRA，权重从 SSD 读取。工作流与实测（英文）：[docs/big-models-laptop.md](../../big-models-laptop.md#minimax-h3).
+**MiniMax H3 pruned** 连同 32B 文本编码器，**BF16 共 91.7 GB**，在 ComfyUI 中**约 11 分钟**生成一段 5 秒带声音的视频（960×544）：无量化，使用 4 步 turbo LoRA，权重从 SSD 读取。工作流与实测（英文）：[docs/big-models-laptop.md](big-models-laptop.md#minimax-h3).
 
 ---
 
@@ -508,7 +508,7 @@ amafloat mod overlay ./model ./styled -m ./my-lora@0.8 && amafloat run ./model -
 ```
 
 未被修改触及的权重保持原样的位，叠加层与合并给出相同的位。
-指南与测量：[docs/modifications.md](../../modifications.md)。
+指南与测量：[docs/modifications.md](modifications.md)。
 
 ---
 
@@ -723,7 +723,7 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 | :--- | :--- |
 | [`crates/amafloat-core`](../../../crates/amafloat-core) | 纯 Rust（不依赖 ML/GPU）的霍夫曼、varbit（`1..=64` 位）和隐藏量化网格编解码器（`rowint.rs`），`.amaf` 容器（v3–v6，可读 v1 和 v2；每个张量带 CRC-32），safetensors 读取器，熵统计，GPU 布局（`hgemv.rs`、`hgemv2.rs`），以及基于 rayon 的 CPU GEMV / 反量化 / 行收集（`cpu.rs`） |
 | [`crates/amafloat-cli`](../../../crates/amafloat-cli) | `amafloat` CLI：`run`、`serve`、`benchmark`、`pull`、`models`、`list`、`doctor`、`analyze`、`compress`、`decompress`、`verify`、`check`、`info`、`bench`、`scan`、`mod`（[指南](cli.md)） |
-| [`crates/amafloat-mods`](../../../crates/amafloat-mods) | `.amaf` 模型的权重修改（LoRA、DoRA、IA³、Heretic、增量、替换）：在 CPU 和 CUDA 上合并与叠加（[文档](../../modifications.md)） |
+| [`crates/amafloat-mods`](../../../crates/amafloat-mods) | `.amaf` 模型的权重修改（LoRA、DoRA、IA³、Heretic、增量、替换）：在 CPU 和 CUDA 上合并与叠加（[文档](modifications.md)） |
 | [`crates/amafloat-scan`](../../../crates/amafloat-scan) | `amafloat scan` 背后的模式扫描器：在 `.gguf`、`.safetensors` 和 `.amaf` 模型中寻找可压缩的结构，并以字节计价（[文档](cli.md#pattern-scan)） |
 | [`crates/amafloat-engine`](../../../crates/amafloat-engine) | CUDA 常驻巨型内核（`fast.rs`、`fast_q4.rs`、`mega.cu`、`--spec`/`--mtp`、`--kvz`、批量预填充），Vulkan 与 Metal 引擎（`vkfast.rs`、`vkq4.rs`、`vkprefill.rs`），candle 参考实现（`qwen35.rs`、`llama.rs`、`qwen4.rs`），`amafloat-run`，支持 OpenAI/Ollama/Anthropic 的 `amafloat-serve`，`gemv-bench`，`vk-check` |
 | [`crates/amafloat-gpu`](../../../crates/amafloat-gpu) | Vulkan（`amafloat.comp`、`vulkan.rs`）与 Metal（`amafloat.metal`、`metal.rs`）内核（BF16 / 8 位 GEMV、反量化、收集）；`device.rs` 之后的统一引擎内核（`ops.comp` → SPIR-V / MSL）；CPU 复制实现（`reference.rs`）、`gpu-bench`、CPU 上的 MSL 模拟器（`tools/metal-emu`、`emu.rs`） |

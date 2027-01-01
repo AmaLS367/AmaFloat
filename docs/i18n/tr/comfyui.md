@@ -132,7 +132,7 @@ Yükleyici böyle bir dosyayı GPU için yeniden kodlar, bu yüzden yüklenmesi 
 **Metin kodlayıcıların** da bir yükleyicisi var: **AmaFloat Load Compressed CLIP** (`amafloat-torch` 0.4.1 gerekir) `models/text_encoders` içinden bir `.amaf.safetensors` dosyası okur. Şimdiye kadar MiniMax H3 kodlayıcısıyla denendi.
 
 > [!TIP]
-> **4 GB'lık dizüstünde sesli video:** 32B metin kodlayıcısıyla MiniMax H3, [hazır iş akışı](https://github.com/AmaLS367/AmaFloat/blob/master/docs/big-models-laptop.md#minimax-h3) olarak.
+> **4 GB'lık dizüstünde sesli video:** 32B metin kodlayıcısıyla MiniMax H3, [hazır iş akışı](big-models-laptop.md#minimax-h3) olarak.
 
 > [!TIP]
 > **Hazır bir dosya dene:** [Wan2.1 T2V 1.3B](https://huggingface.co/AmaLS367/Wan2.1-T2V-1.3B-AmaFloat), 2.84 GB yerine 1.95 GB. `models/diffusion_models/` içine koy.

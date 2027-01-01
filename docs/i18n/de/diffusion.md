@@ -165,7 +165,7 @@ SANA 600M, 1024 px, RTX 3050, ein LoRA vom Rang 32 auf allen 224 Attention-Proje
 - Den aktiven Satz zu wechseln dauert etwa 20 ms; nur die Stärken zu ändern baut nichts neu auf.
 - Ein Satz LoRAs gilt für den ganzen Batch.
 
-Um ein LoRA, DoRA oder andere Änderungen dauerhaft in eine `.amaf`-Datei zu schreiben, siehe [Änderungen](../../modifications.md).
+Um ein LoRA, DoRA oder andere Änderungen dauerhaft in eine `.amaf`-Datei zu schreiben, siehe [Änderungen](modifications.md).
 
 ---
 

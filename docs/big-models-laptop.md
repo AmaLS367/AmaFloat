@@ -1,6 +1,6 @@
 # 💻 Big models on a 4 GB laptop
 
-🌐 **English** · Qwen4 part: [Русский](i18n/ru/qwen4-laptop.md) · [简体中文](i18n/zh-CN/qwen4-laptop.md) · [日本語](i18n/ja/qwen4-laptop.md) · [한국어](i18n/ko/qwen4-laptop.md) · [Español](i18n/es/qwen4-laptop.md) · [Português (Brasil)](i18n/pt-BR/qwen4-laptop.md) · [Français](i18n/fr/qwen4-laptop.md) · [Deutsch](i18n/de/qwen4-laptop.md) · [Italiano](i18n/it/qwen4-laptop.md) · [Türkçe](i18n/tr/qwen4-laptop.md)
+🌐 **English** · [Русский](i18n/ru/big-models-laptop.md) · [简体中文](i18n/zh-CN/big-models-laptop.md) · [日本語](i18n/ja/big-models-laptop.md) · [한국어](i18n/ko/big-models-laptop.md) · [Español](i18n/es/big-models-laptop.md) · [Português (Brasil)](i18n/pt-BR/big-models-laptop.md) · [Français](i18n/fr/big-models-laptop.md) · [Deutsch](i18n/de/big-models-laptop.md) · [Italiano](i18n/it/big-models-laptop.md) · [Türkçe](i18n/tr/big-models-laptop.md)
 
 Models that are many times larger than the graphics card, **not quantized**, on one ordinary laptop:
 **RTX 3050 with 4 GB of VRAM, 16 GB of RAM, an NVMe SSD**. AmaFloat keeps the weights losslessly compressed
