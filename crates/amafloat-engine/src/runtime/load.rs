@@ -41,13 +41,19 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
     let fast = a.engine == Engine::Fast;
     anyhow::ensure!(
         !fast || backend != Backend::Cuda || cfg!(feature = "cuda"),
-        "this build has no CUDA (built without the `cuda` feature): --backend vulkan / metal, or --engine mock / candle on --cpu"
+        "this build has no CUDA (built without the `cuda` feature): --backend vulkan / metal / opengl, or --engine mock / candle on --cpu"
     );
     anyhow::ensure!(!fast || backend != Backend::Vulkan || cfg!(feature = "vulkan"), "this build has no Vulkan engine (built without the `vulkan` feature)");
     anyhow::ensure!(
         !fast || backend != Backend::Metal || cfg!(any(all(feature = "metal", target_vendor = "apple"), feature = "metal-emu")),
         "this build has no Metal engine (needs macOS and the `metal` feature, or `metal-emu`)"
     );
+    anyhow::ensure!(!fast || backend != Backend::Opengl || cfg!(feature = "opengl"), "this build has no OpenGL engine (built without the `opengl` feature)");
+    if fast && backend == Backend::Opengl {
+        for (on, flag) in [(a.hz, "--hz"), (a.kvz, "--kvz"), (a.mtp, "--mtp"), (a.dflash.is_some(), "--dflash")] {
+            anyhow::ensure!(!on, "--backend opengl: {flag} is not supported");
+        }
+    }
     #[cfg(feature = "gpu")]
     let api = match backend {
         Backend::Metal => amafloat_gpu::device::Api::Metal,
@@ -141,6 +147,14 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         Arch::Dory(_) => "dory2".to_string(),
     };
     let runner = match a.engine {
+        #[cfg(feature = "opengl")]
+        Engine::Fast if backend == Backend::Opengl => {
+            let w = loader::load_edited(&weights, prefix, edits)?;
+            let m = crate::glfast::GlModel::new(&arch, a.ctx, a.device, &w)?;
+            let mib = |b: usize| b as f64 / (1 << 20) as f64;
+            status!("OpenGL: {}, weights {:.1} MiB, context {}, KV cache {:.1} MiB", m.device_name(), mib(m.weight_bytes()), m.context(), mib(m.kv_bytes()));
+            Runner::Gl(Box::new(m))
+        }
         #[cfg(feature = "gpu")]
         Engine::Fast if backend != Backend::Cuda && matches!(arch, Arch::Qwen4(_)) => {
             let Arch::Qwen4(cfg) = &arch else { unreachable!() };

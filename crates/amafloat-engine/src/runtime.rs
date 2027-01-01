@@ -46,15 +46,21 @@ pub enum Backend {
     Vulkan,
     /// Metal, one dispatch per op (Apple silicon; the Vulkan engine's kernels as MSL).
     Metal,
+    /// OpenGL 4.3 compute (Linux), for GPUs without Vulkan or a current CUDA: Llama-like
+    /// models, BF16 weights.
+    Opengl,
 }
 
 impl Backend {
-    /// The default: cuda when built with CUDA, else metal on Apple builds with Metal, else vulkan.
+    /// The default: cuda when built with CUDA, else metal on Apple builds with Metal, else vulkan
+    /// (opengl when it is the only one built).
     pub fn default_for_build() -> Self {
         if cfg!(feature = "cuda") {
             Backend::Cuda
         } else if cfg!(all(feature = "metal", target_vendor = "apple")) {
             Backend::Metal
+        } else if cfg!(all(feature = "opengl", not(feature = "vulkan"))) {
+            Backend::Opengl
         } else {
             Backend::Vulkan
         }
@@ -104,7 +110,7 @@ pub struct EngineArgs {
     #[arg(long, value_enum)]
     pub backend: Option<Backend>,
     /// Vulkan device index (enumeration order, as `gpu-bench list`; default: the first
-    /// discrete GPU, or AMAF_VK_DEVICE).
+    /// discrete GPU, or AMAF_VK_DEVICE). OpenGL: EGL device index (or AMAF_GL_DEVICE).
     #[arg(long)]
     pub device: Option<usize>,
     /// Ordered CUDA devices for layer parallelism, e.g. 0,1.
@@ -201,6 +207,8 @@ pub enum Runner {
     Vk(Box<VkModel>),
     #[cfg(feature = "gpu")]
     VkQ4(Box<VkQ4>),
+    #[cfg(feature = "opengl")]
+    Gl(Box<crate::glfast::GlModel>),
 }
 
 pub enum CandleModel {

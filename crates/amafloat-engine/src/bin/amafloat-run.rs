@@ -476,8 +476,14 @@ fn probe(requested: Option<runtime::Backend>, gpus: &[usize]) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     }
+    #[cfg(feature = "opengl")]
+    if backend == Backend::Opengl {
+        let gl = amafloat_gpu::gl::Gl::new(None)?;
+        println!("{}", serde_json::json!({"backend":"opengl","name":gl.name,"free_mib":null}));
+        return Ok(());
+    }
     #[cfg(feature = "gpu")]
-    if backend != Backend::Cuda {
+    if matches!(backend, Backend::Vulkan | Backend::Metal) {
         use amafloat_gpu::device::{Api, Gpu};
         let api = if backend == Backend::Vulkan { Api::Vulkan } else { Api::Metal };
         let gpu = Gpu::new(api, None)?;

@@ -99,6 +99,8 @@ jobs:
         run: |
           cargo clippy -p amafloat-engine --no-default-features --all-targets -- -D warnings
           cargo clippy -p amafloat-engine --no-default-features --features vulkan --all-targets -- -D warnings
+          cargo clippy -p amafloat-engine --no-default-features --features opengl --all-targets -- -D warnings
+          cargo clippy -p amafloat-engine --no-default-features --features vulkan,opengl --all-targets -- -D warnings
       - name: tests (engine without CUDA; GPU tests skip without Vulkan HW — see vulkan-hw.yml)
         run: |
           cargo test -p amafloat-engine --no-default-features

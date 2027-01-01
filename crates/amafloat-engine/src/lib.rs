@@ -18,6 +18,8 @@ pub mod fast;
 #[cfg(feature = "cuda")]
 pub mod fast_q4;
 pub mod generation;
+#[cfg(feature = "opengl")]
+pub mod glfast;
 pub mod grammar;
 #[cfg(any(feature = "cuda", feature = "gpu"))]
 mod kvz;

@@ -44,6 +44,11 @@ impl Runner {
             Runner::Vk(m) => m.reset(),
             #[cfg(feature = "gpu")]
             Runner::VkQ4(m) => m.reset(),
+            #[cfg(feature = "opengl")]
+            Runner::Gl(m) => {
+                m.reset();
+                Ok(())
+            }
         }
     }
 
@@ -65,6 +70,8 @@ impl Runner {
             Runner::Vk(m) => m.feed(ids),
             #[cfg(feature = "gpu")]
             Runner::VkQ4(m) => m.feed(ids),
+            #[cfg(feature = "opengl")]
+            Runner::Gl(m) => m.feed(ids),
             Runner::Candle { model, dev, last } => {
                 let x = Tensor::new(ids, dev)?.unsqueeze(0)?;
                 let l = match model {
@@ -160,6 +167,8 @@ impl Runner {
             Runner::Vk(m) => m.step(),
             #[cfg(feature = "gpu")]
             Runner::VkQ4(m) => m.step(),
+            #[cfg(feature = "opengl")]
+            Runner::Gl(m) => m.step(),
             _ => self.feed(&[prev]),
         }
     }
@@ -463,6 +472,8 @@ impl Runner {
             Runner::Vk(m) => m.logits(),
             #[cfg(feature = "gpu")]
             Runner::VkQ4(m) => m.logits(),
+            #[cfg(feature = "opengl")]
+            Runner::Gl(m) => m.logits(),
         }
     }
 
@@ -482,6 +493,11 @@ impl Runner {
             Runner::Mock(_) => Ok(()),
             #[cfg(feature = "gpu")]
             Runner::Vk(_) | Runner::VkQ4(_) => Ok(()),
+            #[cfg(feature = "opengl")]
+            Runner::Gl(m) => {
+                m.sync();
+                Ok(())
+            }
         }
     }
 
@@ -503,6 +519,10 @@ impl Runner {
         if let Runner::Vk(_) | Runner::VkQ4(_) = self {
             return true;
         }
+        #[cfg(feature = "opengl")]
+        if let Runner::Gl(_) = self {
+            return true;
+        }
         matches!(self, Runner::Mock(_))
     }
 
@@ -519,6 +539,10 @@ impl Runner {
         #[cfg(feature = "gpu")]
         if let Runner::Vk(m) = self {
             return m.can_rewind();
+        }
+        #[cfg(feature = "opengl")]
+        if let Runner::Gl(_) = self {
+            return true;
         }
         matches!(self, Runner::Mock(_))
     }
@@ -552,6 +576,8 @@ impl Runner {
             Runner::Mock(m) => m.rewind(p),
             #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.rewind(p),
+            #[cfg(feature = "opengl")]
+            Runner::Gl(m) => m.rewind(p),
             _ => anyhow::bail!("rewind not supported"),
         }
     }
@@ -573,6 +599,8 @@ impl Runner {
             Runner::Vk(m) => m.save(),
             #[cfg(feature = "gpu")]
             Runner::VkQ4(m) => m.save(),
+            #[cfg(feature = "opengl")]
+            Runner::Gl(m) => m.save(),
             _ => anyhow::bail!("snapshots not supported"),
         }
     }
@@ -594,6 +622,8 @@ impl Runner {
             Runner::Vk(m) => m.restore(s),
             #[cfg(feature = "gpu")]
             Runner::VkQ4(m) => m.restore(s),
+            #[cfg(feature = "opengl")]
+            Runner::Gl(m) => m.restore(s),
             _ => anyhow::bail!("snapshots not supported"),
         }
     }
@@ -607,6 +637,8 @@ impl Runner {
             Runner::Dory(m) => Some(m.weight_bytes()),
             #[cfg(feature = "gpu")]
             Runner::Vk(m) => Some(m.weight_bytes()),
+            #[cfg(feature = "opengl")]
+            Runner::Gl(m) => Some(m.weight_bytes()),
             _ => None,
         }
     }
@@ -640,6 +672,8 @@ impl Runner {
             Runner::Vk(m) => m.context(),
             #[cfg(feature = "gpu")]
             Runner::VkQ4(m) => m.context(),
+            #[cfg(feature = "opengl")]
+            Runner::Gl(m) => m.context(),
         }
     }
 }

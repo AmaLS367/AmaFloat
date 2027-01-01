@@ -1,0 +1,294 @@
+// Kernels of the OpenGL engine (glfast.rs), GLSL 4.30 without extensions. glfast.rs puts
+// `#version`, the kernel's name (K_*) and the model's sizes before this text:
+//   D head_dim, NH / NK query / KV heads, CTX KV length, TS floats between the activations of
+//   two tokens; K_GEMV: R rows per lane, T lanes per row, B tokens.
+// Weights are BF16 in a texture buffer, 8 to a texel, rows padded to whole texels. Activations
+// are f32, the KV cache is BF16. The y of a workgroup is the token of the chunk.
+layout(local_size_x = 32) in;
+layout(binding = 0) uniform usamplerBuffer W;
+// The activations once more (XTEX).
+layout(binding = 1) uniform samplerBuffer X;
+// One buffer, read as vec4 and written as float.
+layout(std430, binding = 0) readonly buffer B0 { vec4 s[]; };
+layout(std430, binding = 1) buffer B1 { float o[]; };
+// A layer's cache: [K, V][head][position][D / 8].
+layout(std430, binding = 2) buffer B2 { uvec4 kv[]; };
+layout(std430, binding = 3) buffer B3 { uint tok[]; };
+layout(location = 0) uniform uint u[8];
+#define L gl_LocalInvocationID.x
+#define G gl_WorkGroupID.x
+#define Y gl_WorkGroupID.y
+#define TS4 (TS / 4u)
+#define D8 (D / 8u)
+
+void put(uint i, vec4 v) {
+    o[i] = v.x;
+    o[i + 1u] = v.y;
+    o[i + 2u] = v.z;
+    o[i + 3u] = v.w;
+}
+
+// The 8 BF16 values of a texel.
+void widen(uvec4 v, out vec4 a, out vec4 b) {
+    vec4 lo = uintBitsToFloat(v << 16), hi = uintBitsToFloat(v & 0xffff0000u);
+    a = vec4(lo.x, hi.x, lo.y, hi.y);
+    b = vec4(lo.z, hi.z, lo.w, hi.w);
+}
+
+// Round to BF16, ties to even.
+uvec4 narrow(vec4 a, vec4 b) {
+    uvec4 x = floatBitsToUint(a), y = floatBitsToUint(b);
+    x = (x + 0x7fffu + ((x >> 16) & 1u)) >> 16;
+    y = (y + 0x7fffu + ((y >> 16) & 1u)) >> 16;
+    return uvec4(x.x | (x.y << 16), x.z | (x.w << 16), y.x | (y.y << 16), y.z | (y.w << 16));
+}
+
+#ifdef K_EMBED
+// u: matrix, texels per row, out, first token's index in `tok`
+void main() {
+    uint row = u[0] + tok[u[3] + Y] * u[1];
+    for (uint k = L; k < u[1]; k += 32u) {
+        vec4 a, b;
+        widen(texelFetch(W, int(row + k)), a, b);
+        put(u[2] + Y * TS + 8u * k, a);
+        put(u[2] + Y * TS + 8u * k + 4u, b);
+    }
+}
+#endif
+
+#ifdef K_GEMV
+// y = W x (+ residual) for B tokens. A lane takes every T-th texel of R rows, so that it loads a
+// piece of x once for all of them: on Fermi those loads cost more than the arithmetic.
+// u: matrix, texels per row, x / 4, y, residual (~0: none), rows
+shared float part[32u * R * B];
+// Faster as a texture when there are several tokens to load, slower with one (GF108).
+#ifdef XTEX
+#define XV(i) texelFetch(X, int(i))
+#else
+#define XV(i) s[i]
+#endif
+void main() {
+    uint t = L % T, r = (G * (32u / T) + L / T) * R, x = u[2] + Y * B * TS4, row = u[0] + r * u[1];
+    float c[R * B];
+    for (uint i = 0u; i < R * B; i++) c[i] = 0.0;
+    for (uint k = t; k < u[1]; k += T) {
+        uvec4 w[R];
+        for (uint i = 0u; i < R; i++) w[i] = texelFetch(W, int(row + i * u[1] + k));
+        for (uint b = 0u; b < B; b++) {
+            vec4 p = XV(x + b * TS4 + 2u * k), q = XV(x + b * TS4 + 2u * k + 1u);
+            for (uint i = 0u; i < R; i++) {
+                vec4 m, n;
+                widen(w[i], m, n);
+                c[b * R + i] += dot(m, p) + dot(n, q);
+            }
+        }
+    }
+    for (uint i = 0u; i < R * B; i++) part[i * 32u + L] = c[i];
+    barrier();
+    // A lane adds up one row of one token.
+    for (uint j = t; j < R * B; j += T) {
+        uint i = j % R, at = (Y * B + j / R) * TS + r + i;
+        float v = 0.0;
+        for (uint l = 0u; l < T; l++) v += part[j * 32u + L - t + l];
+        if (r + i < u[5]) {
+            if (u[4] != ~0u) v += o[u[4] + at];
+            o[u[3] + at] = v;
+        }
+    }
+}
+#endif
+
+#ifdef K_NORM
+// RMSNorm of `n` vec4s. u: x / 4, weight / 4, y, n, eps; K_QKNORM: of each head of q (weight
+// u[1]) and k (u[5]).
+shared float part[32];
+void main() {
+    uint x = u[0] + Y * TS4, w = u[1], y = u[2] + Y * TS, n = u[3];
+#ifdef K_QKNORM
+    x += G * n;
+    y += G * n * 4u;
+    if (G >= NH) w = u[5];
+#endif
+    float c = 0.0;
+    for (uint k = L; k < n; k += 32u) c += dot(s[x + k], s[x + k]);
+    part[L] = c;
+    barrier();
+    c = 0.0;
+    for (uint i = 0u; i < 32u; i++) c += part[i];
+    c = inversesqrt(c / float(4u * n) + uintBitsToFloat(u[4]));
+    for (uint k = L; k < n; k += 32u) put(y + 4u * k, s[x + k] * s[w + k] * c);
+}
+#endif
+
+#ifdef K_BIAS
+// u: x / 4, bias / 4, n / 4
+void main() {
+    uint i = G * 32u + L;
+    if (i < u[2]) put((u[0] + i) * 4u + Y * TS, s[u[0] + Y * TS4 + i] + s[u[1] + i]);
+}
+#endif
+
+#ifdef K_SWIGLU
+// u: gate / 4, up / 4, y, n / 4
+void main() {
+    uint i = G * 32u + L;
+    if (i < u[3]) {
+        vec4 g = s[u[0] + Y * TS4 + i];
+        put(u[2] + Y * TS + 4u * i, g / (1.0 + exp(-g)) * s[u[1] + Y * TS4 + i]);
+    }
+}
+#endif
+
+#ifdef K_ROPE
+// Rotate q in place, k into the cache, copy v there. Two vec4s of each half of a head at a time.
+// u: q|k|v / 4, rope table / 4, position of the first token
+void main() {
+    const uint H = D / 16u;
+    uint i = G * 32u + L, h = i / H, j = (i % H) * 2u, p = u[2] + Y;
+    if (h >= NH + NK) return;
+    uint x = u[0] + Y * TS4, q = x + h * (D / 4u) + j, r = u[1] + p * (D / 4u) + j;
+    vec4 a0 = s[q], a1 = s[q + 1u], b0 = s[q + D8], b1 = s[q + D8 + 1u];
+    vec4 c0 = s[r], c1 = s[r + 1u], d0 = s[r + D8], d1 = s[r + D8 + 1u];
+    vec4 e0 = a0 * c0 - b0 * d0, e1 = a1 * c1 - b1 * d1, f0 = b0 * c0 + a0 * d0, f1 = b1 * c1 + a1 * d1;
+    if (h < NH) {
+        put(4u * q, e0);
+        put(4u * q + 4u, e1);
+        put(4u * (q + D8), f0);
+        put(4u * (q + D8) + 4u, f1);
+    } else {
+        uint k = ((h - NH) * CTX + p) * D8 + j / 2u, v = k + NK * CTX * D8, w = q + NK * (D / 4u);
+        kv[k] = narrow(e0, e1);
+        kv[k + H] = narrow(f0, f1);
+        kv[v] = narrow(s[w], s[w + 1u]);
+        kv[v + H] = narrow(s[w + D8], s[w + D8 + 1u]);
+    }
+}
+#endif
+
+#ifdef K_ATTN
+// Q query heads of one KV head, for one token: a key or value is loaded once for all of them.
+// The positions go in blocks of BL, the sums so far rescaled when a block has a larger score.
+// u: q / 4, y, position of the first token, window (0: all), 1 / sqrt(D)
+#define BL 256u
+shared vec4 qs[Q * D / 4u];
+shared float score[Q * BL], part[Q * 32u];
+shared vec4 out0[Q * 32u], out1[Q * 32u];
+void main() {
+    uint n = u[2] + Y + 1u, first = u[3] != 0u && n > u[3] ? n - u[3] : 0u;
+    uint K = G * Q / (NH / NK) * CTX * D8, V = K + NK * CTX * D8;
+    for (uint i = L; i < Q * D / 4u; i += 32u) qs[i] = s[u[0] + Y * TS4 + G * Q * (D / 4u) + i] * uintBitsToFloat(u[4]);
+    barrier();
+    // A lane sums 8 channels over every P-th position.
+    const uint P = 32u / D8;
+    uint c = L % D8, z = L / D8;
+    float m[Q], t[Q];
+    vec4 v0[Q], v1[Q];
+    for (uint h = 0u; h < Q; h++) {
+        m[h] = -3.0e38;
+        t[h] = 0.0;
+        v0[h] = vec4(0.0);
+        v1[h] = vec4(0.0);
+    }
+    for (uint at = first; at < n; at += BL) {
+        uint end = min(at + BL, n);
+        float d[Q], w[Q];
+        for (uint h = 0u; h < Q; h++) w[h] = -3.0e38;
+        for (uint p = at + L; p < end; p += 32u) {
+            for (uint h = 0u; h < Q; h++) d[h] = 0.0;
+            for (uint i = 0u; i < D8; i++) {
+                vec4 a, b;
+                widen(kv[K + p * D8 + i], a, b);
+                for (uint h = 0u; h < Q; h++) d[h] += dot(qs[h * (D / 4u) + 2u * i], a) + dot(qs[h * (D / 4u) + 2u * i + 1u], b);
+            }
+            for (uint h = 0u; h < Q; h++) {
+                score[h * BL + p - at] = d[h];
+                w[h] = max(w[h], d[h]);
+            }
+        }
+        for (uint h = 0u; h < Q; h++) part[h * 32u + L] = w[h];
+        barrier();
+        for (uint h = 0u; h < Q; h++) {
+            float x = m[h];
+            for (uint i = 0u; i < 32u; i++) x = max(x, part[h * 32u + i]);
+            float f = exp(m[h] - x);
+            m[h] = x;
+            t[h] *= f;
+            v0[h] *= f;
+            v1[h] *= f;
+            w[h] = 0.0;
+        }
+        barrier();
+        for (uint p = L; p < end - at; p += 32u) {
+            for (uint h = 0u; h < Q; h++) {
+                float e = exp(score[h * BL + p] - m[h]);
+                score[h * BL + p] = e;
+                w[h] += e;
+            }
+        }
+        for (uint h = 0u; h < Q; h++) part[h * 32u + L] = w[h];
+        barrier();
+        for (uint h = 0u; h < Q; h++)
+            for (uint i = 0u; i < 32u; i++) t[h] += part[h * 32u + i];
+        if (z < P) {
+            for (uint p = at + z; p < end; p += P) {
+                vec4 a, b;
+                widen(kv[V + p * D8 + c], a, b);
+                for (uint h = 0u; h < Q; h++) {
+                    float e = score[h * BL + p - at];
+                    v0[h] += e * a;
+                    v1[h] += e * b;
+                }
+            }
+        }
+        barrier();
+    }
+    for (uint h = 0u; h < Q; h++) {
+        out0[h * 32u + L] = v0[h];
+        out1[h * 32u + L] = v1[h];
+    }
+    barrier();
+    if (z == 0u) {
+        for (uint h = 0u; h < Q; h++) {
+            vec4 a = vec4(0.0), b = vec4(0.0);
+            for (uint i = 0u; i < P; i++) {
+                a += out0[h * 32u + L + i * D8];
+                b += out1[h * 32u + L + i * D8];
+            }
+            uint y = u[1] + Y * TS + (G * Q + h) * D + 8u * c;
+            put(y, a / t[h]);
+            put(y + 4u, b / t[h]);
+        }
+    }
+}
+#endif
+
+#ifdef K_ARGMAX
+// The lowest index of the largest logit into `tok`. u: logits / 4, vocab, index in `tok`
+shared float best[32];
+shared uint at[32];
+void main() {
+    float m = -3.0e38;
+    uint w = 0u;
+    for (uint k = L; 4u * k < u[1]; k += 32u) {
+        vec4 v = s[u[0] + k];
+        for (uint i = 0u; i < 4u; i++) {
+            if (v[i] > m && 4u * k + i < u[1]) {
+                m = v[i];
+                w = 4u * k + i;
+            }
+        }
+    }
+    best[L] = m;
+    at[L] = w;
+    barrier();
+    if (L == 0u) {
+        for (uint i = 1u; i < 32u; i++) {
+            if (best[i] > m || (best[i] == m && at[i] < w)) {
+                m = best[i];
+                w = at[i];
+            }
+        }
+        tok[u[2]] = w;
+    }
+}
+#endif

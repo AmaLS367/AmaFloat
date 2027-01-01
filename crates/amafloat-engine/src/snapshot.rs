@@ -8,7 +8,7 @@ use anyhow::Result;
 
 /// A model state in host memory (`FastModel::save`, `VkModel::save`), as it was on the GPU or
 /// compressed without loss (`compress`).
-#[cfg_attr(not(any(feature = "cuda", feature = "gpu")), allow(dead_code))]
+#[cfg_attr(not(any(feature = "cuda", feature = "gpu", feature = "opengl")), allow(dead_code))]
 pub struct Snapshot {
     pub(crate) pos: usize,
     /// Restored, the model can rewind to this position and those after it (`rewind_floor`).
@@ -44,7 +44,7 @@ enum Place {
 }
 
 impl Snapshot {
-    #[cfg_attr(not(any(feature = "cuda", feature = "gpu")), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cuda", feature = "gpu", feature = "opengl")), allow(dead_code))]
     pub(crate) fn new(pos: usize, kv: Vec<KvRows>, state: Vec<StateBuf>) -> Self {
         Snapshot { pos, floor: 0, kv, state, tokens: Vec::new(), packed: None }
     }
@@ -107,7 +107,7 @@ impl Snapshot {
     }
 
     /// Reads the buffers, compressed or not.
-    #[cfg_attr(not(any(feature = "cuda", feature = "gpu")), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cuda", feature = "gpu", feature = "opengl")), allow(dead_code))]
     pub(crate) fn reader(&self) -> SnapReader<'_> {
         SnapReader { s: self, z: self.packed.as_ref().map(|p| (p, p.z.reader())) }
     }

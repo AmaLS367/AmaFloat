@@ -28,6 +28,8 @@ step clippy
 cargo clippy -p amafloat-core -p amafloat-mods -p amafloat-scan -p amafloat-cli -p amafloat-gpu --all-targets -- -D warnings
 cargo clippy -p amafloat-engine --no-default-features --all-targets -- -D warnings
 cargo clippy -p amafloat-engine --no-default-features --features vulkan --all-targets -- -D warnings
+cargo clippy -p amafloat-engine --no-default-features --features opengl --all-targets -- -D warnings
+cargo clippy -p amafloat-engine --no-default-features --features vulkan,opengl --all-targets -- -D warnings
 if ((cuda)); then
   # Separate invocations: the engine links cudarc dynamically, the torch extension loads it.
   cargo clippy -p amafloat-engine --all-targets -- -D warnings
@@ -41,6 +43,7 @@ cargo test -p amafloat-core -p amafloat-mods -p amafloat-scan -p amafloat-cli -p
 python3 -m unittest discover -s comfyui/tests -q
 cargo test -p amafloat-engine --no-default-features
 cargo test -p amafloat-engine --no-default-features --features vulkan --release   # synthetic models on a Vulkan device, if any
+cargo test -p amafloat-engine --no-default-features --features opengl --release --test opengl_synthetic   # the same on an OpenGL 4.3 device
 
 if ((vulkan)); then
   step "Vulkan hardware validation gate (AMAF_REQUIRE_VULKAN=1)"

@@ -23,6 +23,9 @@ metal = ["gpu", "amafloat-gpu/metal"]
 # CPU emulator of the Metal engine on Linux (`--backend metal`): slow, for checking the
 # Metal kernels without a Mac (needs python3 and a C++20 compiler).
 metal-emu = ["gpu", "amafloat-gpu/metal-emu"]
+# OpenGL 4.3 compute backend (`--backend opengl`, Linux) for GPUs without Vulkan or a current
+# CUDA: Llama-like models, BF16. Nothing needed at build time.
+opengl = ["dep:amafloat-gpu", "amafloat-gpu/opengl"]
 
 [dependencies]
 amafloat-core.workspace = true
