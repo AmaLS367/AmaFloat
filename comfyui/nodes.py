@@ -352,7 +352,8 @@ def _bytes_to_load(patcher):
 
 
 def _compressed(patcher):
-    return getattr(getattr(getattr(patcher, "model", None), "diffusion_model", None), "_amafloat", None)
+    model = getattr(patcher, "model", None)
+    return getattr(getattr(model, "diffusion_model", None), "_amafloat", None) or getattr(model, "_amafloat_clip", None)
 
 
 def _free_vram(dev):
@@ -523,6 +524,8 @@ def _install(patcher, cm, budget_mb, reserve_mb):
 
     def on_cleanup(mp):
         state(cm).sampling = False
+        if hasattr(cm, "release_cache"):  # the VAE that usually follows needs the host memory more
+            cm.release_cache()
 
     for cb_type, fn in ((comfy.patcher_extension.CallbacksMP.ON_LOAD, on_load),
                         (comfy.patcher_extension.CallbacksMP.ON_PRE_RUN, on_pre_run),
@@ -789,12 +792,102 @@ class AmaFloatLoader:
         return (load_compressed(path, budget_mb, reserve_mb, host_streaming),)
 
 
+class _HostEmbedding(torch.nn.Module):
+    """A token embedding whose table stays in host memory: only the rows of a prompt are needed."""
+
+    def __init__(self, table):
+        super().__init__()
+        self.table = [table]  # in a list, so that ComfyUI does not see (and move) a weight
+
+    @property
+    def weight(self):
+        return self.table[0]
+
+    def forward(self, ids, out_dtype=None):
+        rows = torch.nn.functional.embedding(ids.cpu(), self.table[0])
+        return rows.to(device=ids.device, dtype=out_dtype or rows.dtype)
+
+
+def load_compressed_clip(path, clip_type, host_streaming="auto"):
+    """Build a ComfyUI CLIP from a text encoder file in the layout of AmaFloat Save."""
+    import comfy.sd
+
+    if not hasattr(amafloat, "decode_host"):
+        raise RuntimeError("AmaFloat: loading a compressed text encoder needs a newer amafloat-torch than 0.4.0")
+    checkpoint = CompressedCheckpoint(path)
+    sd = checkpoint.empty_state()
+    # ComfyUI detects and builds the encoder from names and shapes; there are no values to load yet.
+    original, comfy.sd.CLIP.load_sd = comfy.sd.CLIP.load_sd, lambda *_, **__: ([], [])
+    try:
+        clip = comfy.sd.load_text_encoder_state_dicts([dict(sd)], embedding_directory=folder_paths.get_folder_paths("embeddings"), clip_type=clip_type)
+    finally:
+        comfy.sd.CLIP.load_sd = original
+    te = clip.cond_stage_model
+    root = getattr(getattr(te, getattr(te, "clip", "") or "", None), "transformer", None)
+    # With dynamic VRAM the layers have no parameters yet: look for the modules.
+    modules = dict(root.named_modules()) if root is not None else {}
+    if unknown := [k for k in sd if not hasattr(modules.get(k.rpartition(".")[0]), k.rpartition(".")[2])]:
+        raise RuntimeError(f"AmaFloat: unsupported text encoder {path}: {unknown[:4]}")
+    embedding = next((n for n, m in root.named_modules() if m is root.get_input_embeddings()), None)
+    host = [embedding] if f"{embedding}.weight" in sd and f"{embedding}.weight" not in (rest := checkpoint.state()) else []
+    if host:
+        root.set_input_embeddings(_HostEmbedding(amafloat.decode_host(path, embedding)))
+    device = clip.patcher.load_device
+    cm = amafloat.load(root, path, device=device, offloaded=True, state=False, exclude=host, disk_cache=0,  # one pass per prompt: nothing to reuse
+                       host_streaming=_host_streaming(host_streaming), **_pin_args())
+    # Assigned, not copied: the empty parameters may be on the meta device.
+    root.load_state_dict(rest, strict=False, assign=True)
+    for p in root.parameters():
+        p.requires_grad_(False)
+    _detach_from_comfy_ops(cm)
+    te._amafloat_clip = cm
+
+    def onload(*_):
+        if not cm.on_gpu:
+            cm.onload()
+
+    # Images go through the vision part before the encoder itself runs.
+    for m in (root, getattr(root, "visual", None)):
+        if m is not None:
+            m.register_forward_pre_hook(onload, prepend=True)
+    clip.patcher.add_callback_with_key(comfy.patcher_extension.CallbacksMP.ON_DETACH, CB_KEY, lambda *_, **__: cm.offload() if cm.on_gpu else None)
+    st = cm.stats()
+    logging.info(f"AmaFloat: text encoder, {st['layers']} layers, {st['bf16_bytes'] / 2**20:.0f} -> {st['compressed_bytes'] / 2**20:.0f} MiB"
+                 + (", read from the drive for every prompt" if st.get("disk_streaming") else ""))
+    return clip
+
+
+class AmaFloatCLIPLoader:
+    """Load a compressed text encoder (*.amaf.safetensors in models/text_encoders)."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        import nodes
+
+        return {"required": {
+            "clip_name": (sorted(f for f in folder_paths.get_filename_list("text_encoders") if f.endswith(SUFFIX)),),
+            "type": nodes.CLIPLoader.INPUT_TYPES()["required"]["type"],
+        }, "optional": _host_streaming_input()}
+
+    RETURN_TYPES = ("CLIP",)
+    FUNCTION = "run"
+    CATEGORY = "AmaFloat"
+
+    def run(self, clip_name, type, host_streaming="auto"):
+        import comfy.sd
+
+        path = folder_paths.get_full_path_or_raise("text_encoders", clip_name)
+        return (load_compressed_clip(path, getattr(comfy.sd.CLIPType, type.upper()), host_streaming),)
+
+
 NODE_CLASS_MAPPINGS = {
+    "AmaFloatCLIPLoader": AmaFloatCLIPLoader,
     "AmaFloatCompress": AmaFloatCompress,
     "AmaFloatSave": AmaFloatSave,
     "AmaFloatLoader": AmaFloatLoader,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "AmaFloatCLIPLoader": "AmaFloat Load Compressed CLIP",
     "AmaFloatCompress": "AmaFloat Compress Model",
     "AmaFloatSave": "AmaFloat Save Compressed Model",
     "AmaFloatLoader": "AmaFloat Load Compressed Model",
