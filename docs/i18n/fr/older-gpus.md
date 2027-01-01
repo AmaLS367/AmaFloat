@@ -35,7 +35,7 @@
 | **GTX 1050 – 1080 Ti**, Titan Xp, P4, P40, P100 | Pascal · `sm_60` / `sm_61` | ✅ [**compilation Pascal**](#cuda) | 🧪 à essayer |
 | **GTX 750 Ti, 9xx** | Maxwell · `sm_5x` | — | 🧪 à essayer |
 | **GTX 6xx / 7xx**, GT 730 (GK208) | Kepler · `sm_3x` | — | 🎲 [si le pilote le permet](#vulkan) |
-| **GTX 4xx / 5xx**, GT 730 (GF108) | Fermi · `sm_2x` | — | — pas de pilote Vulkan, l'heure du repos 🪦 |
+| **GTX 4xx / 5xx**, GT 730 (GF108) | Fermi · `sm_2x` | — | — pas de pilote Vulkan, mais ✅ [**OpenGL**](../../older-gpus.md#opengl) |
 
 ✅ mesuré · 🧪 devrait marcher, personne n'a encore signalé d'essai · 🎲 peu probable
 

@@ -161,7 +161,7 @@ For a local directory containing only original safetensors, omit `--weights`. Se
 | Option | Meaning |
 | :--- | :--- |
 | `--ctx N` | Context length; by default estimated from the available memory |
-| `--backend NAME` | `cuda`, `vulkan` or `metal`, if compiled into the installed engine |
+| `--backend NAME` | `cuda`, `vulkan`, `metal` or `opengl`, if compiled into the installed engine |
 | `--offload [N]`, `--offload-mode MODE` | Last layers in host RAM ([details](#models-larger-than-vram)), CUDA builds |
 | `--bit-split [MODE]` | Part of every weight in host RAM ([details](#half-the-vram-for-the-weights---bit-split)), CUDA builds |
 | `--gpus 0,1`, `--gpu-layers 10,18` | Layers split across GPUs ([details](#several-gpus)), CUDA builds |

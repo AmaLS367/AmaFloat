@@ -35,7 +35,7 @@
 | **GTX 1050 – 1080 Ti**, Titan Xp, P4, P40, P100 | Pascal · `sm_60` / `sm_61` | ✅ [**сборка для Pascal**](#cuda) | 🧪 попробуйте |
 | **GTX 750 Ti, 9xx** | Maxwell · `sm_5x` | — | 🧪 попробуйте |
 | **GTX 6xx / 7xx**, GT 730 (GK208) | Kepler · `sm_3x` | — | 🎲 [если позволит драйвер](#vulkan) |
-| **GTX 4xx / 5xx**, GT 730 (GF108) | Fermi · `sm_2x` | — | — драйвера Vulkan нет, пора на покой 🪦 |
+| **GTX 4xx / 5xx**, GT 730 (GF108) | Fermi · `sm_2x` | — | — драйвера Vulkan нет, но есть ✅ [**OpenGL**](../../older-gpus.md#opengl) |
 
 ✅ измерено · 🧪 должно работать, но отчётов ещё не было · 🎲 как повезёт
 

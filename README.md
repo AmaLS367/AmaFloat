@@ -117,6 +117,7 @@ Point any OpenAI client to `http://127.0.0.1:8080/v1` (the same server also hand
 | **CUDA** (`sm_75+`) | ✅ Supported | Persistent megakernel (`amafloat-run` / `amafloat-serve`), speculative decoding (`--spec` / `--mtp` / `--dflash`; `--spec` / `--dflash` also on Vulkan), and `mistral.rs --isq amaf`. One build runs on any NVIDIA GPU from Turing up (T4, A10/A10G, A100, L4, H100, B200, RTX 20xx–50xx) via `sm_75` PTX (`sm_70` V100 untested with CUDA 12). **Pascal** (GTX 10xx, P100) has its own build: [`sm_60` with CUDA 12](docs/older-gpus.md), 🧪 not run on such a GPU yet. |
 | **Vulkan** (`1.2`) | ✅ Supported | Powers `pip install amafloat` & standalone ZIPs (`--backend vulkan` on AMD, Intel, NVIDIA): Llama-like, LFM3, Nanbeige, Phi-3/3.5/4-mini, Qwen3.5, SenseNova-Loop, Gemma 4, Muse Glimmer 1.5, Qwen4 MoE with host-visible experts; BF16, `--hz`, `--kvz`, batched prefill, snapshots ([details](#vulkan-engine)). |
 | **Metal** (`Metal 3`) | 🧪 Runs on Apple Silicon, not tuned yet | Apple Silicon (`--backend metal`): same engine and generated MSL kernels (`ops.comp` → SPIR-V → MSL), all Vulkan models and options ([details](#metal-engine)). On an M3 Max BF16 and `--hz` give identical logits ([#49](https://github.com/AmaLS367/AmaFloat/issues/49), [#50](https://github.com/AmaLS367/AmaFloat/issues/50)). |
+| **OpenGL** (`4.3`) | 🧪 New, for very old GPUs | Linux, `--backend opengl`, source build: GPUs with no Vulkan and no current CUDA. Llama-like models in BF16 (no `--hz`). A GT 730 from the Fermi family runs SmolLM2-135M at 18 tok/s ([guide](docs/older-gpus.md#opengl)). |
 | **CPU** | ✅ Supported | `mistral.rs --cpu --dtype bf16 --isq amaf` (~46% RAM reduction over shared `HgemvLayout`), `amafloat-run --engine candle --cpu`, and `amafloat bench`. |
 | **PyTorch / ComfyUI** | ✅ Supported | `amafloat-torch` (`crates/amafloat-torch`, `import amafloat`) + [`comfyui/`](comfyui) nodes for `diffusers` / Wan2.1 / SANA ([details](#diffusion)). |
 
@@ -807,6 +808,7 @@ Ideas to build and measure, not commitments. They stay only if they turn out fas
 - [x] `mistral.rs` integration (`--isq amaf` on CUDA & CPU)
 - [x] Vulkan backend (`amafloat-run` / `amafloat-serve --backend vulkan` + `amafloat-gpu` kernels): batched prefill (×4.7–×8.9), `--kvz`, snapshots, Qwen4 MoE
 - [x] Metal backend (`--backend metal`): MSL 3.0 kernels & engine verified in CPU emulation and `aarch64-apple-darwin` build
+- [x] OpenGL backend (`--backend opengl`, Linux): Llama-like models in BF16 on GPUs without Vulkan, tested on a Fermi GT 730
 - [x] Diffusion (`amafloat-torch` + ComfyUI nodes): SANA 600M (`−280 MiB`), Wan2.1 1.3B (`−896 MiB`), `set_budget` VRAM hybrid
 - [x] GPU-free CI: rustfmt, clippy `-D warnings`, tests, SDK verification with `--engine mock`, CUDA PTX container builds
 

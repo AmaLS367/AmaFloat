@@ -7,6 +7,13 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
+### 🧟 OpenGL backend for GPUs without Vulkan
+
+- **`--backend opengl`** in `amafloat-run` and `amafloat-serve` (Linux, feature `opengl`): Llama-like models (Llama, SmolLM2, Mistral,
+  Qwen2, Qwen3) in BF16 on any GPU with OpenGL 4.3, with batched prefill and conversation snapshots. Nothing extra is needed to
+  build it. A GT 730 2 GB (Fermi GF108, nouveau driver) runs SmolLM2-135M at 17.8 tok/s
+  ([guide](docs/older-gpus.md#opengl)). Not supported there: `--hz`, `--kvz`, speculative decoding and `--parallel`.
+
 ### 🎬 `amafloat-torch` 0.4.1 — MiniMax H3 on a 4 GB laptop
 
 - **Video with sound on an RTX 3050 4 GB with 16 GB of RAM:** MiniMax H3 pruned and its 32B text encoder, 91.7 GB in BF16, make a

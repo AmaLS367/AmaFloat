@@ -35,7 +35,7 @@
 | **GTX 1050 – 1080 Ti**, Titan Xp, P4, P40, P100 | Pascal · `sm_60` / `sm_61` | ✅ [**Pascal 빌드**](#cuda) | 🧪 시도해 보세요 |
 | **GTX 750 Ti, 9xx** | Maxwell · `sm_5x` | — | 🧪 시도해 보세요 |
 | **GTX 6xx / 7xx**, GT 730 (GK208) | Kepler · `sm_3x` | — | 🎲 [드라이버가 허락하면](#vulkan) |
-| **GTX 4xx / 5xx**, GT 730 (GF108) | Fermi · `sm_2x` | — | — Vulkan 드라이버 없음, 이제 쉴 때입니다 🪦 |
+| **GTX 4xx / 5xx**, GT 730 (GF108) | Fermi · `sm_2x` | — | — Vulkan 드라이버 없음, 대신 ✅ [**OpenGL**](../../older-gpus.md#opengl) |
 
 ✅ 측정함 · 🧪 될 것 같지만 아직 보고 없음 · 🎲 가능성 낮음
 
