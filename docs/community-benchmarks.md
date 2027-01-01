@@ -2,12 +2,12 @@
 
 🌐 **English** · [Русский](i18n/ru/community-benchmarks.md) · [简体中文](i18n/zh-CN/community-benchmarks.md) · [日本語](i18n/ja/community-benchmarks.md) · [한국어](i18n/ko/community-benchmarks.md) · [Español](i18n/es/community-benchmarks.md) · [Português (Brasil)](i18n/pt-BR/community-benchmarks.md) · [Français](i18n/fr/community-benchmarks.md) · [Deutsch](i18n/de/community-benchmarks.md) · [Italiano](i18n/it/community-benchmarks.md) · [Türkçe](i18n/tr/community-benchmarks.md)
 
-Community measurements and maintainer reference runs. Each independent result comes from
+Community measurements and maintainer reference runs. Except for the [ComfyUI reports](#comfyui-results), each independent result comes from
 [`scripts/benchmark.py`](../scripts/benchmark.py) and a
 [benchmark issue](https://github.com/AmaLS367/AmaFloat/issues/new?template=benchmark.yml) with the full
 JSON attached. Curated maintainer runs: [model-benchmarks.md](model-benchmarks.md).
 
-[Results](#results) · [RTX 5080 chart](#rtx-5080-4b-9b) · [GPU table](#gpu-results) · [CPU & codec](#cpu-results) · [Submissions](#submissions) · [Run it](#run-it) · [Options](#options) · [Methodology](#what-is-measured)
+[Results](#results) · [RTX 5080 chart](#rtx-5080-4b-9b) · [GPU table](#gpu-results) · [CPU & codec](#cpu-results) · [ComfyUI](#comfyui-results) · [Submissions](#submissions) · [Run it](#run-it) · [Options](#options) · [Methodology](#what-is-measured)
 
 > [!TIP]
 > **Measure your machine:** run `python3 scripts/benchmark.py` (one command, GPU or CPU-only) and submit via the link it prints — see [Run it](#run-it).
@@ -70,6 +70,25 @@ All 14 submissions passed bit-identical `.amaf` verification (`66.85–67.68%` o
 | Intel Core Ultra 9 185H (22T) | Qwen3-0.6B | 96.9 ms (12.3 GB/s) | 466.7 ms (1.76 GB/s) | −79.2% | 0.475 / 0.81 GB/s | [#10](#10-nvidia-geforce-rtx-4080-laptop-gpu) · [#21](https://github.com/AmaLS367/AmaFloat/issues/21) |
 | Apple M3 Max (16T) | Qwen3-0.6B | 34.7 ms (34.4 GB/s) | 113.3 ms (7.27 GB/s) | −69.4% | 1.152 / 5.836 GB/s | [#12](#12-apple-m3-max) · [#49](https://github.com/AmaLS367/AmaFloat/issues/49) |
 | Apple M3 Max (16T) | Qwen3-8B | 174.2 ms (86.9 GB/s) | 891.2 ms (11.68 GB/s) | −80.5% | 1.61 / 6.516 GB/s | [#13](#13-apple-m3-max) · [#50](https://github.com/AmaLS367/AmaFloat/issues/50) |
+
+---
+
+<a id="comfyui-results"></a>
+
+## 🎨 Images in ComfyUI
+
+Reported by users in their own posts, not measured with `scripts/benchmark.py`.
+
+| GPU | Model | File | Estimated peak VRAM ¹ | Time per image | Image | Report |
+| :--- | :--- | ---: | ---: | ---: | :--- | :--- |
+| RX 9070 XT 16G | MOSS-Image INT8 (OneObsession, `int8_tensorwise`) | 5414 → **4651 MB** (−14.1%) | 12,123 → **7772 MiB** | 32.6 → 31.4 s | identical, every pixel | [@LOREbeginning](https://x.com/LOREbeginning/status/2138923196875239474), 2027-01-01 |
+
+<sub>¹ The author's estimate from ComfyUI's `/system_stats`, read every 0.2 s. 880×1184, 25 steps, cfg 2.5, er_sde, same seed, two runs each from an unloaded model.</sub>
+
+- 🎯 **Lossless on top of INT8:** all 756 tensors verified, and the unpacked file has the SHA-256 of the original. A second person
+  confirmed the file size and the identical pixels.
+- 💾 **Not all of the VRAM difference is compression.** The weights shrink by about 730 MiB. The rest probably comes from idle
+  models, such as the text encoder, being unloaded for the sampler; this was not measured separately.
 
 ---
 

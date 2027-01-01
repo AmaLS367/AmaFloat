@@ -41,7 +41,7 @@ touch ComfyUI's PyTorch.
 
 > [!IMPORTANT]
 > Needs an NVIDIA GPU with driver 550 or newer, on Windows or Linux x86-64 (glibc 2.28+).
-> AMD GPUs: experimental, with PyTorch for ROCm and `amafloat-torch` 0.4.0 or newer. The decoder is compiled for your card on first use. Tested on an RX 7900 XTX (bit-identical); please report other cards in [#45](https://github.com/AmaLS367/AmaFloat/issues/45).
+> AMD GPUs: experimental, with PyTorch for ROCm and `amafloat-torch` 0.4.0 or newer. The decoder is compiled for your card on first use. Tested on an RX 7900 XTX (bit-identical) and, [by a user](https://github.com/AmaLS367/AmaFloat/blob/master/docs/community-benchmarks.md#comfyui-results), on an RX 9070 XT (identical image); please report other cards in [#45](https://github.com/AmaLS367/AmaFloat/issues/45).
 >
 > GTX 10xx: with a PyTorch build that still supports Pascal (CUDA 12.6); not tested on one yet.
 

@@ -31,7 +31,7 @@ DiTs, UNets and video models need no per-architecture code.
 
 ## 🧨 diffusers
 
-Prebuilt wheels for Windows and Linux x86-64 (glibc 2.28+), NVIDIA driver 550 or newer, nothing to compile. PyTorch must be a CUDA build, or a ROCm build for AMD GPUs (experimental, tested on an RX 7900 XTX, see [#45](https://github.com/AmaLS367/AmaFloat/issues/45)):
+Prebuilt wheels for Windows and Linux x86-64 (glibc 2.28+), NVIDIA driver 550 or newer, nothing to compile. PyTorch must be a CUDA build, or a ROCm build for AMD GPUs (experimental, tested on an RX 7900 XTX and, [by a user](community-benchmarks.md#comfyui-results), an RX 9070 XT, see [#45](https://github.com/AmaLS367/AmaFloat/issues/45)):
 
 ```bash
 pip install amafloat-torch torch diffusers transformers accelerate
