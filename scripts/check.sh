@@ -103,19 +103,19 @@ fi
 ((fast)) && exit 0
 
 step tests
-if ((${#cpu[@]})); then cargo test "${cpu[@]}" --release; fi
+if ((${#cpu[@]})); then cargo test "${cpu[@]}" --profile fasttest; fi
 if has comfyui; then python3 -m unittest discover -s comfyui/tests -q; fi
 if has engine; then
   cargo test -p amafloat-engine --no-default-features
-  cargo test -p amafloat-engine --no-default-features --features vulkan --release   # synthetic models on a Vulkan device, if any
-  cargo test -p amafloat-engine --no-default-features --features opengl --release --test opengl_synthetic   # the same on an OpenGL 4.3 device
+  cargo test -p amafloat-engine --no-default-features --features vulkan --profile fasttest   # synthetic models on a Vulkan device, if any
+  cargo test -p amafloat-engine --no-default-features --features opengl --profile fasttest --test opengl_synthetic   # the same on an OpenGL 4.3 device
 fi
 
 if ((vulkan)); then
   step "Vulkan hardware validation gate (AMAF_REQUIRE_VULKAN=1)"
-  AMAF_REQUIRE_VULKAN=1 cargo test -p amafloat-gpu --test vulkan --release -- --nocapture
-  AMAF_REQUIRE_VULKAN=1 cargo test -p amafloat-engine --no-default-features --features vulkan --test vulkan_synthetic --test lanes_vulkan --release -- --nocapture
-  AMAF_REQUIRE_VULKAN=1 AMAF_VK_PREFILL=0 cargo test -p amafloat-engine --no-default-features --features vulkan --test vulkan_synthetic --test lanes_vulkan --release -- --nocapture
+  AMAF_REQUIRE_VULKAN=1 cargo test -p amafloat-gpu --test vulkan --profile fasttest -- --nocapture
+  AMAF_REQUIRE_VULKAN=1 cargo test -p amafloat-engine --no-default-features --features vulkan --test vulkan_synthetic --test lanes_vulkan --profile fasttest -- --nocapture
+  AMAF_REQUIRE_VULKAN=1 AMAF_VK_PREFILL=0 cargo test -p amafloat-engine --no-default-features --features vulkan --test vulkan_synthetic --test lanes_vulkan --profile fasttest -- --nocapture
 fi
 
 if ((metal)); then
@@ -126,7 +126,7 @@ if ((metal)); then
   else
     echo "skipped the macOS build: rustup target add aarch64-apple-darwin"
   fi
-  AMAF_TEST_BACKEND=metal AMAF_REQUIRE_VULKAN=1 cargo test -p amafloat-engine --no-default-features --features metal-emu --test vulkan_synthetic --test lanes_vulkan --release
+  AMAF_TEST_BACKEND=metal AMAF_REQUIRE_VULKAN=1 cargo test -p amafloat-engine --no-default-features --features metal-emu --test vulkan_synthetic --test lanes_vulkan --profile fasttest
 fi
 
 has serve || exit 0

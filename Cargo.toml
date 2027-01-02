@@ -39,6 +39,13 @@ too_many_arguments = "allow"
 type_complexity = "allow"
 large_enum_variant = "allow"
 
+# scripts/check.sh: optimized tests without the slow LTO build, apart from your release binaries.
+[profile.fasttest]
+inherits = "release"
+debug = 0
+codegen-units = 16
+lto = "off"
+
 # Keep target/ small: line numbers in backtraces for our crates, no debug info for dependencies.
 [profile.dev]
 debug = "line-tables-only"
