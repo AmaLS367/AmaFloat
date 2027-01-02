@@ -297,6 +297,7 @@ Qwen4 は 2 層目に、ハッシュした 2-gram と 3-gram の参照を加え�
 | `AMAF_Q4_SSD` | オフ | エキスパートファイル。初回使用時に書き出す |
 | `AMAF_Q4_SSD_RAM` | 6144 | エキスパート用ページロック RAM（MiB） |
 | `AMAF_Q4_SSD_VRAM` | 0 | エキスパート用 VRAM（MiB） |
+| `AMAF_Q4_CPU` | 0 | GPU と並行してエキスパートを計算する CPU スレッド数（例：6）。`--hz` と `AMAF_Q4_SSD_VRAM` が必要。AVX2 対応の x86-64、AVX-512 VBMI ではさらに大幅に高速 |
 | `AMAF_Q4_EMBED_HOST` | 0 | トークン埋め込みをチェックポイントに残す |
 | `AMAF_Q4_HEAD_HOST` | 0 | `lm_head` を RAM に置く: VRAM が約 0.7 GB 空くが遅い |
 | `AMAF_Q4_SSD_GUESS` | 1 | 次の層のエキスパートを先読みする |

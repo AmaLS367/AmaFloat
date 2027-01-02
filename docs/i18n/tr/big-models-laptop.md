@@ -296,6 +296,7 @@ token yaklaşık 141 ms sürer: **67 ms SSD beklemesi, 36 ms kopya beklemesi**, 
 | `AMAF_Q4_SSD` | kapalı | Uzman dosyası; ilk kullanımda yazılır |
 | `AMAF_Q4_SSD_RAM` | 6144 | Uzmanlar için sayfa kilitli RAM (MiB) |
 | `AMAF_Q4_SSD_VRAM` | 0 | Uzmanlar için VRAM (MiB) |
+| `AMAF_Q4_CPU` | 0 | GPU ile birlikte uzmanları hesaplayan CPU iş parçacıkları, örneğin 6. `--hz` ve `AMAF_Q4_SSD_VRAM` gerekir; AVX2 destekli x86-64, AVX-512 VBMI ile çok daha hızlı |
 | `AMAF_Q4_EMBED_HOST` | 0 | Token embedding'ini checkpoint'te bırak |
 | `AMAF_Q4_HEAD_HOST` | 0 | `lm_head`'i RAM'de tut: ~0.7 GB VRAM boşaltır, daha yavaş |
 | `AMAF_Q4_SSD_GUESS` | 1 | Sonraki katmanın uzmanlarını önden oku |

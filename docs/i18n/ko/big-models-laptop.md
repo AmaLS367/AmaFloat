@@ -296,6 +296,7 @@ Qwen4는 2번 레이어에 해시된 2-gram, 3-gram 조회를 더합니다. 약 
 | `AMAF_Q4_SSD` | 꺼짐 | 전문가 파일. 처음 사용할 때 기록 |
 | `AMAF_Q4_SSD_RAM` | 6144 | 전문가용 페이지 잠금 RAM(MiB) |
 | `AMAF_Q4_SSD_VRAM` | 0 | 전문가용 VRAM(MiB) |
+| `AMAF_Q4_CPU` | 0 | GPU와 함께 전문가를 계산하는 CPU 스레드 수(예: 6). `--hz`와 `AMAF_Q4_SSD_VRAM` 필요. AVX2를 지원하는 x86-64, AVX-512 VBMI에서는 훨씬 빠름 |
 | `AMAF_Q4_EMBED_HOST` | 0 | 토큰 임베딩을 체크포인트에 남김 |
 | `AMAF_Q4_HEAD_HOST` | 0 | `lm_head`를 RAM에 둠: VRAM 약 0.7 GB 절약, 더 느림 |
 | `AMAF_Q4_SSD_GUESS` | 1 | 다음 레이어의 전문가를 미리 읽기 |

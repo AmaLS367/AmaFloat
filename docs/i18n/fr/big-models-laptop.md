@@ -300,6 +300,7 @@ atteignent 12.4 GB/s et peuvent prendre de l'avance sur la couche qui en a besoi
 | `AMAF_Q4_SSD` | désactivé | Fichier d'experts ; écrit au premier usage |
 | `AMAF_Q4_SSD_RAM` | 6144 | MiB de RAM verrouillée pour les experts |
 | `AMAF_Q4_SSD_VRAM` | 0 | MiB de VRAM pour les experts |
+| `AMAF_Q4_CPU` | 0 | Threads CPU qui calculent des experts à côté du GPU, par exemple 6. Nécessite `--hz` et `AMAF_Q4_SSD_VRAM` ; x86-64 avec AVX2, bien plus rapide avec AVX-512 VBMI |
 | `AMAF_Q4_EMBED_HOST` | 0 | Laisser l'embedding des tokens dans le checkpoint |
 | `AMAF_Q4_HEAD_HOST` | 0 | Garder `lm_head` en RAM : libère ~0.7 GB de VRAM, plus lent |
 | `AMAF_Q4_SSD_GUESS` | 1 | Lire d'avance les experts de la couche suivante |

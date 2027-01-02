@@ -235,6 +235,8 @@ struct Net {
     inv_freq: u64,
     /// Mailbox of experts streamed from the SSD (`SsdExperts`; 0 = they are in memory).
     ask: u64,
+    /// The CPU computes some of them (`cpu_expert.rs`).
+    cpu: bool,
     /// Buffers (xn, hcd, hcu, proj) for the guess of the next layer's routing.
     guess: Option<[u64; 4]>,
     /// QSA indexer scores and selection (shared: a token's QSA ops run one after the other).
@@ -474,7 +476,7 @@ impl Q4Fast {
 
     /// How experts streamed from the SSD fared so far.
     pub fn ssd_stats(&self) -> Option<SsdStats> {
-        self.ssd.as_ref().map(|x| x.stats)
+        self.ssd.as_ref().map(|x| x.stats())
     }
 
     /// The CUDA context and stream (a draft model runs on the same stream).

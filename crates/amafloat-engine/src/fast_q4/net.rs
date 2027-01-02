@@ -228,7 +228,9 @@ impl Net {
                     i1: topk as i32,
                     i2: guess_width(topk) as i32,
                     i3: d.norm_topk as i32,
+                    k: hi,
                     w: m.gate_up,
+                    x: if self.cpu { b.mixed } else { 0 },
                     p: [b.proj, ask, m.down, guessed.unwrap_or(0), if reuse_route { b.route } else { 0 }, 0, 0],
                     ..Default::default()
                 });
@@ -245,7 +247,7 @@ impl Net {
                 w: m.gate_up,
                 x: b.mixed,
                 y: b.gu,
-                p: [b.proj, b.route, if self.counts != 0 { self.counts + (i * ne * 4) as u64 } else { 0 }, 0, 0, 0, 0],
+                p: [b.proj, b.route, if self.counts != 0 { self.counts + (i * ne * 4) as u64 } else { 0 }, if self.cpu { ask } else { 0 }, 0, 0, 0],
                 ..Default::default()
             });
             ops.push(Op {
@@ -257,7 +259,7 @@ impl Net {
                 w: m.down,
                 x: b.gu,
                 y: b.ybuf,
-                p: [b.proj + 2 * ne as u64, b.route, 0, 0, 0, 0, 0],
+                p: [b.proj + 2 * ne as u64, b.route, if self.cpu { ask } else { 0 }, 0, 0, 0, 0],
                 s: [m.sh_down, 0, 0],
                 ..Default::default()
             });

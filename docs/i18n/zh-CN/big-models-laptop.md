@@ -288,6 +288,7 @@ token 读一次。在此期间，专家缓存的显存（更长的提示还有 `
 | `AMAF_Q4_SSD` | 关 | 专家文件；首次使用时写出 |
 | `AMAF_Q4_SSD_RAM` | 6144 | 用于专家的页锁定内存（MiB） |
 | `AMAF_Q4_SSD_VRAM` | 0 | 用于专家的显存（MiB） |
+| `AMAF_Q4_CPU` | 0 | 与 GPU 一起计算专家的 CPU 线程数，例如 6。需要 `--hz` 和 `AMAF_Q4_SSD_VRAM`；支持 AVX2 的 x86-64，使用 AVX-512 VBMI 时快得多 |
 | `AMAF_Q4_EMBED_HOST` | 0 | 把 token 嵌入留在检查点中 |
 | `AMAF_Q4_HEAD_HOST` | 0 | 把 `lm_head` 放在内存：省约 0.7 GB 显存，更慢 |
 | `AMAF_Q4_SSD_GUESS` | 1 | 提前读取下一层的专家 |

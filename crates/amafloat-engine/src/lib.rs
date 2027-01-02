@@ -7,6 +7,8 @@ extern crate self as amafloat_engine;
 pub mod assist;
 pub mod bitsplit;
 pub mod chat;
+#[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+mod cpu_expert;
 #[cfg(feature = "cuda")]
 pub mod dflash;
 #[cfg(any(feature = "cuda", feature = "gpu"))]

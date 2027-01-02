@@ -193,7 +193,13 @@ impl Q4Fast {
             Some(path) => {
                 ensure!(first && last && !cache, "experts from the SSD: one GPU, without --expert-cache");
                 let file = Arc::new(open_expert_file(path, w, &enc, c, (u_up, u_down))?);
-                Some(SsdExperts::new(file, env_or("AMAF_Q4_SSD_RAM", 6144usize) << 20, topk, ne, guess_next)?)
+                let mut x = SsdExperts::new(file, env_or("AMAF_Q4_SSD_RAM", 6144usize) << 20, topk, ne, guess_next)?;
+                // AMAF_Q4_CPU: threads that compute experts too (0: the GPU computes all).
+                let threads = env_or("AMAF_Q4_CPU", 0usize);
+                if threads > 0 && hz {
+                    x.add_cpu(threads, h)?;
+                }
+                Some(x)
             }
             None => None,
         };
@@ -496,6 +502,7 @@ impl Q4Fast {
             embed_host: erow.is_some(),
             inv_freq,
             ask: ssd.as_ref().map_or(0, |x| x.mailbox()),
+            cpu: ssd.as_ref().is_some_and(|x| x.has_cpu()),
             guess,
             iscore,
             isel,

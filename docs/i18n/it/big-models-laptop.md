@@ -299,6 +299,7 @@ richiede circa 141 ms: **67 ms ad aspettare l'SSD, 36 ms ad aspettare le copie**
 | `AMAF_Q4_SSD` | off | File degli esperti; scritto al primo uso |
 | `AMAF_Q4_SSD_RAM` | 6144 | MiB di RAM bloccata per gli esperti |
 | `AMAF_Q4_SSD_VRAM` | 0 | MiB di VRAM per gli esperti |
+| `AMAF_Q4_CPU` | 0 | Thread della CPU che calcolano esperti accanto alla GPU, per esempio 6. Richiede `--hz` e `AMAF_Q4_SSD_VRAM`; x86-64 con AVX2, molto più veloce con AVX-512 VBMI |
 | `AMAF_Q4_EMBED_HOST` | 0 | Lasciare l'embedding dei token nel checkpoint |
 | `AMAF_Q4_HEAD_HOST` | 0 | Tenere `lm_head` in RAM: libera ~0.7 GB di VRAM, più lento |
 | `AMAF_Q4_SSD_GUESS` | 1 | Leggere in anticipo gli esperti del layer successivo |

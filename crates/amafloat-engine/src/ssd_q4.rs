@@ -24,7 +24,11 @@ const SEL: usize = 16;
 const NEXT: usize = 24;
 const ANSWER: usize = 32;
 const ADDR: usize = 48;
-const WORDS: usize = ADDR + 64;
+/// Experts computed by the CPU (`add_cpu`): all done, the layer's input (bf16 [H]), their outputs
+/// (bf16 [16][H]).
+const DONE: usize = 40;
+const INPUT: usize = ADDR + 64;
+const WORDS: usize = INPUT;
 /// Answer: the experts cannot be had, stop.
 const ABORT: u64 = u64::MAX;
 
@@ -105,9 +109,24 @@ impl Drop for Vram {
     }
 }
 
+/// The CPU as a second place to compute experts.
+#[cfg(target_arch = "x86_64")]
+struct Cpu {
+    experts: crate::cpu_expert::CpuExperts,
+    /// u64 words of an output.
+    words: usize,
+    /// Copies to VRAM in flight at which an expert that is here waits for whoever is free first.
+    depth: usize,
+    /// Experts of this layer (and their place in it) still on their way from the SSD when the
+    /// kernel got its answer.
+    late: Vec<(usize, usize)>,
+}
+
 pub(crate) struct SsdExperts {
-    // Before the slots it reads.
+    // Both before the slots and the mailbox they use.
     vram: Option<Vram>,
+    #[cfg(target_arch = "x86_64")]
+    cpu: Option<Cpu>,
     /// Requests before this one have been computed: their VRAM slots can be refilled.
     guard: u64,
     /// Guessed experts still to be copied to VRAM.
@@ -174,6 +193,9 @@ pub struct SsdStats {
     /// Experts copied to VRAM, and the time the kernel waited for such copies.
     pub copies: u64,
     pub copy_wait: Duration,
+    /// Experts computed by the CPU, and the time that took.
+    pub cpu: u64,
+    pub cpu_time: Duration,
 }
 
 impl SsdExperts {
@@ -206,6 +228,8 @@ impl SsdExperts {
             .clamp(0.01, 1.0);
         Ok(Self {
             vram: None,
+            #[cfg(target_arch = "x86_64")]
+            cpu: None,
             guard: 0,
             ahead: Vec::new(),
             nap: Duration::from_micros(crate::fast_q4::env_or("AMAF_Q4_SSD_NAP", 20u64)),
@@ -235,6 +259,121 @@ impl SsdExperts {
             ne,
             stats: SsdStats::default(),
         })
+    }
+
+    /// Let `threads` CPU threads compute experts too, when some are in VRAM (`add_vram`). `h`:
+    /// hidden size. Before `mailbox`.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn add_cpu(&mut self, threads: usize, h: usize) -> Result<()> {
+        let small = (0..self.file().layers()).map(|l| self.file().small(l)).collect::<Result<_>>()?;
+        let experts = crate::cpu_expert::CpuExperts::new(threads, small, self.ne, h)?;
+        self.mail = Pinned::zeroed((INPUT + 17 * h / 4) * 8)?;
+        self.cpu = Some(Cpu { experts, words: h / 4, depth: crate::fast_q4::env_or("AMAF_Q4_CPU_DEPTH", 1usize).max(1), late: Vec::new() });
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    pub(crate) fn add_cpu(&mut self, _: usize, _: usize) -> Result<()> {
+        bail!("AMAF_Q4_CPU: x86-64 only")
+    }
+
+    pub(crate) fn stats(&self) -> SsdStats {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(c) = &self.cpu {
+            return SsdStats { cpu_time: c.experts.time(), ..self.stats };
+        }
+        self.stats
+    }
+
+    pub(crate) fn has_cpu(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        return self.cpu.is_some();
+        #[cfg(not(target_arch = "x86_64"))]
+        false
+    }
+
+    /// Give expert `i`, the layer's `j`-th, which has landed, to the CPU if that is free.
+    #[cfg(target_arch = "x86_64")]
+    fn offer_cpu(&mut self, i: usize, j: usize) -> bool {
+        if !self.cpu.as_ref().is_some_and(|c| c.experts.idle()) {
+            return false;
+        }
+        self.start_cpu(i, j);
+        true
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn start_cpu(&mut self, i: usize, j: usize) {
+        self.stats.cpu += 1;
+        let c = self.cpu.as_ref().unwrap();
+        let at = self.slots.host_ptr() as usize + self.slots_off + self.slot[i] as usize * self.stride;
+        let job = crate::cpu_expert::Job {
+            layer: i / self.ne,
+            expert: i % self.ne,
+            at: self.reader.file().entries()[i].parts.map(|p| at + p as usize),
+            out: self.word(INPUT + (j + 1) * c.words) as *const _ as usize,
+        };
+        // SAFETY: the slot is not refilled in this step (`used`), the kernel waits for the job
+        // before the next one, and `cpu` is dropped before the slots and the mailbox.
+        unsafe { c.experts.start(job, self.word(DONE), self.seq) };
+    }
+
+    /// The kernel has its answer: the CPU computes the layer's late experts as they land, while
+    /// those guessed for the next layer that are here go to VRAM.
+    #[cfg(target_arch = "x86_64")]
+    fn finish_layer(&mut self, next: &[usize]) -> Result<()> {
+        let Some(c) = self.cpu.as_mut().filter(|c| !c.late.is_empty()) else { return Ok(()) };
+        let mut late = std::mem::take(&mut c.late);
+        let v = self.vram.as_ref().unwrap();
+        self.ahead.extend(next.iter().take(self.topk).copied().filter(|&i| !v.holds(i)));
+        while !late.is_empty() {
+            self.copy_ahead();
+            let p = self.wait_any(late.iter().map(|l| l.0))?;
+            let (i, j) = late.swap_remove(p);
+            self.start_cpu(i, j);
+        }
+        self.cpu.as_ref().unwrap().experts.end(self.word(DONE), self.seq);
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    fn finish_layer(&mut self, _: &[usize]) -> Result<()> {
+        Ok(())
+    }
+
+    /// Leave the experts that have not landed (`left`, of the layer's `sel`) to the CPU.
+    #[cfg(target_arch = "x86_64")]
+    fn leave_late(&mut self, left: &mut Vec<usize>, sel: &[usize]) -> bool {
+        if self.cpu.is_none() || left.iter().any(|&i| self.landed(i)) {
+            return false;
+        }
+        let at = |i: usize| sel.iter().position(|&x| x == i).unwrap();
+        self.cpu.as_mut().unwrap().late = left.drain(..).map(|i| (i, at(i))).collect();
+        true
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    fn leave_late(&mut self, _: &mut Vec<usize>, _: &[usize]) -> bool {
+        false
+    }
+
+    /// Whether expert `i`, which has a slot, is there (or its read has failed).
+    #[cfg(target_arch = "x86_64")]
+    fn landed(&self, i: usize) -> bool {
+        !self.flying_slot[self.slot[i] as usize] || self.flying.iter().any(|f| f.0 == i && f.1.ended())
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    fn offer_cpu(&mut self, _: usize, _: usize) -> bool {
+        false
+    }
+
+    /// Whether to wait for the CPU or the bus rather than queue another copy.
+    fn bus_full(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        return self.cpu.as_ref().is_some_and(|c| self.vram.as_ref().unwrap().copies.len() >= c.depth);
+        #[cfg(not(target_arch = "x86_64"))]
+        false
     }
 
     /// Keep up to `bytes` of experts in VRAM.
@@ -311,6 +450,11 @@ impl SsdExperts {
                 return Err(e.context("streaming experts from the SSD"));
             }
             self.word(ANSWER).store(self.seq, Ordering::Release);
+            if let Err(e) = self.finish_layer(next.as_deref().unwrap_or(&[])) {
+                self.word(ANSWER).store(ABORT, Ordering::Release);
+                let _ = s.synchronize();
+                return Err(e.context("streaming experts from the SSD"));
+            }
             // After this layer's own reads, while the GPU computes. NaN logits: no guess.
             if let Ok(next) = next {
                 self.guess(next);
@@ -469,6 +613,11 @@ impl SsdExperts {
 
     /// `layer` with the experts in VRAM.
     fn layer_in_vram(&mut self, sel: &[usize], next: &[usize]) -> Result<()> {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(c) = &mut self.cpu {
+            // SAFETY: the kernel wrote it before the bell and waits for the answer.
+            unsafe { c.experts.begin((self.mail.host_ptr() as *const u64).add(INPUT) as *const u16) };
+        }
         let v = self.vram.as_mut().unwrap();
         v.poll()?;
         let mut left = Vec::with_capacity(sel.len());
@@ -484,9 +633,28 @@ impl SsdExperts {
         }
         self.want(&left.iter().map(|&i| (i, 1.0)).collect::<Vec<_>>())?;
         self.vram.as_mut().unwrap().plan(left.len(), &self.score, self.guard, &[]);
+        let mut theirs = Vec::new();
+        let mut idle = Idle::new(self.nap);
         while !left.is_empty() {
+            let late = left.clone();
+            if self.leave_late(&mut left, sel) {
+                theirs.extend(late);
+                break;
+            }
             let p = self.wait_any(left.iter().copied())?;
-            let i = left.swap_remove(p);
+            let i = left[p];
+            if self.offer_cpu(i, sel.iter().position(|&x| x == i).unwrap()) {
+                theirs.push(left.swap_remove(p));
+                idle = Idle::new(self.nap);
+                continue;
+            }
+            if self.bus_full() {
+                idle.wait();
+                self.vram.as_mut().unwrap().poll()?;
+                continue;
+            }
+            idle = Idle::new(self.nap);
+            left.swap_remove(p);
             while !self.copy(i)? {
                 let v = self.vram.as_mut().unwrap();
                 let front = v.copies.front().context("no free slot in VRAM")?;
@@ -497,21 +665,36 @@ impl SsdExperts {
             let v = self.vram.as_mut().unwrap();
             v.used[v.slot[i] as usize] = self.seq;
         }
+        #[cfg(target_arch = "x86_64")]
+        let late = self.cpu.as_ref().is_some_and(|c| !c.late.is_empty());
+        #[cfg(not(target_arch = "x86_64"))]
+        let late = false;
+        #[cfg(target_arch = "x86_64")]
+        if let Some(c) = self.cpu.as_ref().filter(|_| !late) {
+            c.experts.end(self.word(DONE), self.seq);
+        }
+        let mine: Vec<_> = sel.iter().copied().filter(|i| !theirs.contains(i)).collect();
         // The SSD is free while the last copies land. Not earlier: guessed reads would share its
         // bandwidth with those this layer waits for (Qwen4-35B, RTX 3050: 4 % slower, not 3 % faster).
-        self.read_guessed(next);
+        if !late {
+            self.read_guessed(next);
+        }
         let v = self.vram.as_mut().unwrap();
         let t0 = Instant::now();
         let mut idle = Idle::new(self.nap);
-        while sel.iter().any(|&i| v.busy[v.slot[i] as usize]) {
+        while mine.iter().any(|&i| v.busy[v.slot[i] as usize]) {
             v.poll()?;
-            if !sel.iter().any(|&i| v.busy[v.slot[i] as usize]) {
+            if !mine.iter().any(|&i| v.busy[v.slot[i] as usize]) {
                 break;
             }
             idle.wait();
         }
         self.stats.copy_wait += t0.elapsed();
         for (j, &i) in sel.iter().enumerate() {
+            if theirs.contains(&i) {
+                (0..4).for_each(|k| self.word(ADDR + 4 * j + k).store(0, Ordering::Relaxed));
+                continue;
+            }
             let v = self.vram.as_ref().unwrap();
             let at = v.base + v.slot[i] as u64 * self.stride as u64;
             for (k, p) in self.reader.file().entries()[i].parts.iter().enumerate() {

@@ -21,6 +21,10 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ### ⚡ Qwen4 experts from the SSD
 
+- **The CPU computes experts too** (`AMAF_Q4_CPU=6` threads, off by default): it decodes the Huffman-coded weights and multiplies in one
+  pass, in the GPU's summation order, so the logits stay bit-identical. It takes experts that would wait for a copy to VRAM and those
+  that arrive late from the SSD, while the GPU already computes the others. Qwen4-35B-A3B on an RTX 3050 4 GB with an i5-11400H
+  (`--hz`, context 1024, 8000 MiB of RAM and 400 MiB of VRAM for experts, 127 tokens): 7.24 / 7.09 tok/s without, 8.38 / 8.41 with
 - **Guessed experts are read earlier:** reads for the next layer start while the last experts of this one are copied to VRAM, not after
   the layer's answer. Qwen4-35B-A3B on an RTX 3050 4 GB (`--hz`, 127 tokens, two runs each): 7.08 → 7.27 tok/s on prose,
   6.74 → 7.00 on code, same text

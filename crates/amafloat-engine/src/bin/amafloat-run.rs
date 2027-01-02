@@ -342,7 +342,7 @@ fn stats(r: &Runner) -> Result<()> {
         if let Some(s) = m.ssd_stats().filter(|s| s.tokens > 0) {
             let (t, pct) = (s.tokens as f64, |a: u64, b: u64| 100.0 * a as f64 / b.max(1) as f64);
             println!(
-                "ssd    : {} tokens, {:.1} % of the experts in memory, {:.1} % of the guesses right; per token {:.0} MB read, {:.1} experts asked for too late, {:.1} ms waiting for them, {:.1} copied to VRAM, {:.1} ms waiting for them; {:.1} read on a guess, {:.1} of them used",
+                "ssd    : {} tokens, {:.1} % of the experts in memory, {:.1} % of the guesses right; per token {:.0} MB read, {:.1} experts asked for too late, {:.1} ms waiting for them, {:.1} copied to VRAM, {:.1} ms waiting for them; {:.1} read on a guess, {:.1} of them used; {:.1} computed by the CPU in {:.1} ms",
                 s.tokens,
                 pct(s.hits, s.reads),
                 pct(s.right, s.guesses),
@@ -352,7 +352,9 @@ fn stats(r: &Runner) -> Result<()> {
                 s.copies as f64 / t,
                 s.copy_wait.as_secs_f64() * 1e3 / t,
                 s.fetched as f64 / t,
-                s.useful as f64 / t
+                s.useful as f64 / t,
+                s.cpu as f64 / t,
+                s.cpu_time.as_secs_f64() * 1e3 / t
             );
         }
         for (l, ms) in m.profile() {

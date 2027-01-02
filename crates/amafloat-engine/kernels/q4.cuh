@@ -262,9 +262,11 @@ __device__ __forceinline__ int item_at(int idx, int total, int count) {
 // xstride, its N rows into y + j * N (bf16). units = row groups (BF16) or slices (HZ, the same
 // for every matrix of the op: i4). Contiguous per-warp assignment keeps consecutive slices of
 // the same matrix on one warp (reusing its LUT) and limits each block to a small [j0, j1] span.
-// lutw: per-warp LUT copies (HZ).
+// lutw: per-warp LUT copies (HZ). ix: only the nm matrices ix[j] (and their rows of y), with
+// inputs in the order of ix.
 template <class M>
-__device__ void multi_gemv(const Op& op, int nm, int N, int K, const float* xs, int xstride, int j_base, M mat, unsigned short* lutw) {
+__device__ void multi_gemv(const Op& op, int nm, int N, int K, const float* xs, int xstride, int j_base, M mat, unsigned short* lutw,
+                           const int* ix = nullptr) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = gridDim.x * WPB;
     const int gw = blockIdx.x * WPB + w;
     bf16* y = (bf16*)op.y;
@@ -277,7 +279,7 @@ __device__ void multi_gemv(const Op& op, int nm, int N, int K, const float* xs, 
     const void* cur = nullptr;
 #endif
     for (int item = start; item < end; item++) {
-        const int j = item / U, unit = item % U;
+        const int q = item / U, j = ix ? ix[q] : q, unit = item % U;
         bf16* yj = y + (size_t)j * N;
         auto store = [&](int row, float a) { if (lane == 0) yj[row] = f2bf(a); };
 #ifdef HZ
@@ -290,9 +292,9 @@ __device__ void multi_gemv(const Op& op, int nm, int N, int K, const float* xs, 
             __syncwarp();
             cur = mp;
         }
-        hz_slice(mp, K, unit, xs + (size_t)(j - j_base) * xstride, lut, store);
+        hz_slice(mp, K, unit, xs + (size_t)(q - j_base) * xstride, lut, store);
 #else
-        bf_group((const bf16*)mat(j), K, unit, xs + (size_t)(j - j_base) * xstride, store);
+        bf_group((const bf16*)mat(j), K, unit, xs + (size_t)(q - j_base) * xstride, store);
 #endif
     }
 }
@@ -343,6 +345,19 @@ __device__ void q4_route(const bf16* lg, int E, int k, bool norm, int* sel, floa
     __syncthreads();
 }
 
+#if defined(HZ) && !defined(SPEC)
+// The experts sel[j], j < k, that the GPU computes (`ask_op`: the host has no address for the
+// others), as j in ix; how many. Shared sel, ix, n; the block gets them after __syncthreads.
+__device__ __forceinline__ void moe_mine(const HMat* w, const int* sel, int k, int* ix, int* n) {
+    if (threadIdx.x == 0) {
+        int c = 0;
+        for (int j = 0; j < k; j++)
+            if (__ldcg((const unsigned long long*)&(w + sel[j])->stream)) ix[c++] = j;
+        *n = c;
+    }
+}
+#endif
+
 // MoE up: route from p0 (router logits, i0 = E), i1 = k experts, i3 = renormalise; block 0
 // stores the route to p1 (int sel[16], f32 weight[16]) and, if p2, counts each selected
 // expert in p2 (u32 [E], read by the host's expert cache). The k experts' gate_up GEMVs
@@ -369,6 +384,15 @@ __device__ void moe_up_op(const Op& op, float* sm, float* red) {
     for (int i = t; i < K; i += NT) xs[i] = ldf((const bf16*)op.x + i);
     __syncthreads();
 #ifdef HZ
+#ifndef SPEC
+    if (op.p[3]) {  // the host computes some
+        __shared__ int ix[16], n;
+        moe_mine((const HMat*)op.W, sel, k, ix, &n);
+        __syncthreads();
+        multi_gemv(op, n, N, K, xs, 0, 0, [&](int j) { return (const void*)((const HMat*)op.W + sel[j]); }, (unsigned short*)(sm + K), ix);
+        return;
+    }
+#endif
     multi_gemv(op, k, N, K, xs, 0, 0, [&](int j) { return (const void*)((const HMat*)op.W + sel[j]); }, (unsigned short*)(sm + K));
 #else
     multi_gemv(op, k, N, K, xs, 0, 0, [&](int j) { return (const void*)__ldcg((const unsigned long long*)op.W + sel[j]); }, nullptr);
@@ -384,11 +408,18 @@ __device__ void moe_up_op(const Op& op, float* sm, float* red) {
 // it points the experts' records (W: gate_up, p2: down) at where the host put them. moe_up_op,
 // moe_down_op and hz_slice read those updated pointers, and the experts (their slots may be
 // refilled between layers), with __ldcg: no stale read-only cache entry within the launch.
+// With x (the layer's input, bf16 [K]; to mailbox word ASK_X) the host may compute experts itself
+// (src/cpu_expert.rs): their addresses are 0, moe_up_op (p3) and moe_down_op (p2) skip them, and
+// moe_down_op waits for word ASK_DONE and takes their outputs, bf16 [16][H], from behind x.
+#define ASK_DONE 40
+#define ASK_X 112
 __device__ void ask_op(const Op& op, float* sm) {
     if (blockIdx.x != 0) return;
     int* sel = (int*)sm;
     const int k = op.i1, t = threadIdx.x;
     volatile unsigned long long* m = (volatile unsigned long long*)op.p[1];
+    if (op.x)  // whole words of 4 values
+        for (int i = t; i < op.K / 4; i += NT) m[ASK_X + i] = __ldcg((const unsigned long long*)op.x + i);
     for (int r = 0; r < 2; r++) {
         const bf16* lg = (const bf16*)(r ? op.p[3] : op.p[0]);
         if (!lg) break;
@@ -448,31 +479,81 @@ __device__ void ask_op(const Op& op, float* sm) {
 }
 #endif
 
+#if defined(HZ) && !defined(SPEC)
+// Block 0: the outputs of the experts that the host computes (`ask_op`), all but the n in ix.
+__device__ void moe_from_host(const Op& op, const int* ix, int n) {
+    const int k = op.i1, N = op.N, t = threadIdx.x;
+    volatile unsigned long long* m = (volatile unsigned long long*)op.p[2];
+    if (n == k) return;
+    if (t == 0) {
+        const unsigned long long seq = m[0], t0 = gtime();
+        unsigned long long a;
+        while (true) {
+#ifdef BARRIER_FENCE
+            a = m[ASK_DONE];
+#else
+            asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(a) : "l"(m + ASK_DONE) : "memory");
+#endif
+            if (a == seq) break;
+            if (m[32] == ~0ULL || gtime() - t0 > 60000000000ULL) __trap();  // failed, or the host is gone
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
+    for (int j = 0, c = 0; j < k; j++) {
+        if (c < n && ix[c] == j) { c++; continue; }
+        for (int i = t; i < N / 4; i += NT) ((unsigned long long*)op.y)[(size_t)j * (N / 4) + i] = m[ASK_X + (j + 1) * (N / 4) + i];
+    }
+}
+#endif
+
 // MoE down: x = [k][2I] gate/up outputs, p0 = shared expert's gate/up [2I] (bf16), p1 =
 // route; inputs act = bf16(bf16(silu(g)) * u); the k experts' down GEMVs (N = H rows, K = I)
 // then the shared expert's (s0: bf16 matrix or HMat*) into y [k + 1][H]. W as in moe_up_op.
 __device__ void moe_down_op(const Op& op, float* sm, float* red) {
     __shared__ int sel[16];
     const int k = op.i1, N = op.N, K = op.K, t = threadIdx.x;
-    const int nm = k + 1, U = multi_gemv_units(op, N), total = nm * U;
+    if (t < k) sel[t] = __ldcg((const int*)op.p[1] + t);
+    int nm = k + 1;
+    const int* ix = nullptr;
+#if defined(HZ) && !defined(SPEC)
+    const bool host = op.p[2] != 0;  // it computes some
+    __shared__ int mine[17], n;
+    if (host) {
+        __syncthreads();
+        moe_mine((const HMat*)op.W, sel, k, mine, &n);
+        __syncthreads();
+        if (t == 0) mine[n] = k;  // the shared expert
+        __syncthreads();
+        nm = n + 1;
+        ix = mine;
+    }
+#endif
+    const int U = multi_gemv_units(op, N), total = nm * U;
     const int b_start = item_at(blockIdx.x, total, gridDim.x);
     const int b_end = item_at(blockIdx.x + 1, total, gridDim.x);
-    if (b_start >= b_end) return;
-    if (t < k) sel[t] = __ldcg((const int*)op.p[1] + t);
-    const int j0 = b_start / U, j1 = (b_end - 1) / U, mj = j1 - j0 + 1;
-    float* xs = sm;
-    for (int i = t; i < mj * K; i += NT) {
-        const int j = j0 + i / K, c = i % K;
-        const bf16* gu = j < k ? (const bf16*)op.x + (size_t)j * 2 * K : (const bf16*)op.p[0];
-        xs[i] = bfr(bfr(silu(ldf(gu + c))) * ldf(gu + K + c));
-    }
-    __syncthreads();
+    if (b_start < b_end) {
+        const int j0 = b_start / U, j1 = (b_end - 1) / U, mj = j1 - j0 + 1;
+        float* xs = sm;
+        for (int i = t; i < mj * K; i += NT) {
+            const int q = j0 + i / K, c = i % K, j = ix ? ix[q] : q;
+            const bf16* gu = j < k ? (const bf16*)op.x + (size_t)j * 2 * K : (const bf16*)op.p[0];
+            xs[i] = bfr(bfr(silu(ldf(gu + c))) * ldf(gu + K + c));
+        }
+        __syncthreads();
 #ifdef HZ
-    multi_gemv(op, nm, N, K, xs, K, j0, [&](int j) { return j < k ? (const void*)((const HMat*)op.W + sel[j]) : (const void*)op.s[0]; },
-               (unsigned short*)(sm + (size_t)mj * K));
+        multi_gemv(op, nm, N, K, xs, K, j0, [&](int j) { return j < k ? (const void*)((const HMat*)op.W + sel[j]) : (const void*)op.s[0]; },
+                   (unsigned short*)(sm + (size_t)mj * K), ix);
 #else
-    multi_gemv(op, nm, N, K, xs, K, j0, [&](int j) { return j < k ? (const void*)__ldcg((const unsigned long long*)op.W + sel[j]) : (const void*)op.s[0]; },
-               nullptr);
+        multi_gemv(op, nm, N, K, xs, K, j0, [&](int j) { return j < k ? (const void*)__ldcg((const unsigned long long*)op.W + sel[j]) : (const void*)op.s[0]; },
+                   nullptr);
+#endif
+    }
+#if defined(HZ) && !defined(SPEC)
+    if (host && blockIdx.x == 0) {
+        __syncthreads();
+        moe_from_host(op, mine, n);
+    }
 #endif
 }
 

@@ -298,6 +298,7 @@ token leva cerca de 141 ms: **67 ms esperando o SSD, 36 ms esperando cópias**, 
 | `AMAF_Q4_SSD` | desligado | Arquivo de especialistas; gravado no primeiro uso |
 | `AMAF_Q4_SSD_RAM` | 6144 | MiB de RAM travada para especialistas |
 | `AMAF_Q4_SSD_VRAM` | 0 | MiB de VRAM para especialistas |
+| `AMAF_Q4_CPU` | 0 | Threads de CPU que calculam especialistas junto com a GPU, por exemplo 6. Requer `--hz` e `AMAF_Q4_SSD_VRAM`; x86-64 com AVX2, bem mais rápido com AVX-512 VBMI |
 | `AMAF_Q4_EMBED_HOST` | 0 | Deixar o embedding de tokens no checkpoint |
 | `AMAF_Q4_HEAD_HOST` | 0 | Manter `lm_head` na RAM: libera ~0.7 GB de VRAM, mais lento |
 | `AMAF_Q4_SSD_GUESS` | 1 | Ler antes os especialistas da próxima camada |

@@ -300,6 +300,7 @@ copies**, the rest is computing.
 | `AMAF_Q4_SSD` | off | Expert file; written on first use |
 | `AMAF_Q4_SSD_RAM` | 6144 | MiB of page-locked RAM for experts |
 | `AMAF_Q4_SSD_VRAM` | 0 | MiB of VRAM for experts |
+| `AMAF_Q4_CPU` | 0 | CPU threads that compute experts next to the GPU, for example 6. Needs `--hz` and `AMAF_Q4_SSD_VRAM`; x86-64 with AVX2, much faster with AVX-512 VBMI |
 | `AMAF_Q4_EMBED_HOST` | 0 | Leave the token embedding in the checkpoint |
 | `AMAF_Q4_HEAD_HOST` | 0 | Keep `lm_head` in RAM: frees ~0.7 GB of VRAM, slower |
 | `AMAF_Q4_SSD_GUESS` | 1 | Read the next layer's experts ahead |

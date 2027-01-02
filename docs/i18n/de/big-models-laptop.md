@@ -298,6 +298,7 @@ sehr. Bei 7 tok/s dauert ein Token etwa 141 ms: **67 ms Warten auf die SSD, 36 m
 | `AMAF_Q4_SSD` | aus | Expertendatei; beim ersten Gebrauch geschrieben |
 | `AMAF_Q4_SSD_RAM` | 6144 | MiB page-locked RAM für Experten |
 | `AMAF_Q4_SSD_VRAM` | 0 | MiB VRAM für Experten |
+| `AMAF_Q4_CPU` | 0 | CPU-Threads, die neben der GPU Experten berechnen, zum Beispiel 6. Braucht `--hz` und `AMAF_Q4_SSD_VRAM`; x86-64 mit AVX2, mit AVX-512 VBMI deutlich schneller |
 | `AMAF_Q4_EMBED_HOST` | 0 | Das Token-Embedding im Checkpoint lassen |
 | `AMAF_Q4_HEAD_HOST` | 0 | `lm_head` im RAM halten: spart ~0.7 GB VRAM, langsamer |
 | `AMAF_Q4_SSD_GUESS` | 1 | Experten der nächsten Schicht vorauslesen |
