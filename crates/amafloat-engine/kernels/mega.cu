@@ -42,7 +42,7 @@ enum { OP_MHC = 17 };
 enum { IN_PLAIN = 0, IN_RMS = 1, IN_SWIGLU = 2, IN_GATED = 3, IN_EMBED = 4, IN_SANDWICH = 5, IN_GEGLU = 6 };
 enum { OUT_BF16 = 0, OUT_RES = 1, OUT_LOGITS = 2 };
 #ifdef Q4  // Qwen4 MoE (q4.cuh)
-enum { OP_HCNORM = 8, OP_MOE_UP = 9, OP_MOE_DOWN = 10, OP_QSA = 11, OP_QSA_SEL = 12, OP_QSA_ATTN = 13, OP_PLE4 = 14, OP_ASK = 18, OP_PEEK = 19, OP_TELL = 20, OP_COLLECT = 21 };
+enum { OP_HCNORM = 8, OP_MOE_UP = 9, OP_MOE_DOWN = 10, OP_QSA = 11, OP_QSA_SEL = 12, OP_QSA_ATTN = 13, OP_PLE4 = 14, OP_ASK = 18, OP_PEEK = 19, OP_TELL = 20, OP_COLLECT = 21, OP_QSA_GET = 22 };
 enum { IN_HCMIX = 7, IN_HCUP = 8 };
 #define ASK_NAP 10000  // ns between polls while the host fetches experts
 #endif
@@ -3469,6 +3469,7 @@ extern "C" __global__ void __launch_bounds__(NT, SPEC_MINB) mega_step(const Op* 
             case OP_MOE_DOWN: moe_down_op(op, sm, red); break;
             case OP_QSA: qsa_op(op, sm, red); break;
             case OP_QSA_SEL: qsa_sel_op(op, sm, red); break;
+            case OP_QSA_GET: qsa_get_op(op); break;
             case OP_QSA_ATTN: qsa_attn_op(op, sm, red); break;
 #endif
             case OP_ATTN_STD: if (KVZ_ON) attn_std_op_z(op, sm, red); else attn_std_op(op, sm, red); break;

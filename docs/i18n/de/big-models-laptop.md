@@ -148,6 +148,9 @@ RTX 3050 Laptop 4 GB (PCIe 4.0 x8), Intel Core i5-11400H, 16 GB RAM, Kingston NV
 - ⏳ **Start:** 34 s zum Laden. Ein Prompt aus 27 Token brauchte in der ersten Version 6.1 s.
 - 📚 **Lange Prompts:** 3730 Token werden in 12.6 s gelesen (296 tok/s), 10,480 Token in 28.6 s (366 tok/s, Kontext
   11264, 6000 MiB RAM und 104 MiB VRAM für Experten).
+- 🧠 **32K Kontext:** Mit `--ctx 32768` hält der Launcher den KV-Cache im RAM (`--kv-host`): 13,207 Token werden in
+  43 s gelesen, 31,677 Token in 112 s, die Ausgabe läuft mit etwa 6.6 tok/s (je ein Lauf, `--kvz`, 8500 MiB RAM und
+  320 MiB VRAM für Experten).
 - 📦 **Platte:** 72 GiB `.amaf`-Checkpoint plus eine Expertendatei von 44.8 GB, einmal in etwa 100 s geschrieben.
 
 <a id="run-it"></a>

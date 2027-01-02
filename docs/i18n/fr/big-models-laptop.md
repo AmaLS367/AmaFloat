@@ -149,6 +149,9 @@ Poids `.amaf` avec `--hz`, contexte 1024, 8000 MiB de RAM et 400 MiB de VRAM pou
 - ⏳ **Démarrage :** 34 s de chargement. Un prompt de 27 tokens prenait 6.1 s dans la première version.
 - 📚 **Longs prompts :** 3730 tokens sont lus en 12.6 s (296 tok/s), 10,480 tokens en 28.6 s (366 tok/s, contexte
   11264, 6000 MiB de RAM et 104 MiB de VRAM pour les experts).
+- 🧠 **Contexte de 32K :** avec `--ctx 32768`, le lanceur garde le cache KV en RAM (`--kv-host`) : 13,207 tokens sont
+  lus en 43 s, 31,677 tokens en 112 s, et la génération tourne à environ 6.6 tok/s (une exécution chacun, `--kvz`,
+  8500 MiB de RAM et 320 MiB de VRAM pour les experts).
 - 📦 **Disque :** 72 GiB de checkpoint `.amaf` plus un fichier d'experts de 44.8 GB, écrit une fois en environ 100 s.
 
 <a id="run-it"></a>

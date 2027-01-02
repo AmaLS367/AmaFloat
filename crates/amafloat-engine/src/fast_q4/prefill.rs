@@ -236,13 +236,16 @@ impl Q4Fast {
         }
         ensure!(t * per_tok + fixed <= free, "not enough free VRAM");
         // Layer by layer: small chunks, the rest of the VRAM for as many tokens as possible.
-        let plan = pass.and_then(|(want, lent)| self.pass_plan(want, lent, free, per_tok, dense, one));
+        // K and V of one layer, if they live in host memory.
+        let kv = self.host_kv_len();
+        let plan = pass.and_then(|(want, lent)| self.pass_plan(want, lent, free.checked_sub(2 * kv)?, per_tok, dense, one));
         if let Some(p) = &plan {
             t = p.t;
         }
         ensure!(plan.is_some() || pass.is_none() || self.ssd.is_some(), "not enough free VRAM for a pass of {t} tokens");
         let slots = plan.as_ref().map_or(0, |p| p.cap);
         let wmax = plan.as_ref().map_or(wmax, |p| p.w);
+        let near = if plan.is_some() && kv > 0 { Some(s.alloc_zeros::<u8>(2 * kv)?) } else { None };
         let mut acts = Vec::new();
         for &st in &strides {
             acts.push(s.alloc_zeros::<u8>(t * st)?);
@@ -317,6 +320,12 @@ impl Q4Fast {
                 }
             }
         }
+        if let Some(b) = &near {
+            let k = b.device_ptr(&s).0;
+            for o in flat.iter_mut().filter(|o| matches!(o.ty, OP_QSA | OP_QSA_ATTN)) {
+                (o.p[3], o.p[4]) = (k, k + kv as u64);
+            }
+        }
         let m = &self.module;
         let f = PfFuncs {
             stage: m.load_function("pf_stage")?,
@@ -368,7 +377,7 @@ impl Q4Fast {
         let lent = plan.as_ref().map_or(0, |p| p.decoded);
         let own_w = if lent == 0 { Some(s.alloc_zeros::<u16>(wmax.max(1))?) } else { None };
         let w = own_w.as_ref().map_or(lent, |w| w.device_ptr(&s).0);
-        let pass = plan.map(|p| self.pass_setup(p, &tables[0][..body])).transpose()?;
+        let pass = plan.map(|p| self.pass_setup(p, near, &tables[0][..body])).transpose()?;
         self.pf = Some(Q4Pf {
             pass,
             t,

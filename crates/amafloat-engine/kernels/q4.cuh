@@ -836,9 +836,38 @@ __device__ void qsa_sel_op(const Op& op, float* sm, float* red) {
     if (blockIdx.x == 0 && nc > a.B) qsa_select(a, nc, (const float*)op.s[2], (int*)op.p[5], sm);
 }
 
+// Caches in host memory (p3, p4): the rows the token attends to, as they are, into caches of
+// (B + 1) R rows in VRAM (s0, s1), in the order of qsa_attn_op's scores: read over PCIe once for
+// all q heads. One warp per row; hd = 256.
+__device__ void qsa_get_op(const Op& op) {
+    const QsaArgs a = qsa_args(op);
+    const int lane = threadIdx.x & 31, pos = __ldcg((const int*)op.p[2]), nc = (pos + 1) / a.R, S = a.B * a.R;
+    const bool all = nc <= a.B;
+    const int T = all ? pos + 1 : S + (pos + 1 - nc * a.R);
+    const int* isel = (const int*)op.p[5];
+    for (int i = blockIdx.x * WPB + (threadIdx.x >> 5); i < 2 * a.nkv * T; i += gridDim.x * WPB) {
+        const int j = i % T, kh = i / T % a.nkv, c = i / T / a.nkv;
+        const int tok = all ? j : j < S ? __ldcg(isel + j / a.R) * a.R + j % a.R : nc * a.R + (j - S);
+        const size_t from = (size_t)kh * a.maxt + tok, to = (size_t)kh * (S + a.R) + j;
+        if (KVZ_ON) {
+            const Kvz x = kvz_at(op.p[3 + c], a.nkv, a.maxt, a.hd), y = kvz_at(op.s[c], a.nkv, S + a.R, a.hd);
+            // 256 bytes of signs and mantissas, 128 of exponent codes, the header.
+            const bool sm = lane < 16;
+            if (lane < 24)
+                ((uint4*)(sm ? y.sm + to * a.hd : y.nib + to * (a.hd / 2)))[lane & 15] =
+                    __ldcg((const uint4*)(sm ? x.sm + from * a.hd : x.nib + from * (a.hd / 2)) + (lane & 15));
+            else if (lane == 24)
+                y.meta[to] = __ldcg(x.meta + from);
+        } else {
+            ((uint4*)((bf16*)op.s[c] + to * a.hd))[lane] = __ldcg((const uint4*)((const bf16*)op.p[3 + c] + from * a.hd) + lane);
+        }
+    }
+}
+
 // Attention of q head h over the selected tokens (one block per head): x = proj, y = out
 // [nh][hd]; p0 = q_norm 1 + w, p1 = inv_freq, p2 = pos, p3 = kc, p4 = vc, p5 = isel;
-// f0 = eps, f1 = scale. Scores bf16(bf16(q.k) * scale), f32 softmax rounded to bf16,
+// f0 = eps, f1 = scale; s0 != 0: the caches hold just these tokens (qsa_get_op).
+// Scores bf16(bf16(q.k) * scale), f32 softmax rounded to bf16,
 // output bf16(bf16(sum p v) * bf16(sigmoid(gate))).
 __device__ void qsa_attn_op(const Op& op, float* sm, float* red) {
     const QsaArgs a = qsa_args(op);
@@ -854,7 +883,7 @@ __device__ void qsa_attn_op(const Op& op, float* sm, float* red) {
     const int* isel = (const int*)op.p[5];
     for (int j = t; j < T; j += NT) {
         int tok = j;
-        if (!all) tok = j < a.B * a.R ? __ldcg(isel + j / a.R) * a.R + j % a.R : nc * a.R + (j - a.B * a.R);
+        if (!all && !op.s[0]) tok = j < a.B * a.R ? __ldcg(isel + j / a.R) * a.R + j % a.R : nc * a.R + (j - a.B * a.R);
         tk[j] = tok;
     }
     for (int h = blockIdx.x; h < a.nh; h += gridDim.x) {

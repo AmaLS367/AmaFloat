@@ -148,6 +148,9 @@ RTX 3050 Laptop 4 GB (PCIe 4.0 x8), Intel Core i5-11400H, 16 GB RAM, Kingston NV
 - ⏳ **Açılış:** yükleme 34 s. İlk sürümde 27 tokenlık istem 6.1 s sürüyordu.
 - 📚 **Uzun istemler:** 3730 token 12.6 s'de okunur (296 tok/s), 10,480 token 28.6 s'de (366 tok/s, bağlam 11264, uzmanlar için
   6000 MiB RAM ve 104 MiB VRAM).
+- 🧠 **32K bağlam:** `--ctx 32768` ile başlatıcı KV önbelleğini RAM'de tutar (`--kv-host`): 13,207 token 43 s'de,
+  31,677 token 112 s'de okunur, üretim yaklaşık 6.6 tok/s hızındadır (birer çalıştırma, `--kvz`, uzmanlar için 8500 MiB
+  RAM ve 320 MiB VRAM).
 - 📦 **Disk:** 72 GiB `.amaf` checkpoint'i ve yaklaşık 100 s'de bir kez yazılan 44.8 GB'lık uzman dosyası.
 
 <a id="run-it"></a>

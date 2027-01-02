@@ -140,6 +140,8 @@ pub(super) struct Pass {
     /// The buffers of STORE and LOAD, a row per token.
     keep: [u64; 12],
     _own: Vec<CudaSlice<u8>>,
+    /// K and V of the layer at work, if the caches live in host memory.
+    near: Option<CudaSlice<u8>>,
     tok: CudaSlice<u32>,
     pos: CudaSlice<i32>,
     /// Every token's MOE_UP, then every token's MOE_DOWN, on those rows.
@@ -280,6 +282,45 @@ impl Q4Fast {
         Ok(())
     }
 
+    /// Bytes of a K or V cache in host memory (0: they are in VRAM).
+    pub(super) fn host_kv_len(&self) -> usize {
+        let host = |i: usize| if let Buf::Host(_, n) = &self.mem.keep[i] { *n } else { 0 };
+        self.state.iter().find(|b| b.1 == Q4Part::Kv).map_or(0, |b| host(b.0))
+    }
+
+    /// Copy the rows `rows` of layer `l`'s caches from host memory to `Pass::near`, or `back`.
+    fn copy_kv(&self, pf: &Q4Pf, l: usize, rows: Range<usize>, back: bool) -> Result<()> {
+        let Some(near) = pf.pass.as_ref().and_then(|p| p.near.as_ref()) else { return Ok(()) };
+        let Some(Mixer::Attn(a)) = self.net.layers.get(l).map(|x| &x.mixer) else { return Ok(()) };
+        let d = self.net.d;
+        let near = near.device_ptr(&self.stream).0;
+        for (c, at) in [a.kc, a.vc].into_iter().enumerate() {
+            let find = |b: &Buf| if let Buf::Host(p, n) = b { (p.dev == at).then(|| (p.host_ptr() as *mut u8, *n)) } else { None };
+            let (host, len) = self.mem.keep.iter().find_map(find).context("no such cache in host memory")?;
+            for h in 0..d.nkv {
+                let parts = if self.kvz.is_some() {
+                    crate::kvz::Layout { heads: d.nkv, ctx: d.maxt, hd: d.hd }.ranges_slice(h, rows.clone()).to_vec()
+                } else {
+                    vec![((h * d.maxt + rows.start) * d.hd * 2, rows.len() * d.hd * 2)]
+                };
+                for (off, n) in parts.into_iter().filter(|p| p.1 > 0) {
+                    ensure!(off + n <= len, "cache rows {rows:?} out of bounds");
+                    let dev = near + (c * len + off) as u64;
+                    // SAFETY: inside both buffers; page-locked, and used by this stream's work only.
+                    unsafe {
+                        let host = host.add(off) as *mut std::ffi::c_void;
+                        if back {
+                            cu::cuMemcpyDtoHAsync_v2(host, dev, n, self.stream.cu_stream()).result()?;
+                        } else {
+                            cu::cuMemcpyHtoDAsync_v2(dev, host, n, self.stream.cu_stream()).result()?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Bytes of a ring batch.
     fn ring_bytes(&self, wb: usize) -> usize {
         self.ssd.as_ref().map_or(0, |x| wb * x.stride())
@@ -342,7 +383,7 @@ impl Q4Fast {
     }
 
     /// The buffers of a pass; `one`: a token's op table.
-    pub(super) fn pass_setup(&self, p: Plan, one: &[Op]) -> Result<Pass> {
+    pub(super) fn pass_setup(&self, p: Plan, near: Option<CudaSlice<u8>>, one: &[Op]) -> Result<Pass> {
         let s = &self.stream;
         let d = self.net.d;
         let (mut keep, mut own) = (p.at, Vec::new());
@@ -384,6 +425,7 @@ impl Q4Fast {
             width: p.width,
             keep,
             _own: own,
+            near,
             tok: s.alloc_zeros(p.cap)?,
             pos: s.alloc_zeros(p.cap)?,
             ops,
@@ -566,6 +608,7 @@ impl Q4Fast {
         for (l, part) in parts.into_iter().enumerate() {
             let has_ple = self.net.layers.get(l).is_some_and(|x| x.ple.is_some());
             let ready = if n > t { self.pass_dense(pf, &pf.steps[part.clone()])? } else { HashMap::new() };
+            self.copy_kv(pf, l, 0..p0, false)?;
             prof.tick(&s, 1)?;
             for i in (0..n).step_by(t) {
                 let m = t.min(n - i);
@@ -595,6 +638,7 @@ impl Q4Fast {
                 }
                 prof.tick(&s, 6)?;
             }
+            self.copy_kv(pf, l, p0..p0 + n, true)?;
             ple += has_ple as usize;
             if l < nl {
                 self.pass_experts(pf, l, n)?;

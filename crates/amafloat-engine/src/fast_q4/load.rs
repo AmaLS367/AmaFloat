@@ -261,6 +261,12 @@ impl Q4Fast {
         };
         let iscore = mem.zeros(maxt / ratio * 4, false)?.0;
         let isel = mem.zeros(budget_g.max(1) * 4, false)?.0;
+        let near = if kv_host && ssd.is_some() {
+            let len = kv_bytes_of(c, tmax, kvz);
+            [mem.zeros(len, false)?.0, mem.zeros(len, false)?.0]
+        } else {
+            [0; 2]
+        };
         let inv_freq = mem.f32s(&c.inv_freq())?;
         let mut tok = stream.alloc_zeros::<u32>(1)?;
         let pos = stream.alloc_zeros::<i32>(1)?;
@@ -333,7 +339,8 @@ impl Q4Fast {
                 ensure!(v.len() == n_attn * h, "{a}: projection sizes");
                 let (kc, ki) = mem.zeros(kvb, kv_host)?;
                 let (vc, vi) = mem.zeros(kvb, kv_host)?;
-                let (icomp, ii) = mem.zeros(maxt / ratio * di * 2, kv_host)?;
+                // (Small, and every token reads all of it.)
+                let (icomp, ii) = mem.zeros(maxt / ratio * di * 2, kv_host && ssd.is_none())?;
                 let (itail, ti) = mem.zeros((ratio + 8) * di * 2, false)?; // q4.cuh QSA_TS
                 state.extend([(ki, Q4Part::Kv), (vi, Q4Part::Kv), (ii, Q4Part::Index), (ti, Q4Part::Tail)]);
                 Mixer::Attn(Attn {
@@ -515,6 +522,7 @@ impl Q4Fast {
             peek,
             iscore,
             isel,
+            near,
             part,
             counts: counts_p,
             cap_ids: Vec::new(),

@@ -20,6 +20,9 @@ enum Prompt {
 }
 use Prompt::*;
 
+/// `--kv-host` for `load`.
+static KV_HOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn load(dir: &Path, hz: bool, kvz: bool, prompt: Prompt, ssd: Option<(&Path, &str)>) -> anyhow::Result<Runner> {
     // SAFETY: the only test of this binary, and no other thread reads the environment now.
     unsafe {
@@ -53,7 +56,7 @@ fn load(dir: &Path, hz: bool, kvz: bool, prompt: Prompt, ssd: Option<(&Path, &st
         expert_vram: Some(0),
         expert_cache: false,
         reserve: 0,
-        kv_host: false,
+        kv_host: KV_HOST.load(std::sync::atomic::Ordering::Relaxed),
         bit_split: Default::default(),
         mtp: false,
         dflash: None,
@@ -205,6 +208,35 @@ fn batched_qsa(dir: &Path) {
     }
 }
 
+/// KV caches in host memory next to experts from the SSD: the bits of caches in VRAM, before and
+/// after the index has to select, for prompts in passes and single tokens.
+fn kv_in_host_memory(dir: &Path, tmp: &Path, ram: &str) {
+    let logits = |hz, kvz, prompt, host| -> Vec<Vec<u32>> {
+        KV_HOST.store(host, std::sync::atomic::Ordering::Relaxed);
+        let file = tmp.join(if hz { "hz" } else { "bf16" });
+        let mut r = load(dir, hz, kvz, prompt, Some((&file, ram))).unwrap();
+        KV_HOST.store(false, std::sync::atomic::Ordering::Relaxed);
+        let ids: Vec<u32> = (0..700u32).map(|i| (i * i * 31 + i * 7 + 5) % 500).collect();
+        let mut v = Vec::new();
+        for c in [&ids[..7], &ids[7..420], &ids[420..]] {
+            r.feed(c).unwrap();
+            for _ in 0..12 {
+                v.push(r.logits().unwrap().iter().map(|x| x.to_bits()).collect());
+                let Runner::Q4(m) = &mut r else { panic!("not Qwen4") };
+                m.step(None).unwrap();
+            }
+        }
+        v
+    };
+    for (hz, kvz) in [(false, false), (true, false), (true, true)] {
+        for prompt in [Tokens, Pass(32)] {
+            let (want, got) = (logits(hz, kvz, prompt, false), logits(hz, kvz, prompt, true));
+            let bad: Vec<usize> = (0..want.len()).filter(|&i| want[i] != got[i]).collect();
+            assert!(bad.is_empty(), "hz {hz}, kvz {kvz}, {prompt:?}: KV in host memory, other logits at {bad:?}");
+        }
+    }
+}
+
 #[test]
 fn experts_from_the_ssd() {
     if !cudarc::driver::CudaContext::device_count().is_ok_and(|n| n > 0) {
@@ -279,6 +311,8 @@ fn experts_from_the_ssd() {
             println!("  {:.1} layers guessed again per token", s.peeks as f64 / s.tokens as f64);
         }
     }
+    // (With the settings of the last case: guesses, VRAM and CPU.)
+    kv_in_host_memory(dir, tmp.path(), &ram);
     // SAFETY: as in `load`.
     unsafe { std::env::remove_var("AMAF_Q4_CPU") };
     // Stripped checkpoint (no `.experts.` tensors) works with a ready expert file (BF16 and --hz,

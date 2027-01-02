@@ -15,6 +15,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 MIB = 1024 * 1024
+# SSD mode: KV caches larger than this go to host RAM; the least VRAM for experts the engine takes.
+KV_HOST_MIB = 192
+MIN_SSD_VRAM_MIB = 104
 
 
 @dataclass
@@ -256,7 +259,12 @@ def estimate_kv_mib(d: ModelDims, ctx: int, kvz: bool) -> float:
         kvb = d.nkv * maxt * (d.hd * 3 // 2 + 8)
     else:
         kvb = d.nkv * maxt * d.hd * 2
-    return d.n_attn * (2 * kvb + d.di * maxt * 2) / MIB
+    return d.n_attn * 2 * kvb / MIB + index_mib(d, ctx)
+
+
+def index_mib(d: ModelDims, ctx: int) -> float:
+    """The attention index: a key per `ratio` tokens, in VRAM even with --kv-host (SSD mode)."""
+    return d.n_attn * d.di * 2 * -(-ctx // d.ratio) / MIB
 
 
 def estimate_memory(d: ModelDims, hz: bool, ctx: int, kvz: bool) -> MemEstimate:
@@ -508,6 +516,14 @@ def main(argv: list[str] | None = None) -> int:
         if chosen_mode == "ssd" and gpu0.total_mib <= 6144 and not embed_host:
             embed_host = True
             vram_for_experts, usable_ram = calc_budgets(embed_host, head_host, kv_host)
+        # Long contexts: the KV cache goes to host RAM before lm_head does. A token reads only the
+        # rows it attends to (about 2000 tokens), lm_head it reads whole.
+        if chosen_mode == "ssd" and est.kv_mib > KV_HOST_MIB:
+            kv_host = True
+            in_vram = index_mib(dims, args.ctx) + 64  # and buffers for the rows in use
+            head_host = est.shared_mib + est.head_mib + in_vram + vram_reserve_mib + MIN_SSD_VRAM_MIB > gpu0.free_mib
+            vram_for_experts, usable_ram = calc_budgets(embed_host, head_host, kv_host)
+            vram_for_experts = max(0, int(vram_for_experts - in_vram))
         if head_host:
             notes.append(
                 "warning: offloading lm_head to host RAM (AMAF_Q4_HEAD_HOST=1) because VRAM is too tight; "

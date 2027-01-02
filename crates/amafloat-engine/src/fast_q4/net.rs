@@ -138,7 +138,17 @@ impl Net {
                     0.0,
                 ));
                 ops.push(qsa(OP_QSA_SEL, b.proj, 0, [0, 0, b.pos, 0, 0, self.isel, 0], [0, 0, self.iscore], 0.0));
-                ops.push(qsa(OP_QSA_ATTN, b.proj, b.act, [at.q_norm, self.inv_freq, b.pos, at.kc, at.vc, self.isel, 0], [0; 3], 1.0 / (d.hd as f32).sqrt()));
+                let mut attn =
+                    qsa(OP_QSA_ATTN, b.proj, b.act, [at.q_norm, self.inv_freq, b.pos, at.kc, at.vc, self.isel, 0], [0; 3], 1.0 / (d.hd as f32).sqrt());
+                // (Batched prompts, `ask` 0, have a way of their own: pass.rs.)
+                let near = ask != 0 && self.near[0] != 0;
+                if near {
+                    let [k, v] = self.near;
+                    ops.push(qsa(OP_QSA_GET, b.proj, 0, [0, 0, b.pos, at.kc, at.vc, self.isel, 0], [k, v, 0], 0.0));
+                    attn = Op { n: ((d.budget_g + 1) * d.ratio) as i32, s: [1, 0, 0], ..attn };
+                    (attn.p[3], attn.p[4]) = (k, v);
+                }
+                ops.push(attn);
                 ops.push(Op {
                     ty: OP_GEMV,
                     in_mode: IN_PLAIN,
@@ -150,7 +160,11 @@ impl Net {
                     y: b.yb,
                     ..Default::default()
                 });
-                labels.extend(["attn.in_proj", "qsa.index", "qsa.select", "qsa.attn", "attn.o_proj"]);
+                labels.extend(["attn.in_proj", "qsa.index", "qsa.select"]);
+                if near {
+                    labels.push("qsa.fetch");
+                }
+                labels.extend(["qsa.attn", "attn.o_proj"]);
             }
         };
         let ple_ops = |ops: &mut Vec<Op>, labels: &mut Vec<&'static str>, b: &Bufs, l: &Layer, pi: usize| {

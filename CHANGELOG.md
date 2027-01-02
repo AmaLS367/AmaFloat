@@ -43,6 +43,12 @@ Benchmark numbers come from the commits that introduced them; current results li
   share K / V read them once: 25.8 → 5.9 s of that prompt
 - **The matrices of a layer are decoded once per pass** and not for every chunk: 7.0 → 0.1 s. They, and longer chunks, use VRAM that
   was idle during a prompt
+- **32K context on a 4 GB GPU** (`--kv-host` with experts from the SSD): a prompt copies the KV cache of one layer at a time to VRAM
+  instead of reading its rows over PCIe for every token, decoding fetches the rows that it attends to once for all heads, and the
+  index stays in VRAM. Qwen4-35B-A3B on an RTX 3050 4 GB (`--hz --kvz`, context 32768, 8500 MiB of RAM and 320 MiB of VRAM for
+  experts, one run each): 13,207 tokens in 43 s, 31,677 in 112 s, 6.6 tok/s after both. Logits are bit-identical to KV caches in VRAM
+  (compared on a synthetic model)
+- `scripts/run_qwen4.py` moves a KV cache of more than 192 MiB to RAM before `lm_head`, and no longer overestimates the index fourfold
 
 ### 🧟 OpenGL backend for GPUs without Vulkan
 

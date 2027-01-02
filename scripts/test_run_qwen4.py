@@ -60,5 +60,32 @@ class ForwardingTests(unittest.TestCase):
         self.assertEqual(self.command("--", "--prompt=--no-chat")[-2:], ["--prompt=--no-chat", "--chat"])
 
 
+class KvPlacementTests(unittest.TestCase):
+    """Qwen4-35B on a 4 GB GPU with 16 GB of RAM: where the KV cache and lm_head go."""
+
+    def launch(self, *extra):
+        dims = run_qwen4.ModelDims("qwen4_moe", 40, 10, 30, 2048, 248320, 256, 8, 512, 512,
+                                   16, 2, 256, 128, 4, 16, 32, 128, 128, 4, 256)
+        with (
+            patch.object(run_qwen4, "load_model_dims", return_value=dims),
+            patch.object(run_qwen4, "has_amaf_only", return_value=False),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            model_dir = str(Path(__file__).resolve().parent)
+            self.assertEqual(run_qwen4.main(["--model", model_dir, "--backend", "cuda", "--mode", "ssd", "--sim-vram", "3783",
+                                            "--sim-ram", "12300", "--sim-ram-total", "15681", "--dry-run", *extra]), 0)
+        return out.getvalue()
+
+    def test_short_context_keeps_kv_in_vram(self):
+        self.assertNotIn("--kv-host", self.launch("--ctx", "4096"))
+
+    def test_long_context_moves_kv_not_lm_head(self):
+        for ctx in ("16384", "32768"):
+            out = self.launch("--ctx", ctx)
+            self.assertIn("--kv-host", out)
+            self.assertNotIn("AMAF_Q4_HEAD_HOST=1", out)
+            self.assertIn("AMAF_Q4_SSD_VRAM=", out)
+
+
 if __name__ == "__main__":
     unittest.main()

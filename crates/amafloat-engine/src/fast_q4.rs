@@ -59,6 +59,7 @@ const OP_ASK: i32 = 18;
 const OP_PEEK: i32 = 19;
 const OP_TELL: i32 = 20;
 const OP_COLLECT: i32 = 21;
+const OP_QSA_GET: i32 = 22;
 const IN_HCMIX: i32 = 7;
 const IN_HCUP: i32 = 8;
 
@@ -248,6 +249,9 @@ struct Net {
     /// QSA indexer scores and selection (shared: a token's QSA ops run one after the other).
     iscore: u64,
     isel: u64,
+    /// Caches in host memory with experts from the SSD: K and V of the tokens attended to, in VRAM
+    /// (OP_QSA_GET); 0: read where they are.
+    near: [u64; 2],
     /// Split-K partial sums.
     part: u64,
     /// Routing counters `[layer][E]` (0 = none).
