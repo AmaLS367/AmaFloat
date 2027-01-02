@@ -91,7 +91,12 @@ cargo test -p amafloat-engine --no-default-features
    scripts/check.sh            # rustfmt, clippy -D warnings, tests, amafloat-serve SDK tests; no GPU
    scripts/check.sh --cuda     # also clippy of the CUDA builds (needs nvcc)
    scripts/check.sh --changed  # only what your changes since origin/master can break
+   scripts/gpu_tests.sh        # with an NVIDIA GPU: the engine's CUDA tests for your changes
    ```
+
+   Run the CUDA tests (`tests/*_cuda.rs`) with `gpu_tests.sh`, not with a plain `cargo test`: that starts one
+   test per CPU core, and they slow each other down on the one GPU (319 s instead of 37 s for most of `lanes_cuda`).
+   `--all` runs every suite, slow tests too: before a release.
 
    `check.sh` keeps compiled CUDA kernels in `~/.cache/amaf-ptx`, so nvcc runs only for the kernel builds
    an edit reaches. Set `AMAF_PTX_CACHE=<absolute path>` to get the same from a plain `cargo build`.
