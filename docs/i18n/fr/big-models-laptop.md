@@ -308,7 +308,8 @@ atteignent 12.4 GB/s et peuvent prendre de l'avance sur la couche qui en a besoi
 | `AMAF_Q4_HEAD_HOST` | 0 | Garder `lm_head` en RAM : libère ~0.7 GB de VRAM, plus lent |
 | `AMAF_Q4_SSD_GUESS` | 1 | Lire d'avance les experts de la couche suivante |
 | `AMAF_Q4_SSD_GUESS_K` | 6 | Combien en deviner |
-| `AMAF_Q4_SSD_THREADS` | 3 | Threads de lecture |
+| `AMAF_Q4_SSD_THREADS` | 8 | Threads de lecture ; chacun lit un morceau d'expert à la fois |
+| `AMAF_Q4_SSD_PIECE` | 256 | KiB d'un expert par lecture |
 | `AMAF_Q4_SSD_PEEK` | 1 | 1 : avec `AMAF_Q4_CPU`, prédit à nouveau les experts de la couche suivante pendant que le SSD lit encore, à partir de l’état sans les experts manquants (plus souvent juste). Pas avec `--kvz`. 0 : désactivé |
 | `AMAF_Q4_SSD_REUSE_ROUTE` | 1 | Réutiliser les ID et poids des experts de la requête SSD. À 0, ils sont recalculés dans MoE up |
 | `AMAF_Q4_SSD_NAP` | 20 | µs entre les consultations du CPU ; 0 boucle |

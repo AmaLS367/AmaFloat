@@ -295,7 +295,8 @@ token 读一次。在此期间，专家缓存的显存（更长的提示还有 `
 | `AMAF_Q4_HEAD_HOST` | 0 | 把 `lm_head` 放在内存：省约 0.7 GB 显存，更慢 |
 | `AMAF_Q4_SSD_GUESS` | 1 | 提前读取下一层的专家 |
 | `AMAF_Q4_SSD_GUESS_K` | 6 | 猜测个数 |
-| `AMAF_Q4_SSD_THREADS` | 3 | 读取线程数 |
+| `AMAF_Q4_SSD_THREADS` | 8 | 读取线程数；每个线程一次读取专家的一块 |
+| `AMAF_Q4_SSD_PIECE` | 256 | 每次读取专家的 KiB 数 |
 | `AMAF_Q4_SSD_PEEK` | 1 | 1：使用 `AMAF_Q4_CPU` 时，在等待 SSD 读取期间，用不含未到专家的状态重新预测下一层的专家（更准确）。不适用于 `--kvz`。0：关闭 |
 | `AMAF_Q4_SSD_REUSE_ROUTE` | 1 | 复用 SSD 请求中的专家 ID 和权重。设为 0 则在 MoE up 中重新计算 |
 | `AMAF_Q4_SSD_NAP` | 20 | CPU 轮询间隔（µs）；0 表示空转 |

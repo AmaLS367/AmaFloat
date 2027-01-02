@@ -211,8 +211,8 @@ pub struct SsdStats {
 impl SsdExperts {
     /// `ram`: bytes of slots (at least one token's experts and the reads in flight, at most all).
     pub(crate) fn new(file: Arc<ExpertFile>, ram: usize, topk: usize, ne: usize, guesses: bool) -> Result<Self> {
-        // One read fills an NVMe SSD already; more at once only make each of them arrive later.
-        let threads = crate::fast_q4::env_or("AMAF_Q4_SSD_THREADS", 3usize).max(1);
+        // Each reads a piece of an expert at a time (`Reader::new`).
+        let threads = crate::fast_q4::env_or("AMAF_Q4_SSD_THREADS", 8usize).max(1);
         Self::new_with_threads(file, ram, topk, ne, guesses, threads)
     }
 
@@ -221,7 +221,8 @@ impl SsdExperts {
         let all = file.entries().len();
         let stride = file.entries().iter().map(|e| e.read_len()).max().context("no experts")?;
         let threads = threads.max(1);
-        let least = (file.layers() * topk + if guesses { topk.max(crate::fast_q4::guess_width(topk)) + threads } else { 0 }).min(all);
+        // A few slots for guesses that cannot be cancelled any more; with more of them `want` waits.
+        let least = (file.layers() * topk + if guesses { topk.max(crate::fast_q4::guess_width(topk)) + threads.min(3) } else { 0 }).min(all);
         ensure!(ram / stride >= least, "expert streaming needs at least {} MiB of host memory", (least * stride).div_ceil(1 << 20));
         let n = (ram / stride).min(all);
         let slots = Pinned::zeroed(n * stride + crate::expert_file::ALIGN)?;
@@ -245,7 +246,7 @@ impl SsdExperts {
             ahead: Vec::new(),
             nap: Duration::from_micros(crate::fast_q4::env_or("AMAF_Q4_SSD_NAP", 20u64)),
             ahead_max: crate::fast_q4::env_or("AMAF_Q4_SSD_AHEAD", 1usize).max(1),
-            reader: Reader::new(file, threads)?,
+            reader: Reader::new(file, threads, crate::fast_q4::env_or("AMAF_Q4_SSD_PIECE", 256usize).max(4).next_multiple_of(4) << 10)?,
             slots,
             slots_off,
             stride,

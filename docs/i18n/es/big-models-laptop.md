@@ -310,7 +310,8 @@ tarda unos 141 ms: **67 ms esperando al SSD, 36 ms esperando copias**, el resto 
 | `AMAF_Q4_HEAD_HOST` | 0 | Dejar `lm_head` en RAM: libera ~0.7 GB de VRAM, más lento |
 | `AMAF_Q4_SSD_GUESS` | 1 | Leer antes los expertos de la capa siguiente |
 | `AMAF_Q4_SSD_GUESS_K` | 6 | Cuántos adivinar |
-| `AMAF_Q4_SSD_THREADS` | 3 | Hilos de lectura |
+| `AMAF_Q4_SSD_THREADS` | 8 | Hilos de lectura; cada uno lee un trozo de un experto a la vez |
+| `AMAF_Q4_SSD_PIECE` | 256 | KiB de un experto por lectura |
 | `AMAF_Q4_SSD_PEEK` | 1 | 1: con `AMAF_Q4_CPU`, vuelve a predecir los expertos de la capa siguiente mientras el SSD aún lee, a partir del estado sin los que faltan (acierta más). No con `--kvz`. 0: desactivado |
 | `AMAF_Q4_SSD_REUSE_ROUTE` | 1 | Reutilizar los ID y pesos de expertos de la petición al SSD. Con 0 se recalculan en MoE up |
 | `AMAF_Q4_SSD_NAP` | 20 | µs entre consultas de la CPU; 0 gira |

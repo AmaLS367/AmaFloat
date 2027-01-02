@@ -308,7 +308,8 @@ copies**, the rest is computing.
 | `AMAF_Q4_HEAD_HOST` | 0 | Keep `lm_head` in RAM: frees ~0.7 GB of VRAM, slower |
 | `AMAF_Q4_SSD_GUESS` | 1 | Read the next layer's experts ahead |
 | `AMAF_Q4_SSD_GUESS_K` | 6 | How many to guess |
-| `AMAF_Q4_SSD_THREADS` | 3 | Reader threads |
+| `AMAF_Q4_SSD_THREADS` | 8 | Reader threads; each reads one piece of an expert at a time |
+| `AMAF_Q4_SSD_PIECE` | 256 | KiB of an expert per read |
 | `AMAF_Q4_SSD_PEEK` | 1 | 1: with `AMAF_Q4_CPU`, guess the next layer's experts again while the SSD is late, from the state without the late ones (more often right). Not with `--kvz`. 0: off |
 | `AMAF_Q4_SSD_REUSE_ROUTE` | 1 | Reuse the expert IDs and weights from the SSD request. Set to 0 to recompute them in MoE up |
 | `AMAF_Q4_SSD_NAP` | 20 | µs between CPU polls; 0 spins |

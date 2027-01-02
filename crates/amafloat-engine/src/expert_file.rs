@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -379,16 +379,28 @@ impl ExpertFile {
 
     /// Expert `i` into `dst`: aligned to `ALIGN`, `read_len` bytes.
     fn read(&self, i: usize, dst: &mut [u8]) -> Result<()> {
+        self.read_piece(i, 0, dst)?;
+        self.check(i, dst)
+    }
+
+    /// The bytes of expert `i` from `at` on into `dst`: all of it aligned to `ALIGN`. Not checked.
+    fn read_piece(&self, i: usize, at: usize, dst: &mut [u8]) -> Result<()> {
         let e = &self.index.entries[i];
         match self.patch.as_ref().and_then(|p| Some((&p.file, p.ends[i]?))) {
             Some((patch, (head, k))) => {
-                let (a, b) = dst.split_at_mut(head);
-                let r = if head > 0 { read_at(&self.file, a, e.offset) } else { Ok(()) };
-                r.and_then(|()| read_at(&patch.file, b, patch.index.entries[k].offset))
+                let (a, b) = dst.split_at_mut(head.saturating_sub(at).min(dst.len()));
+                let r = if a.is_empty() { Ok(()) } else { read_at(&self.file, a, e.offset + at as u64) };
+                let from = patch.index.entries[k].offset + at.saturating_sub(head) as u64;
+                r.and_then(|()| if b.is_empty() { Ok(()) } else { read_at(&patch.file, b, from) })
             }
-            None => read_at(&self.file, dst, e.offset),
+            None => read_at(&self.file, dst, e.offset + at as u64),
         }
-        .with_context(|| format!("read expert {i}"))?;
+        .with_context(|| format!("read expert {i}"))
+    }
+
+    /// Compare the bytes of expert `i` with its checksum, the first time it is read.
+    fn check(&self, i: usize, dst: &[u8]) -> Result<()> {
+        let e = &self.index.entries[i];
         if self.verify && !self.checked[i].load(Ordering::Relaxed) {
             ensure!(crc32fast::hash(&dst[..e.len]) == e.crc, "expert file: expert {i} is damaged");
             self.checked[i].store(true, Ordering::Relaxed);
@@ -437,6 +449,26 @@ struct Job {
     i: usize,
     dst: usize,
     ticket: Ticket,
+    /// Bytes handed to threads so far.
+    given: usize,
+    left: Arc<Left>,
+}
+
+/// What is left of a read that several threads share.
+struct Left {
+    pieces: AtomicUsize,
+    /// The first error.
+    error: Mutex<Option<anyhow::Error>>,
+}
+
+/// A part of an expert for one thread.
+struct Piece {
+    i: usize,
+    dst: usize,
+    at: usize,
+    len: usize,
+    ticket: Ticket,
+    left: Arc<Left>,
 }
 
 #[derive(Default)]
@@ -447,22 +479,42 @@ struct Queue {
     stop: bool,
 }
 
+impl Queue {
+    /// The next piece: the experts in order, so that the first one is whole first.
+    fn next(&mut self, file: &ExpertFile, piece: usize) -> Option<Piece> {
+        let q = if self.need.is_empty() { &mut self.guess } else { &mut self.need };
+        let j = q.front_mut()?;
+        let (at, all) = (j.given, file.entries()[j.i].read_len());
+        let len = piece.min(all - at);
+        j.given += len;
+        let p = Piece { i: j.i, dst: j.dst, at, len, ticket: j.ticket.clone(), left: j.left.clone() };
+        if at + len == all {
+            q.pop_front();
+        }
+        Some(p)
+    }
+}
+
 /// Threads that read experts, the needed ones first.
 pub struct Reader {
     file: Arc<ExpertFile>,
     shared: Arc<(Mutex<Queue>, Condvar)>,
     done: Arc<(Mutex<u64>, Condvar)>,
     threads: Vec<std::thread::JoinHandle<()>>,
+    piece: usize,
 }
 
 impl Reader {
-    pub fn new(file: Arc<ExpertFile>, threads: usize) -> Result<Self> {
+    /// `piece`: bytes of one read (a multiple of `ALIGN`). A layer misses one or two experts at a
+    /// time; an SSD is faster when it gets those as many small reads at once.
+    pub fn new(file: Arc<ExpertFile>, threads: usize, piece: usize) -> Result<Self> {
+        ensure!(piece > 0 && piece.is_multiple_of(ALIGN), "reads of {piece} bytes are not aligned");
         let shared = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let done = Arc::new((Mutex::new(0), Condvar::new()));
-        let mut me = Self { file, shared, done, threads: Vec::new() };
+        let mut me = Self { file, shared, done, threads: Vec::new(), piece };
         for n in 0..threads.max(1) {
             let (file, shared, done) = (me.file.clone(), me.shared.clone(), me.done.clone());
-            me.threads.push(std::thread::Builder::new().name(format!("expert-io-{n}")).spawn(move || work(&file, &shared, &done))?);
+            me.threads.push(std::thread::Builder::new().name(format!("expert-io-{n}")).spawn(move || work(&file, &shared, &done, piece))?);
         }
         Ok(me)
     }
@@ -490,7 +542,9 @@ impl Reader {
     pub unsafe fn submit(&self, i: usize, dst: *mut u8, guess: bool) -> Ticket {
         assert!((dst as usize).is_multiple_of(ALIGN) && i < self.file.entries().len());
         let ticket = Ticket::default();
-        let job = Job { i, dst: dst as usize, ticket: ticket.clone() };
+        let pieces = self.file.entries()[i].read_len().div_ceil(self.piece);
+        let left = Arc::new(Left { pieces: AtomicUsize::new(pieces), error: Mutex::new(None) });
+        let job = Job { i, dst: dst as usize, ticket: ticket.clone(), given: 0, left };
         let mut q = self.shared.0.lock().unwrap();
         if guess {
             q.guess.push_back(job)
@@ -498,21 +552,25 @@ impl Reader {
             q.need.push_back(job)
         };
         drop(q);
-        self.shared.1.notify_one();
+        if pieces > 1 {
+            self.shared.1.notify_all();
+        } else {
+            self.shared.1.notify_one();
+        }
         ticket
     }
 
     /// Drop a guess that no thread has started (true: nothing will be written).
     pub fn cancel(&self, t: &Ticket) -> bool {
         let mut q = self.shared.0.lock().unwrap();
-        let p = q.guess.iter().position(|j| Arc::ptr_eq(&j.ticket.0, &t.0));
+        let p = q.guess.iter().position(|j| j.given == 0 && Arc::ptr_eq(&j.ticket.0, &t.0));
         p.and_then(|p| q.guess.remove(p)).is_some_and(|j| {
             j.ticket.set(Err(anyhow::anyhow!("cancelled")));
             true
         })
     }
 
-    /// A guess turned out to be needed: read it before the other guesses (no effect once started).
+    /// A guess turned out to be needed: read (the rest of) it before the other guesses.
     pub fn promote(&self, t: &Ticket) {
         let mut q = self.shared.0.lock().unwrap();
         if let Some(p) = q.guess.iter().position(|j| Arc::ptr_eq(&j.ticket.0, &t.0)) {
@@ -540,24 +598,34 @@ impl Drop for Reader {
     }
 }
 
-fn work(file: &ExpertFile, shared: &(Mutex<Queue>, Condvar), done: &(Mutex<u64>, Condvar)) {
+fn work(file: &ExpertFile, shared: &(Mutex<Queue>, Condvar), done: &(Mutex<u64>, Condvar), piece: usize) {
     loop {
-        let job = {
+        let p = {
             let mut q = shared.0.lock().unwrap();
             loop {
                 if q.stop {
                     return;
                 }
-                let next = q.need.pop_front();
-                if let Some(j) = next.or_else(|| q.guess.pop_front()) {
-                    break j;
+                if let Some(p) = q.next(file, piece) {
+                    break p;
                 }
                 q = shared.1.wait(q).unwrap();
             }
         };
-        // SAFETY: `submit`'s contract.
-        let dst = unsafe { std::slice::from_raw_parts_mut(job.dst as *mut u8, file.entries()[job.i].read_len()) };
-        job.ticket.set(file.read(job.i, dst));
+        // SAFETY: `submit`'s contract; the pieces of an expert do not overlap.
+        let dst = unsafe { std::slice::from_raw_parts_mut((p.dst + p.at) as *mut u8, p.len) };
+        if let Err(e) = file.read_piece(p.i, p.at, dst) {
+            p.left.error.lock().unwrap().get_or_insert(e);
+        }
+        if p.left.pieces.fetch_sub(1, Ordering::AcqRel) > 1 {
+            continue;
+        }
+        let r = match p.left.error.lock().unwrap().take() {
+            Some(e) => Err(e),
+            // SAFETY: the same; this was the last piece, so nothing writes any more.
+            None => file.check(p.i, unsafe { std::slice::from_raw_parts(p.dst as *const u8, file.entries()[p.i].read_len()) }),
+        };
+        p.ticket.set(r);
         let mut d = done.0.lock().unwrap();
         *d = d.wrapping_add(1);
         done.1.notify_all();
@@ -602,7 +670,7 @@ mod tests {
         let f = Arc::new(ExpertFile::open(&p, "key").unwrap());
         assert_eq!((f.layers(), f.entries().len(), f.entries()[7].parts), (3, 15, [0, 2, 2, 3]));
         assert_eq!(f.small(2).unwrap(), vec![2u8; 5000]);
-        let r = Reader::new(f.clone(), 4).unwrap();
+        let r = Reader::new(f.clone(), 4, ALIGN).unwrap();
         for round in 0..20 {
             let mut bufs: Vec<_> = f.entries().iter().map(|e| Buf::new(e.read_len())).collect();
             // SAFETY: the buffers are aligned, large enough and outlive the waits below.
@@ -614,6 +682,40 @@ mod tests {
                 assert!(b.0[b.1..b.1 + want.len()] == want, "expert {i}");
             }
         }
+    }
+
+    #[test]
+    fn a_guess_read_in_part_is_not_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("x.experts");
+        make(&p);
+        let f = ExpertFile::open(&p, "key").unwrap();
+        let job = |i: usize| Job {
+            i,
+            dst: 0,
+            ticket: Ticket::default(),
+            given: 0,
+            left: Arc::new(Left { pieces: AtomicUsize::new(f.entries()[i].read_len().div_ceil(ALIGN)), error: Mutex::new(None) }),
+        };
+        let mut q = Queue::default();
+        q.guess.push_back(job(14));
+        let first = q.next(&f, ALIGN).unwrap();
+        assert_eq!((first.i, first.at, first.len), (14, 0, ALIGN));
+        // What a layer needs goes between the pieces of a guess.
+        q.need.push_back(job(3));
+        let order: Vec<_> = std::iter::from_fn(|| q.next(&f, ALIGN)).map(|p| (p.i, p.at)).collect();
+        let pages = |i: usize, from: usize| (from..f.entries()[i].read_len() / ALIGN).map(move |k| (i, k * ALIGN));
+        assert!(pages(14, 0).count() > 2);
+        assert_eq!(order, pages(3, 0).chain(pages(14, 1)).collect::<Vec<_>>());
+        // With a piece given away, its slot may be written: `cancel` must leave it.
+        q.guess.push_back(job(14));
+        q.next(&f, ALIGN).unwrap();
+        let t = q.guess[0].ticket.clone();
+        let file = Arc::new(ExpertFile::open(&p, "key").unwrap());
+        let r = Reader { file, shared: Arc::new((Mutex::new(q), Condvar::new())), done: Default::default(), threads: Vec::new(), piece: ALIGN };
+        assert!(!r.cancel(&t) && !t.ended());
+        r.promote(&t);
+        assert_eq!(r.shared.0.lock().unwrap().need.len(), 1);
     }
 
     #[test]
@@ -640,8 +742,8 @@ mod tests {
         assert!(ExpertFile::open(&p, "key").unwrap().with_patch(ExpertFile::open(&p, "key").unwrap()).is_err());
         let f = Arc::new(ExpertFile::open(&p, "key").unwrap().with_patch(ExpertFile::open(&q, "patch").unwrap()).unwrap());
         assert_eq!([0, 1, 2].map(|l| f.small(l).unwrap()[0]), [9, 1, 11]);
-        let r = Reader::new(f.clone(), 3).unwrap();
-        for i in 0..12 {
+        for (i, piece) in (0..12).flat_map(|i| [ALIGN, 3 * ALIGN, 1 << 20].map(|p| (i, p))) {
+            let r = Reader::new(f.clone(), 3, piece).unwrap();
             let want = long(i, !(4..8).contains(&i));
             assert_eq!(f.entries()[i].len, want.len());
             assert!(f.expert(i).unwrap() == want);
@@ -671,7 +773,7 @@ mod tests {
         bad[at + 100] ^= 4;
         std::fs::write(&p, &bad).unwrap();
         let f = Arc::new(ExpertFile::open(&p, "key").unwrap());
-        let r = Reader::new(f.clone(), 2).unwrap();
+        let r = Reader::new(f.clone(), 2, ALIGN).unwrap();
         for i in 5..8 {
             let mut b = Buf::new(f.entries()[i].read_len());
             // SAFETY: as above.
@@ -680,7 +782,7 @@ mod tests {
         }
         // With verify = false, per-expert runtime CRC is skipped (index/small stay checked).
         let unv = Arc::new(ExpertFile::open_with_verify(&p, "key", false).unwrap());
-        let ru = Reader::new(unv.clone(), 1).unwrap();
+        let ru = Reader::new(unv.clone(), 1, ALIGN).unwrap();
         let mut b = Buf::new(unv.entries()[6].read_len());
         // SAFETY: as above.
         let t = unsafe { ru.submit(6, b.ptr(), false) };
@@ -693,7 +795,7 @@ mod tests {
         let p = dir.path().join("x.experts");
         make(&p);
         let f = Arc::new(ExpertFile::open(&p, "key").unwrap());
-        let r = Reader::new(f.clone(), 4).unwrap();
+        let r = Reader::new(f.clone(), 4, ALIGN).unwrap();
         let mut bufs: Vec<_> = f.entries().iter().map(|e| Buf::new(e.read_len())).collect();
         let mut seq = r.done_seq();
         assert_eq!(seq, 0);
@@ -748,7 +850,7 @@ mod tests {
         let f = Arc::new(ExpertFile::open(&p, "key").unwrap());
         assert_eq!((f.layers(), f.entries().len()), (3, 15));
         assert_eq!(f.small(2).unwrap(), vec![2u8; 5000]);
-        let r = Reader::new(f.clone(), 4).unwrap();
+        let r = Reader::new(f.clone(), 4, ALIGN).unwrap();
         for i in 0..15 {
             let mut b = Buf::new(f.entries()[i].read_len());
             // SAFETY: aligned, large enough, outlives wait.
@@ -868,10 +970,10 @@ mod tests {
         (0..n).for_each(|e| w.expert(&data[e..e + len], [0; 4]).unwrap());
         w.end_layer(&[]).unwrap();
         w.finish().unwrap();
-        for threads in [1, 2, 4, 6, 8] {
+        for threads in [1, 2, 4, 8, 16] {
             let f = Arc::new(ExpertFile::open(&p, "b").unwrap());
             assert!(f.direct, "no O_DIRECT here");
-            let r = Reader::new(f.clone(), threads).unwrap();
+            let r = Reader::new(f.clone(), threads, 256 << 10).unwrap();
             let mut slots: Vec<_> = (0..8).map(|_| Buf::new(f.entries()[0].read_len())).collect();
             let t0 = std::time::Instant::now();
             for g in 0..n / 8 {

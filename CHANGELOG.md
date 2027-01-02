@@ -25,6 +25,10 @@ Benchmark numbers come from the commits that introduced them; current results li
   pass, in the GPU's summation order, so the logits stay bit-identical. It takes experts that would wait for a copy to VRAM and those
   that arrive late from the SSD, while the GPU already computes the others. Qwen4-35B-A3B on an RTX 3050 4 GB with an i5-11400H
   (`--hz`, context 1024, 8000 MiB of RAM and 400 MiB of VRAM for experts, 127 tokens): 7.24 / 7.09 tok/s without, 8.38 / 8.41 with
+- **Experts are read in pieces:** 8 threads read 256 KiB each instead of 3 reading whole experts (`AMAF_Q4_SSD_THREADS`,
+  `AMAF_Q4_SSD_PIECE`), and what a layer needs goes ahead of the rest of a guess. Qwen4-35B-A3B on an RTX 3050 4 GB (`--hz`, context
+  1024, 5000 MiB of RAM and 400 MiB of VRAM for experts, `AMAF_Q4_CPU=6`, 127 tokens, means of 4 alternating runs): 7.58 → 7.71 tok/s
+  on prose, 7.41 → 7.70 on code; single runs differ by up to 7 %. Same text
 - **A better guess while the SSD is late** (with `AMAF_Q4_CPU`, `AMAF_Q4_SSD_PEEK=0` turns it off): when experts of a layer are still on
   their way, the GPU runs the next layer up to its router without them and reads the experts that it finds. Only the reads depend on
   this, so the logits stay bit-identical. Experts that nobody had guessed: 35 → 17 per token on prose, 42 → 18 on code. Qwen4-35B-A3B

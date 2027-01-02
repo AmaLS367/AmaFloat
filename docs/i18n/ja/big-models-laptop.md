@@ -305,7 +305,8 @@ Qwen4 は 2 層目に、ハッシュした 2-gram と 3-gram の参照を加え�
 | `AMAF_Q4_HEAD_HOST` | 0 | `lm_head` を RAM に置く: VRAM が約 0.7 GB 空くが遅い |
 | `AMAF_Q4_SSD_GUESS` | 1 | 次の層のエキスパートを先読みする |
 | `AMAF_Q4_SSD_GUESS_K` | 6 | 予測する個数 |
-| `AMAF_Q4_SSD_THREADS` | 3 | 読み取りスレッド数 |
+| `AMAF_Q4_SSD_THREADS` | 8 | 読み取りスレッド数。各スレッドはエキスパートの一部分を 1 つずつ読む |
+| `AMAF_Q4_SSD_PIECE` | 256 | 1 回に読むエキスパートの KiB |
 | `AMAF_Q4_SSD_PEEK` | 1 | 1：`AMAF_Q4_CPU` 使用時、SSD の読み取りを待つ間に、未着のエキスパートを除いた状態から次の層のエキスパートを予測し直す（的中率が上がる）。`--kvz` とは併用不可。0：オフ |
 | `AMAF_Q4_SSD_REUSE_ROUTE` | 1 | SSD 要求時のエキスパート ID と重みを再利用する。0 なら MoE up で再計算 |
 | `AMAF_Q4_SSD_NAP` | 20 | CPU のポーリング間隔（µs）。0 は空回り |
