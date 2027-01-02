@@ -28,9 +28,10 @@ else
   img=amafloat-colab-build cuda=13.0.2 arch=75 cap=75 cudarc=13040 out=target/colab suffix=
 fi
 docker build -q --build-arg CUDA=$cuda -t "$img" "$root/scripts/colab" > /dev/null
-mkdir -p "$root/$out" "$HOME/.cache/amafloat-colab-cargo"
+ptx=${AMAF_PTX_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/amaf-ptx}  # compiled kernels, shared with scripts/check.sh
+mkdir -p "$root/$out" "$HOME/.cache/amafloat-colab-cargo" "$ptx"
 docker run --rm --user "$(id -u):$(id -g)" \
-    -v "$root:/src" -v "$HOME/.cache/amafloat-colab-cargo:/cargo-cache" -w /src \
+    -v "$root:/src" -v "$HOME/.cache/amafloat-colab-cargo:/cargo-cache" -v "$ptx:/ptx-cache" -e AMAF_PTX_CACHE=/ptx-cache -w /src \
     -e CARGO_HOME=/cargo-cache -e RUSTUP_HOME=/opt/rustup -e PATH=/opt/cargo/bin:/usr/local/cuda/bin:/usr/bin:/bin \
     -e CUDA_ROOT=/usr/local/cuda -e AMAF_PTX_ARCH=$arch -e CUDA_COMPUTE_CAP=$cap -e CUDARC_CUDA_VERSION=$cudarc -e OUT=$out ${CARGO_BUILD_JOBS:+-e CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS} \
     "$img" bash -c 'set -e
