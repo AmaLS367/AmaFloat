@@ -24,12 +24,18 @@ impl Layout {
         (sub, self.hd / sub)
     }
 
+    /// Byte ranges (offset, length) of physical rows `rows` of head `h` in the three planes:
+    /// signs and mantissas, exponent codes, headers. All even.
+    pub(crate) fn ranges_slice(self, h: usize, rows: std::ops::Range<usize>) -> [(usize, usize); 3] {
+        let (sub, w) = self.sub();
+        let (all, first, n) = (self.heads * self.ctx * sub, (h * self.ctx + rows.start) * sub, rows.len() * sub);
+        [(first * w, n * w), (all * w + first * w / 2, n * w / 2), (all * w / 2 * 3 + first * 8, n * 8)]
+    }
+
     /// Byte ranges (offset, length) of the first `p` rows of head `h` in the three planes:
     /// signs and mantissas, exponent codes, headers. All even.
     pub(crate) fn ranges(self, h: usize, p: usize) -> [(usize, usize); 3] {
-        let (sub, w) = self.sub();
-        let (all, first, n) = (self.heads * self.ctx * sub, h * self.ctx * sub, p * sub);
-        [(first * w, n * w), (all * w + first * w / 2, n * w / 2), (all * w / 2 * 3 + first * 8, n * 8)]
+        self.ranges_slice(h, 0..p)
     }
 
     /// The bf16 rows of what `ranges` covers (the planes one after the other).
@@ -126,19 +132,44 @@ fn code(nib: &[u8], k: usize) -> u8 {
 
 /// Returns the header (bit 63: the row goes to the pool).
 fn encode_row(row: &[u16], sm: &mut [u8], nib: &mut [u8]) -> u64 {
-    let top = row.iter().map(|v| v >> 7 & 0xff).max().unwrap_or(0);
+    let mut top = row.iter().map(|v| v >> 7 & 0xff).max().unwrap_or(0);
+    let mut total = row.iter().filter(|&&v| top - (v >> 7 & 0xff) > 14).count();
+    if total > 3 {
+        let mut cur = top;
+        for _ in 0..3 {
+            if cur == 0 {
+                break;
+            }
+            let cand = row.iter().map(|v| v >> 7 & 0xff).filter(|&e| e < cur).max().unwrap_or(0);
+            let above = row.iter().filter(|&&v| (v >> 7 & 0xff) > cand).count();
+            let tot = row.iter().filter(|&&v| {
+                let e = v >> 7 & 0xff;
+                e > cand || cand - e > 14
+            }).count();
+            if tot <= 3 {
+                top = cand;
+                total = tot;
+                break;
+            }
+            if above >= 3 {
+                break;
+            }
+            cur = cand;
+        }
+    }
+    if total > 3 {
+        return 1 << 63;
+    }
     let (mut meta, mut escapes) = (top as u64, 0);
     for (k, &v) in row.iter().enumerate() {
         let e = v >> 7 & 0xff;
-        let mut c = top - e;
-        if c > 14 {
-            if escapes == 3 {
-                return 1 << 63;
-            }
+        let c = if e > top || top - e > 14 {
             meta |= (k as u64 | (e as u64) << 8) << (8 + 16 * escapes);
             escapes += 1;
-            c = 15;
-        }
+            15
+        } else {
+            top - e
+        };
         sm[k] = ((v & 0x7f) << 1 | v >> 15) as u8;
         let j = k & 7;
         nib[k / 8 * 4 + (j & 1) * 2 + (j >> 2)] |= (c as u8) << (4 * (j >> 1 & 1));
@@ -202,6 +233,50 @@ mod tests {
             });
             let (sub, w) = l.sub();
             assert_eq!(end, 20 * sub * (w * 3 / 2 + 8));
+        }
+    }
+
+    #[test]
+    fn high_outliers_avoid_overflow() {
+        let hd = 64;
+        let l = Layout { heads: 1, ctx: 16, hd };
+        let mut rows = Vec::new();
+        // 1, 2, and 3 high-exponent outliers above a normal [110..124] row.
+        for n_hi in 1..=3 {
+            let mut row: Vec<u16> = (0..hd).map(|k| ((k * 3) as u16 & 0x807f) | ((110 + (k % 15)) as u16) << 7).collect();
+            for j in 0..n_hi {
+                row[j * 7] = (row[j * 7] & 0x807f) | ((140 + j * 5) as u16) << 7;
+            }
+            rows.extend(row);
+        }
+        let mut pool = Vec::new();
+        let planes = l.encode(&rows, &mut pool);
+        assert!(pool.is_empty(), "1..3 high outliers should not overflow pool, got {} u16s", pool.len());
+        assert_eq!(l.decode(bytemuck::cast_slice(&planes), &pool).unwrap(), rows);
+
+        // 4 high outliers still overflow and round-trip bit-exactly.
+        let mut row4: Vec<u16> = (0..hd).map(|k| ((k * 5) as u16 & 0x807f) | ((110 + (k % 15)) as u16) << 7).collect();
+        for j in 0..4 {
+            row4[j * 7] = (row4[j * 7] & 0x807f) | ((140 + j * 5) as u16) << 7;
+        }
+        let mut pool4 = Vec::new();
+        let planes4 = l.encode(&row4, &mut pool4);
+        assert_eq!(pool4.len(), hd);
+        assert_eq!(l.decode(bytemuck::cast_slice(&planes4), &pool4).unwrap(), row4);
+    }
+
+    #[test]
+    fn ranges_slice_splits_ctx() {
+        let l = Layout { heads: 2, ctx: 10, hd: 128 };
+        for h in 0..2 {
+            let full = l.ranges(h, 10);
+            let a = l.ranges_slice(h, 0..4);
+            let b = l.ranges_slice(h, 4..10);
+            for p in 0..3 {
+                assert_eq!(a[p].0, full[p].0);
+                assert_eq!(a[p].0 + a[p].1, b[p].0);
+                assert_eq!(a[p].1 + b[p].1, full[p].1);
+            }
         }
     }
 }

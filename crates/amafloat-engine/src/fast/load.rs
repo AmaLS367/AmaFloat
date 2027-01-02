@@ -200,7 +200,7 @@ impl FastModel {
         // Set for each layer in turn; what is loaded after the layers goes to VRAM.
         let place = std::cell::Cell::new(None);
         // KV rings for layers with an attention window. AMAF_KV_RING=0: the whole context (A/B).
-        let ring = (!kvz && !shard.split() && std::env::var("AMAF_KV_RING").map_or(true, |v| v != "0")).then(prefill_len);
+        let ring = (!shard.split() && std::env::var("AMAF_KV_RING").map_or(true, |v| v != "0")).then(prefill_len);
         let rows_of = |i: usize| match arch {
             Arch::Llama(c) => match c.layers.get(i) {
                 Some(&LayerKind::Attn { window, .. }) => ring_rows(window, d.ctx, ring),

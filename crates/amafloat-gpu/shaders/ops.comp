@@ -968,8 +968,8 @@ void kvz_store(Kvz z, uint row, uint u) {
     barrier();
     uint emax = 0u;
     for (int k = 0; k < WPB; k++) emax = max(emax, kz_sh[k]);
-    const uint c = emax - e;
-    const bool esc = on && c > 14u;
+    uint c = emax - e;
+    bool esc = on && c > 14u;
     kz_flag[t] = esc ? 1u : 0u;
     const float cnt = warp_sum(esc ? 1.0 : 0.0);
     barrier();  // everyone has read emax
@@ -977,6 +977,43 @@ void kvz_store(Kvz z, uint row, uint u) {
     barrier();
     uint total = 0u;
     for (int k = 0; k < WPB; k++) total += kz_sh[k];
+    if (total > 3u) {
+        // Fallback: lower window top H past up to 3 high-exponent outliers to fit <= 3 escapes.
+        uint cur = emax;
+        for (int iter = 0; iter < 3 && cur > 0u; iter++) {
+            uint ce = (on && e < cur) ? e : 0u;
+            [[unroll]] for (uint o = 16; o > 0; o >>= 1) ce = max(ce, subgroupShuffleXor(ce, o));
+            barrier();
+            if (lane == 0u) kz_sh[w] = ce;
+            barrier();
+            uint cand = 0u;
+            for (int k = 0; k < WPB; k++) cand = max(cand, kz_sh[k]);
+            const bool hi = on && e > cand;
+            const bool es = hi || (on && (cand - e) > 14u);
+            const float a_cnt = warp_sum(hi ? 1.0 : 0.0);
+            const float t_cnt = warp_sum(es ? 1.0 : 0.0);
+            barrier();
+            if (lane == 0u) kz_sh[w] = uint(a_cnt) | (uint(t_cnt) << 16);
+            barrier();
+            uint above = 0u, tot = 0u;
+            for (int k = 0; k < WPB; k++) {
+                const uint v = kz_sh[k];
+                above += v & 0xffffu;
+                tot += v >> 16;
+            }
+            if (tot <= 3u) {
+                emax = cand;
+                esc = es;
+                c = esc ? 15u : (emax - e);
+                kz_flag[t] = esc ? 1u : 0u;
+                total = tot;
+                barrier();  // ensure updated kz_flag is visible before rank scan
+                break;
+            }
+            if (above >= 3u) break;
+            cur = cand;
+        }
+    }
     if (total > 3u) {
         barrier();  // everyone has read the counts
         RKvzCtl ctl = RKvzCtl(KVZ_CTL);

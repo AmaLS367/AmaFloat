@@ -637,6 +637,12 @@ impl FastModel {
         } else {
             k.used = cnt;
         }
+        if self.ring().is_some_and(|(rows, _)| self.host_pos >= rows)
+            && let Some(k) = self.kvz.as_ref()
+            && k.stale(&self.stream)?
+        {
+            self.kvz_compact()?;
+        }
         Ok(())
     }
 

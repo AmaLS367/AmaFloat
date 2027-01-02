@@ -105,8 +105,9 @@ __device__ void fa(const Op* ops, const float* qbuf, int T, bf16* sm) {
                 const int r = i / (HD / 8), c = i % (HD / 8), j = j0 + r;
                 uint4 kv = make_uint4(0, 0, 0, 0), vv = kv;
                 if (j < jmax) {
-                    kv = kvz_load8(kz, (size_t)kh * maxt + j, 8 * c);
-                    vv = kvz_load8(vz, (size_t)kh * maxt + j, 8 * c);
+                    const int jr = ring_row(j, rb, maxt);
+                    kv = kvz_load8(kz, (size_t)kh * maxt + jr, 8 * c);
+                    vv = kvz_load8(vz, (size_t)kh * maxt + jr, 8 * c);
                 }
                 *reinterpret_cast<uint4*>(ks + r * ST + 8 * c) = kv;
                 *reinterpret_cast<uint4*>(vs + r * ST + 8 * c) = vv;

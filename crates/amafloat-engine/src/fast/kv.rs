@@ -192,6 +192,7 @@ impl KvzPool {
         s.synchronize()?;
         let (mut pool, mut moved) = (Vec::new(), Vec::new());
         for &(cache, l, p) in caches.iter().filter(|c| c.2 > 0) {
+            let p = p.min(l.ctx);
             for h in 0..l.heads {
                 let (at, n) = l.ranges(h, p)[2];
                 let (at, mut meta) = (cache + at as u64, vec![0u8; n]);
@@ -235,20 +236,43 @@ pub(crate) fn save_rows(
     mut copy: impl FnMut(std::ops::Range<usize>, &mut [u16]) -> Result<()>,
 ) -> Result<()> {
     for h in 0..l.heads {
-        let ranges = row_ranges(l, h, p.clone(), pool.is_some());
-        let mut buf = vec![0u16; ranges.iter().map(|r| r.1 / 2).sum()];
-        let mut rest = &mut buf[..];
-        for (at, n) in ranges {
-            let (a, b) = rest.split_at_mut(n / 2);
-            rest = b;
-            if n > 0 {
-                copy(at..at + n, a)?;
-            }
-        }
-        stream.synchronize()?;
         let data = match pool {
-            Some(pool) => l.decode(bytemuck::cast_slice(&buf), pool)?,
-            None => buf,
+            Some(pool) => {
+                let mut data = Vec::with_capacity(p.len() * l.hd);
+                let (at, first) = if p.is_empty() { (0, 0) } else { (p.start % l.ctx, p.len().min(l.ctx - p.start % l.ctx)) };
+                for slice in [at..at + first, 0..p.len() - first] {
+                    if slice.is_empty() {
+                        continue;
+                    }
+                    let ranges = l.ranges_slice(h, slice);
+                    let mut buf = vec![0u16; ranges.iter().map(|r| r.1 / 2).sum()];
+                    let mut rest = &mut buf[..];
+                    for (off, n) in ranges {
+                        let (a, b) = rest.split_at_mut(n / 2);
+                        rest = b;
+                        if n > 0 {
+                            copy(off..off + n, a)?;
+                        }
+                    }
+                    stream.synchronize()?;
+                    data.extend(l.decode(bytemuck::cast_slice(&buf), pool)?);
+                }
+                data
+            }
+            None => {
+                let ranges = row_ranges(l, h, p.clone(), false);
+                let mut buf = vec![0u16; ranges.iter().map(|r| r.1 / 2).sum()];
+                let mut rest = &mut buf[..];
+                for (at, n) in ranges {
+                    let (a, b) = rest.split_at_mut(n / 2);
+                    rest = b;
+                    if n > 0 {
+                        copy(at..at + n, a)?;
+                    }
+                }
+                stream.synchronize()?;
+                buf
+            }
         };
         out.push(KvRows { hd: l.hd, data });
     }
@@ -268,25 +292,48 @@ pub(crate) fn restore_rows(
 ) -> Result<usize> {
     let mut from = 0;
     for h in 0..l.heads {
-        let mut rows = s.kv(*i)?;
+        let rows = s.kv(*i)?;
         *i += 1;
         let n = rows.len() / l.hd;
         ensure!(n <= s.pos() && n <= l.ctx, "snapshot: {n} KV rows at position {}", s.pos());
         from = s.pos() - n;
-        let ranges = row_ranges(l, h, from..s.pos(), pool.is_some());
-        if let Some(pool) = pool.as_deref_mut() {
-            rows = l.encode(&rows, pool).into();
-        }
-        let mut rest = &rows[..];
-        for (at, n) in ranges {
-            let (a, b) = rest.split_at(n / 2);
-            rest = b;
-            if n > 0 {
-                copy(at..at + n, a)?;
+        match pool.as_deref_mut() {
+            Some(pool) => {
+                let at = if n == 0 { 0 } else { from % l.ctx };
+                let first = n.min(l.ctx - at);
+                let (head_rows, tail_rows) = rows.split_at(first * l.hd);
+                for (slice, part) in [(at..at + first, head_rows), (0..n - first, tail_rows)] {
+                    if slice.is_empty() {
+                        continue;
+                    }
+                    let enc = l.encode(part, pool);
+                    let ranges = l.ranges_slice(h, slice);
+                    let mut rest = &enc[..];
+                    for (off, len) in ranges {
+                        let (a, b) = rest.split_at(len / 2);
+                        rest = b;
+                        if len > 0 {
+                            copy(off..off + len, a)?;
+                        }
+                    }
+                    // The copies read `enc`.
+                    stream.synchronize()?;
+                }
+            }
+            None => {
+                let ranges = row_ranges(l, h, from..s.pos(), false);
+                let mut rest = &rows[..];
+                for (at, len) in ranges {
+                    let (a, b) = rest.split_at(len / 2);
+                    rest = b;
+                    if len > 0 {
+                        copy(at..at + len, a)?;
+                    }
+                }
+                // The copies read `rows`.
+                stream.synchronize()?;
             }
         }
-        // The copies read `rows`.
-        stream.synchronize()?;
     }
     Ok(from)
 }

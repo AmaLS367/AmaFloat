@@ -99,3 +99,84 @@ fn kvz_is_bit_identical() {
     }
     assert_eq!(bad, 0, "steps where KVZ differs from the plain cache");
 }
+
+#[test]
+fn kvz_ring_wrap_and_snapshot() {
+    if cudarc::driver::CudaContext::new(0).is_err() {
+        eprintln!("no CUDA device: skipped");
+        return;
+    }
+    // SAFETY: only the CUDA engine reads the environment; no other thread writes it.
+    unsafe {
+        std::env::set_var("AMAF_HZ_SPLIT", "0");
+        std::env::set_var("AMAF_PREFILL_T", "128");
+    }
+    // sliding_window 50 + prefill 128 + RING_SLACK 64 = 242 < ctx 512: ring wraps before token 300.
+    let d = qwen3_heads(5, "mistral", &json!({"sliding_window": 50}), false, 16, 4);
+    let make = |kvz: bool| -> amafloat_engine::fast::FastModel {
+        let args = EngineArgs {
+            model: d.path().to_path_buf(),
+            weights: Vec::new(),
+            engine: Engine::Fast,
+            backend: Some(Backend::Cuda),
+            device: None,
+            gpus: vec![],
+            gpu_layers: vec![],
+            variants: vec![],
+            no_mega: false,
+            hz: false,
+            kvz,
+            ctx: Some(512),
+            cpu: false,
+            expert_vram: None,
+            expert_cache: false,
+            reserve: 0,
+            kv_host: false,
+            bit_split: Default::default(),
+            mtp: false,
+            dflash: None,
+            assistant: None,
+            overlay: None,
+            offload: Default::default(),
+        };
+        let r = runtime::load(&args).unwrap().runner;
+        match r {
+            runtime::Runner::Fast(m) => *m,
+            _ => panic!("expected fast runner"),
+        }
+    };
+    let prompt: Vec<u32> = (0..260).map(|i| (i * 37 + 11) % 256).collect();
+    let mut plain = make(false);
+    let mut kvz = make(true);
+    plain.feed(&prompt).unwrap();
+    kvz.feed(&prompt).unwrap();
+    assert!(plain.rewind_reach().is_some(), "plain model should use a ring cache shorter than ctx");
+    assert!(kvz.rewind_reach().is_some(), "KVZ model should use a ring cache shorter than ctx");
+    // On this tiny 0.48 MiB synthetic model the initial KVZ overflow pool dominates kv_bytes().
+
+    let mut toks = Vec::new();
+    for step in 0..80 {
+        let lp = plain.logits().unwrap();
+        let lz = kvz.logits().unwrap();
+        assert_eq!(lp, lz, "logits differ at ring step {step} (pos {})", plain.position());
+        let t = (0..lp.len()).fold(0, |b, j| if lp[j] > lp[b] { j } else { b }) as u32;
+        plain.feed(&[t]).unwrap();
+        kvz.feed(&[t]).unwrap();
+        toks.push(t);
+    }
+
+    // Save/restore after the ring has wrapped past 242 physical rows.
+    let snap = kvz.save().unwrap();
+    let mut kvz2 = make(true);
+    kvz2.restore(&snap).unwrap();
+    // Snapshot holds KV/state, not the last step's logits buffer: feed the next token first.
+    for step in 0..20 {
+        let lp = plain.logits().unwrap();
+        let t = (0..lp.len()).fold(0, |b, j| if lp[j] > lp[b] { j } else { b }) as u32;
+        plain.feed(&[t]).unwrap();
+        kvz2.feed(&[t]).unwrap();
+        let lp = plain.logits().unwrap();
+        let lz = kvz2.logits().unwrap();
+        assert_eq!(lp, lz, "restored KVZ ring logits differ at step {step} (pos {})", plain.position());
+    }
+}

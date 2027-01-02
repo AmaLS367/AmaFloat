@@ -6,8 +6,9 @@
 //   nib  [nkv][maxt][hd / 8] u32  4-bit exponent codes of 8 values: value k at bit
 //                                 16 (k & 1) + 4 (k >> 1) (pairs land in 16-bit lanes)
 //   meta [nkv][maxt]         u64  row header
-// code c < 15: exponent = emax - c (emax = the row's largest exponent); c == 15: escape.
-// meta bits 0..7 emax, 8..55 up to three escapes (position 8 bits | exponent 8 bits << 8),
+// code c < 15: exponent = H - c (H = window top in meta bits 0..7, often emax, or lowered past
+// up to three high outliers); c == 15: escape.
+// meta bits 0..7 H, 8..55 up to three escapes (position 8 bits | exponent 8 bits << 8),
 // bit 63 clear. A row with more than three escapes is stored raw in the overflow pool
 // (g_kvz_pool, uint4 units, bump-allocated by g_kvz_cnt): meta = 1 << 63 | index << 8.
 // The pool never wraps: when full, g_kvz_err is set (the host reports it; never silent loss).
@@ -15,7 +16,7 @@
 #pragma once
 
 // Ring caches: a layer with an attention window can have fewer rows than the context (op.N); the
-// row of position p is p % n. (Plain caches only: KVZ ones always hold the whole context.)
+// row of position p is p % n (both plain and KVZ caches).
 // ring_base(j0, n) once, then ring_row(j, base, n) for the positions j0 <= j < j0 + n.
 static __device__ __forceinline__ int ring_base(int j0, int n) { return j0 - j0 % n; }
 static __device__ __forceinline__ int ring_row(int j, int base, int n) {
@@ -155,9 +156,9 @@ __device__ void kvz_store(const Kvz& z, size_t row, bf16 v) {
     __syncthreads();
     unsigned emax = 0;
     for (int k = 0; k < nw; k++) emax = max(emax, sh[k]);
-    const unsigned c = emax - e;
-    const bool esc = on && c > 14u;
-    const unsigned bal = __ballot_sync(0xffffffffu, esc);
+    unsigned c = emax - e;
+    bool esc = on && c > 14u;
+    unsigned bal = __ballot_sync(0xffffffffu, esc);
     __syncthreads();  // everyone has read emax
     if (lane == 0) sh[w] = __popc(bal);
     __syncthreads();
@@ -166,6 +167,48 @@ __device__ void kvz_store(const Kvz& z, size_t row, bf16 v) {
         const unsigned n = sh[k];
         if (k < w) before += n;
         total += n;
+    }
+    if (total > 3) {
+        // Fallback: lower window top H past up to 3 high-exponent outliers to fit <= 3 escapes.
+        unsigned cur = emax;
+        for (int iter = 0; iter < 3 && cur > 0u; iter++) {
+            unsigned ce = (on && e < cur) ? e : 0u;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) ce = max(ce, __shfl_xor_sync(0xffffffffu, ce, o));
+            __syncthreads();
+            if (lane == 0) sh[w] = ce;
+            __syncthreads();
+            unsigned cand = 0u;
+            for (int k = 0; k < nw; k++) cand = max(cand, sh[k]);
+            const bool hi = on && e > cand;
+            const bool es = hi || (on && (cand - e) > 14u);
+            const unsigned ba = __ballot_sync(0xffffffffu, hi);
+            const unsigned bt = __ballot_sync(0xffffffffu, es);
+            __syncthreads();
+            if (lane == 0) sh[w] = __popc(ba) | (__popc(bt) << 16);
+            __syncthreads();
+            unsigned above = 0u, tot = 0u;
+            for (int k = 0; k < nw; k++) {
+                const unsigned v = sh[k];
+                above += v & 0xffffu;
+                tot += v >> 16;
+            }
+            if (tot <= 3u) {
+                emax = cand;
+                esc = es;
+                c = esc ? 15u : (emax - e);
+                bal = bt;
+                total = tot;
+                __syncthreads();
+                if (lane == 0) sh[w] = __popc(bal);
+                __syncthreads();
+                before = 0u;
+                for (int k = 0; k < w; k++) before += sh[k];
+                break;
+            }
+            if (above >= 3u) break;
+            cur = cand;
+        }
     }
     const unsigned rank = before + __popc(bal & ((1u << lane) - 1u));
     if (total > 3) {

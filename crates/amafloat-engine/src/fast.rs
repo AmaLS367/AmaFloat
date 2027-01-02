@@ -837,6 +837,13 @@ impl FastModel {
             self.stream.memcpy_htod(&[t], &mut self.tok)?;
         }
         if self.mega.is_some() {
+            if self.ring().is_some_and(|(rows, _)| self.host_pos >= rows)
+                && let Some(k) = self.kvz.as_ref()
+                && k.used + k.step > k.cap
+                && k.stale(&self.stream)?
+            {
+                self.kvz_compact()?;
+            }
             if let Some(k) = self.kvz.as_mut() {
                 let need = k.step;
                 k.reserve(&self.stream, need)?;

@@ -2475,7 +2475,7 @@ __device__ __forceinline__ void attn_std_head(const Op& op, float* sm, float* re
             const bf16 vx = t < hd ? __ldcg(kp + nkv * hd + kh * hd + t) : (bf16)0;
             const float kr = norm_rope(kx, (const float*)op.p[1], op.f0, t, hd, (const float*)op.p[2], pos, buf, red, op.i3);
             if (Z) {
-                const size_t row = (size_t)kh * maxt + pos;
+                const size_t row = (size_t)kh * maxt + pos % maxt;
                 kvz_store(kvz_at(kc, nkv, maxt, hd), row, f2bf(kr));
                 kvz_store(kvz_at(vc, nkv, maxt, hd), row, vx);
             } else if (t < hd) {
@@ -2499,8 +2499,9 @@ __device__ __forceinline__ void attn_std_head(const Op& op, float* sm, float* re
         // KVZ: the next key's raw words are loaded while this one is decoded.
         KvzRaw rk = {}, rv = {};
         if (z && dl && j0 + w * KPW + sub < T) {
-            rk = kvz_fetch(kz, (size_t)kh * maxt + j0 + w * KPW + sub, d0);
-            rv = kvz_fetch(vz, (size_t)kh * maxt + j0 + w * KPW + sub, d0);
+            const int jr = ring_row(j0 + w * KPW + sub, rb, maxt);
+            rk = kvz_fetch(kz, (size_t)kh * maxt + jr, d0);
+            rv = kvz_fetch(vz, (size_t)kh * maxt + jr, d0);
         }
         for (int jb = j0 + w * KPW; jb < T; jb += WPB * KPW) {
             const int j = jb + sub;
@@ -2513,8 +2514,9 @@ __device__ __forceinline__ void attn_std_head(const Op& op, float* sm, float* re
                     const KvzRaw ck = rk, cv = rv;
                     const int jn = j + WPB * KPW;
                     if (jn < T) {
-                        rk = kvz_fetch(kz, (size_t)kh * maxt + jn, d0);
-                        rv = kvz_fetch(vz, (size_t)kh * maxt + jn, d0);
+                        const int jnr = ring_row(jn, rb, maxt);
+                        rk = kvz_fetch(kz, (size_t)kh * maxt + jnr, d0);
+                        rv = kvz_fetch(vz, (size_t)kh * maxt + jnr, d0);
                     }
                     kk = kvz_unpack(ck, d0);
                     vv = kvz_unpack(cv, d0);
@@ -2629,12 +2631,13 @@ __device__ __forceinline__ void attn_std_pair(const Op& op, float* sm, float* re
         const bf16 vx = t < hd ? __ldcg(kp + nkv * hd + kh * hd + t) : (bf16)0;
         const float kr = GATED ? rms_rope(kx, (const float*)op.p[1], op.f0, t, hd, op.i2, (const float*)op.p[2], pos, buf, red, op.f2)
                                : norm_rope(kx, (const float*)op.p[1], op.f0, t, hd, (const float*)op.p[2], pos, buf, red, op.i3);
-        const size_t row = (size_t)kh * maxt + pos;
+        const size_t row = (size_t)kh * maxt + pos % maxt;
         kvz_store(kvz_at(kc, nkv, maxt, hd), row, f2bf(kr));
         kvz_store(kvz_at(vc, nkv, maxt, hd), row, vx);
     }
     __syncthreads();  // our cache writes (and q) are visible to the whole block
 
+    const int rb = ring_base(jw, maxt);
     const Kvz kz = kvz_at(kc, nkv, maxt, hd), vz = kvz_at(vc, nkv, maxt, hd);
     float m[2] = {-INFINITY, -INFINITY}, s[2] = {0.0f, 0.0f}, acc[2][8];
 #pragma unroll
@@ -2644,8 +2647,9 @@ __device__ __forceinline__ void attn_std_pair(const Op& op, float* sm, float* re
     // The next key's raw words are loaded while this one is decoded.
     KvzRaw rk = {}, rv = {};
     if (dl && j0 + w * KPW + sub < T) {
-        rk = kvz_fetch(kz, (size_t)kh * maxt + j0 + w * KPW + sub, d0);
-        rv = kvz_fetch(vz, (size_t)kh * maxt + j0 + w * KPW + sub, d0);
+        const int jr = ring_row(j0 + w * KPW + sub, rb, maxt);
+        rk = kvz_fetch(kz, (size_t)kh * maxt + jr, d0);
+        rv = kvz_fetch(vz, (size_t)kh * maxt + jr, d0);
     }
     for (int jb = j0 + w * KPW; jb < T; jb += WPB * KPW) {
         const int j = jb + sub;
@@ -2656,8 +2660,9 @@ __device__ __forceinline__ void attn_std_pair(const Op& op, float* sm, float* re
             const KvzRaw ck = rk, cv = rv;
             const int jn = j + WPB * KPW;
             if (jn < T) {
-                rk = kvz_fetch(kz, (size_t)kh * maxt + jn, d0);
-                rv = kvz_fetch(vz, (size_t)kh * maxt + jn, d0);
+                const int jnr = ring_row(jn, rb, maxt);
+                rk = kvz_fetch(kz, (size_t)kh * maxt + jnr, d0);
+                rv = kvz_fetch(vz, (size_t)kh * maxt + jnr, d0);
             }
             const uint4 kk = kvz_unpack(ck, d0);
             vv = kvz_unpack(cv, d0);
@@ -2862,7 +2867,7 @@ __device__ __noinline__ void attn_g_op(const Op& op, float* sm, float* red) {
 #pragma unroll
             for (int c = 0; c < CH; c++) {
                 if (KVZ_ON) {  // sub-row c of 256 (kvz_cache)
-                    const size_t r = ((size_t)kh * maxt + pos) * CH + c;
+                    const size_t r = ((size_t)kh * maxt + pos % maxt) * CH + c;
                     kvz_store(kvz_cache(kc, nkv, maxt, hd), r, f2bf(k[c]));
                     kvz_store(kvz_cache(vc, nkv, maxt, hd), r, f2bf(v[c]));
                 } else {
@@ -2889,7 +2894,7 @@ __device__ __noinline__ void attn_g_op(const Op& op, float* sm, float* red) {
             for (int c = 0; c < CH; c++) {
                 if (KVZ_ON) {
                     const Kvz kz = kvz_cache(kc, nkv, maxt, hd), vz = kvz_cache(vc, nkv, maxt, hd);
-                    const size_t r = kvz_sub(kz, (size_t)kh * maxt + j, hd, d0 + 8 * c);
+                    const size_t r = kvz_sub(kz, (size_t)kh * maxt + ring_row(j, rb, maxt), hd, d0 + 8 * c);
                     kk[c] = kvz_load8(kz, r, (d0 + 8 * c) % 256);
                     vv[c] = kvz_load8(vz, r, (d0 + 8 * c) % 256);
                 } else {
@@ -2979,7 +2984,7 @@ __device__ __forceinline__ void attn_g_pair(const Op& op, float* sm, float* red,
         if (vnorm) norm_rope_g<CH>(v, nullptr, false, op.f0, hd, inv_freq, pos, buf, red);
 #pragma unroll
         for (int c = 0; c < CH; c++) {
-            const size_t r = ((size_t)kh * maxt + pos) * CH + c;
+            const size_t r = ((size_t)kh * maxt + pos % maxt) * CH + c;
             kvz_store(kz, r, f2bf(k[c]));
             kvz_store(vz, r, f2bf(v[c]));
         }
@@ -2987,8 +2992,8 @@ __device__ __forceinline__ void attn_g_pair(const Op& op, float* sm, float* red,
     __syncthreads();  // cache writes and q visible to the whole block
 
     // Sub-row of this lane's dims (CH == 2: lanes 0..15 the first, 16..31 the second).
-    const int ld = d0 % 256;
-    auto sub = [&](int j) { return kvz_sub(kz, (size_t)kh * maxt + j, hd, d0); };
+    const int ld = d0 % 256, rb = ring_base(jw, maxt);
+    auto sub = [&](int j) { return kvz_sub(kz, (size_t)kh * maxt + ring_row(j, rb, maxt), hd, d0); };
     float m[2] = {-INFINITY, -INFINITY}, s[2] = {0.0f, 0.0f}, acc[2][DL];
 #pragma unroll
     for (int i = 0; i < 2; i++)
@@ -4142,13 +4147,13 @@ __device__ void pf_flash(const Op* ops, const float* qbuf, int T, float* sm) {
             const int r = i / (HD / 8), c = i % (HD / 8), j = j0 + r;
             uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
             if (j < jmax) {
+                const int jr = ring_row(j, rb, maxt);
                 if (KVZ_ON) {
                     const Kvz kz = kvz_cache(op0.p[4], nkv, maxt, HD), vz = kvz_cache(op0.p[5], nkv, maxt, HD);
-                    const size_t sr = kvz_sub(kz, (size_t)kh * maxt + j, HD, 8 * c);
+                    const size_t sr = kvz_sub(kz, (size_t)kh * maxt + jr, HD, 8 * c);
                     kv = kvz_load8(kz, sr, 8 * c % kz.hd);
                     vv = kvz_load8(vz, sr, 8 * c % kz.hd);
                 } else {
-                    const int jr = ring_row(j, rb, maxt);
                     kv = __ldcg(reinterpret_cast<const uint4*>(Kc + (size_t)jr * HD) + c);
                     vv = __ldcg(reinterpret_cast<const uint4*>(Vc + (size_t)jr * HD) + c);
                 }
@@ -4286,7 +4291,7 @@ __device__ void pf_kq_g(const Op& op, float* sm, float* red, float* qbuf) {
 #pragma unroll
         for (int c = 0; c < CH; c++) {
             if (KVZ_ON) {  // sub-row c of 256 (kvz_cache)
-                const size_t r = ((size_t)kh * op.N + pos) * CH + c;
+                const size_t r = ((size_t)kh * op.N + pos % op.N) * CH + c;
                 kvz_store(kvz_cache(op.p[4], nkv, op.N, hd), r, f2bf(k[c]));
                 kvz_store(kvz_cache(op.p[5], nkv, op.N, hd), r, f2bf(v[c]));
             } else {
