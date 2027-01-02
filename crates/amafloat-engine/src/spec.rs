@@ -24,6 +24,53 @@ pub fn prompt_lookup(hist: &[u32], k: usize, max_n: usize, min_n: usize) -> Vec<
     Vec::new()
 }
 
+/// Positions of each token, newest first. Only committed history is indexed.
+/// Catch up lazily after a verify, a plain decoding interval or an external push.
+#[derive(Default)]
+struct PromptIndex {
+    last: std::collections::HashMap<u32, usize>,
+    prev: Vec<Option<std::num::NonZeroUsize>>,
+}
+
+impl PromptIndex {
+    /// As in prompt_lookup, prefer the latest match on ties. Positions point
+    /// just past the matching token, so zero is available as a sentinel.
+    fn lookup(&mut self, hist: &[u32], k: usize, max_n: usize, min_n: usize) -> Vec<u32> {
+        let len = hist.len();
+        let min_n = min_n.max(1);
+        if len <= min_n || max_n < min_n || k == 0 {
+            return Vec::new();
+        }
+        for (i, &token) in hist.iter().enumerate().skip(self.prev.len()) {
+            let older = self.last.insert(token, i + 1);
+            self.prev.push(older.and_then(std::num::NonZeroUsize::new));
+        }
+
+        let mut candidate = self.prev[len - 1];
+        let mut needed = min_n;
+        let mut best = None;
+        while let Some(pos) = candidate {
+            let end = pos.get();
+            if end < needed {
+                break;
+            }
+            if hist[end - needed..end] == hist[len - needed..] {
+                let mut n = needed;
+                while n < max_n && n < end && hist[end - n - 1] == hist[len - n - 1] {
+                    n += 1;
+                }
+                best = Some(end);
+                if n == max_n || n == end {
+                    break;
+                }
+                needed = n + 1;
+            }
+            candidate = self.prev[end - 1];
+        }
+        best.map_or_else(Vec::new, |end| hist[end..end.saturating_add(k).min(len)].to_vec())
+    }
+}
+
 /// The tokens a verify of `ids` (the token to feed, then its drafts and padding) produced: `y`
 /// are the greedy ones after each id, `choose` (None: greedy) picks from the logits `row(i)`
 /// after id i instead. Goes on past a draft only if it is the token chosen, and stops when
@@ -65,6 +112,7 @@ pub struct SpecDecoder {
     pub max_n: usize,
     pub min_n: usize,
     hist: Vec<u32>,
+    index: PromptIndex,
     step_ms: Option<f64>,
     verify_ms: Option<f64>,
     gain: f64,
@@ -162,6 +210,7 @@ impl SpecDecoder {
             max_n: 3,
             min_n: 1,
             hist: hist.to_vec(),
+            index: PromptIndex::default(),
             step_ms: None,
             verify_ms: None,
             gain: 2.0,
@@ -287,7 +336,12 @@ impl SpecDecoder {
                 self.mtp(r, prev)?
             }
         } else {
-            prompt_lookup(&self.hist, self.t - 1, self.max_n, self.min_n)
+            // Avoid building the index for short prompts and other drafters.
+            if self.hist.len() < 1024 && self.max_n <= 3 {
+                prompt_lookup(&self.hist, self.t - 1, self.max_n, self.min_n)
+            } else {
+                self.index.lookup(&self.hist, self.t - 1, self.max_n, self.min_n)
+            }
         };
         let t_draft = t0.elapsed().as_secs_f64() * 1e3;
         let got = if drafts.is_empty() {
@@ -437,6 +491,24 @@ mod tests {
             p.checked(2, 2.0);
         }
         assert!(p.trust() > 0.99);
+    }
+
+    #[test]
+    fn indexed_lookup_matches_scan_across_commits() {
+        let mut index = super::PromptIndex::default();
+        let mut hist = Vec::new();
+        let mut seed = 42u32;
+        for i in 0..256 {
+            for _ in 0..i % 5 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                hist.push(if i < 40 { 7 } else { seed >> 29 });
+            }
+            for (max, min) in [(0, 0), (1, 1), (3, 1), (32, 2), (32, 0), (3, 4)] {
+                for k in [0, 3, 15] {
+                    assert_eq!(index.lookup(&hist, k, max, min), prompt_lookup(&hist, k, max, min));
+                }
+            }
+        }
     }
 
     #[test]
