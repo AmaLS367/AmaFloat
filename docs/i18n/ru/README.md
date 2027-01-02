@@ -745,8 +745,8 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - [ ] Декодирование `--hz` на Metal: 32–42% от скорости BF16 на M3 Max ([#49](https://github.com/AmaLS367/AmaFloat/issues/49), [#50](https://github.com/AmaLS367/AmaFloat/issues/50), [#51](https://github.com/AmaLS367/AmaFloat/issues/51)). Сначала 64-битные потоки (`AMAF_MTL_U64=1`), затем профиль по ядрам
 - [ ] Декодирование BF16 на Metal для Muse Glimmer 30B: 2.0 tok/s на 128 токенах на M3 Max, у llama.cpp ~7.1 ([#51](https://github.com/AmaLS367/AmaFloat/issues/51)). Сначала измерить, во что обходится чтение широких входов GEMV из памяти устройства: модель поменьше с этим и без (`AMAF_VK_XCAP`)
 - [ ] Metal, долгие запуски больших моделей: одна и та же модель даёт 4.1 tok/s на 16 токенах и 2.0 на 128. Выяснить почему (нехватка памяти, нагрев или наш код)
-- [ ] Декодирование `--hz` на Vulkan на AMD: всего +3.5% / +4.1% к BF16 для Qwen3-4B / 8B на RX 9070 ([#48](https://github.com/AmaLS367/AmaFloat/issues/48)), 13.9 tok/s у Qwen4-35B-A3B на Strix Halo ([#25](https://github.com/AmaLS367/AmaFloat/issues/25)). Проливы SGPR в `op_gemv_hz` убраны (64-битные деления); нужен новый замер на настоящей карте
-- [ ] Крошечные модели с `--hz`: −20.9% у Qwen3.5-0.8B на RX 9070, −57.9% у Qwen3-0.6B на M3 Max
+- [ ] Декодирование `--hz` на Vulkan на AMD: всего +4.8% / +6.0% к BF16 для Qwen3-4B / 8B на RX 9070 ([#48](https://github.com/AmaLS367/AmaFloat/issues/48)), 13.9 tok/s у Qwen4-35B-A3B на Strix Halo ([#25](https://github.com/AmaLS367/AmaFloat/issues/25)). Проливы SGPR в `op_gemv_hz` убраны (64-битные деления); нужен новый замер на настоящей карте
+- [ ] Крошечные модели с `--hz`: −13.5% у Qwen3.5-0.8B на RX 9070, −57.9% у Qwen3-0.6B на M3 Max
 - [ ] Prefill на Metal: матричные инструкции SIMD-group для GEMM (Qwen3-8B BF16 читает 241 tok/s на M3 Max, llama.cpp 827 на более длинном промпте; Muse Glimmer 30B 5–24 tok/s на 177 токенах, с разбросом между запусками)
 - [ ] Prefill на Vulkan: GEMM на cooperative matrix и ядро attention для prefill
 - [ ] Prefill с `--hz`: сейчас каждый блок сначала декодирует каждую матрицу в BF16 (от −8% до −30% у Qwen3-4B на RX 9070)

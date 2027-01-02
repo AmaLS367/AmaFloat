@@ -745,8 +745,8 @@ BF16 디코딩이 이미 메모리 대역폭에 걸리는 환경에서는 `--hz`
 - [ ] Metal `--hz` 디코딩: M3 Max에서 BF16 속도의 32–42%([#49](https://github.com/AmaLS367/AmaFloat/issues/49), [#50](https://github.com/AmaLS367/AmaFloat/issues/50), [#51](https://github.com/AmaLS367/AmaFloat/issues/51)). 먼저 64비트 스트림(`AMAF_MTL_U64=1`), 그다음 커널별 프로파일
 - [ ] Muse Glimmer 30B의 Metal BF16 디코딩: M3 Max에서 128토큰 동안 2.0 tok/s, llama.cpp는 약 7.1([#51](https://github.com/AmaLS367/AmaFloat/issues/51)). 먼저 넓은 GEMV 입력을 디바이스 메모리에서 읽는 비용을 측정: 더 작은 모델로 있을 때와 없을 때 비교(`AMAF_VK_XCAP`)
 - [ ] Metal, 대형 모델의 장시간 실행: 같은 모델이 16토큰에서는 4.1 tok/s, 128토큰에서는 2.0. 원인 파악(메모리 압박, 발열 또는 우리 코드)
-- [ ] AMD의 Vulkan `--hz` 디코딩: RX 9070에서 Qwen3-4B / 8B가 BF16 대비 +3.5% / +4.1%에 불과([#48](https://github.com/AmaLS367/AmaFloat/issues/48)), Strix Halo의 Qwen4-35B-A3B는 13.9 tok/s([#25](https://github.com/AmaLS367/AmaFloat/issues/25)). `op_gemv_hz`의 SGPR 스필(64비트 나눗셈)은 제거됨. 실제 카드에서 다시 측정
-- [ ] `--hz`를 쓰는 초소형 모델: RX 9070에서 Qwen3.5-0.8B −20.9%, M3 Max에서 Qwen3-0.6B −57.9%
+- [ ] AMD의 Vulkan `--hz` 디코딩: RX 9070에서 Qwen3-4B / 8B가 BF16 대비 +4.8% / +6.0%에 불과([#48](https://github.com/AmaLS367/AmaFloat/issues/48)), Strix Halo의 Qwen4-35B-A3B는 13.9 tok/s([#25](https://github.com/AmaLS367/AmaFloat/issues/25)). `op_gemv_hz`의 SGPR 스필(64비트 나눗셈)은 제거됨. 실제 카드에서 다시 측정
+- [ ] `--hz`를 쓰는 초소형 모델: RX 9070에서 Qwen3.5-0.8B −13.5%, M3 Max에서 Qwen3-0.6B −57.9%
 - [ ] Metal의 prefill: GEMM에 SIMD-group 행렬 명령 사용(M3 Max의 Qwen3-8B BF16은 241 tok/s, llama.cpp는 더 긴 프롬프트에서 827; Muse Glimmer 30B는 177토큰에서 5–24 tok/s, 실행마다 편차)
 - [ ] Vulkan의 prefill: cooperative matrix GEMM과 prefill attention 커널
 - [ ] `--hz` prefill: 지금은 청크마다 모든 행렬을 먼저 BF16으로 디코딩(RX 9070의 Qwen3-4B에서 −8% ~ −30%)

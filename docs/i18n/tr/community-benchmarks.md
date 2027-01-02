@@ -32,7 +32,7 @@ Topluluk ölçümleri ve geliştiricinin referans çalıştırmaları. [ComfyUI 
 - **16 GB'lık kartlarda 8B–9B modeller:** BF16 ağırlıklar + KV önbelleği, Windows WDDM'de ana makine RAM'ine taşar (`2.6–5.3 tok/s`); `--hz` her şeyi VRAM'de tutar ve **70.6–79.4 tok/s** verir (**×15.0 ile ×27.1** arası daha hızlı).
 - **16 GB'ta 19 GB'lık model:** `SenseNova-Loop-9B` BF16'da yüklenmez (bellek yetmiyor); `--hz` onu **41.4 tok/s** hızında çalıştırır ([#11](#11-nvidia-geforce-rtx-5080)).
 - **Küçük 0.6B modeller ve CPU'lar:** `Qwen3-0.6B`'de hızlı ya da ALU gücü düşük GPU'larda sabit çekirdek / Huffman yükü baskındır (ref. RTX 3050'de `+15.9%`, RTX 4080 Laptop'ta `+2.0%`, RTX 5080'de `−8.3%`, RTX 2050'de `−34.8%`). CPU GEMV'de AmaFloat, `~31%` RAM tasarrufu karşılığında hızdan verir (`−69% to −84%`). Her çalıştırma, bit düzeyinde aynı `.amaf` sıkıştırmasını doğruladı (BF16 boyutunun `66.9–67.7%`'si; yinelenen `lm_head` bir kez saklandığında `53.6%`).
-- **RX 9070 16 GB üzerinde Vulkan:** `--hz`, `Qwen3-4B` (+%3.5) ve `Qwen3-8B` (+%4.1) üzerinde 2.1–4.4 GiB daha az VRAM ile BF16'dan biraz hızlı, küçücük `Qwen3.5-0.8B` üzerinde ise %20.9 yavaş.
+- **RX 9070 16 GB üzerinde Vulkan:** `--hz`, `Qwen3-4B` (+%4.8) ve `Qwen3-8B` (+%6.0) üzerinde 2.1–4.4 GiB daha az VRAM ile BF16'dan biraz hızlı, küçücük `Qwen3.5-0.8B` üzerinde ise %13.5 yavaş.
 - **Apple M3 Max, Metal motorunun gerçek donanımdaki ilk çalışması:** BF16 ve `--hz` aynı logit'leri veriyor. `--hz` ağırlık belleğini %28–30 azaltıyor ama BF16 hızının %35–42'siyle çözüyor: Metal çekirdekleri henüz ayarlanmadı.
 
 <a id="gpu-results"></a>
@@ -52,9 +52,11 @@ Satırları yalnızca aynı model ve GPU içinde karşılaştır. `×N`, BF16'n�
 | RTX 5080 16G | Qwen3.5-9B | 3.0 *(taşıyor)* | **71.1** | **×23.4** | −2160 MiB | `\|diff\|` ≤ 0.125 | [#4](#4-nvidia-geforce-rtx-5080) · [#15](https://github.com/AmaLS367/AmaFloat/issues/15) |
 | RTX 5080 16G | SenseNova-Loop-9B | OOM | **41.4** | — | — | — | [#11](#11-nvidia-geforce-rtx-5080) · [#36](https://github.com/AmaLS367/AmaFloat/issues/36) |
 | RTX 4080M 12G | Qwen3-0.6B | 267.1 | **272.4** | +2.0% | −256 MiB | aynı | [#10](#10-nvidia-geforce-rtx-4080-laptop-gpu) · [#21](https://github.com/AmaLS367/AmaFloat/issues/21) |
-| RX 9070 16G (Vulkan) | Qwen3.5-0.8B | 271.7 | 215.0 | −20.9% | −384 MiB | aynı | [#14](#14-amd-radeon-rx-9070) · [#48](https://github.com/AmaLS367/AmaFloat/issues/48) |
-| RX 9070 16G (Vulkan) | Qwen3-4B-Instruct-2507 | 67.9 | **70.2** | **+3.5%** | −2190 MiB | aynı | [#14](#14-amd-radeon-rx-9070) · [#48](https://github.com/AmaLS367/AmaFloat/issues/48) |
-| RX 9070 16G (Vulkan) | Qwen3-8B | 37.4 | **38.9** | **+4.1%** | −4461 MiB | `\|diff\|` ≤ 0.406 | [#14](#14-amd-radeon-rx-9070) · [#48](https://github.com/AmaLS367/AmaFloat/issues/48) |
+| RX 9070 16G (Vulkan) | Qwen3.5-0.8B | 272.8 | 236.0 | −13.5% | −384 MiB | aynı | [#14](#14-amd-radeon-rx-9070) · [#48](https://github.com/AmaLS367/AmaFloat/issues/48) |
+| RX 9070 16G (Vulkan) | Qwen3-4B-Instruct-2507 | 69.6 | **72.9** | **+4.8%** | −2190 MiB | — | [#14](#14-amd-radeon-rx-9070) · [#48](https://github.com/AmaLS367/AmaFloat/issues/48) |
+| RX 9070 16G (Vulkan) | gemma-4-E4B-it | 57.7 | **58.3** | **+1.1%** | −2564 MiB | aynı | [#14](#14-amd-radeon-rx-9070) · [#48](https://github.com/AmaLS367/AmaFloat/issues/48) |
+| RX 9070 16G (Vulkan) | Llama-3.1-8B-Instruct | 39.2 | **41.4** | **+5.7%** | −4525 MiB | aynı | [#14](#14-amd-radeon-rx-9070) · [#48](https://github.com/AmaLS367/AmaFloat/issues/48) |
+| RX 9070 16G (Vulkan) | Qwen3-8B | 38.3 | **40.6** | **+6.0%** | −4517 MiB | — | [#14](#14-amd-radeon-rx-9070) · [#48](https://github.com/AmaLS367/AmaFloat/issues/48) |
 | M3 Max 40-core (Metal) | Qwen3-0.6B | 209.1 | 88.1 | −57.9% | −313 MiB *(ağırlık)* | aynı | [#12](#12-apple-m3-max) · [#49](https://github.com/AmaLS367/AmaFloat/issues/49) |
 | M3 Max 40-core (Metal) | Qwen3-8B | 22.8 | 8.1 | −64.7% | −4731 MiB *(ağırlık)* | aynı | [#13](#13-apple-m3-max) · [#50](https://github.com/AmaLS367/AmaFloat/issues/50) |
 | RTX 2050 4G | Qwen3-0.6B | 43.9 | 28.6 | −34.8% | −320 MiB | aynı | [#2](#2-nvidia-geforce-rtx-2050) · [#4](https://github.com/AmaLS367/AmaFloat/issues/4) |
@@ -410,7 +412,7 @@ Qwen3-0.6B, 596 M parametre, ağırlıklar 1137 → 785 MiB, 16 iş parçacığ�
 
 <a id="14-amd-radeon-rx-9070"></a>
 <details>
-<summary><b>#14 · Qwen3.5-0.8B, Qwen3-4B, Qwen3-8B</b> — Vulkan, −20.9% / <b>+3.5%</b> / <b>+4.1%</b> · <code>29681d087419</code> · #48</summary>
+<summary><b>#14 · Qwen3.5-0.8B, Qwen3-4B, Qwen3-8B, Gemma-4-E4B, Llama-3.1-8B</b> — Vulkan, −13.5% / <b>+4.8%</b> / <b>+6.0%</b> · <code>24e9e5f178fb</code> · #48</summary>
 
 **Gönderen:** @juanda-097 — [#48](https://github.com/AmaLS367/AmaFloat/issues/48) · **Tarih:** 2026-12-30 (`benchmark.py`), 2026-12-29 (4B ve 8B)
 
@@ -436,6 +438,18 @@ PyPI 0.3.0, 400 token'lık istem ve 255 üretilen token, `--ctx 4096`, sırayla 
 | Qwen3-8B | `--hz` | 38.93 | 11751 MiB | 12.88 s | 430.7 tok/s |
 
 BF16 Qwen3-8B toplu prefill için VRAM bırakmıyor ve istemi token token okuyor; bu da farklı yuvarlıyor (en fazla \|diff\| 0.4062). İkisinde de `AMAF_VK_PREFILL=0` ile logit'ler aynıdır.
+
+#### 💻 GPU: 2027-01-01 tarihli yeni ölçüm
+
+`24e9e5f178fb` (v0.4.0) üzerinde `benchmark.py --suite vulkan` (Qwen3.5-0.8B için `--suite vulkan,codec`), 400 token. Gemma ve Llama logit'leri BF16 ile aynı. Qwen3.5-0.8B'nin `--hz` çözmesi 215.0'dan 236.0 tok/s'ye çıktı, BF16 değişmedi.
+
+| Model | BF16 tok/s | `--hz` tok/s | Hızlanma | VRAM |
+| :--- | ---: | ---: | ---: | ---: |
+| Qwen3.5-0.8B | 272.8 | 236.0 | −13.5% | 1518 → 1134 MiB |
+| Qwen3-4B-Instruct-2507 | 69.6 | 72.9 | +4.8% | 8265 → 6075 MiB |
+| gemma-4-E4B-it | 57.7 | 58.3 | +1.1% | 9107 → 6543 MiB |
+| Llama-3.1-8B-Instruct | 39.2 | 41.4 | +5.7% | 15846 → 11321 MiB |
+| Qwen3-8B | 38.3 | 40.6 | +6.0% | 16212 → 11695 MiB |
 
 #### 🗜️ Kodek
 

@@ -745,8 +745,8 @@ AmaFloatLayer ─────┼── M > 1  (Prefill) ────► amafloat
 - [ ] Metal 上的 `--hz` 解码：在 M3 Max 上只有 BF16 速度的 32–42%（[#49](https://github.com/AmaLS367/AmaFloat/issues/49), [#50](https://github.com/AmaLS367/AmaFloat/issues/50), [#51](https://github.com/AmaLS367/AmaFloat/issues/51)）。先试 64 位流（`AMAF_MTL_U64=1`），再逐内核分析
 - [ ] Muse Glimmer 30B 在 Metal 上的 BF16 解码：M3 Max 上 128 个 token 为 2.0 tok/s，llama.cpp 约 7.1（[#51](https://github.com/AmaLS367/AmaFloat/issues/51)）。先测量从设备内存读取宽 GEMV 输入的开销：用较小的模型分别开启和关闭（`AMAF_VK_XCAP`）
 - [ ] Metal 上大模型长时间运行：同一模型 16 个 token 时为 4.1 tok/s，128 个时为 2.0。查明原因（内存压力、发热还是我们的代码）
-- [ ] AMD 上的 Vulkan `--hz` 解码：RX 9070 上 Qwen3-4B / 8B 只比 BF16 快 3.5% / 4.1%（[#48](https://github.com/AmaLS367/AmaFloat/issues/48)），Strix Halo 上 Qwen4-35B-A3B 为 13.9 tok/s（[#25](https://github.com/AmaLS367/AmaFloat/issues/25)）。`op_gemv_hz` 中的 SGPR 溢出已消除（64 位除法）；需要在真实显卡上重新测量
-- [ ] 使用 `--hz` 的超小模型：RX 9070 上 Qwen3.5-0.8B 慢 20.9%，M3 Max 上 Qwen3-0.6B 慢 57.9%
+- [ ] AMD 上的 Vulkan `--hz` 解码：RX 9070 上 Qwen3-4B / 8B 只比 BF16 快 4.8% / 6.0%（[#48](https://github.com/AmaLS367/AmaFloat/issues/48)），Strix Halo 上 Qwen4-35B-A3B 为 13.9 tok/s（[#25](https://github.com/AmaLS367/AmaFloat/issues/25)）。`op_gemv_hz` 中的 SGPR 溢出已消除（64 位除法）；需要在真实显卡上重新测量
+- [ ] 使用 `--hz` 的超小模型：RX 9070 上 Qwen3.5-0.8B 慢 13.5%，M3 Max 上 Qwen3-0.6B 慢 57.9%
 - [ ] Metal 上的 prefill：GEMM 使用 SIMD-group 矩阵指令（M3 Max 上 Qwen3-8B BF16 读入 241 tok/s，llama.cpp 在更长的提示词上为 827；Muse Glimmer 30B 在 177 个 token 上为 5–24 tok/s，各次运行差异较大）
 - [ ] Vulkan 上的 prefill：cooperative matrix GEMM 和 prefill attention 内核
 - [ ] 带 `--hz` 的 prefill：目前每个分块都先把每个矩阵解码为 BF16（RX 9070 上 Qwen3-4B 慢 8% 到 30%）
