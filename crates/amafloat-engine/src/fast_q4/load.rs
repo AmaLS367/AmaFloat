@@ -251,6 +251,14 @@ impl Q4Fast {
         } else {
             None
         };
+        // (KVZ: a second write of a position would take its overflow rows again.)
+        let peek = match &mut ssd {
+            Some(x) if guess.is_some() && x.has_cpu() && !kvz && env_or("AMAF_Q4_SSD_PEEK", 1u32) != 0 => {
+                x.peeks = true;
+                Some([mem.zeros(dims.buf_bytes()[0], false)?.0, mem.zeros(16, false)?.0])
+            }
+            _ => None,
+        };
         let iscore = mem.zeros(maxt / ratio * 4, false)?.0;
         let isel = mem.zeros(budget_g.max(1) * 4, false)?.0;
         let inv_freq = mem.f32s(&c.inv_freq())?;
@@ -504,6 +512,7 @@ impl Q4Fast {
             ask: ssd.as_ref().map_or(0, |x| x.mailbox()),
             cpu: ssd.as_ref().is_some_and(|x| x.has_cpu()),
             guess,
+            peek,
             iscore,
             isel,
             part,

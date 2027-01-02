@@ -301,7 +301,8 @@ token yaklaşık 141 ms sürer: **67 ms SSD beklemesi, 36 ms kopya beklemesi**, 
 | `AMAF_Q4_HEAD_HOST` | 0 | `lm_head`'i RAM'de tut: ~0.7 GB VRAM boşaltır, daha yavaş |
 | `AMAF_Q4_SSD_GUESS` | 1 | Sonraki katmanın uzmanlarını önden oku |
 | `AMAF_Q4_SSD_GUESS_K` | 6 | Kaç tanesi tahmin edilsin |
-| `AMAF_Q4_SSD_THREADS` | 4 | Okuyucu iş parçacıkları |
+| `AMAF_Q4_SSD_THREADS` | 3 | Okuyucu iş parçacıkları |
+| `AMAF_Q4_SSD_PEEK` | 1 | 1: `AMAF_Q4_CPU` ile, SSD hâlâ okurken sonraki katmanın uzmanlarını eksik uzmanlar olmadan hesaplanan durumdan yeniden tahmin eder (daha isabetli). `--kvz` ile çalışmaz. 0: kapalı |
 | `AMAF_Q4_SSD_REUSE_ROUTE` | 1 | SSD isteğindeki uzman kimliklerini ve ağırlıklarını yeniden kullan. 0 ise MoE up içinde yeniden hesaplanır |
 | `AMAF_Q4_SSD_NAP` | 20 | CPU yoklamaları arasındaki µs; 0 sürekli döner |
 | `AMAF_Q4_PROFILE` | kapalı | İşlem başına süreyi yazdır |

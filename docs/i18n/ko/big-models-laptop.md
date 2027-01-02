@@ -301,7 +301,8 @@ Qwen4는 2번 레이어에 해시된 2-gram, 3-gram 조회를 더합니다. 약 
 | `AMAF_Q4_HEAD_HOST` | 0 | `lm_head`를 RAM에 둠: VRAM 약 0.7 GB 절약, 더 느림 |
 | `AMAF_Q4_SSD_GUESS` | 1 | 다음 레이어의 전문가를 미리 읽기 |
 | `AMAF_Q4_SSD_GUESS_K` | 6 | 예측 개수 |
-| `AMAF_Q4_SSD_THREADS` | 4 | 읽기 스레드 수 |
+| `AMAF_Q4_SSD_THREADS` | 3 | 읽기 스레드 수 |
+| `AMAF_Q4_SSD_PEEK` | 1 | 1: `AMAF_Q4_CPU` 사용 시 SSD 읽기를 기다리는 동안 아직 도착하지 않은 전문가를 뺀 상태로 다음 레이어의 전문가를 다시 예측(정확도가 더 높음). `--kvz`와는 함께 쓸 수 없음. 0: 끔 |
 | `AMAF_Q4_SSD_REUSE_ROUTE` | 1 | SSD 요청의 전문가 ID와 가중치를 재사용. 0이면 MoE up에서 다시 계산 |
 | `AMAF_Q4_SSD_NAP` | 20 | CPU 폴링 간격(µs). 0은 헛돌기 |
 | `AMAF_Q4_PROFILE` | 꺼짐 | 연산별 시간 출력 |

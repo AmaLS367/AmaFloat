@@ -303,7 +303,8 @@ sehr. Bei 7 tok/s dauert ein Token etwa 141 ms: **67 ms Warten auf die SSD, 36 m
 | `AMAF_Q4_HEAD_HOST` | 0 | `lm_head` im RAM halten: spart ~0.7 GB VRAM, langsamer |
 | `AMAF_Q4_SSD_GUESS` | 1 | Experten der nächsten Schicht vorauslesen |
 | `AMAF_Q4_SSD_GUESS_K` | 6 | Wie viele geraten werden |
-| `AMAF_Q4_SSD_THREADS` | 4 | Lese-Threads |
+| `AMAF_Q4_SSD_THREADS` | 3 | Lese-Threads |
+| `AMAF_Q4_SSD_PEEK` | 1 | 1: mit `AMAF_Q4_CPU` die Experten der nächsten Schicht erneut vorhersagen, während die SSD noch liest, aus dem Zustand ohne die fehlenden Experten (trifft öfter). Nicht mit `--kvz`. 0: aus |
 | `AMAF_Q4_SSD_REUSE_ROUTE` | 1 | Experten-IDs und -Gewichte aus der SSD-Anfrage wiederverwenden. Mit 0 werden sie in MoE up neu berechnet |
 | `AMAF_Q4_SSD_NAP` | 20 | µs zwischen CPU-Abfragen; 0 dreht durch |
 | `AMAF_Q4_PROFILE` | aus | Zeit pro Operation ausgeben |

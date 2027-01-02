@@ -28,6 +28,12 @@ const ADDR: usize = 48;
 /// (bf16 [16][H]).
 const DONE: usize = 40;
 const INPUT: usize = ADDR + 64;
+/// Of the layer's experts (a bit each): those on their way from the SSD when the kernel got its
+/// answer, and those the CPU has computed. In between, the bell of the kernel's second guess (at
+/// `NEXT`), made while it waits for the former.
+const LATE: usize = 41;
+const PEEK: usize = 42;
+const HAVE: usize = 43;
 const WORDS: usize = INPUT;
 /// Answer: the experts cannot be had, stop.
 const ABORT: u64 = u64::MAX;
@@ -158,6 +164,8 @@ pub(crate) struct SsdExperts {
     decay: f64,
     /// The kernel guesses the next layer's experts (`NEXT`).
     guesses: bool,
+    /// It guesses again while experts are late (`PEEK`).
+    pub(crate) peeks: bool,
     /// How many, the likeliest first; the first `topk` go to VRAM.
     width: usize,
     guess: Vec<usize>,
@@ -188,6 +196,8 @@ pub struct SsdStats {
     /// Experts read from the SSD on a guess, and those the next layer then used.
     pub fetched: u64,
     pub useful: u64,
+    /// Layers whose experts were guessed again while the layer before waited for the SSD.
+    pub peeks: u64,
     /// Time the kernel waited for the SSD.
     pub wait: Duration,
     /// Experts copied to VRAM, and the time the kernel waited for such copies.
@@ -201,7 +211,8 @@ pub struct SsdStats {
 impl SsdExperts {
     /// `ram`: bytes of slots (at least one token's experts and the reads in flight, at most all).
     pub(crate) fn new(file: Arc<ExpertFile>, ram: usize, topk: usize, ne: usize, guesses: bool) -> Result<Self> {
-        let threads = crate::fast_q4::env_or("AMAF_Q4_SSD_THREADS", 4usize).max(1);
+        // One read fills an NVMe SSD already; more at once only make each of them arrive later.
+        let threads = crate::fast_q4::env_or("AMAF_Q4_SSD_THREADS", 3usize).max(1);
         Self::new_with_threads(file, ram, topk, ne, guesses, threads)
     }
 
@@ -257,6 +268,7 @@ impl SsdExperts {
             now: 0,
             topk,
             ne,
+            peeks: false,
             stats: SsdStats::default(),
         })
     }
@@ -312,6 +324,7 @@ impl SsdExperts {
             expert: i % self.ne,
             at: self.reader.file().entries()[i].parts.map(|p| at + p as usize),
             out: self.word(INPUT + (j + 1) * c.words) as *const _ as usize,
+            have: (self.word(HAVE) as *const _ as usize, j),
         };
         // SAFETY: the slot is not refilled in this step (`used`), the kernel waits for the job
         // before the next one, and `cpu` is dropped before the slots and the mailbox.
@@ -319,26 +332,68 @@ impl SsdExperts {
     }
 
     /// The kernel has its answer: the CPU computes the layer's late experts as they land, while
-    /// those guessed for the next layer that are here go to VRAM.
+    /// those guessed for the next layer that are here go to VRAM. Returns the kernel's second
+    /// guess of these, if it makes one.
     #[cfg(target_arch = "x86_64")]
-    fn finish_layer(&mut self, next: &[usize]) -> Result<()> {
-        let Some(c) = self.cpu.as_mut().filter(|c| !c.late.is_empty()) else { return Ok(()) };
+    fn finish_layer(&mut self, s: &CudaStream, l: usize, next: &[usize]) -> Result<Option<Vec<usize>>> {
+        let Some(c) = self.cpu.as_mut().filter(|c| !c.late.is_empty()) else { return Ok(None) };
         let mut late = std::mem::take(&mut c.late);
         let v = self.vram.as_ref().unwrap();
         self.ahead.extend(next.iter().take(self.topk).copied().filter(|&i| !v.holds(i)));
-        while !late.is_empty() {
-            self.copy_ahead();
-            let p = self.wait_any(late.iter().map(|l| l.0))?;
-            let (i, j) = late.swap_remove(p);
-            self.start_cpu(i, j);
+        if !self.peeks || (l + 1) * self.ne == self.slot.len() {
+            while !late.is_empty() {
+                self.copy_ahead();
+                let p = self.wait_any(late.iter().map(|l| l.0))?;
+                let (i, j) = late.swap_remove(p);
+                self.start_cpu(i, j);
+            }
+            self.cpu.as_ref().unwrap().experts.end(self.word(DONE), self.seq);
+            return Ok(None);
         }
-        self.cpu.as_ref().unwrap().experts.end(self.word(DONE), self.seq);
-        Ok(())
+        let mut again = None;
+        let (mut idle, mut look) = (Idle::new(self.nap), Instant::now() + Duration::from_millis(2));
+        let mut since = Instant::now();
+        while !late.is_empty() || again.is_none() {
+            if again.is_none() && self.word(PEEK).load(Ordering::Acquire) == self.seq {
+                // NaN logits: no guess.
+                let sel = self.routing(NEXT, l + 1, self.topk).unwrap_or_default();
+                let v = self.vram.as_ref().unwrap();
+                self.ahead = sel.iter().copied().filter(|&i| !v.holds(i)).collect();
+                self.stats.peeks += 1;
+                // Behind the reads this layer waits for: the SSD is never idle.
+                self.read_guessed(&sel);
+                again = Some(sel);
+            }
+            self.copy_ahead();
+            if let Some(p) = late.iter().position(|l| self.landed(l.0)) {
+                self.stats.wait += since.elapsed();
+                let (i, j) = late.swap_remove(p);
+                self.wait(i)?;
+                self.start_cpu(i, j);
+                if late.is_empty() {
+                    self.cpu.as_ref().unwrap().experts.end(self.word(DONE), self.seq);
+                }
+                since = Instant::now();
+                idle = Idle::new(self.nap);
+                continue;
+            }
+            if Instant::now() > look {
+                look = Instant::now() + Duration::from_millis(2);
+                // SAFETY: a live stream.
+                let r = unsafe { cu::cuStreamQuery(s.cu_stream()) };
+                if r != cu::cudaError_enum::CUDA_ERROR_NOT_READY {
+                    r.result().context("the kernel failed")?;
+                    ensure!(late.is_empty() && self.word(PEEK).load(Ordering::Acquire) == self.seq, "the kernel ended without its guess");
+                }
+            }
+            idle.wait();
+        }
+        Ok(again)
     }
 
     #[cfg(not(target_arch = "x86_64"))]
-    fn finish_layer(&mut self, _: &[usize]) -> Result<()> {
-        Ok(())
+    fn finish_layer(&mut self, _: &CudaStream, _: usize, _: &[usize]) -> Result<Option<Vec<usize>>> {
+        Ok(None)
     }
 
     /// Leave the experts that have not landed (`left`, of the layer's `sel`) to the CPU.
@@ -450,13 +505,16 @@ impl SsdExperts {
                 return Err(e.context("streaming experts from the SSD"));
             }
             self.word(ANSWER).store(self.seq, Ordering::Release);
-            if let Err(e) = self.finish_layer(next.as_deref().unwrap_or(&[])) {
-                self.word(ANSWER).store(ABORT, Ordering::Release);
-                let _ = s.synchronize();
-                return Err(e.context("streaming experts from the SSD"));
-            }
+            let again = match self.finish_layer(s, l, next.as_deref().unwrap_or(&[])) {
+                Ok(again) => again,
+                Err(e) => {
+                    self.word(ANSWER).store(ABORT, Ordering::Release);
+                    let _ = s.synchronize();
+                    return Err(e.context("streaming experts from the SSD"));
+                }
+            };
             // After this layer's own reads, while the GPU computes. NaN logits: no guess.
-            if let Ok(next) = next {
+            if let Some(next) = again.or(next.ok()) {
                 self.guess(next);
             }
         }
@@ -617,6 +675,7 @@ impl SsdExperts {
         if let Some(c) = &mut self.cpu {
             // SAFETY: the kernel wrote it before the bell and waits for the answer.
             unsafe { c.experts.begin((self.mail.host_ptr() as *const u64).add(INPUT) as *const u16) };
+            self.word(HAVE).store(0, Ordering::Relaxed);
         }
         let v = self.vram.as_mut().unwrap();
         v.poll()?;
@@ -666,7 +725,11 @@ impl SsdExperts {
             v.used[v.slot[i] as usize] = self.seq;
         }
         #[cfg(target_arch = "x86_64")]
-        let late = self.cpu.as_ref().is_some_and(|c| !c.late.is_empty());
+        let late = {
+            let bits = self.cpu.as_ref().map_or(0, |c| c.late.iter().map(|l| 1u64 << l.1).sum());
+            self.word(LATE).store(bits, Ordering::Relaxed);
+            bits != 0
+        };
         #[cfg(not(target_arch = "x86_64"))]
         let late = false;
         #[cfg(target_arch = "x86_64")]

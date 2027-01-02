@@ -315,6 +315,8 @@ pub(crate) struct Job {
     /// gate_up stream and low bytes, down stream and low bytes.
     pub(crate) at: [usize; 4],
     pub(crate) out: usize,
+    /// An `AtomicU64` whose bit `.1` says that the output is there.
+    pub(crate) have: (usize, usize),
 }
 
 /// One of an expert's two GEMVs, its slices handed out to whoever comes.
@@ -422,6 +424,8 @@ impl Gang {
             let out = w.job.out as *mut u16;
             // SAFETY: room for h values (`start`).
             (0..self.h).for_each(|i| unsafe { out.add(i).write(w.down.y(i)) });
+            // SAFETY: valid until `finish`.
+            unsafe { &*(w.job.have.0 as *const AtomicU64) }.fetch_or(1 << w.job.have.1, Ordering::Release);
             self.time.fetch_add(w.since.elapsed().as_nanos() as u64, Ordering::Relaxed);
             // SAFETY: valid until `finish`, which waits for `running`.
             self.close(unsafe { &*(w.done as *const AtomicU64) }, w.seq);

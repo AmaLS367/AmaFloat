@@ -39,11 +39,12 @@ __device__ float q4_norm_rope(float x, const float* w1, float eps, int n, int rd
 // 3 = hs as they are;
 // 1 = hs += bf16(x * inj); 2 = the MoE output: x = [k + 1][H] expert outputs (the last the
 // shared expert's), p3 = route (int sel[16], f32 weight[16], ascending experts), i3 = k,
-// p4 = shared-expert gate logit (bf16). inj = bf16(2 sigmoid(bf16(r * f1))), r = p5[s].
+// p4 = shared-expert gate logit (bf16), p6 = where the streams go instead of hs (0: hs). inj = bf16(2 sigmoid(bf16(r * f1))), r = p5[s].
 // ---------------------------------------------------------------------------
 __device__ void hcnorm_op(const Op& op, float* sm, float* red) {
     const int H = op.i0, ns = op.i1, mode = op.i2, t = threadIdx.x;
     bf16* hs = (bf16*)op.p[1];
+    bf16* to = op.p[6] ? (bf16*)op.p[6] : hs;
     const float* w1 = (const float*)op.p[2];
     for (int s = blockIdx.x; s < ns; s += gridDim.x) {
         float inj = 0.0f;
@@ -88,7 +89,7 @@ __device__ void hcnorm_op(const Op& op, float* sm, float* red) {
             }
             hb[i] = h;
             ss += h * h;
-            hs[(size_t)s * H + i] = f2bf(h);
+            to[(size_t)s * H + i] = f2bf(h);
         }
         const float inv = rsqrtf(block_sum(ss, red) / (float)H + op.f0);
         for (int i = t; i < H; i += NT) ((bf16*)op.y)[(size_t)s * H + i] = f2bf(hb[i] * inv * w1[s * H + i]);
@@ -411,8 +412,13 @@ __device__ void moe_up_op(const Op& op, float* sm, float* red) {
 // With x (the layer's input, bf16 [K]; to mailbox word ASK_X) the host may compute experts itself
 // (src/cpu_expert.rs): their addresses are 0, moe_up_op (p3) and moe_down_op (p2) skip them, and
 // moe_down_op waits for word ASK_DONE and takes their outputs, bf16 [16][H], from behind x.
+// With s0 (u64 [2] in VRAM) it leaves there which of the sel the host still waits for (word
+// ASK_LATE, a bit each), for peek_op.
 #define ASK_DONE 40
 #define ASK_X 112
+#define ASK_LATE 41
+#define ASK_PEEK 42
+#define ASK_HAVE 43
 __device__ void ask_op(const Op& op, float* sm) {
     if (blockIdx.x != 0) return;
     int* sel = (int*)sm;
@@ -458,6 +464,10 @@ __device__ void ask_op(const Op& op, float* sm) {
             __nanosleep(ASK_NAP);
         }
 #endif
+        if (op.s[0]) {
+            ((unsigned long long*)op.s[0])[0] = m[ASK_LATE];
+            ((unsigned long long*)op.s[0])[1] = 0ULL;
+        }
     }
     __syncthreads();
     if (t < 4 * k) {
@@ -480,30 +490,115 @@ __device__ void ask_op(const Op& op, float* sm) {
 #endif
 
 #if defined(HZ) && !defined(SPEC)
+// Thread 0: wait for the host: word `w` of its mailbox equals v, or (bits) has all bits of v.
+__device__ void host_wait(volatile unsigned long long* m, int w, unsigned long long v, bool bits) {
+    const unsigned long long t0 = gtime();
+    while (true) {
+        unsigned long long a;
+#ifdef BARRIER_FENCE
+        a = m[w];
+#else
+        asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(a) : "l"(m + w) : "memory");
+#endif
+        if (bits ? (a & v) == v : a == v) break;
+        if (m[32] == ~0ULL || gtime() - t0 > 60000000000ULL) __trap();  // failed, or the host is gone
+    }
+    __threadfence_system();
+}
+
+// Take output j (bf16 [N]) of the host from its mailbox.
+__device__ __forceinline__ void host_row(const Op& op, volatile unsigned long long* m, int j) {
+    const int N = op.N;
+    for (int i = threadIdx.x; i < N / 4; i += NT) ((unsigned long long*)op.y)[(size_t)j * (N / 4) + i] = m[ASK_X + (j + 1) * (N / 4) + i];
+}
+
 // Block 0: the outputs of the experts that the host computes (`ask_op`), all but the n in ix.
 __device__ void moe_from_host(const Op& op, const int* ix, int n) {
-    const int k = op.i1, N = op.N, t = threadIdx.x;
     volatile unsigned long long* m = (volatile unsigned long long*)op.p[2];
-    if (n == k) return;
+    if (n == op.i1) return;
+    if (threadIdx.x == 0) host_wait(m, ASK_DONE, m[0], false);
+    __syncthreads();
+    for (int j = 0, c = 0; j < op.i1; j++) {
+        if (c < n && ix[c] == j) { c++; continue; }
+        host_row(op, m, j);
+    }
+}
+
+// A better guess of the next layer's experts while the host waits for some of this layer's:
+// OP_PEEK, then the next layer up to its router on copies, without those experts' outputs, then
+// OP_TELL; then OP_COLLECT brings the outputs and the layer goes on. Nothing computed here
+// reaches the logits: DeltaNet states are left alone, caches and rings are written at the
+// current position, which the next layer itself overwrites before it reads them.
+//
+// OP_PEEK: p0 = the record of ask_op's s0, p1 = route, p2 = mailbox, W = experts' gate_up,
+// y = expert outputs [k][H], i1 = k, N = H. If the host waits for none, returns i4: the ops to
+// leave out. Else block 0 takes the outputs that the host has or is computing, zeroes the others.
+__device__ int peek_op(const Op& op, float* sm) {
+    unsigned long long* rec = (unsigned long long*)op.p[0];
+    const unsigned long long late = __ldcg(rec);
+    if (!late) return op.i4;
+    if (blockIdx.x != 0) return 0;
+    int *sel = (int*)sm, *ix = sel + 16, *n = ix + 16;
+    const int k = op.i1, t = threadIdx.x;
+    volatile unsigned long long* m = (volatile unsigned long long*)op.p[2];
+    if (t < k) sel[t] = __ldcg((const int*)op.p[1] + t);
+    __syncthreads();
+    moe_mine((const HMat*)op.W, sel, k, ix, n);
+    __syncthreads();
+    unsigned long long host = (1ULL << k) - 1;
+    for (int c = 0; c < *n; c++) host &= ~(1ULL << ix[c]);
+    const unsigned long long have = host & ~late;
     if (t == 0) {
-        const unsigned long long seq = m[0], t0 = gtime();
-        unsigned long long a;
-        while (true) {
-#ifdef BARRIER_FENCE
-            a = m[ASK_DONE];
-#else
-            asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(a) : "l"(m + ASK_DONE) : "memory");
-#endif
-            if (a == seq) break;
-            if (m[32] == ~0ULL || gtime() - t0 > 60000000000ULL) __trap();  // failed, or the host is gone
-        }
-        __threadfence_system();
+        if (have) host_wait(m, ASK_HAVE, have, true);
+        rec[1] = have;
     }
     __syncthreads();
-    for (int j = 0, c = 0; j < k; j++) {
-        if (c < n && ix[c] == j) { c++; continue; }
-        for (int i = t; i < N / 4; i += NT) ((unsigned long long*)op.y)[(size_t)j * (N / 4) + i] = m[ASK_X + (j + 1) * (N / 4) + i];
+    for (int j = 0; j < k; j++) {
+        if (have >> j & 1) host_row(op, m, j);
+        else if (late >> j & 1)
+            for (int i = t; i < op.N / 4; i += NT) ((unsigned long long*)op.y)[(size_t)j * (op.N / 4) + i] = 0ULL;
     }
+    return 0;
+}
+
+// OP_TELL: the i2 likeliest experts by the logits p0 [i0] to the mailbox p2, where ask_op put its
+// guess, and ring (ASK_PEEK).
+__device__ void tell_op(const Op& op, float* sm) {
+    if (blockIdx.x != 0) return;
+    int* sel = (int*)sm;
+    const int t = threadIdx.x;
+    volatile unsigned long long* m = (volatile unsigned long long*)op.p[2];
+    q4_route<true>((const bf16*)op.p[0], op.i0, op.i2, false, sel, sm + 32, sm + 48);
+    if (t < op.i2) ((volatile int*)(m + 24))[t] = sel[t];
+    __threadfence_system();
+    __syncthreads();
+    if (t == 0) {
+        m[ASK_PEEK] = m[0];
+        __threadfence_system();
+    }
+}
+
+// OP_COLLECT: operands as OP_PEEK; block 0 takes the host's outputs that OP_PEEK has not.
+__device__ void collect_op(const Op& op, float* sm) {
+    if (blockIdx.x != 0) return;
+    int *sel = (int*)sm, *ix = sel + 16, *n = ix + 16;
+    const int k = op.i1, t = threadIdx.x;
+    if (t < k) sel[t] = __ldcg((const int*)op.p[1] + t);
+    __syncthreads();
+    moe_mine((const HMat*)op.W, sel, k, ix, n);
+    __syncthreads();
+    if (t == 0) {
+        int c = *n;
+        const unsigned long long have = __ldcg((const unsigned long long*)op.p[0] + 1);
+        for (int j = 0; j < k; j++)
+            if (have >> j & 1) ix[c++] = j;
+        // ascending, as moe_from_host walks them
+        for (int a = 1; a < c; a++)
+            for (int b = a; b > 0 && ix[b] < ix[b - 1]; b--) { const int v = ix[b]; ix[b] = ix[b - 1]; ix[b - 1] = v; }
+        *n = c;
+    }
+    __syncthreads();
+    moe_from_host(op, ix, *n);
 }
 #endif
 
@@ -550,7 +645,7 @@ __device__ void moe_down_op(const Op& op, float* sm, float* red) {
 #endif
     }
 #if defined(HZ) && !defined(SPEC)
-    if (host && blockIdx.x == 0) {
+    if (host && !op.i2 && blockIdx.x == 0) {  // i2: collect_op does it
         __syncthreads();
         moe_from_host(op, mine, n);
     }

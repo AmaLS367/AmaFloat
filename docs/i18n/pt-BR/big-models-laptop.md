@@ -303,7 +303,8 @@ token leva cerca de 141 ms: **67 ms esperando o SSD, 36 ms esperando cópias**, 
 | `AMAF_Q4_HEAD_HOST` | 0 | Manter `lm_head` na RAM: libera ~0.7 GB de VRAM, mais lento |
 | `AMAF_Q4_SSD_GUESS` | 1 | Ler antes os especialistas da próxima camada |
 | `AMAF_Q4_SSD_GUESS_K` | 6 | Quantos adivinhar |
-| `AMAF_Q4_SSD_THREADS` | 4 | Threads de leitura |
+| `AMAF_Q4_SSD_THREADS` | 3 | Threads de leitura |
+| `AMAF_Q4_SSD_PEEK` | 1 | 1: com `AMAF_Q4_CPU`, prevê de novo os especialistas da próxima camada enquanto o SSD ainda lê, a partir do estado sem os que faltam (acerta mais). Não com `--kvz`. 0: desligado |
 | `AMAF_Q4_SSD_REUSE_ROUTE` | 1 | Reaproveitar os IDs e pesos de especialistas do pedido ao SSD. Com 0 são recalculados no MoE up |
 | `AMAF_Q4_SSD_NAP` | 20 | µs entre consultas da CPU; 0 gira |
 | `AMAF_Q4_PROFILE` | desligado | Imprimir o tempo por operação |

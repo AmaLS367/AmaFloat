@@ -96,13 +96,66 @@ impl Net {
             s,
             ..Default::default()
         };
-        let mut labels: Vec<&'static str> = if self.embed != 0 || self.embed_host { vec!["embed"] } else { vec![] };
-        let mut pi = 0;
-        let reuse_route = ask != 0 && env_or("AMAF_Q4_SSD_REUSE_ROUTE", 1u32) != 0;
-        for (i, l) in self.layers.iter().enumerate() {
+        // The mixer of layer l from its mixed streams to b.yb; `peek`: its DeltaNet state stays.
+        let mixer_ops = |ops: &mut Vec<Op>, labels: &mut Vec<&'static str>, b: &Bufs, l: &Layer, peek: bool| match &l.mixer {
+            Mixer::Delta(dl) => {
+                ops.push(hcmix(b, dl.n_in, dl.w_in, b.proj, 0));
+                ops.push(Op {
+                    ty: OP_DELTA,
+                    i0: d.nv as i32,
+                    i1: d.nk as i32,
+                    i2: peek as i32,
+                    x: b.proj,
+                    y: b.act,
+                    w: dl.state,
+                    p: [dl.ring, dl.conv_w, dl.neg_a, dl.dt_bias, b.pos, 0, 0],
+                    ..Default::default()
+                });
+                let z = b.proj + 2 * (2 * d.nk * d.dk + d.nv * d.dv) as u64;
+                ops.push(Op {
+                    ty: OP_GEMV,
+                    in_mode: IN_GATED,
+                    out_mode: OUT_BF16,
+                    n: hi,
+                    k: (d.nv * d.dv) as i32,
+                    f0: eps,
+                    w: dl.w_out,
+                    x: b.act,
+                    y: b.yb,
+                    p: [z, dl.norm_w, 0, 0, 0, 0, 0],
+                    ..Default::default()
+                });
+                labels.extend(["delta.in_proj", "delta", "delta.out_proj"]);
+            }
+            Mixer::Attn(at) => {
+                ops.push(hcmix(b, at.n_in, at.w_in, b.proj, 0));
+                ops.push(qsa(
+                    OP_QSA,
+                    b.proj,
+                    0,
+                    [at.k_norm, self.inv_freq, b.pos, at.kc, at.vc, at.icomp, at.itail],
+                    [at.iq_norm, at.ik_norm, self.iscore],
+                    0.0,
+                ));
+                ops.push(qsa(OP_QSA_SEL, b.proj, 0, [0, 0, b.pos, 0, 0, self.isel, 0], [0, 0, self.iscore], 0.0));
+                ops.push(qsa(OP_QSA_ATTN, b.proj, b.act, [at.q_norm, self.inv_freq, b.pos, at.kc, at.vc, self.isel, 0], [0; 3], 1.0 / (d.hd as f32).sqrt()));
+                ops.push(Op {
+                    ty: OP_GEMV,
+                    in_mode: IN_PLAIN,
+                    out_mode: OUT_BF16,
+                    n: hi,
+                    k: (d.nh * d.hd) as i32,
+                    w: at.w_o,
+                    x: b.act,
+                    y: b.yb,
+                    ..Default::default()
+                });
+                labels.extend(["attn.in_proj", "qsa.index", "qsa.select", "qsa.attn", "attn.o_proj"]);
+            }
+        };
+        let ple_ops = |ops: &mut Vec<Op>, labels: &mut Vec<&'static str>, b: &Bufs, l: &Layer, pi: usize| {
             if let Some(pl) = &l.ple {
                 let emb = b.emb[pi];
-                pi += 1;
                 ops.push(Op {
                     ty: OP_GEMV,
                     in_mode: IN_PLAIN,
@@ -127,87 +180,36 @@ impl Net {
                 });
                 labels.extend(["ple.proj", "ple.mix"]);
             }
+        };
+        let mixer_inject = |b: &Bufs, l: &Layer| Op {
+            ty: OP_HCNORM,
+            i0: hi,
+            i1: nsi,
+            i2: 1,
+            f0: eps,
+            f1: inv_n,
+            x: b.yb,
+            y: b.xn,
+            p: [0, b.hs, l.mlp_hc.norm, 0, 0, b.hcd + 2 * d.lr as u64, 0],
+            ..Default::default()
+        };
+        let mut labels: Vec<&'static str> = if self.embed != 0 || self.embed_host { vec!["embed"] } else { vec![] };
+        let mut pi = 0;
+        let reuse_route = ask != 0 && env_or("AMAF_Q4_SSD_REUSE_ROUTE", 1u32) != 0;
+        for (i, l) in self.layers.iter().enumerate() {
+            if l.ple.is_some() {
+                ple_ops(&mut ops, &mut labels, b, l, pi);
+                pi += 1;
+            }
             hc_ops(&mut ops, b, &l.attn_hc);
             labels.extend(["hc.down", "hc.up"]);
             let mix_at = ops.len();
-            match &l.mixer {
-                Mixer::Delta(dl) => {
-                    ops.push(hcmix(b, dl.n_in, dl.w_in, b.proj, 0));
-                    ops.push(Op {
-                        ty: OP_DELTA,
-                        i0: d.nv as i32,
-                        i1: d.nk as i32,
-                        x: b.proj,
-                        y: b.act,
-                        w: dl.state,
-                        p: [dl.ring, dl.conv_w, dl.neg_a, dl.dt_bias, b.pos, 0, 0],
-                        ..Default::default()
-                    });
-                    let z = b.proj + 2 * (2 * d.nk * d.dk + d.nv * d.dv) as u64;
-                    ops.push(Op {
-                        ty: OP_GEMV,
-                        in_mode: IN_GATED,
-                        out_mode: OUT_BF16,
-                        n: hi,
-                        k: (d.nv * d.dv) as i32,
-                        f0: eps,
-                        w: dl.w_out,
-                        x: b.act,
-                        y: b.yb,
-                        p: [z, dl.norm_w, 0, 0, 0, 0, 0],
-                        ..Default::default()
-                    });
-                    labels.extend(["delta.in_proj", "delta", "delta.out_proj"]);
-                }
-                Mixer::Attn(at) => {
-                    ops.push(hcmix(b, at.n_in, at.w_in, b.proj, 0));
-                    ops.push(qsa(
-                        OP_QSA,
-                        b.proj,
-                        0,
-                        [at.k_norm, self.inv_freq, b.pos, at.kc, at.vc, at.icomp, at.itail],
-                        [at.iq_norm, at.ik_norm, self.iscore],
-                        0.0,
-                    ));
-                    ops.push(qsa(OP_QSA_SEL, b.proj, 0, [0, 0, b.pos, 0, 0, self.isel, 0], [0, 0, self.iscore], 0.0));
-                    ops.push(qsa(
-                        OP_QSA_ATTN,
-                        b.proj,
-                        b.act,
-                        [at.q_norm, self.inv_freq, b.pos, at.kc, at.vc, self.isel, 0],
-                        [0; 3],
-                        1.0 / (d.hd as f32).sqrt(),
-                    ));
-                    ops.push(Op {
-                        ty: OP_GEMV,
-                        in_mode: IN_PLAIN,
-                        out_mode: OUT_BF16,
-                        n: hi,
-                        k: (d.nh * d.hd) as i32,
-                        w: at.w_o,
-                        x: b.act,
-                        y: b.yb,
-                        ..Default::default()
-                    });
-                    labels.extend(["attn.in_proj", "qsa.index", "qsa.select", "qsa.attn", "attn.o_proj"]);
-                }
-            }
+            mixer_ops(&mut ops, &mut labels, b, l, false);
             if let Some(j) = self.cap_ids.iter().position(|&c| c == i) {
                 // The mixer's input GEMV stages the hyper-connection mix and stores it.
                 ops[mix_at].s[1] = b.cap + (j * d.h * 2) as u64;
             }
-            ops.push(Op {
-                ty: OP_HCNORM,
-                i0: hi,
-                i1: nsi,
-                i2: 1,
-                f0: eps,
-                f1: inv_n,
-                x: b.yb,
-                y: b.xn,
-                p: [0, b.hs, l.mlp_hc.norm, 0, 0, inj, 0],
-                ..Default::default()
-            });
+            ops.push(mixer_inject(b, l));
             hc_ops(&mut ops, b, &l.mlp_hc);
             labels.extend(["hc.inject", "hc.down", "hc.up"]);
             let m = &l.moe;
@@ -221,6 +223,7 @@ impl Net {
                 ops.push(hcmix(&g, n.moe.n_router, n.moe.router, g.proj, 0));
                 g.proj
             });
+            let peek = self.peek.filter(|_| guessed.is_some());
             if ask != 0 {
                 ops.push(Op {
                     ty: OP_ASK,
@@ -232,6 +235,7 @@ impl Net {
                     w: m.gate_up,
                     x: if self.cpu { b.mixed } else { 0 },
                     p: [b.proj, ask, m.down, guessed.unwrap_or(0), if reuse_route { b.route } else { 0 }, 0, 0],
+                    s: [peek.map_or(0, |p| p[1]), 0, 0],
                     ..Default::default()
                 });
             }
@@ -255,6 +259,7 @@ impl Net {
                 n: hi,
                 k: d.im as i32,
                 i1: topk as i32,
+                i2: peek.is_some() as i32,
                 i4: m.u_down,
                 w: m.down,
                 x: b.gu,
@@ -264,7 +269,7 @@ impl Net {
                 ..Default::default()
             });
             let next = self.layers.get(i + 1).map_or(self.mix.norm, first_norm);
-            ops.push(Op {
+            let inject = Op {
                 ty: OP_HCNORM,
                 i0: hi,
                 i1: nsi,
@@ -276,7 +281,43 @@ impl Net {
                 y: b.xn,
                 p: [0, b.hs, next, b.route, b.proj + 2 * (ne + 2 * si) as u64, inj, 0],
                 ..Default::default()
-            });
+            };
+            let mut peek_labels: Vec<&'static str> = Vec::new();
+            if let (Some([hs, late]), Some([xn, hcd, hcu, proj]), Some(n)) = (peek, guess, self.layers.get(i + 1)) {
+                let host = |ty: i32| Op {
+                    ty,
+                    n: hi,
+                    i0: ne as i32,
+                    i1: topk as i32,
+                    i2: topk as i32,
+                    w: m.gate_up,
+                    y: b.ybuf,
+                    p: [late, b.route, ask, 0, 0, 0, 0],
+                    ..Default::default()
+                };
+                // The next layer up to its router: on the guess's buffers and on those whose
+                // values nobody needs any more.
+                let g = Bufs { hs, xn, hcd, hcu, proj, ..b.clone() };
+                let at = ops.len();
+                ops.push(host(OP_PEEK));
+                ops.push(Op { y: g.xn, p: [0, b.hs, next, b.route, inject.p[4], inj, g.hs], ..inject });
+                if n.ple.is_some() {
+                    ple_ops(&mut ops, &mut Vec::new(), &g, n, pi);
+                }
+                hc_ops(&mut ops, &g, &n.attn_hc);
+                mixer_ops(&mut ops, &mut Vec::new(), &g, n, true);
+                ops.push(mixer_inject(&g, n));
+                hc_ops(&mut ops, &g, &n.mlp_hc);
+                ops.push(hcmix(&g, n.moe.n_router, n.moe.router, g.proj, 0));
+                let mut tell = host(OP_TELL);
+                tell.p[0] = g.proj;
+                ops.push(tell);
+                ops[at].i4 = (ops.len() - at - 1) as i32;
+                ops.push(host(OP_COLLECT));
+                peek_labels = vec!["moe.peek"; ops.len() - at - 1];
+                peek_labels.push("moe.collect");
+            }
+            ops.push(inject);
             labels.push("moe.router");
             if guessed.is_some() {
                 labels.extend(["guess.norm", "guess.down", "guess.up", "guess.router"]);
@@ -284,7 +325,9 @@ impl Net {
             if ask != 0 {
                 labels.push("moe.ssd");
             }
-            labels.extend(["moe.up", "moe.down", "moe.inject"]);
+            labels.extend(["moe.up", "moe.down"]);
+            labels.extend(peek_labels);
+            labels.push("moe.inject");
         }
         let body = ops.len();
         let mix = &self.mix;

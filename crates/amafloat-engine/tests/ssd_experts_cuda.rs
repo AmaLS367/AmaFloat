@@ -274,6 +274,9 @@ fn experts_from_the_ssd() {
             assert_eq!(s.guesses > 0, guess == "1");
             assert_eq!(s.copies > 0, vram != "0");
             assert_eq!(s.cpu > 0, hz && cpu != "0");
+            // Guessed again only while the SSD is late, which a fast one may never be.
+            assert!(s.peeks == 0 || (hz && !kvz && guess == "1" && cpu != "0"));
+            println!("  {:.1} layers guessed again per token", s.peeks as f64 / s.tokens as f64);
         }
     }
     // SAFETY: as in `load`.

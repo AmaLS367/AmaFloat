@@ -56,6 +56,9 @@ const OP_QSA_SEL: i32 = 12;
 const OP_QSA_ATTN: i32 = 13;
 const OP_PLE4: i32 = 14;
 const OP_ASK: i32 = 18;
+const OP_PEEK: i32 = 19;
+const OP_TELL: i32 = 20;
+const OP_COLLECT: i32 = 21;
 const IN_HCMIX: i32 = 7;
 const IN_HCUP: i32 = 8;
 
@@ -239,6 +242,9 @@ struct Net {
     cpu: bool,
     /// Buffers (xn, hcd, hcu, proj) for the guess of the next layer's routing.
     guess: Option<[u64; 4]>,
+    /// For a better guess while experts are late (kernels/q4.cuh `peek_op`): a copy of the
+    /// streams and the record of who is late.
+    peek: Option<[u64; 2]>,
     /// QSA indexer scores and selection (shared: a token's QSA ops run one after the other).
     iscore: u64,
     isel: u64,

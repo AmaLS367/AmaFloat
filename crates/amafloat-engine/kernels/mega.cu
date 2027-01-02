@@ -42,7 +42,7 @@ enum { OP_MHC = 17 };
 enum { IN_PLAIN = 0, IN_RMS = 1, IN_SWIGLU = 2, IN_GATED = 3, IN_EMBED = 4, IN_SANDWICH = 5, IN_GEGLU = 6 };
 enum { OUT_BF16 = 0, OUT_RES = 1, OUT_LOGITS = 2 };
 #ifdef Q4  // Qwen4 MoE (q4.cuh)
-enum { OP_HCNORM = 8, OP_MOE_UP = 9, OP_MOE_DOWN = 10, OP_QSA = 11, OP_QSA_SEL = 12, OP_QSA_ATTN = 13, OP_PLE4 = 14, OP_ASK = 18 };
+enum { OP_HCNORM = 8, OP_MOE_UP = 9, OP_MOE_DOWN = 10, OP_QSA = 11, OP_QSA_SEL = 12, OP_QSA_ATTN = 13, OP_PLE4 = 14, OP_ASK = 18, OP_PEEK = 19, OP_TELL = 20, OP_COLLECT = 21 };
 enum { IN_HCMIX = 7, IN_HCUP = 8 };
 #define ASK_NAP 10000  // ns between polls while the host fetches experts
 #endif
@@ -2097,7 +2097,10 @@ __device__ void delta_op(const Op& op, float* sm, float* red) {
         for (int r = 0; r < 16; r++) {
             int i = w * 16 + r;
             s[r] = __fmaf_rn(ks[i], delta, s[r]);
-            S[i * DH] = s[r];
+#if defined(Q4) && defined(HZ) && !defined(SPEC)
+            if (!op.i2)  // a peek (q4.cuh peek_op) leaves the state as it is
+#endif
+                S[i * DH] = s[r];
             op_ = __fmaf_rn(s[r], qs[i], op_);
         }
         part[w * 32 + lane] = op_;
@@ -3330,6 +3333,9 @@ extern "C" __global__ void __launch_bounds__(NT, SPEC_MINB) mega_step(const Op* 
     l2_warm(ops[0]);
     for (int i = 0; i < nops; i++) {
         const Op& op = ops[i];
+#if defined(Q4) && defined(HZ) && !defined(SPEC)
+        int skip = 0;  // OP_PEEK: ops after it to leave out
+#endif
         // Every block has passed the barrier after op i - 1: nobody touches its counter any more.
         if (blockIdx.x == 0 && threadIdx.x == 0) cnts[i == 0 ? nops - 1 : i - 1] = 0;
 #ifdef HZ_TRACE
@@ -3452,6 +3458,13 @@ extern "C" __global__ void __launch_bounds__(NT, SPEC_MINB) mega_step(const Op* 
             case OP_MOE_UP: moe_up_op(op, sm, red); break;
 #ifndef SPEC
             case OP_ASK: ask_op(op, sm); break;
+#ifdef HZ
+            case OP_PEEK:
+                skip = peek_op(op, sm);
+                break;
+            case OP_TELL: tell_op(op, sm); break;
+            case OP_COLLECT: collect_op(op, sm); break;
+#endif
 #endif
             case OP_MOE_DOWN: moe_down_op(op, sm, red); break;
             case OP_QSA: qsa_op(op, sm, red); break;
@@ -3472,6 +3485,14 @@ extern "C" __global__ void __launch_bounds__(NT, SPEC_MINB) mega_step(const Op* 
         }
         if (i + 1 < nops) {
             l2_warm(ops[i + 1]);
+#if defined(Q4) && defined(HZ) && !defined(SPEC)
+            if (skip) {  // arrive at the barriers of those ops too
+                if (threadIdx.x == 0) atomicAdd(bar, (unsigned long long)skip);
+                if (times && blockIdx.x == 0 && threadIdx.x == 0)
+                    for (int j = 0; j < skip; j++) times[i + 1 + j] = gtime();
+                i += skip;
+            }
+#endif
 #if defined(Q4) && !defined(SPEC)
             // The host may be waiting for the SSD: no need to keep the GPU busy and hot.
             grid_sync(bar, bar_base + (unsigned long long)(i + 1) * gridDim.x, op.type == OP_ASK ? ASK_NAP : 0);
