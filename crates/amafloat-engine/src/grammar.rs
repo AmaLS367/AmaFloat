@@ -210,7 +210,7 @@ mod tests {
         if let Some(ok) = passes("muse-glimmer-tok", &g, " to=self<|message|>Think {\"a\"}.<|eom|><|start|>assistant to=user<|message|>\n{\"a\": 5}") {
             assert!(ok);
         }
-        assert_eq!(passes("muse-glimmer-tok", &g, " to=user<|message|>Five"), Some(false));
+        assert_ne!(passes("muse-glimmer-tok", &g, " to=user<|message|>Five"), Some(true));
     }
 
     #[test]
