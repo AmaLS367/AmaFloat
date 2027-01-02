@@ -6,11 +6,16 @@
 //! except for the `.target` line, so this costs nothing on newer GPUs.
 //! `AMAF_PTX_ARCH=<cap>` overrides the target; 60 builds for Pascal (GTX 10xx, P100) and needs
 //! CUDA 12 (13 dropped sm_60). `CUDA_COMPUTE_CAP` is only read by candle.
+//! `AMAF_PTX_CACHE=<dir>` reuses kernels compiled before (build/ptx_cache.rs).
 use std::{
     env,
     path::{Path, PathBuf},
     process::Command,
+    time::SystemTime,
 };
+
+#[path = "build/ptx_cache.rs"]
+mod ptx_cache;
 
 fn main() {
     for f in [
@@ -28,6 +33,9 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={f}");
     }
+    // AMAF_PTX_CACHE is left out on purpose: it never changes the result.
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build/ptx_cache.rs");
     println!("cargo:rerun-if-env-changed=AMAF_PTX_ARCH");
     println!("cargo:rerun-if-env-changed=CUDA_ROOT");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
@@ -170,37 +178,48 @@ fn main() {
         format!("/// PTX of the megakernel build `name` (build.rs).\npub(crate) fn mega_ptx(name: &str) -> Option<&'static str> {{\n    match name {{\n{table}        _ => None,\n    }}\n}}\n"),
     )
     .unwrap();
+    let start = SystemTime::now();
+    let cache = ptx_cache::PtxCache::from_env(&nvcc);
     // Independent nvcc runs: in parallel.
     std::thread::scope(|s| {
-        let jobs: Vec<_> =
-            builds
-                .iter()
-                .map(|(name, src, defs)| {
-                    let (nvcc, out) = (&nvcc, out_dir.join(format!("{name}.ptx")));
-                    s.spawn(move || {
-                        let src = format!("kernels/{src}.cu");
-                        let cap = if name == "fattn" { cap.max(80) } else { cap };
-                        let mut cmd = Command::new(nvcc);
-                        cmd.args(["-ptx", "-O3", "-std=c++17", "-lineinfo", &format!("-arch=sm_{cap}")]);
-                        if is_msvc {
-                            cmd.args(["-Xcompiler", "/Zc:preprocessor"]);
-                        }
+        let jobs: Vec<_> = builds
+            .iter()
+            .map(|(name, src, defs)| {
+                let (nvcc, cache, out) = (&nvcc, &cache, out_dir.join(format!("{name}.ptx")));
+                s.spawn(move || {
+                    let src = format!("kernels/{src}.cu");
+                    let cap = if name == "fattn" { cap.max(80) } else { cap };
+                    let mut args: Vec<String> = ["-ptx", "-O3", "-std=c++17", "-lineinfo"].map(String::from).into();
+                    args.push(format!("-arch=sm_{cap}"));
+                    if is_msvc {
+                        args.extend(["-Xcompiler", "/Zc:preprocessor"].map(String::from));
+                    }
+                    args.extend(defs.split_whitespace().map(String::from));
+                    let entry = cache.as_ref().and_then(|c| Some((c, c.entry(&args, &src)?)));
+                    if !entry.as_ref().is_some_and(|(c, e)| c.load(e, &out)) {
                         let status =
-                            cmd.args(defs.split_whitespace()).args([&src, "-o"]).arg(&out).status().unwrap_or_else(|e| {
+                            Command::new(nvcc).args(&args).args([&src, "-o"]).arg(&out).status().unwrap_or_else(|e| {
                                 panic!("failed to run {}: {e} (is the CUDA toolkit installed and CUDA_PATH / CUDA_ROOT set?)", nvcc.display())
                             });
                         assert!(status.success(), "nvcc failed on {src} {defs}");
-                        if cap < 70 && src == "kernels/mega.cu" {
-                            let ptx = std::fs::read_to_string(&out).unwrap();
-                            std::fs::write(&out, uncached_loads(&ptx)).unwrap();
+                        if let Some((c, e)) = &entry {
+                            c.store(e, &out);
                         }
-                    })
+                    }
+                    if cap < 70 && src == "kernels/mega.cu" {
+                        let ptx = std::fs::read_to_string(&out).unwrap();
+                        std::fs::write(&out, uncached_loads(&ptx)).unwrap();
+                    }
                 })
-                .collect();
+            })
+            .collect();
         for j in jobs {
             j.join().unwrap();
         }
     });
+    if let Some(c) = &cache {
+        c.prune(start);
+    }
 }
 
 /// Locate `nvcc` and the CUDA toolkit root from env vars, `PATH`, or standard install paths.

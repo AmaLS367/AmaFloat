@@ -135,6 +135,8 @@ jobs:
     container: nvidia/cuda:13.1.0-devel-ubuntu24.04
     env:
       CUDA_ROOT: /usr/local/cuda
+      AMAF_PTX_CACHE: /tmp/amaf-ptx
+      AMAF_PTX_CACHE_MB: "600"
     steps:
       - name: build tools
         run: |
@@ -149,7 +151,13 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: clippy with the cuda feature (runs nvcc on every kernel build)
+      # Kernels compiled by earlier runs (crates/amafloat-engine/build/ptx_cache.rs): only changed ones go through nvcc.
+      - uses: actions/cache@v6
+        with:
+          path: /tmp/amaf-ptx
+          key: ptx-cuda13.1.0-${{ hashFiles('crates/*/kernels/**', 'crates/amafloat-engine/build.rs', 'crates/amafloat-engine/build/**') }}
+          restore-keys: ptx-cuda13.1.0-
+      - name: clippy with the cuda feature (every kernel build through nvcc or the cache)
         run: |
           cargo clippy -p amafloat-engine --all-targets -- -D warnings
           cargo clippy -p amafloat-torch --all-targets -- -D warnings
@@ -161,6 +169,9 @@ jobs:
     container: nvidia/cuda:12.6.3-devel-ubuntu22.04
     env:
       CUDA_ROOT: /usr/local/cuda
+      AMAF_PTX_CACHE: /tmp/amaf-ptx
+      AMAF_PTX_CACHE_MB: "600"
+      AMAF_PTXAS_CACHE: /tmp/amaf-ptxas
       AMAF_PTX_ARCH: "60"
       CUDA_COMPUTE_CAP: "70"
       CUDARC_CUDA_VERSION: "12060"
@@ -175,6 +186,14 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # Kernels compiled by earlier runs (crates/amafloat-engine/build/ptx_cache.rs): only changed ones go through nvcc.
+      - uses: actions/cache@v6
+        with:
+          path: |
+            /tmp/amaf-ptx
+            /tmp/amaf-ptxas
+          key: ptx-cuda12.6.3-sm60-${{ hashFiles('crates/*/kernels/**', 'crates/amafloat-engine/build.rs', 'crates/amafloat-engine/build/**') }}
+          restore-keys: ptx-cuda12.6.3-sm60-
       - run: cargo check -p amafloat-engine
       - run: cargo check -p amafloat-torch
       # nvcc -ptx accepts instructions the target lacks; only ptxas rejects them.
@@ -182,7 +201,7 @@ jobs:
         run: |
           find target/debug/build -path '*amafloat*' -name '*.ptx' ! -name 'fattn.ptx' > ptx.txt
           test "$(wc -l < ptx.txt)" -gt 50
-          xargs -a ptx.txt -P "$(nproc)" -I{} ptxas -arch=sm_60 {} -o /dev/null
+          scripts/ptxas_check.sh sm_60 ptx.txt
 
   msrv:
     name: minimum Rust version
