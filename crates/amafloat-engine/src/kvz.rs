@@ -142,10 +142,13 @@ fn encode_row(row: &[u16], sm: &mut [u8], nib: &mut [u8]) -> u64 {
             }
             let cand = row.iter().map(|v| v >> 7 & 0xff).filter(|&e| e < cur).max().unwrap_or(0);
             let above = row.iter().filter(|&&v| (v >> 7 & 0xff) > cand).count();
-            let tot = row.iter().filter(|&&v| {
-                let e = v >> 7 & 0xff;
-                e > cand || cand - e > 14
-            }).count();
+            let tot = row
+                .iter()
+                .filter(|&&v| {
+                    let e = v >> 7 & 0xff;
+                    e > cand || cand - e > 14
+                })
+                .count();
             if tot <= 3 {
                 top = cand;
                 total = tot;
