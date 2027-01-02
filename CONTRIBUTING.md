@@ -90,7 +90,11 @@ cargo test -p amafloat-engine --no-default-features
    cargo fmt --all
    scripts/check.sh            # rustfmt, clippy -D warnings, tests, amafloat-serve SDK tests; no GPU
    scripts/check.sh --cuda     # also clippy of the CUDA builds (needs nvcc)
+   scripts/check.sh --changed  # only what your changes since origin/master can break
    ```
+
+   `check.sh` keeps compiled CUDA kernels in `~/.cache/amaf-ptx`, so nvcc runs only for the kernel builds
+   an edit reaches. Set `AMAF_PTX_CACHE=<absolute path>` to get the same from a plain `cargo build`.
 
    Build the crates one by one (`-p`), not with `--workspace`: the engine links cudarc dynamically
    and `amafloat-torch` loads it at run time, and cargo cannot build both features in one invocation.
