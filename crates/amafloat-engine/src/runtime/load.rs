@@ -236,6 +236,17 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                 m.kv_bytes() as f64 / (1 << 20) as f64,
                 if a.kvz { " (KVZ)" } else { "" }
             );
+            // The driver moves what does not fit into host RAM without an error.
+            if let Some((used, budget)) = m.device_budget()
+                && used > budget
+            {
+                crate::runtime::note!(
+                    "warning: Vulkan allocations exceed the VRAM budget ({} of {} MiB): expect much slower decode; lower --ctx{}",
+                    used >> 20,
+                    budget >> 20,
+                    if a.hz { "" } else { " or use --hz" }
+                );
+            }
             Runner::Vk(Box::new(m))
         }
         #[cfg(feature = "cuda")]
